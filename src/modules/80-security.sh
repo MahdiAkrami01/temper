@@ -479,9 +479,8 @@ EOF
 }
 
 # --- TUI configuration ------------------------------------------------------
-module_security_configure() {
-  local val="" rc=0 client_ip=""
-
+security_configure_firewall() {
+  local val="" probe_ports=""
   if ! tui_ask_bool TEMPER_FIREWALL "Firewall" \
     "Configure and enable the host firewall?
 
@@ -492,32 +491,35 @@ Default policy: deny incoming, allow outgoing. The SSH port (${TEMPER_SSH_PORT:-
     "$(tui_def_bool "$TEMPER_FIREWALL")"; then
     return 1
   fi
-
-  if is_true "$TEMPER_FIREWALL"; then
-    if ! val=$(tui_inputbox "Firewall ports" "Extra ports to allow (comma or space separated), e.g. 80/tcp,443/tcp,443/udp.
+  if ! is_true "$TEMPER_FIREWALL"; then
+    return 0
+  fi
+  if ! val=$(tui_inputbox "Firewall ports" "Extra ports to allow (comma or space separated), e.g. 80/tcp,443/tcp,443/udp.
 The SSH port is allowed automatically. Leave empty for SSH only." "$TEMPER_FIREWALL_PORTS"); then
-      return 1
-    fi
-    local probe_ports="$TEMPER_FIREWALL_PORTS"
-    TEMPER_FIREWALL_PORTS="$val"
-    if ! firewall_parse_ports >/dev/null 2>&1; then
-      tui_msgbox "Invalid firewall ports" "Use entries like 80/tcp, 443/tcp, 443/udp, 8080 or 9000:9010/tcp."
-      TEMPER_FIREWALL_PORTS="$probe_ports"
-      return 1
-    fi
-
-    if ! tui_ask_bool TEMPER_FIREWALL_DOCKER_PROTECT "Docker firewall safety" \
-      "Docker publishes container ports through iptables DNAT/FORWARD rules, which bypass
+    return 1
+  fi
+  probe_ports="$TEMPER_FIREWALL_PORTS"
+  TEMPER_FIREWALL_PORTS="$val"
+  if ! firewall_parse_ports >/dev/null 2>&1; then
+    tui_msgbox "Invalid firewall ports" "Use entries like 80/tcp, 443/tcp, 443/udp, 8080 or 9000:9010/tcp."
+    TEMPER_FIREWALL_PORTS="$probe_ports"
+    return 1
+  fi
+  if ! tui_ask_bool TEMPER_FIREWALL_DOCKER_PROTECT "Docker firewall safety" \
+    "Docker publishes container ports through iptables DNAT/FORWARD rules, which bypass
 UFW and firewalld INPUT rules.
 
 Enable DOCKER-USER protection? It drops unsolicited inbound traffic to published
 container ports while keeping outbound and inter-container traffic working.
 Only takes effect when the Docker CE runtime is selected." \
-      "$(tui_def_bool "$TEMPER_FIREWALL_DOCKER_PROTECT")"; then
-      return 1
-    fi
+    "$(tui_def_bool "$TEMPER_FIREWALL_DOCKER_PROTECT")"; then
+    return 1
   fi
+  return 0
+}
 
+security_configure_fail2ban() {
+  local val="" rc=0 client_ip=""
   if ! tui_ask_bool TEMPER_FAIL2BAN "fail2ban" \
     "Install and configure fail2ban for SSH brute-force protection?
 
@@ -526,50 +528,52 @@ targets SSH port ${TEMPER_SSH_PORT:-22}, and enables incremental banning." \
     "$(tui_def_bool "$TEMPER_FAIL2BAN")"; then
     return 1
   fi
-
-  if is_true "$TEMPER_FAIL2BAN"; then
-    client_ip=$(current_ssh_client_ip)
-    if [ -n "$client_ip" ]; then
-      rc=0
-      tui_yesno "fail2ban trusted IP" "Your current SSH client IP is ${client_ip}.
+  if ! is_true "$TEMPER_FAIL2BAN"; then
+    return 0
+  fi
+  client_ip=$(current_ssh_client_ip)
+  if [ -n "$client_ip" ]; then
+    tui_yesno "fail2ban trusted IP" "Your current SSH client IP is ${client_ip}.
 
 Add it to fail2ban ignoreip so a mistake cannot ban this session?
 (127.0.0.1/8 and ::1 are always ignored.)" "yes" || rc=$?
-      if [ "$rc" -eq 2 ]; then
-        return 1
-      fi
-      if [ "$rc" -eq 0 ]; then
-        case " ${TEMPER_FAIL2BAN_IGNOREIP:-} " in
-          *" ${client_ip} "*) ;;
-          *) TEMPER_FAIL2BAN_IGNOREIP="${TEMPER_FAIL2BAN_IGNOREIP:+${TEMPER_FAIL2BAN_IGNOREIP} }${client_ip}" ;;
-        esac
-        TEMPER_FAIL2BAN_IGNORE_SSH_CLIENT="auto"
-      else
-        TEMPER_FAIL2BAN_IGNORE_SSH_CLIENT="no"
-      fi
+    if [ "$rc" -eq 2 ]; then
+      return 1
     fi
-    while true; do
-      if ! val=$(tui_inputbox "fail2ban bantime" "Ban duration for repeat offenders (e.g. 1h, 10m, 1d):" "$TEMPER_FAIL2BAN_BANTIME"); then
-        return 1
-      fi
-      if [[ "$val" =~ ^[A-Za-z0-9.+-]+$ ]]; then
-        TEMPER_FAIL2BAN_BANTIME="$val"
-        break
-      fi
-      tui_msgbox "Invalid bantime" "Use a fail2ban time value such as 1h, 10m or 1d."
-    done
-    while true; do
-      if ! val=$(tui_inputbox "fail2ban maxretry" "Failed attempts allowed within findtime (${TEMPER_FAIL2BAN_FINDTIME}) before banning:" "$TEMPER_FAIL2BAN_MAXRETRY"); then
-        return 1
-      fi
-      if [[ "$val" =~ ^[0-9]+$ ]] && [ "$val" -ge 1 ]; then
-        TEMPER_FAIL2BAN_MAXRETRY="$val"
-        break
-      fi
-      tui_msgbox "Invalid maxretry" "Enter a positive integer."
-    done
+    if [ "$rc" -eq 0 ]; then
+      case " ${TEMPER_FAIL2BAN_IGNOREIP:-} " in
+        *" ${client_ip} "*) ;;
+        *) TEMPER_FAIL2BAN_IGNOREIP="${TEMPER_FAIL2BAN_IGNOREIP:+${TEMPER_FAIL2BAN_IGNOREIP} }${client_ip}" ;;
+      esac
+      TEMPER_FAIL2BAN_IGNORE_SSH_CLIENT="auto"
+    else
+      TEMPER_FAIL2BAN_IGNORE_SSH_CLIENT="no"
+    fi
   fi
+  while true; do
+    if ! val=$(tui_inputbox "fail2ban bantime" "Ban duration for repeat offenders (e.g. 1h, 10m, 1d):" "$TEMPER_FAIL2BAN_BANTIME"); then
+      return 1
+    fi
+    if [[ "$val" =~ ^[A-Za-z0-9.+-]+$ ]]; then
+      TEMPER_FAIL2BAN_BANTIME="$val"
+      break
+    fi
+    tui_msgbox "Invalid bantime" "Use a fail2ban time value such as 1h, 10m or 1d."
+  done
+  while true; do
+    if ! val=$(tui_inputbox "fail2ban maxretry" "Failed attempts allowed within findtime (${TEMPER_FAIL2BAN_FINDTIME}) before banning:" "$TEMPER_FAIL2BAN_MAXRETRY"); then
+      return 1
+    fi
+    if [[ "$val" =~ ^[0-9]+$ ]] && [ "$val" -ge 1 ]; then
+      TEMPER_FAIL2BAN_MAXRETRY="$val"
+      break
+    fi
+    tui_msgbox "Invalid maxretry" "Enter a positive integer."
+  done
+  return 0
+}
 
+security_configure_updates() {
   if ! tui_ask_bool TEMPER_UNATTENDED_UPGRADES "Automatic security updates" \
     "Install and enable automatic security-only updates?
 
@@ -588,6 +592,24 @@ Add it to fail2ban ignoreip so a mistake cannot ban this session?
     fi
   fi
   return 0
+}
+
+module_security_configure() {
+  local choice=""
+  while true; do
+    if ! choice=$(tui_hub "Security settings" "Step ${STEP_INDEX}/${STEP_TOTAL} - pick a row to edit, or continue." \
+      "firewall" "Firewall .............. [$(tui_state "$TEMPER_FIREWALL") | ports: ${TEMPER_FIREWALL_PORTS:-ssh only} | docker guard: $(tui_state "$TEMPER_FIREWALL_DOCKER_PROTECT")]" \
+      "fail2ban" "fail2ban .............. [$(tui_state "$TEMPER_FAIL2BAN") | bantime ${TEMPER_FAIL2BAN_BANTIME} | maxretry ${TEMPER_FAIL2BAN_MAXRETRY}]" \
+      "updates" "Auto security updates . [$(tui_state "$TEMPER_UNATTENDED_UPGRADES") | auto-reboot: $(tui_state "$TEMPER_UNATTENDED_AUTO_REBOOT")]"); then
+      return 1
+    fi
+    case "$choice" in
+      done) return 0 ;;
+      firewall) security_configure_firewall || return 1 ;;
+      fail2ban) security_configure_fail2ban || return 1 ;;
+      updates) security_configure_updates || return 1 ;;
+    esac
+  done
 }
 
 module_security_summary() {

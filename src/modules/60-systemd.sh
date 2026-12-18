@@ -113,37 +113,59 @@ EOF
 
 # --- TUI configuration ------------------------------------------------------
 module_systemd_configure() {
-  local val=""
-  if ! val=$(tui_menu "journald storage" "Where should the journal be stored?" \
-    "persistent" "persistent: store logs on disk (recommended)" \
-    "volatile" "volatile: keep logs in RAM only" \
-    "auto" "auto: systemd default behaviour"); then
-    return 1
-  fi
-  TEMPER_JOURNALD_STORAGE="$val"
-
-  if ! val=$(tui_inputbox "journald limits" "Maximum disk space for the journal (SystemMaxUse), e.g. 500M, 2G:" "$TEMPER_JOURNALD_SYSTEM_MAX_USE"); then
-    return 1
-  fi
-  TEMPER_JOURNALD_SYSTEM_MAX_USE="$val"
-
-  if ! val=$(tui_inputbox "journald retention" "Maximum log retention (MaxRetentionSec), e.g. 1month, 2week, 90d:" "$TEMPER_JOURNALD_MAX_RETENTION"); then
-    return 1
-  fi
-  TEMPER_JOURNALD_MAX_RETENTION="$val"
-
-  if ! val=$(tui_inputbox "systemd stop timeout" "DefaultTimeoutStopSec for system and user managers (e.g. 15s):" "$TEMPER_STOP_TIMEOUT"); then
-    return 1
-  fi
-  TEMPER_STOP_TIMEOUT="$val"
-
-  if ! val=$(tui_inputbox "Open file limit" "DefaultLimitNOFILE / security limits nofile:" "$TEMPER_LIMITS_NOFILE"); then
-    return 1
-  fi
-  TEMPER_LIMITS_NOFILE="$val"
-  TEMPER_SYSTEM_NOFILE="$val"
-  TEMPER_USER_NOFILE="$val"
-  return 0
+  local choice="" val=""
+  while true; do
+    if ! choice=$(tui_hub "Systemd & logging settings" "Step ${STEP_INDEX}/${STEP_TOTAL} - pick a row to edit, or continue." \
+      "storage" "journald storage ...... [${TEMPER_JOURNALD_STORAGE}]" \
+      "size" "journald size ......... [SystemMaxUse ${TEMPER_JOURNALD_SYSTEM_MAX_USE} | Runtime ${TEMPER_JOURNALD_RUNTIME_MAX_USE}]" \
+      "retention" "journald retention .... [${TEMPER_JOURNALD_MAX_RETENTION}]" \
+      "timeout" "Manager stop timeout .. [${TEMPER_STOP_TIMEOUT}]" \
+      "nofile" "Open file limit ....... [${TEMPER_LIMITS_NOFILE}]"); then
+      return 1
+    fi
+    case "$choice" in
+      done) return 0 ;;
+      storage)
+        if ! val=$(tui_menu "journald storage" "Where should the journal be stored?" \
+          "persistent" "persistent: store logs on disk (recommended)" \
+          "volatile" "volatile: keep logs in RAM only" \
+          "auto" "auto: systemd default behaviour"); then
+          return 1
+        fi
+        TEMPER_JOURNALD_STORAGE="$val"
+        ;;
+      size)
+        if ! val=$(tui_inputbox "journald limits" "Maximum disk space for the journal (SystemMaxUse), e.g. 500M, 2G:" "$TEMPER_JOURNALD_SYSTEM_MAX_USE"); then
+          return 1
+        fi
+        TEMPER_JOURNALD_SYSTEM_MAX_USE="$val"
+        if ! val=$(tui_inputbox "journald limits" "Maximum RAM for the runtime journal (RuntimeMaxUse), e.g. 64M:" "$TEMPER_JOURNALD_RUNTIME_MAX_USE"); then
+          return 1
+        fi
+        TEMPER_JOURNALD_RUNTIME_MAX_USE="$val"
+        ;;
+      retention)
+        if ! val=$(tui_inputbox "journald retention" "Maximum log retention (MaxRetentionSec), e.g. 1month, 2week, 90d:" "$TEMPER_JOURNALD_MAX_RETENTION"); then
+          return 1
+        fi
+        TEMPER_JOURNALD_MAX_RETENTION="$val"
+        ;;
+      timeout)
+        if ! val=$(tui_inputbox "systemd stop timeout" "DefaultTimeoutStopSec for system and user managers (e.g. 15s):" "$TEMPER_STOP_TIMEOUT"); then
+          return 1
+        fi
+        TEMPER_STOP_TIMEOUT="$val"
+        ;;
+      nofile)
+        if ! val=$(tui_inputbox "Open file limit" "DefaultLimitNOFILE / security limits nofile:" "$TEMPER_LIMITS_NOFILE"); then
+          return 1
+        fi
+        TEMPER_LIMITS_NOFILE="$val"
+        TEMPER_SYSTEM_NOFILE="$val"
+        TEMPER_USER_NOFILE="$val"
+        ;;
+    esac
+  done
 }
 
 module_systemd_summary() {

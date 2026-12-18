@@ -448,76 +448,85 @@ setup_swapfile() {
 
 # --- TUI configuration ------------------------------------------------------
 module_memory_configure() {
-  local val="" rc=0
-
-  if ! tui_ask_bool TEMPER_ZRAM "ZRAM swap" \
-    "Configure ZRAM swap (compressed RAM block device)? Recommended on VPS and cloud servers." \
-    "$(tui_def_bool "$TEMPER_ZRAM")"; then
-    return 1
-  fi
-
-  if is_true "$TEMPER_ZRAM"; then
-    while true; do
-      if ! val=$(tui_inputbox "ZRAM size" "ZRAM size in MiB or formula (zram-generator syntax).
-Default: min(ram / 2, 4096)" "$TEMPER_ZRAM_SIZE"); then
-        return 1
-      fi
-      if zram_size_valid "$val"; then
-        TEMPER_ZRAM_SIZE="$val"
-        break
-      fi
-      tui_msgbox "Invalid ZRAM size" "Use MiB (e.g. 2048), 'ram', 'ram / 2' or 'min(ram / 2, 4096)'."
-    done
-
-    if ! val=$(tui_menu "ZRAM compression" "Compression algorithm:" \
-      "zstd" "zstd: best ratio/speed balance (recommended)" \
-      "lz4" "lz4: fastest, lower compression ratio" \
-      "lzo-rle" "lzo-rle: legacy compatibility"); then
+  local choice="" val="" rc=0
+  while true; do
+    if ! choice=$(tui_hub "Memory settings" "Step ${STEP_INDEX}/${STEP_TOTAL} - pick a row to edit, or continue." \
+      "zram" "ZRAM swap ............ [$(tui_state "$TEMPER_ZRAM") | size: ${TEMPER_ZRAM_SIZE} | ${TEMPER_ZRAM_ALGO} | prio ${TEMPER_ZRAM_PRIORITY}]" \
+      "swapfile" "Disk swapfile ........ [$(tui_state "$TEMPER_SWAPFILE") | ${TEMPER_SWAPFILE_SIZE} | priority ${TEMPER_SWAPFILE_PRIORITY}]"); then
       return 1
     fi
-    TEMPER_ZRAM_ALGO="$val"
-
-    while true; do
-      if ! val=$(tui_inputbox "ZRAM priority" "Swap priority (higher than disk swap; disk swap uses a lower priority):" "$TEMPER_ZRAM_PRIORITY"); then
-        return 1
-      fi
-      if valid_port "$val"; then
-        TEMPER_ZRAM_PRIORITY="$val"
-        break
-      fi
-      tui_msgbox "Invalid priority" "Enter a number between 1 and 65535."
-    done
-  fi
-
-  rc=0
-  tui_yesno "Emergency disk swapfile" \
-    "Create a low-priority disk swapfile as a fallback?
+    case "$choice" in
+      done) return 0 ;;
+      zram)
+        if ! tui_ask_bool TEMPER_ZRAM "ZRAM swap" \
+          "Configure ZRAM swap (compressed RAM block device)? Recommended on VPS and cloud servers." \
+          "$(tui_def_bool "$TEMPER_ZRAM")"; then
+          return 1
+        fi
+        if ! is_true "$TEMPER_ZRAM"; then
+          continue
+        fi
+        while true; do
+          if ! val=$(tui_inputbox "ZRAM size" "ZRAM size in MiB or formula (zram-generator syntax).
+Default: min(ram / 2, 4096)" "$TEMPER_ZRAM_SIZE"); then
+            return 1
+          fi
+          if zram_size_valid "$val"; then
+            TEMPER_ZRAM_SIZE="$val"
+            break
+          fi
+          tui_msgbox "Invalid ZRAM size" "Use MiB (e.g. 2048), 'ram', 'ram / 2' or 'min(ram / 2, 4096)'."
+        done
+        if ! val=$(tui_menu "ZRAM compression" "Compression algorithm (a fallback is picked automatically when the kernel lacks it):" \
+          "zstd" "zstd: best ratio/speed balance (recommended)" \
+          "lz4" "lz4: fastest, lower compression ratio" \
+          "lzo-rle" "lzo-rle: legacy compatibility"); then
+          return 1
+        fi
+        TEMPER_ZRAM_ALGO="$val"
+        while true; do
+          if ! val=$(tui_inputbox "ZRAM priority" "Swap priority (higher than disk swap; disk swap uses a lower priority):" "$TEMPER_ZRAM_PRIORITY"); then
+            return 1
+          fi
+          if valid_port "$val"; then
+            TEMPER_ZRAM_PRIORITY="$val"
+            break
+          fi
+          tui_msgbox "Invalid priority" "Enter a number between 1 and 65535."
+        done
+        ;;
+      swapfile)
+        rc=0
+        tui_yesno "Emergency disk swapfile" \
+          "Create a low-priority disk swapfile as a fallback?
 
 Usually NOT needed when ZRAM is enabled (ZRAM priority is 100, swapfile priority is ${TEMPER_SWAPFILE_PRIORITY})." \
-    "$(tui_def_bool "$TEMPER_SWAPFILE")" || rc=$?
-  if [ "$rc" -eq 2 ]; then
-    return 1
-  fi
-  if [ "$rc" -eq 0 ]; then
-    TEMPER_SWAPFILE=1
-    while true; do
-      if ! val=$(tui_inputbox "Swapfile size" "Swapfile size (e.g. 2G, 512M):" "$TEMPER_SWAPFILE_SIZE"); then
-        return 1
-      fi
-      if size_to_mb "$val" >/dev/null 2>&1; then
-        TEMPER_SWAPFILE_SIZE="$val"
-        break
-      fi
-      tui_msgbox "Invalid swapfile size" "Use a size such as 2G, 512M or a MiB number."
-    done
-    if ! val=$(tui_inputbox "Swapfile path" "Path for the swapfile:" "$TEMPER_SWAPFILE_PATH"); then
-      return 1
-    fi
-    TEMPER_SWAPFILE_PATH="$val"
-  else
-    TEMPER_SWAPFILE=0
-  fi
-  return 0
+          "$(tui_def_bool "$TEMPER_SWAPFILE")" || rc=$?
+        if [ "$rc" -eq 2 ]; then
+          return 1
+        fi
+        if [ "$rc" -eq 0 ]; then
+          TEMPER_SWAPFILE=1
+          while true; do
+            if ! val=$(tui_inputbox "Swapfile size" "Swapfile size (e.g. 2G, 512M):" "$TEMPER_SWAPFILE_SIZE"); then
+              return 1
+            fi
+            if size_to_mb "$val" >/dev/null 2>&1; then
+              TEMPER_SWAPFILE_SIZE="$val"
+              break
+            fi
+            tui_msgbox "Invalid swapfile size" "Use a size such as 2G, 512M or a MiB number."
+          done
+          if ! val=$(tui_inputbox "Swapfile path" "Path for the swapfile:" "$TEMPER_SWAPFILE_PATH"); then
+            return 1
+          fi
+          TEMPER_SWAPFILE_PATH="$val"
+        else
+          TEMPER_SWAPFILE=0
+        fi
+        ;;
+    esac
+  done
 }
 
 module_memory_summary() {

@@ -36,7 +36,7 @@ tui_init() {
     esac
   fi
   if [ "$TUI_ENGINE" = "whiptail" ]; then
-    export NEWT_COLORS='root=lightgray,black:window=white,black:border=cyan,black:shadow=black,black:title=cyan,black:roottext=lightgray,black:textbox=white,black:button=black,cyan:actbutton=black,brightcyan:compactbutton=lightgray,black:checkbox=white,black:actcheckbox=black,cyan:listbox=white,black:actlistbox=black,cyan:sellistbox=black,cyan:actsellistbox=black,cyan:emptytree=gray,black'
+    export NEWT_COLORS='root=lightgray,black:window=white,black:border=cyan,black:shadow=black,black:title=cyan,black:roottext=lightgray,black:textbox=white,black:button=black,cyan:actbutton=black,brightcyan:compactbutton=lightgray,black:checkbox=white,black:actcheckbox=black,cyan:listbox=white,black:actlistbox=black,brightcyan:sellistbox=black,brightcyan:actsellistbox=black,cyan:emptytree=gray,black'
     # Adapt the dialog size to the real terminal so labels are not clipped on
     # wide terminals while staying usable on an 80x24 console.
     local cols="" lines="" tty_size=""
@@ -59,7 +59,7 @@ tui_init() {
       TUI_HEIGHT=$((lines - 2))
       if [ "$TUI_HEIGHT" -gt 30 ]; then TUI_HEIGHT=30; fi
     fi
-    TUI_TEXT_WIDTH=$((TUI_WIDTH - 8))
+    TUI_TEXT_WIDTH=$((TUI_WIDTH - 12))
     if [ "$TUI_TEXT_WIDTH" -lt 40 ]; then
       TUI_TEXT_WIDTH=40
     fi
@@ -117,6 +117,22 @@ tui_ask_bool() {
   return 0
 }
 
+# Pick a snug dialog height/width for a block of text. Echoes "height width".
+tui_dimensions() {
+  local text="$1"
+  local min_height="${2:-8}"
+  local lines longest height width
+  lines=$(printf '%s\n' "$text" | awk 'END { print (NR > 0 ? NR : 1) }')
+  longest=$(printf '%s\n' "$text" | awk '{ if (length($0) > m) m = length($0) } END { print m + 0 }')
+  height=$((lines + 5))
+  if [ "$height" -lt "$min_height" ]; then height="$min_height"; fi
+  if [ "$height" -gt "$TUI_HEIGHT" ]; then height="$TUI_HEIGHT"; fi
+  width=$((longest + 6))
+  if [ "$width" -lt 44 ]; then width=44; fi
+  if [ "$width" -gt "$TUI_WIDTH" ]; then width="$TUI_WIDTH"; fi
+  printf '%s %s' "$height" "$width"
+}
+
 # Wrap prompt text so whiptail never clips long lines.
 tui_wrap_text() {
   local text="$1"
@@ -143,9 +159,12 @@ tui_msgbox() {
   if [ "$TUI_ENGINE" = "whiptail" ]; then
     # Note: no --scrolltext here on purpose - with a scrollable textbox whiptail
     # moves focus away from <Ok> and a plain Enter no longer dismisses the box.
-    local wrapped
+    local wrapped dims box_h box_w
     wrapped=$(tui_wrap_text "$text")
-    whiptail --backtitle "$TUI_BACKTITLE" --title "$title" --msgbox "${wrapped}"$'\n' "$TUI_HEIGHT" "$TUI_WIDTH" 3>&1 1>&2 2>&3 || true
+    dims=$(tui_dimensions "$wrapped" 8)
+    box_h="${dims% *}"
+    box_w="${dims#* }"
+    whiptail --backtitle "$TUI_BACKTITLE" --title "$title" --msgbox "${wrapped}"$'\n' "$box_h" "$box_w" 3>&1 1>&2 2>&3 || true
   else
     {
       printf '\n============================================================\n'
@@ -218,9 +237,12 @@ tui_yesno() {
     if [ "$default" = "no" ]; then
       extra+=(--defaultno)
     fi
-    local wrapped rc=0
+    local wrapped rc=0 dims box_h box_w
     wrapped=$(tui_wrap_text "$text")
-    whiptail --backtitle "$TUI_BACKTITLE" --title "$title" "${extra[@]}" --yesno "${wrapped}"$'\n' "$TUI_HEIGHT" "$TUI_WIDTH" 3>&1 1>&2 2>&3 || rc=$?
+    dims=$(tui_dimensions "$wrapped" 9)
+    box_h="${dims% *}"
+    box_w="${dims#* }"
+    whiptail --backtitle "$TUI_BACKTITLE" --title "$title" "${extra[@]}" --yesno "${wrapped}"$'\n' "$box_h" "$box_w" 3>&1 1>&2 2>&3 || rc=$?
     if [ "$rc" -eq 0 ]; then
       return 0
     elif [ "$rc" -eq 1 ]; then
@@ -252,9 +274,12 @@ tui_inputbox() {
   local prompt="$2"
   local default="${3:-}"
   if [ "$TUI_ENGINE" = "whiptail" ]; then
-    local wrapped result=""
+    local wrapped result="" dims box_h box_w
     wrapped=$(tui_wrap_text "$prompt")
-    if result=$(whiptail --backtitle "$TUI_BACKTITLE" --title "$title" --inputbox "${wrapped}"$'\n' "$TUI_HEIGHT" "$TUI_WIDTH" "$default" 3>&1 1>&2 2>&3); then
+    dims=$(tui_dimensions "${wrapped}$(printf '\n%s' "$default")" 9)
+    box_h="${dims% *}"
+    box_w="${dims#* }"
+    if result=$(whiptail --backtitle "$TUI_BACKTITLE" --title "$title" --inputbox "${wrapped}"$'\n' "$box_h" "$box_w" "$default" 3>&1 1>&2 2>&3); then
       printf '%s\n' "$result"
       return 0
     fi
@@ -281,9 +306,12 @@ tui_passwordbox() {
   local title="$1"
   local prompt="$2"
   if [ "$TUI_ENGINE" = "whiptail" ]; then
-    local wrapped result=""
+    local wrapped result="" dims box_h box_w
     wrapped=$(tui_wrap_text "$prompt")
-    if result=$(whiptail --backtitle "$TUI_BACKTITLE" --title "$title" --passwordbox "${wrapped}"$'\n' "$TUI_HEIGHT" "$TUI_WIDTH" 3>&1 1>&2 2>&3); then
+    dims=$(tui_dimensions "$wrapped" 9)
+    box_h="${dims% *}"
+    box_w="${dims#* }"
+    if result=$(whiptail --backtitle "$TUI_BACKTITLE" --title "$title" --passwordbox "${wrapped}"$'\n' "$box_h" "$box_w" 3>&1 1>&2 2>&3); then
       printf '%s\n' "$result"
       return 0
     fi
@@ -392,6 +420,15 @@ tui_checklist() {
         ;;
     esac
   done
+}
+
+# tui_hub <title> <prompt> <tag> <label> [<tag> <label> ...]
+# A settings menu whose first entry is always "done" (accepted with Enter).
+tui_hub() {
+  local title="$1"
+  local prompt="$2"
+  shift 2
+  tui_menu "$title" "$prompt" "done" "Continue with these settings" "$@"
 }
 
 # tui_menu <title> <prompt> <tag> <item> [<tag> <item> ...]

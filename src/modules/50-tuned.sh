@@ -245,30 +245,39 @@ tuned_apply_profile() {
 
 # --- TUI configuration ------------------------------------------------------
 module_tuned_configure() {
-  local detected="virtual-guest"
+  local choice="" val="" detected="virtual-guest"
   if [ "$IS_VM" -ne 1 ] && [ "$IS_KVM" -ne 1 ]; then
     detected="throughput-performance"
   fi
-  local val=""
-  if ! val=$(tui_menu "tuned base profile" "Detected system type: $(virt_label) (auto -> ${detected}).
-
-Which parent tuned profile should the custom '${TEMPER_TUNED_PROFILE}' profile include?" \
-    "auto" "auto: pick from detected system type (recommended)" \
-    "virtual-guest" "virtual-guest: optimized for virtual machines" \
-    "throughput-performance" "throughput-performance: optimized for bare metal" \
-    "balanced" "balanced: general purpose"); then
-    return 1
-  fi
-  TEMPER_TUNED_BASE_PROFILE="$val"
-
-  if ! tui_ask_bool TEMPER_BBR "TCP BBR + FQ" \
-    "Enable TCP BBR congestion control with the FQ qdisc?
+  while true; do
+    if ! choice=$(tui_hub "Performance settings" "Step ${STEP_INDEX}/${STEP_TOTAL} - detected system type: $(virt_label)." \
+      "base" "tuned base profile .... [${TEMPER_TUNED_BASE_PROFILE} -> ${detected}]" \
+      "bbr" "TCP BBR + FQ .......... [$(tui_state "$TEMPER_BBR")]"); then
+      return 1
+    fi
+    case "$choice" in
+      done) return 0 ;;
+      base)
+        if ! val=$(tui_menu "tuned base profile" "Which parent tuned profile should the custom '${TEMPER_TUNED_PROFILE}' profile include?" \
+          "auto" "auto: pick from detected system type (recommended)" \
+          "virtual-guest" "virtual-guest: optimized for virtual machines" \
+          "throughput-performance" "throughput-performance: optimized for bare metal" \
+          "balanced" "balanced: general purpose"); then
+          return 1
+        fi
+        TEMPER_TUNED_BASE_PROFILE="$val"
+        ;;
+      bbr)
+        if ! tui_ask_bool TEMPER_BBR "TCP BBR + FQ" \
+          "Enable TCP BBR congestion control with the FQ qdisc?
 
 Requires the tcp_bbr kernel module (verified automatically before enabling)." \
-    "$(tui_def_bool "$TEMPER_BBR")"; then
-    return 1
-  fi
-  return 0
+          "$(tui_def_bool "$TEMPER_BBR")"; then
+          return 1
+        fi
+        ;;
+    esac
+  done
 }
 
 module_tuned_summary() {

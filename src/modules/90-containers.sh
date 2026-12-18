@@ -714,82 +714,108 @@ podman_configure() {
 
 # --- TUI configuration ------------------------------------------------------
 module_containers_configure() {
-  local val=""
-  if ! val=$(tui_menu "Container runtime" "Choose the container runtime to install:
+  local choice="" val="" backports_suite=""
+  local -a rows=()
+  while true; do
+    rows=("runtime" "Runtime .............. [${TEMPER_CONTAINER_RUNTIME}]")
+    case "${TEMPER_CONTAINER_RUNTIME,,}" in
+      docker)
+        rows+=("docker_repo" "Docker source ........ [${TEMPER_DOCKER_REPO}]")
+        rows+=("docker_group" "Add admin to docker grp [$(tui_state "$TEMPER_DOCKER_GROUP")]")
+        ;;
+      podman)
+        rows+=("podman_repo" "Podman source ........ [${TEMPER_PODMAN_REPO}]")
+        rows+=("compose_source" "Compose source ....... [${TEMPER_COMPOSE_SOURCE}]")
+        rows+=("podman_linger" "Rootless podman.socket [$(tui_state "$TEMPER_PODMAN_LINGER")]")
+        rows+=("podman_socket" "Docker socket compat . [$(tui_state "$TEMPER_PODMAN_DOCKER_SOCKET")]")
+        ;;
+    esac
+    if ! choice=$(tui_hub "Container settings" "Step ${STEP_INDEX}/${STEP_TOTAL} - pick a row to edit, or continue." "${rows[@]}"); then
+      return 1
+    fi
+    case "$choice" in
+      done) return 0 ;;
+      runtime)
+        if ! val=$(tui_menu "Container runtime" "Choose the container runtime to install:
 
 - none   - do not install or configure containers (safest if unused)
 - docker - Docker CE from the official Docker repository
 - podman - Podman with the official Docker Compose (no podman-compose)" \
-    "none" "none: skip container runtime installation" \
-    "docker" "docker: Docker CE (official repo, Compose plugin)" \
-    "podman" "podman: Podman + official Docker Compose"); then
-    return 1
-  fi
-  TEMPER_CONTAINER_RUNTIME="$val"
-
-  case "$TEMPER_CONTAINER_RUNTIME" in
-    docker)
-      if ! val=$(tui_menu "Docker package source" "Where should Docker come from?
+          "none" "none: skip container runtime installation" \
+          "docker" "docker: Docker CE (official repo, Compose plugin)" \
+          "podman" "podman: Podman + official Docker Compose"); then
+          return 1
+        fi
+        TEMPER_CONTAINER_RUNTIME="$val"
+        ;;
+      docker_repo)
+        if ! val=$(tui_menu "Docker package source" "Where should Docker come from?
 
 - official: Docker's own repository (latest Docker CE + Compose plugin) - recommended
 - distro:   your distro packages (docker.io + compose on Debian, native docker on RedHat)" \
-        "official" "official: download.docker.com (latest, recommended)" \
-        "distro" "distro: native distribution packages"); then
-        return 1
-      fi
-      TEMPER_DOCKER_REPO="$val"
-      if ! tui_ask_bool TEMPER_DOCKER_GROUP "Docker group" \
-        "Add the admin user (${TEMPER_ADMIN_USER:-<none>}) to the docker group?
-
-Note: docker group membership is effectively root-equivalent on the host." \
-        "$(tui_def_bool "$TEMPER_DOCKER_GROUP")"; then
-        return 1
-      fi
-      ;;
-    podman)
-      local backports_suite=""
-      backports_suite=$(podman_backports_suite)
-      if [ -n "$backports_suite" ]; then
-        if ! val=$(tui_menu "Podman package source" "Podman comes from the distribution repositories. There is no official third-party Podman repository for Debian (Kubic is deprecated); Debian 13, Ubuntu 24.04+, RHEL 9+ and Fedora ship it natively.
-
-A backports repository was found on this system: ${backports_suite}" \
-          "distro" "distro: native repositories (recommended)" \
-          "backports" "backports: newer Podman from ${backports_suite}"); then
+          "official" "official: download.docker.com (latest, recommended)" \
+          "distro" "distro: native distribution packages"); then
           return 1
         fi
-        TEMPER_PODMAN_REPO="$val"
-      else
-        TEMPER_PODMAN_REPO="distro"
-        tui_msgbox "Podman package source" "Podman installs from the distribution repositories.
+        TEMPER_DOCKER_REPO="$val"
+        ;;
+      docker_group)
+        if ! tui_ask_bool TEMPER_DOCKER_GROUP "Docker group" \
+          "Add the admin user (${TEMPER_ADMIN_USER:-<none>}) to the docker group?
+
+Note: docker group membership is effectively root-equivalent on the host." \
+          "$(tui_def_bool "$TEMPER_DOCKER_GROUP")"; then
+          return 1
+        fi
+        ;;
+      podman_repo)
+        backports_suite=$(podman_backports_suite)
+        if [ -n "$backports_suite" ]; then
+          if ! val=$(tui_menu "Podman package source" "Podman comes from the distribution repositories. There is no official third-party Podman repository for Debian (Kubic is deprecated); Debian 13, Ubuntu 24.04+, RHEL 9+ and Fedora ship it natively.
+
+A backports repository was found on this system: ${backports_suite}" \
+            "distro" "distro: native repositories (recommended)" \
+            "backports" "backports: newer Podman from ${backports_suite}"); then
+            return 1
+          fi
+          TEMPER_PODMAN_REPO="$val"
+        else
+          TEMPER_PODMAN_REPO="distro"
+          tui_msgbox "Podman package source" "Podman installs from the distribution repositories.
 
 There is no official third-party Podman repository for Debian (Kubic is deprecated). Debian 13, Ubuntu 24.04+, RHEL 9+ and Fedora ship Podman natively. No *-backports repository was found here, so backports are not offered."
-      fi
-      if ! val=$(tui_menu "Docker Compose source" "Which official Docker Compose should Podman use?
+        fi
+        ;;
+      compose_source)
+        if ! val=$(tui_menu "Docker Compose source" "Which official Docker Compose should Podman use?
 
 - github: latest official binary from github.com/docker/compose, SHA-256 verified - recommended
 - distro: the package from your distro (may be older)" \
-        "github" "github: latest official binary, checksum verified (recommended)" \
-        "distro" "distro: distribution package (may be older)"); then
-        return 1
-      fi
-      TEMPER_COMPOSE_SOURCE="$val"
-      if ! tui_ask_bool TEMPER_PODMAN_LINGER "Rootless podman.socket" \
-        "Enable linger and the user-level podman.socket for the admin user (${TEMPER_ADMIN_USER:-<none>})?" \
-        "$(tui_def_bool "$TEMPER_PODMAN_LINGER")"; then
-        return 1
-      fi
-      if ! tui_ask_bool TEMPER_PODMAN_DOCKER_SOCKET "Docker socket compatibility" \
-        "Install podman-docker, keep /run/docker.sock -> /run/podman/podman.sock after reboot (tmpfiles.d)
+          "github" "github: latest official binary, checksum verified (recommended)" \
+          "distro" "distro: distribution package (may be older)"); then
+          return 1
+        fi
+        TEMPER_COMPOSE_SOURCE="$val"
+        ;;
+      podman_linger)
+        if ! tui_ask_bool TEMPER_PODMAN_LINGER "Rootless podman.socket" \
+          "Enable linger and the user-level podman.socket for the admin user (${TEMPER_ADMIN_USER:-<none>})?" \
+          "$(tui_def_bool "$TEMPER_PODMAN_LINGER")"; then
+          return 1
+        fi
+        ;;
+      podman_socket)
+        if ! tui_ask_bool TEMPER_PODMAN_DOCKER_SOCKET "Docker socket compatibility" \
+          "Install podman-docker, keep /run/docker.sock -> /run/podman/podman.sock after reboot (tmpfiles.d)
 and export the right DOCKER_HOST per user in /etc/profile.d/?
 
 Lets docker-compose and Docker-compatible tools talk to Podman." \
-        "$(tui_def_bool "$TEMPER_PODMAN_DOCKER_SOCKET")"; then
-        return 1
-      fi
-      ;;
-    none) ;;
-  esac
-  return 0
+          "$(tui_def_bool "$TEMPER_PODMAN_DOCKER_SOCKET")"; then
+          return 1
+        fi
+        ;;
+    esac
+  done
 }
 
 module_containers_summary() {

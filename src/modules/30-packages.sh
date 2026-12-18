@@ -519,27 +519,41 @@ deploy_zsh_alias_hook() {
 
 # --- TUI configuration ------------------------------------------------------
 module_packages_configure() {
-  local val=""
-  if ! val=$(tui_inputbox "Extra packages" "Extra packages to install (space-separated, optional):" "$TEMPER_EXTRA_PACKAGES"); then
-    return 1
-  fi
-  TEMPER_EXTRA_PACKAGES="$val"
-
-  if ! tui_ask_bool TEMPER_INSTALL_LSD "lsd" \
-    "Install lsd and deploy the shared config for root, /etc/skel and every existing human user?
+  local choice="" val=""
+  while true; do
+    if ! choice=$(tui_hub "Package & shell settings" "Step ${STEP_INDEX}/${STEP_TOTAL} - pick a row to edit, or continue." \
+      "extra" "Extra packages ........ [${TEMPER_EXTRA_PACKAGES:-none}]" \
+      "lsd" "lsd global config ..... [$(tui_state "$TEMPER_INSTALL_LSD")]" \
+      "aliases" "Global aliases ........ [$(tui_state "$TEMPER_INSTALL_ALIASES")]"); then
+      return 1
+    fi
+    case "$choice" in
+      done) return 0 ;;
+      extra)
+        if ! val=$(tui_inputbox "Extra packages" "Extra packages to install (space-separated, optional):" "$TEMPER_EXTRA_PACKAGES"); then
+          return 1
+        fi
+        TEMPER_EXTRA_PACKAGES="$val"
+        ;;
+      lsd)
+        if ! tui_ask_bool TEMPER_INSTALL_LSD "lsd" \
+          "Install lsd and deploy the shared config for root, /etc/skel and every existing human user?
 
 - /etc/lsd/config.yaml and /etc/xdg/lsd/config.yaml
 - ~/.config/lsd/config.yaml symlinks (root, existing users, future users)" \
-    "$(tui_def_bool "$TEMPER_INSTALL_LSD")"; then
-    return 1
-  fi
-
-  if ! tui_ask_bool TEMPER_INSTALL_ALIASES "Global aliases" \
-    "Deploy ${TEMPER_ALIASES_FILE} with distro-safe aliases for bash and zsh?" \
-    "$(tui_def_bool "$TEMPER_INSTALL_ALIASES")"; then
-    return 1
-  fi
-  return 0
+          "$(tui_def_bool "$TEMPER_INSTALL_LSD")"; then
+          return 1
+        fi
+        ;;
+      aliases)
+        if ! tui_ask_bool TEMPER_INSTALL_ALIASES "Global aliases" \
+          "Deploy ${TEMPER_ALIASES_FILE} with distro-safe aliases for bash and zsh?" \
+          "$(tui_def_bool "$TEMPER_INSTALL_ALIASES")"; then
+          return 1
+        fi
+        ;;
+    esac
+  done
 }
 
 module_packages_summary() {

@@ -12,6 +12,8 @@ CLI_DRY_RUN=0
 CLI_VERBOSE=0
 PROXY_ACTION=""
 PROXY_URL_ARG=""
+STEP_INDEX=0
+STEP_TOTAL=0
 
 usage() {
   cat <<'USAGE_EOF'
@@ -256,10 +258,6 @@ SSH client IP . ${client}
 EOF
 }
 
-show_system_info_screen() {
-  tui_show_text_paged "temper - System information" "$(build_system_info_text)"
-}
-
 
 # Static dispatchers keep module wiring explicit and shellcheck-analyzable.
 module_configure() {
@@ -327,48 +325,227 @@ build_plan_summary() {
   printf '%s' "$out"
 }
 
-# --- Interactive flow -------------------------------------------------------
-run_interactive() {
-  tui_init
-  show_system_info_screen
-  init_interactive_selection
-  local -a checklist_args=()
-  local m state selected="" plan="" choice=""
-  local cancelled=0
+# --- Dashboard --------------------------------------------------------------
+ssh_effective_port() {
+  local sshd_bin="" port=""
+  if have sshd; then
+    sshd_bin="sshd"
+  elif [ -x /usr/sbin/sshd ]; then
+    sshd_bin="/usr/sbin/sshd"
+  fi
+  if [ -n "$sshd_bin" ]; then
+    port=$("$sshd_bin" -T 2>/dev/null | awk '$1 == "port" { print $2; exit }' || true)
+  fi
+  [ -n "$port" ] || port="${TEMPER_SSH_PORT:-22}"
+  printf '%s' "$port"
+}
 
+firewall_state_text() {
+  if have ufw && ufw status 2>/dev/null | grep -q '^Status: active'; then
+    printf 'ON (ufw)'
+    return 0
+  fi
+  if have firewall-cmd && firewall-cmd --state >/dev/null 2>&1; then
+    printf 'ON (firewalld)'
+    return 0
+  fi
+  printf 'OFF'
+}
+
+fail2ban_state_text() {
+  if have fail2ban-client && is_systemd && systemctl is-active --quiet fail2ban 2>/dev/null; then
+    printf 'ON'
+  else
+    printf 'OFF'
+  fi
+}
+
+tuned_state_text() {
+  local active=""
+  if have tuned-adm; then
+    active=$(tuned-adm active 2>/dev/null | sed -n 's/^Current active profile:[[:space:]]*//p' | head -n 1 || true)
+  fi
+  [ -n "$active" ] || active="${TEMPER_TUNED_BASE_PROFILE:-not installed}"
+  printf '%s' "$active"
+}
+
+containers_state_text() {
+  local out="none"
+  if have podman; then
+    out=$(podman --version 2>/dev/null | awk '{ print "podman " $3 }' || true)
+  fi
+  if [ "$out" = "none" ] && have docker; then
+    out=$(docker --version 2>/dev/null | sed -e 's/^Docker version /docker /' -e 's/,.*//' || true)
+  fi
+  [ -n "$out" ] || out="none"
+  printf '%s' "$out"
+}
+
+build_dashboard_status() {
+  local os_label="" zram_state="inactive" saved_line="" proxy_line="" service_line=""
+  os_label="${OS_NAME:-${OS_ID}} ${OS_VERSION_ID}${OS_VERSION_CODENAME:+ (${OS_VERSION_CODENAME})}"
+  if is_zram_active; then
+    zram_state="active"
+  fi
+  proxy_line="Proxy: $(proxy_badge_text) ${SEP_PIPE} ZRAM: ${zram_state} ${SEP_PIPE} Tuned: $(tuned_state_text) ${SEP_PIPE} SSH: $(ssh_effective_port)"
+  service_line="Firewall: $(firewall_state_text) ${SEP_PIPE} Fail2ban: $(fail2ban_state_text) ${SEP_PIPE} Containers: $(containers_state_text)"
+  if [ "$STATE_LOADED" -eq 1 ]; then
+    saved_line="Saved config: $(state_file_path) (loaded)"
+  else
+    saved_line="Saved config: $(state_file_path) (defaults)"
+  fi
+  printf 'OS: %s %s %s vCPU %s %s RAM %s %s\n' "$os_label" "$SEP_BULLET" "$(cpu_cores)" "$SEP_BULLET" "$(format_mb "$(ram_total_mb)")" "$SEP_BULLET" "$(virt_label)"
+  printf '%s\n%s\n%s\n' "$proxy_line" "$service_line" "$saved_line"
+}
+
+health_check() {
+  log_section "System information"
+  build_system_info_text
+  verification_report
+  return 0
+}
+
+saved_config_menu() {
+  local file="" choice=""
+  file=$(state_file_path)
+  if [ ! -r "$file" ]; then
+    tui_msgbox "Saved config" "No saved config at ${file}.
+
+It is created after your first confirmed run."
+    return 0
+  fi
+  if ! choice=$(tui_menu "Saved config" "File: ${file}" \
+    "view" "View the saved settings" \
+    "reset" "Delete it and go back to defaults" \
+    "back" "Back"); then
+    return 0
+  fi
+  case "$choice" in
+    view) tui_show_text_paged "Saved config" "$(cat "$file")" ;;
+    reset)
+      local rc=0
+      tui_yesno "Reset saved config" "Delete ${file}?
+
+The next run starts from the built-in defaults." "no" || rc=$?
+      if [ "$rc" -eq 0 ]; then
+        state_reset
+      fi
+      ;;
+  esac
+  return 0
+}
+
+# --- Quick setup -------------------------------------------------------------
+quick_setup() {
+  local val="" method="" runtime="" modules="" plan="" choice=""
+
+  if ! val=$(tui_inputbox "Quick setup (1/3) - Admin user" "Non-root sudo admin username (leave empty to create no user):" "${TEMPER_ADMIN_USER}"); then
+    return 1
+  fi
+  TEMPER_ADMIN_USER="$val"
+
+  if [ -n "$TEMPER_ADMIN_USER" ]; then
+    if ! method=$(tui_menu "Quick setup (1/3) - SSH key" "How should the SSH public key be provided?" \
+      "paste" "Paste it now (recommended)" \
+      "import" "Import from /root/.ssh/authorized_keys" \
+      "skip" "Skip (password login stays on)"); then
+      return 1
+    fi
+    case "$method" in
+      paste)
+        if ! val=$(tui_inputbox "SSH public key" "Paste one OpenSSH public key (ssh-ed25519 / ssh-rsa / ecdsa-sha2-...):" "$TEMPER_SSH_PUBKEY"); then
+          return 1
+        fi
+        TEMPER_SSH_PUBKEY="$val"
+        TEMPER_SSH_IMPORT_ROOT_KEYS=0
+        ;;
+      import)
+        TEMPER_SSH_IMPORT_ROOT_KEYS=1
+        TEMPER_SSH_PUBKEY=""
+        ;;
+      skip)
+        TEMPER_SSH_PUBKEY=""
+        export TEMPER_SSH_IMPORT_ROOT_KEYS=0
+        export TEMPER_SSH_PASSWORD_AUTH="yes"
+        ;;
+    esac
+  fi
+
+  while true; do
+    if ! val=$(tui_inputbox "Quick setup (2/3) - SSH port" "SSH listening port (remember to allow it in your provider firewall too):" "$TEMPER_SSH_PORT"); then
+      return 1
+    fi
+    if valid_port "$val"; then
+      TEMPER_SSH_PORT="$val"
+      break
+    fi
+    tui_msgbox "Invalid port" "Enter a number between 1 and 65535."
+  done
+
+  if ! runtime=$(tui_menu "Quick setup (3/3) - Containers" "Install a container runtime?" \
+    "none" "None" \
+    "docker" "Docker CE (official repository)" \
+    "podman" "Podman + official Docker Compose"); then
+    return 1
+  fi
+  TEMPER_CONTAINER_RUNTIME="$runtime"
+
+  modules="system,packages,memory,tuned,systemd,ssh,security"
+  if [ "$runtime" != "none" ]; then
+    modules+=",containers"
+  fi
+  if proxy_is_active || [ -n "${TEMPER_PROXY_URL:-}" ]; then
+    modules="proxy,${modules}"
+  fi
+  select_modules_from_list "$modules"
+
+  plan=$(build_plan_summary)
+  tui_show_text_paged "temper - Execution plan" "${plan}"$'\n\nNothing has been changed yet.'
+  if ! choice=$(tui_menu "temper - Confirm execution" "Run this plan now?" \
+    "run" "Run now" \
+    "back" "Back to the main menu" \
+    "abort" "Abort without changes"); then
+    return 1
+  fi
+  case "$choice" in
+    run)
+      state_save || true
+      return 0
+      ;;
+    *) return 1 ;;
+  esac
+}
+
+# --- Custom setup ------------------------------------------------------------
+custom_setup() {
+  local -a checklist_args=()
+  local m state selected="" plan="" choice="" cancelled=0
   while true; do
     checklist_args=()
     for m in "${MODULE_ORDER[@]}"; do
-      if [ "${SELECTED[$m]:-0}" = "1" ]; then
-        state="on"
-      else
-        state="off"
-      fi
+      if [ "${SELECTED[$m]:-0}" = "1" ]; then state="on"; else state="off"; fi
       checklist_args+=("$m" "${MODULE_LABELS[$m]}" "$state")
     done
     if ! selected=$(tui_checklist "temper - Select modules" \
       "Space toggles an item, Enter confirms. Choose which modules to run.
 Disruptive options (distro upgrade, proxy, container runtime, disk swapfile) are disabled by default inside each module." \
       "${checklist_args[@]}"); then
-      tui_msgbox "Cancelled" "No changes were made."
       return 1
     fi
-    if [ -z "$selected" ] && [ "${#SELECTED_LIST[@]}" -eq 0 ]; then
-      if tui_yesno "Nothing selected" "No modules are selected. Exit without making changes?" "yes"; then
+    if [ -z "$selected" ]; then
+      if tui_yesno "Nothing selected" "No modules are selected. Return to the main menu?" "yes"; then
         return 1
       fi
       continue
     fi
     apply_checklist_selection "$selected"
-    if [ "${#SELECTED_LIST[@]}" -eq 0 ]; then
-      if tui_yesno "Nothing selected" "No modules are selected. Exit without making changes?" "yes"; then
-        return 1
-      fi
-      continue
-    fi
 
     cancelled=0
+    STEP_TOTAL="${#SELECTED_LIST[@]}"
+    STEP_INDEX=0
+    log_debug "Configuring ${STEP_TOTAL} selected module(s)"
     for m in "${SELECTED_LIST[@]}"; do
+      STEP_INDEX=$((STEP_INDEX + 1))
       if ! module_configure "$m"; then
         cancelled=1
         break
@@ -384,7 +561,6 @@ Disruptive options (distro upgrade, proxy, container runtime, disk swapfile) are
       "run" "Run the selected modules now" \
       "back" "Go back and change modules or settings" \
       "abort" "Abort without making any changes"); then
-      tui_msgbox "Aborted" "No changes were made."
       return 1
     fi
     case "$choice" in
@@ -393,27 +569,59 @@ Disruptive options (distro upgrade, proxy, container runtime, disk swapfile) are
         return 0
         ;;
       back) continue ;;
-      abort)
-        tui_msgbox "Aborted" "No changes were made."
-        return 1
+      abort) return 1 ;;
+    esac
+  done
+}
+
+# --- Interactive entry point -------------------------------------------------
+run_interactive() {
+  tui_init
+  init_interactive_selection
+  local choice=""
+  while true; do
+    tui_refresh_backtitle
+    if ! choice=$(tui_menu "temper - Main menu" "$(build_dashboard_status)" \
+      "quick" "1. Quick Setup - smart defaults for a fresh VPS" \
+      "custom" "2. Custom Setup - choose modules and settings" \
+      "proxy" "3. Proxy Switch - turn the proxy on or off" \
+      "health" "4. Health Check - live status report (read-only)" \
+      "saved" "5. Saved Config - view or reset $(state_file_path)" \
+      "exit" "6. Exit"); then
+      return 1
+    fi
+    case "$choice" in
+      quick)
+        if quick_setup; then return 0; fi
         ;;
+      custom)
+        if custom_setup; then return 0; fi
+        ;;
+      proxy) proxy_switch_menu live || true ;;
+      health) health_check ;;
+      saved) saved_config_menu || true ;;
+      exit) return 1 ;;
     esac
   done
 }
 
 # --- Execution --------------------------------------------------------------
 run_selected_modules() {
-  local m rc=0
-  if [ "${#SELECTED_LIST[@]}" -eq 0 ]; then
+  local m rc=0 total="${#SELECTED_LIST[@]}" index=0 started elapsed
+  if [ "$total" -eq 0 ]; then
     log_warn "No modules selected"
     return 0
   fi
   for m in "${SELECTED_LIST[@]}"; do
-    log_section "Module ${m}: ${MODULE_LABELS[$m]}"
+    index=$((index + 1))
+    started=$(date +%s)
+    log_section "${ICON_STEP} [${index}/${total}] ${m}: ${MODULE_LABELS[$m]}"
     if module_run "$m"; then
-      log_ok "Module '${m}' finished"
+      elapsed=$(($(date +%s) - started))
+      log_ok "Module '${m}' done in ${elapsed}s"
     else
-      log_error "Module '${m}' reported errors (see above / ${LOG_FILE})"
+      elapsed=$(($(date +%s) - started))
+      log_error "Module '${m}' failed after ${elapsed}s (see above / ${LOG_FILE})"
       FAILED_MODULES+=("$m")
       rc=1
     fi
@@ -433,14 +641,21 @@ report_row() {
     SKIP) color="$C_DIM" ;;
     FAIL) color="$C_RED" ;;
   esac
-  printf '%s[%-4s]%s %-24s %s\n' "$color" "$status" "$C_RESET" "$label" "$detail"
+  printf '  %s[%-4s]%s %-24s %s\n' "$color" "$status" "$C_RESET" "$label" "$detail"
   _log_plain "[$status] $label: $detail"
 }
 
 verification_report() {
   log_section "Verification & health report"
-  printf '%s%-6s %-24s %s%s\n' "$C_BOLD" "STATUS" "CHECK" "LIVE STATE" "$C_RESET"
-  printf '%s\n' "--------------------------------------------------------------------------------"
+  local rule=""
+  printf -v rule '%*s' 80 ''
+  if [ "$UNICODE_OK" -eq 1 ]; then
+    rule="${rule// /$BOX_H}"
+  else
+    rule="${rule// /-}"
+  fi
+  printf '%s  %s %-6s %s %-24s %s %s%s\n' "$C_BOLD" "$BOX_V" "STATUS" "$BOX_V" "CHECK" "$BOX_V" "LIVE STATE" "$C_RESET"
+  printf '  %s%s\n' "$rule" "$C_RESET"
 
   report_row "OK" "Platform" "${OS_PRETTY_NAME:-${OS_ID} ${OS_VERSION_ID}} (${OS_FAMILY}, ${PKG_MGR}) | kernel $(uname -r) | ${ARCH}"
   report_row "OK" "Hostname" "$(hostname 2>/dev/null || printf 'unknown') | virt: $(virt_label)"

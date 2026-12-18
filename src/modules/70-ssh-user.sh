@@ -719,9 +719,22 @@ ssh_harden() {
 }
 
 # --- TUI configuration ------------------------------------------------------
-module_ssh_configure() {
-  local val="" rc=0 method=""
+ssh_key_source_label() {
+  if [ -n "${TEMPER_SSH_PUBKEY:-}" ]; then
+    printf 'manual key'
+  elif [ -n "${TEMPER_SSH_KEY_FILE:-}" ]; then
+    printf 'key file'
+  elif [ -n "${TEMPER_SSH_KEY_URL:-}" ]; then
+    printf 'URL (one-time)'
+  elif is_true "${TEMPER_SSH_IMPORT_ROOT_KEYS:-0}"; then
+    printf 'import root keys'
+  else
+    printf 'none'
+  fi
+}
 
+ssh_configure_admin() {
+  local val="" rc=0
   while true; do
     if ! val=$(tui_inputbox "Admin user" "Non-root sudo admin username (leave empty to skip user creation)." "$TEMPER_ADMIN_USER"); then
       return 1
@@ -732,26 +745,31 @@ module_ssh_configure() {
     fi
     tui_msgbox "Invalid username" "Choose a non-root username with letters, digits, underscore or hyphen (max 32 chars)."
   done
-
-  if [ -n "$TEMPER_ADMIN_USER" ]; then
-    if ! val=$(tui_passwordbox "Admin password" "Password for '${TEMPER_ADMIN_USER}' (hidden).
-Leave empty to keep TEMPER_ADMIN_PASSWORD from the environment, or to use SSH-key-only login."); then
-      return 1
-    fi
-    if [ -n "$val" ]; then
-      TEMPER_ADMIN_PASSWORD="$val"
-    fi
-    if ! tui_ask_bool TEMPER_SUDO_NOPASSWD "Sudo rule" \
-      "Allow passwordless sudo (NOPASSWD: ALL) for '${TEMPER_ADMIN_USER}'?" "$(tui_def_bool "$TEMPER_SUDO_NOPASSWD")"; then
-      return 1
-    fi
+  if [ -z "$TEMPER_ADMIN_USER" ]; then
+    return 0
   fi
+  if ! val=$(tui_passwordbox "Admin password" "Password for '${TEMPER_ADMIN_USER}' (hidden).
+Leave empty to keep TEMPER_ADMIN_PASSWORD from the environment, or to use SSH-key-only login."); then
+    return 1
+  fi
+  if [ -n "$val" ]; then
+    TEMPER_ADMIN_PASSWORD="$val"
+  fi
+  rc=0
+  tui_ask_bool TEMPER_SUDO_NOPASSWD "Sudo rule" \
+    "Allow passwordless sudo (NOPASSWD: ALL) for '${TEMPER_ADMIN_USER}'?" "$(tui_def_bool "$TEMPER_SUDO_NOPASSWD")" || rc=$?
+  if [ "$rc" -eq 2 ]; then
+    return 1
+  fi
+  return 0
+}
 
+ssh_configure_keys() {
+  local val="" method=""
   while true; do
     if ! method=$(tui_menu "SSH public key" "How should the SSH public key be provided?
 
-Keys are validated with ssh-keygen before installation. temper never embeds
-keys and never performs a GitHub .keys lookup." \
+Keys are validated with ssh-keygen before installation. temper never embeds keys and never performs a GitHub .keys lookup." \
       "paste" "Paste SSH public key manually (recommended)" \
       "import" "Import from existing /root/.ssh/authorized_keys" \
       "url" "Fetch once from a custom URL (this run only; not stored)" \
@@ -771,7 +789,7 @@ keys and never performs a GitHub .keys lookup." \
         TEMPER_SSH_KEY_FILE=""
         TEMPER_SSH_KEY_URL=""
         TEMPER_SSH_IMPORT_ROOT_KEYS=0
-        break
+        return 0
         ;;
       import)
         if [ -s /root/.ssh/authorized_keys ]; then
@@ -779,7 +797,7 @@ keys and never performs a GitHub .keys lookup." \
           TEMPER_SSH_PUBKEY=""
           TEMPER_SSH_KEY_FILE=""
           TEMPER_SSH_KEY_URL=""
-          break
+          return 0
         fi
         tui_msgbox "No root keys found" "/root/.ssh/authorized_keys is missing or empty. Pick another method."
         ;;
@@ -792,7 +810,7 @@ keys and never performs a GitHub .keys lookup." \
           TEMPER_SSH_PUBKEY=""
           TEMPER_SSH_KEY_FILE=""
           TEMPER_SSH_IMPORT_ROOT_KEYS=0
-          break
+          return 0
         fi
         tui_msgbox "Invalid URL" "Enter an http:// or https:// URL."
         ;;
@@ -802,22 +820,28 @@ keys and never performs a GitHub .keys lookup." \
         TEMPER_SSH_KEY_URL=""
         TEMPER_SSH_IMPORT_ROOT_KEYS=0
         TEMPER_SSH_PASSWORD_AUTH="yes"
-        break
+        return 0
         ;;
     esac
   done
+}
 
+ssh_configure_port() {
+  local val=""
   while true; do
     if ! val=$(tui_inputbox "SSH port" "SSH listening port (1-65535). Remember to allow it in the firewall if you change it." "$TEMPER_SSH_PORT"); then
       return 1
     fi
     if valid_port "$val"; then
       TEMPER_SSH_PORT="$val"
-      break
+      return 0
     fi
     tui_msgbox "Invalid port" "Enter a number between 1 and 65535."
   done
+}
 
+ssh_configure_auth() {
+  local val=""
   if ! val=$(tui_menu "Root SSH login" "PermitRootLogin policy:
 
 - prohibit-password: root may log in with an SSH key only (recommended)
@@ -839,7 +863,11 @@ login user (anti-lockout rule); otherwise it is forced back to 'yes'." \
     return 1
   fi
   TEMPER_SSH_PASSWORD_AUTH="$val"
+  return 0
+}
 
+ssh_configure_forwarding() {
+  local val="" adef="no" rc=0
   if ! val=$(tui_menu "SSH TCP forwarding" "AllowTcpForwarding trade-off:
 
 - yes   - allow local (-L), remote (-R) and dynamic (-D) SSH tunnels
@@ -851,12 +879,9 @@ login user (anti-lockout rule); otherwise it is forced back to 'yes'." \
     return 1
   fi
   TEMPER_SSH_ALLOW_TCP_FORWARDING="$val"
-
-  local adef="no"
   if [ "${TEMPER_SSH_ALLOW_AGENT_FORWARDING,,}" = "yes" ]; then
     adef="yes"
   fi
-  rc=0
   tui_yesno "SSH agent forwarding" "AllowAgentForwarding?
 
 Agent forwarding lets you use your local SSH agent on this server (convenient,
@@ -870,6 +895,28 @@ but a compromised server can use your agent). 'no' is recommended." "$adef" || r
     TEMPER_SSH_ALLOW_AGENT_FORWARDING="no"
   fi
   return 0
+}
+
+module_ssh_configure() {
+  local choice=""
+  while true; do
+    if ! choice=$(tui_hub "SSH & user settings" "Step ${STEP_INDEX}/${STEP_TOTAL} - pick a row to edit, or continue." \
+      "admin" "Admin user ........... [${TEMPER_ADMIN_USER:-none} | NOPASSWD: $(tui_state "$TEMPER_SUDO_NOPASSWD")]" \
+      "keys" "SSH public key ....... [$(ssh_key_source_label)]" \
+      "port" "SSH port ............. [${TEMPER_SSH_PORT}]" \
+      "auth" "Root & password auth . [root: ${TEMPER_PERMIT_ROOT_LOGIN} | pw: ${TEMPER_SSH_PASSWORD_AUTH}]" \
+      "forward" "Forwarding ........... [TCP: ${TEMPER_SSH_ALLOW_TCP_FORWARDING} | Agent: ${TEMPER_SSH_ALLOW_AGENT_FORWARDING}]"); then
+      return 1
+    fi
+    case "$choice" in
+      done) return 0 ;;
+      admin) ssh_configure_admin || return 1 ;;
+      keys) ssh_configure_keys || return 1 ;;
+      port) ssh_configure_port || return 1 ;;
+      auth) ssh_configure_auth || return 1 ;;
+      forward) ssh_configure_forwarding || return 1 ;;
+    esac
+  done
 }
 
 module_ssh_summary() {

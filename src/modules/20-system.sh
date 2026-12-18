@@ -363,94 +363,106 @@ system_qemu_agent() {
 
 # --- TUI configuration ------------------------------------------------------
 module_system_configure() {
-  local val="" rc=0
-
-  if ! tui_ask_bool TEMPER_UPDATE "System updates" \
-    "Apply standard package updates (upgrade) and cleanup?" "$(tui_def_bool "$TEMPER_UPDATE")"; then
-    return 1
-  fi
-
-  if ! tui_ask_bool TEMPER_DISTRO_UPGRADE "Smart distro upgrade" \
-    "Run a deeper in-release upgrade?
+  local choice="" val="" cur_host="" qdef="" rc=0
+  while true; do
+    if ! choice=$(tui_hub "System settings" "Step ${STEP_INDEX}/${STEP_TOTAL} - pick a row to edit, or continue to accept everything." \
+      "updates" "Updates & cleanup .... [updates: $(tui_state "$TEMPER_UPDATE") | distro-upgrade: $(tui_state "$TEMPER_DISTRO_UPGRADE") | cleanup: $(tui_state "$TEMPER_CLEANUP")]" \
+      "timezone" "Timezone & NTP ....... [${TEMPER_TIMEZONE:-unchanged} | NTP: $(tui_state "$TEMPER_NTP")]" \
+      "hostname" "Hostname ............. [${TEMPER_HOSTNAME:-unchanged}]" \
+      "locale" "Locale ............... [${TEMPER_LOCALE:-unchanged}]" \
+      "qemu" "QEMU guest agent ..... [${TEMPER_QEMU_AGENT}]"); then
+      return 1
+    fi
+    case "$choice" in
+      done) return 0 ;;
+      updates)
+        if ! tui_ask_bool TEMPER_UPDATE "System updates" \
+          "Apply standard package updates (upgrade) and cleanup?" "$(tui_def_bool "$TEMPER_UPDATE")"; then
+          return 1
+        fi
+        if ! tui_ask_bool TEMPER_DISTRO_UPGRADE "Smart distro upgrade" \
+          "Run a deeper in-release upgrade?
 
 - Debian/Ubuntu: apt full-upgrade
 - RHEL/Rocky/Alma/Fedora: dnf distro-sync
 
 This handles kernel and dependency transitions safely within the current
 release. Major-release jumps are never automated." "$(tui_def_bool "$TEMPER_DISTRO_UPGRADE")"; then
-    return 1
-  fi
-
-  if ! tui_ask_bool TEMPER_CLEANUP "Cleanup" \
-    "Remove orphaned packages and clean package caches after updating?" "$(tui_def_bool "$TEMPER_CLEANUP")"; then
-    return 1
-  fi
-
-  while true; do
-    if ! val=$(tui_inputbox "Timezone" "IANA timezone (e.g. UTC, Europe/Berlin, America/New_York).
+          return 1
+        fi
+        if ! tui_ask_bool TEMPER_CLEANUP "Cleanup" \
+          "Remove orphaned packages and clean package caches after updating?" "$(tui_def_bool "$TEMPER_CLEANUP")"; then
+          return 1
+        fi
+        ;;
+      timezone)
+        while true; do
+          if ! val=$(tui_inputbox "Timezone" "IANA timezone (e.g. UTC, Europe/Berlin, America/New_York).
 Leave empty to keep the current timezone." "$TEMPER_TIMEZONE"); then
-      return 1
-    fi
-    if [ -z "$val" ] || [[ "$val" =~ ^[A-Za-z0-9_+/-]+$ ]]; then
-      TEMPER_TIMEZONE="$val"
-      break
-    fi
-    tui_msgbox "Invalid timezone" "Timezone '${val}' contains invalid characters."
-  done
-
-  if ! tui_ask_bool TEMPER_NTP "NTP time sync" \
-    "Enable NTP time synchronization (chrony or systemd-timesyncd)?" "$(tui_def_bool "$TEMPER_NTP")"; then
-    return 1
-  fi
-
-  local cur_host=""
-  cur_host=$(hostname 2>/dev/null || true)
-  while true; do
-    if ! val=$(tui_inputbox "Hostname" "System hostname (leave empty to keep current hostname '${cur_host}')." "$TEMPER_HOSTNAME"); then
-      return 1
-    fi
-    if [ -z "$val" ] || valid_hostname "$val"; then
-      TEMPER_HOSTNAME="$val"
-      break
-    fi
-    tui_msgbox "Invalid hostname" "Hostnames may contain letters, digits and hyphens only (max 63 characters)."
-  done
-
-  while true; do
-    if ! val=$(tui_inputbox "Locale" "UTF-8 locale to generate (leave empty to skip)." "$TEMPER_LOCALE"); then
-      return 1
-    fi
-    if [ -z "$val" ] || [[ "$val" =~ ^[A-Za-z0-9_]+(\.[A-Za-z0-9-]+)?$ ]]; then
-      TEMPER_LOCALE="$val"
-      break
-    fi
-    tui_msgbox "Invalid locale" "Locale must look like en_US.UTF-8 (letters, digits, underscore, optional .charset)."
-  done
-
-  if [ "$IS_KVM" -eq 1 ]; then
-    local qdef
-    case "${TEMPER_QEMU_AGENT,,}" in
-      no | 0 | false | off) qdef="no" ;;
-      *) qdef="yes" ;;
-    esac
-    rc=0
-    tui_yesno "QEMU guest agent" \
-      "KVM/QEMU virtualization detected ($(virt_label)).
+            return 1
+          fi
+          if [ -z "$val" ] || [[ "$val" =~ ^[A-Za-z0-9_+/-]+$ ]]; then
+            TEMPER_TIMEZONE="$val"
+            break
+          fi
+          tui_msgbox "Invalid timezone" "Timezone '${val}' contains invalid characters."
+        done
+        if ! tui_ask_bool TEMPER_NTP "NTP time sync" \
+          "Enable NTP time synchronization (chrony or systemd-timesyncd)?" "$(tui_def_bool "$TEMPER_NTP")"; then
+          return 1
+        fi
+        ;;
+      hostname)
+        cur_host=$(hostname 2>/dev/null || true)
+        while true; do
+          if ! val=$(tui_inputbox "Hostname" "System hostname (leave empty to keep current hostname '${cur_host}')." "$TEMPER_HOSTNAME"); then
+            return 1
+          fi
+          if [ -z "$val" ] || valid_hostname "$val"; then
+            TEMPER_HOSTNAME="$val"
+            break
+          fi
+          tui_msgbox "Invalid hostname" "Hostnames may contain letters, digits and hyphens only (max 63 characters)."
+        done
+        ;;
+      locale)
+        while true; do
+          if ! val=$(tui_inputbox "Locale" "UTF-8 locale to generate (leave empty to skip)." "$TEMPER_LOCALE"); then
+            return 1
+          fi
+          if [ -z "$val" ] || [[ "$val" =~ ^[A-Za-z0-9_]+(\.[A-Za-z0-9-]+)?$ ]]; then
+            TEMPER_LOCALE="$val"
+            break
+          fi
+          tui_msgbox "Invalid locale" "Locale must look like en_US.UTF-8 (letters, digits, underscore, optional .charset)."
+        done
+        ;;
+      qemu)
+        if [ "$IS_KVM" -eq 1 ]; then
+          case "${TEMPER_QEMU_AGENT,,}" in
+            no | 0 | false | off) qdef="no" ;;
+            *) qdef="yes" ;;
+          esac
+          rc=0
+          tui_yesno "QEMU guest agent" \
+            "KVM/QEMU virtualization detected ($(virt_label)).
 
 Install and enable qemu-guest-agent for graceful shutdown, snapshots and guest IP reporting?" \
-      "$qdef" || rc=$?
-    if [ "$rc" -eq 2 ]; then
-      return 1
-    fi
-    if [ "$rc" -eq 0 ]; then
-      TEMPER_QEMU_AGENT="yes"
-    else
-      TEMPER_QEMU_AGENT="no"
-    fi
-  elif [ "${TEMPER_QEMU_AGENT,,}" = "auto" ] || [ -z "$TEMPER_QEMU_AGENT" ]; then
-    TEMPER_QEMU_AGENT="no"
-  fi
-  return 0
+            "$qdef" || rc=$?
+          if [ "$rc" -eq 2 ]; then
+            return 1
+          fi
+          if [ "$rc" -eq 0 ]; then
+            TEMPER_QEMU_AGENT="yes"
+          else
+            TEMPER_QEMU_AGENT="no"
+          fi
+        else
+          tui_msgbox "QEMU guest agent" "No KVM/QEMU virtualization detected on this system ($(virt_label)), so the guest agent is not needed."
+        fi
+        ;;
+    esac
+  done
 }
 
 module_system_summary() {

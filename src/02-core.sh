@@ -75,6 +75,63 @@ else
   C_CYAN=""
 fi
 
+# --- Output style (Unicode when the locale supports it) ---------------------
+UNICODE_OK=0
+SEP_BULLET="|"
+SEP_PIPE="|"
+ICON_STEP=">"
+LOG_TAG_OK="OK"
+LOG_TAG_WARN="WARN"
+LOG_TAG_ERROR="ERROR"
+BOX_TL="+"
+BOX_TR="+"
+BOX_BL="+"
+BOX_BR="+"
+BOX_H="-"
+BOX_V="|"
+
+init_output_style() {
+  local charmap=""
+  charmap=$(locale charmap 2>/dev/null || true)
+  UNICODE_OK=0
+  case "$charmap" in
+    UTF-8 | utf8 | UTF8) UNICODE_OK=1 ;;
+  esac
+  if [ -z "$charmap" ]; then
+    case "${LC_ALL:-${LC_CTYPE:-${LANG:-}}}" in
+      *[Uu][Tt][Ff]-8* | *[Uu][Tt][Ff]8*) UNICODE_OK=1 ;;
+    esac
+  fi
+  if [ "$UNICODE_OK" -eq 1 ]; then
+    SEP_BULLET="•"
+    SEP_PIPE="│"
+    ICON_STEP="▸"
+    LOG_TAG_OK="✔"
+    LOG_TAG_WARN="⚠"
+    LOG_TAG_ERROR="✖"
+    BOX_TL="╭"
+    BOX_TR="╮"
+    BOX_BL="╰"
+    BOX_BR="╯"
+    BOX_H="─"
+    BOX_V="│"
+  else
+    SEP_BULLET="|"
+    SEP_PIPE="|"
+    ICON_STEP=">"
+    LOG_TAG_OK="OK"
+    LOG_TAG_WARN="WARN"
+    LOG_TAG_ERROR="ERROR"
+    BOX_TL="+"
+    BOX_TR="+"
+    BOX_BL="+"
+    BOX_BR="+"
+    BOX_H="-"
+    BOX_V="|"
+  fi
+  return 0
+}
+
 # --- Logging ----------------------------------------------------------------
 _log_plain() {
   [ -n "$LOG_FILE" ] || return 0
@@ -83,40 +140,61 @@ _log_plain() {
 
 log_info() {
   local line
-  line="[$(date '+%H:%M:%S')] INFO  $*"
+  line=$(printf '[%s] %-5s %s' "$(date '+%H:%M:%S')" "INFO" "$*")
   printf '%s%s%s\n' "$C_CYAN" "$line" "$C_RESET"
   _log_plain "$line"
 }
 
 log_ok() {
   local line
-  line="[$(date '+%H:%M:%S')] OK    $*"
+  line=$(printf '[%s] %-5s %s' "$(date '+%H:%M:%S')" "$LOG_TAG_OK" "$*")
   printf '%s%s%s\n' "$C_GREEN" "$line" "$C_RESET"
   _log_plain "$line"
 }
 
 log_warn() {
   local line
-  line="[$(date '+%H:%M:%S')] WARN  $*"
+  line=$(printf '[%s] %-5s %s' "$(date '+%H:%M:%S')" "$LOG_TAG_WARN" "$*")
   printf '%s%s%s\n' "$C_YELLOW" "$line" "$C_RESET" >&2
   _log_plain "$line"
 }
 
 log_error() {
   local line
-  line="[$(date '+%H:%M:%S')] ERROR $*"
+  line=$(printf '[%s] %-5s %s' "$(date '+%H:%M:%S')" "$LOG_TAG_ERROR" "$*")
   printf '%s%s%s\n' "$C_RED" "$line" "$C_RESET" >&2
   _log_plain "$line"
 }
 
+# Crisp box header. Uses Unicode box drawing when the locale supports it.
 log_section() {
   local title="$*"
-  local line="==========================================================================="
-  printf '\n%s%s\n%s  %s\n%s%s\n' "$C_BOLD$C_CYAN" "$line" "$C_BOLD$C_CYAN" "$title" "$line" "$C_RESET"
+  local width=78
+  local fill top bottom
+  if [ "$UNICODE_OK" -eq 1 ]; then
+    fill=$((width - 5 - ${#title}))
+    [ "$fill" -lt 4 ] && fill=4
+    printf -v top '%*s' "$fill" ''
+    top="${top// /$BOX_H}"
+    printf -v bottom '%*s' "$((width - 2))" ''
+    bottom="${bottom// /$BOX_H}"
+    printf '\n%s%s%s %s %s%s%s\n%s%s%s%s\n' \
+      "$C_BOLD$C_CYAN" "$BOX_TL" "$BOX_H" "$title" "$top" "$BOX_TR" "$C_RESET" \
+      "$C_BOLD$C_CYAN" "$BOX_BL" "$bottom" "$BOX_BR$C_RESET"
+  else
+    fill=$((width - 5 - ${#title}))
+    [ "$fill" -lt 4 ] && fill=4
+    printf -v top '%*s' "$fill" ''
+    top="${top// /-}"
+    printf -v bottom '%*s' "$((width - 2))" ''
+    bottom="${bottom// /-}"
+    printf '\n%s%s%s %s %s%s%s\n%s%s%s%s\n' \
+      "$C_BOLD$C_CYAN" "$BOX_TL" "$BOX_H" "$title" "$top" "$BOX_TR" "$C_RESET" \
+      "$C_BOLD$C_CYAN" "$BOX_BL" "$bottom" "$BOX_BR$C_RESET"
+  fi
   _log_plain ""
-  _log_plain "$line"
-  _log_plain "  $title"
-  _log_plain "$line"
+  _log_plain "$BOX_TL$BOX_H $title "
+  _log_plain "$BOX_BL"
 }
 
 log_debug() {
@@ -295,6 +373,7 @@ detect_all() {
   detect_os
   detect_arch
   detect_virt
+  init_output_style
 }
 
 virt_label() {
