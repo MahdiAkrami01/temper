@@ -985,7 +985,7 @@ if [ ! -d "$GUARD_DIR" ]; then
 fi
 rm -f /etc/systemd/system/temper-ssh-rollback.timer /etc/systemd/system/temper-ssh-rollback.service /etc/cron.d/temper-ssh-rollback /usr/local/sbin/temper-ssh-confirm
 if [ -d /run/systemd/system ] && command -v systemctl >/dev/null 2>&1; then
-  systemctl stop temper-ssh-rollback.timer temper-ssh-rollback.service >/dev/null 2>&1 || true
+  systemctl stop temper-ssh-rollback.timer >/dev/null 2>&1 || true
   systemctl daemon-reload >/dev/null 2>&1 || true
 fi
 rm -rf "$GUARD_DIR"
@@ -2036,6 +2036,9 @@ mod tests {
         assert!(script.contains("case \"$armed_at\" in"));
         assert!(script.contains("case \"$deadline\" in"));
         assert!(script.contains("date -u +%s"));
+        let confirm = confirm_script();
+        assert!(!confirm.contains("stop temper-ssh-rollback.timer temper-ssh-rollback.service"));
+        assert!(confirm.contains("stop temper-ssh-rollback.timer"));
         // The old port is reopened before SSH is restarted.
         let ufw_pos = script.find("ufw allow").unwrap();
         let restart_pos = script.find("systemctl restart").unwrap();
