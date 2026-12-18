@@ -1214,6 +1214,7 @@ dependencies = [
  "sha2",
  "tar",
  "toml",
+ "unicode-width",
  "ureq",
 ]
 

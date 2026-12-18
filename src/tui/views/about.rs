@@ -17,6 +17,20 @@ pub fn render(frame: &mut Frame, area: Rect, app: &App) {
     let inner = block.inner(area);
     frame.render_widget(block, area);
     let version = env!("CARGO_PKG_VERSION");
+    let update_text = {
+        let st = &app.tools.update;
+        if st.installing {
+            "Installing update…".to_string()
+        } else if st.checking {
+            "Checking GitHub releases…".to_string()
+        } else if let Some(latest) = &st.latest {
+            format!("Update available: v{} — press U to install", latest)
+        } else if !st.message.is_empty() {
+            st.message.clone()
+        } else {
+            "Press u to check GitHub releases for a newer version".to_string()
+        }
+    };
     let lines = vec![
         Line::from(Span::styled(
             format!(" {} temper v{}", app.glyphs.flame(), version),
@@ -34,6 +48,17 @@ pub fn render(frame: &mut Frame, area: Rect, app: &App) {
         Line::from(vec![
             Span::styled(" Repository  ", theme::muted()),
             Span::styled("https://github.com/MahdiAkrami01/temper", theme::base()),
+        ]),
+        Line::from(vec![
+            Span::styled(" Updates     ", theme::muted()),
+            Span::styled(
+                update_text,
+                if app.tools.update.latest.is_some() {
+                    theme::warn()
+                } else {
+                    theme::base()
+                },
+            ),
         ]),
         Line::from(""),
         Line::from(Span::styled(" Active paths", theme::accent())),
@@ -66,22 +91,34 @@ pub fn render(frame: &mut Frame, area: Rect, app: &App) {
             Span::styled(" Backups      ", theme::muted()),
             Span::styled("/var/backups/temper-<timestamp>/", theme::base()),
         ]),
+        Line::from(vec![
+            Span::styled(" Audit trail  ", theme::muted()),
+            Span::styled(crate::audit::default_path().display().to_string(), theme::base()),
+        ]),
         Line::from(""),
         Line::from(Span::styled(" Quick shortcuts", theme::accent())),
         Line::from(Span::styled(
-            " 1-6 / [ ] Switch tabs   ? Help   q Quit   Tab focus / switch file",
+            " 1-7 / [ ] Switch tabs   ? Help   q Quit",
             theme::base(),
         )),
         Line::from(Span::styled(
-            " Setup: Space toggle  Enter edit  / filter  p presets  r run",
+            " System: ←/→ Overview/Health/Processes   Setup: k Packages checklist",
             theme::base(),
         )),
         Line::from(Span::styled(
-            " Revert: Space toggle  r review  u full uninstall  p purge packages",
+            " Services: s start/stop   e enable/disable   R restart",
             theme::base(),
         )),
         Line::from(Span::styled(
-            " Config: d reset saved config   Health/System: r refresh",
+            " Network: ←/→ section   d delete rule   b ban IP",
+            theme::base(),
+        )),
+        Line::from(Span::styled(
+            " Tools: Quick Host Settings, Cleanup, VPS Diagnostics, Revert, Config, Audit, Update",
+            theme::base(),
+        )),
+        Line::from(Span::styled(
+            " About: u check updates   U install available update",
             theme::base(),
         )),
         Line::from(""),

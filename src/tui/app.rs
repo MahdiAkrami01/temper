@@ -19,32 +19,35 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Tab {
-    Setup,
     System,
-    Health,
-    Revert,
-    Config,
+    Setup,
+    Services,
+    Network,
+    Logs,
+    Tools,
     About,
 }
 
 impl Tab {
-    pub const ALL: [Tab; 6] = [
-        Tab::Setup,
+    pub const ALL: [Tab; 7] = [
         Tab::System,
-        Tab::Health,
-        Tab::Revert,
-        Tab::Config,
+        Tab::Setup,
+        Tab::Services,
+        Tab::Network,
+        Tab::Logs,
+        Tab::Tools,
         Tab::About,
     ];
 
     pub fn index(self) -> usize {
         match self {
-            Tab::Setup => 0,
-            Tab::System => 1,
-            Tab::Health => 2,
-            Tab::Revert => 3,
-            Tab::Config => 4,
-            Tab::About => 5,
+            Tab::System => 0,
+            Tab::Setup => 1,
+            Tab::Services => 2,
+            Tab::Network => 3,
+            Tab::Logs => 4,
+            Tab::Tools => 5,
+            Tab::About => 6,
         }
     }
 
@@ -52,11 +55,11 @@ impl Tab {
         Self::ALL
             .get(idx % Self::ALL.len())
             .copied()
-            .unwrap_or(Tab::Setup)
+            .unwrap_or(Tab::System)
     }
 
     pub fn title(self) -> &'static str {
-        meta::TABS.get(self.index()).copied().unwrap_or("Setup")
+        meta::TABS.get(self.index()).copied().unwrap_or("System")
     }
 }
 
@@ -139,12 +142,49 @@ pub struct HelpModal {
     pub scroll: usize,
 }
 
+#[derive(Debug, Clone, Default)]
+pub struct PackagesModal {
+    pub selected: BTreeSet<String>,
+    pub installed: BTreeSet<String>,
+    pub cursor: usize,
+}
+
+impl PackagesModal {
+    pub fn open(packages_csv: &str) -> Self {
+        let selected = crate::pkglist::parse_selected(packages_csv);
+        let installed = crate::pkglist::all_items()
+            .iter()
+            .filter(|i| crate::sys::cmd::have(i.binary))
+            .map(|i| i.name.to_string())
+            .collect();
+        Self {
+            selected,
+            installed,
+            cursor: 0,
+        }
+    }
+
+    pub fn flat_items() -> Vec<crate::pkglist::PackageItem> {
+        crate::pkglist::all_items().into_iter().copied().collect()
+    }
+
+    pub fn toggle(&mut self) {
+        let items = Self::flat_items();
+        if let Some(item) = items.get(self.cursor) {
+            if !self.selected.remove(item.name) {
+                self.selected.insert(item.name.to_string());
+            }
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ConfirmAction {
     ResetModule,
     ResetConfig,
     RevertSelected,
     FullUninstall,
+    Cleanup,
 }
 
 #[derive(Debug, Clone)]
@@ -183,6 +223,7 @@ pub enum Overlay {
     Help(HelpModal),
     Confirm(ConfirmModal),
     SshGuard(SshGuardModal),
+    Packages(PackagesModal),
 }
 
 #[derive(Debug, Clone, Default)]
@@ -239,6 +280,215 @@ pub struct RevertState {
     pub index: usize,
     pub selected: [bool; 9],
     pub purge_packages: bool,
+}
+
+#[derive(Debug, Default)]
+pub struct SystemState {
+    /// 0 Overview, 1 Health, 2 Processes
+    pub subview: usize,
+    pub scroll: usize,
+    pub dashboard: Option<SystemDashboard>,
+    pub dashboard_rx: Option<Receiver<SystemDashboard>>,
+    pub processes: Vec<crate::procs::ProcInfo>,
+    pub process_rx: Option<Receiver<Vec<crate::procs::ProcInfo>>>,
+}
+
+#[derive(Debug, Default)]
+pub struct ServicesState {
+    pub rows: Vec<crate::services::ServiceRow>,
+    pub rx: Option<Receiver<Vec<crate::services::ServiceRow>>>,
+    pub selected: usize,
+    pub scroll: usize,
+    pub action_rx: Option<Receiver<Result<(), String>>>,
+    pub action_label: Option<String>,
+}
+
+#[derive(Debug, Default)]
+pub struct NetworkState {
+    /// 0 Interfaces, 1 Ports, 2 Connections, 3 Firewall, 4 SSH
+    pub subview: usize,
+    pub snapshot: Option<crate::netinfo::NetworkSnapshot>,
+    pub rx: Option<Receiver<crate::netinfo::NetworkSnapshot>>,
+    pub selected: usize,
+    pub scroll: usize,
+}
+
+#[derive(Debug)]
+pub struct LogsState {
+    pub sources: Vec<crate::logs::LogSource>,
+    pub source_idx: usize,
+    pub severity: crate::logs::SeverityFilter,
+    pub lines: Vec<String>,
+    pub rx: Option<Receiver<Vec<String>>>,
+    pub scroll: usize,
+}
+
+impl Default for LogsState {
+    fn default() -> Self {
+        Self {
+            sources: crate::logs::log_sources(),
+            source_idx: 0,
+            severity: crate::logs::SeverityFilter::All,
+            lines: Vec::new(),
+            rx: None,
+            scroll: 0,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ToolKind {
+    Quick,
+    Cron,
+    Cleanup,
+    Vps,
+    Revert,
+    Config,
+    Audit,
+    Update,
+}
+
+pub const TOOL_ITEMS: &[(ToolKind, &str, &str)] = &[
+    (
+        ToolKind::Quick,
+        "Quick Host Settings",
+        "Hostname, DNS, /etc/hosts, timezone, NTP and admin password",
+    ),
+    (
+        ToolKind::Cron,
+        "Cron Jobs",
+        "Inspect user and system cron schedules in plain English (read-only)",
+    ),
+    (
+        ToolKind::Cleanup,
+        "Disk Cleanup",
+        "Reclaim package caches, old logs, temp files and old backups safely",
+    ),
+    (
+        ToolKind::Vps,
+        "VPS Diagnostics",
+        "CPU, virtualization, disks, kernel command line and init system",
+    ),
+    (
+        ToolKind::Revert,
+        "Revert / Uninstall",
+        "Restore modified files from backups and optionally purge packages",
+    ),
+    (
+        ToolKind::Config,
+        "Configuration Viewer",
+        "Inspect config.toml and manifest.toml; reset saved config",
+    ),
+    (
+        ToolKind::Audit,
+        "Audit Trail",
+        "Timestamped record of every change temper performed",
+    ),
+    (
+        ToolKind::Update,
+        "Self-Update",
+        "Check GitHub releases and install a newer signed asset",
+    ),
+];
+
+#[derive(Debug, Clone, Default)]
+pub struct QuickState {
+    pub selected: usize,
+}
+
+pub const QUICK_FIELDS: &[(&str, &str, &str)] = &[
+    (
+        "hostname",
+        "Hostname",
+        "Set the system hostname and 127.0.1.1 hosts entry",
+    ),
+    (
+        "hosts",
+        "/etc/hosts entry",
+        "Format: <ip> <hostname> [aliases...]",
+    ),
+    (
+        "dns",
+        "DNS servers",
+        "Comma or space separated IPv4/IPv6 resolver addresses",
+    ),
+    (
+        "timezone",
+        "Timezone",
+        "IANA timezone such as UTC or Europe/Berlin",
+    ),
+    ("ntp", "NTP server", "NTP server hostname or address"),
+    (
+        "password",
+        "Admin password",
+        "Change the admin user's password (min 6 chars)",
+    ),
+];
+
+#[derive(Debug, Default)]
+pub struct CleanupState {
+    pub plan: Option<crate::cleanup::CleanupPlan>,
+    pub rx: Option<Receiver<crate::cleanup::CleanupPlan>>,
+    pub cursor: usize,
+    pub scroll: usize,
+    pub message: Option<String>,
+}
+
+#[derive(Debug, Default)]
+pub struct CronState {
+    pub entries: Vec<crate::cronjobs::CronEntry>,
+    pub rx: Option<Receiver<Vec<crate::cronjobs::CronEntry>>>,
+    pub selected: usize,
+    pub scroll: usize,
+    pub loaded: bool,
+}
+
+#[derive(Debug, Default)]
+pub struct VpsState {
+    pub info: Option<crate::vpsinfo::VpsInfo>,
+    pub rx: Option<Receiver<crate::vpsinfo::VpsInfo>>,
+    pub scroll: usize,
+}
+
+#[derive(Debug, Clone)]
+pub struct AuditState {
+    pub records: Vec<crate::audit::AuditRecord>,
+    pub filter: crate::audit::StatusFilter,
+    pub selected: usize,
+    pub scroll: usize,
+}
+
+impl Default for AuditState {
+    fn default() -> Self {
+        Self {
+            records: crate::audit::read(500),
+            filter: crate::audit::StatusFilter::All,
+            selected: 0,
+            scroll: 0,
+        }
+    }
+}
+
+#[derive(Debug, Default)]
+pub struct UpdateState {
+    pub latest: Option<String>,
+    pub message: String,
+    pub checking: bool,
+    pub rx: Option<Receiver<Result<Option<String>, String>>>,
+    pub installing: bool,
+    pub install_rx: Option<Receiver<Result<String, String>>>,
+}
+
+#[derive(Debug, Default)]
+pub struct ToolsState {
+    pub selected: usize,
+    pub active: Option<ToolKind>,
+    pub quick: QuickState,
+    pub cron: CronState,
+    pub cleanup: CleanupState,
+    pub vps: VpsState,
+    pub audit: AuditState,
+    pub update: UpdateState,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -346,9 +596,13 @@ pub struct App {
     pub active_tab: Tab,
     pub selected: [bool; 9],
     pub setup: SetupState,
-    pub system: Option<SystemDashboard>,
+    pub system_state: SystemState,
     pub health: HealthState,
     pub health_rx: Option<Receiver<HealthReport>>,
+    pub services: ServicesState,
+    pub network: NetworkState,
+    pub logs: LogsState,
+    pub tools: ToolsState,
     pub revert: RevertState,
     pub config_view: ConfigState,
     pub overlay: Option<Overlay>,
@@ -406,6 +660,24 @@ fn read_appended_log(path: &Option<PathBuf>, offset: u64) -> (String, u64) {
     (String::from_utf8_lossy(&data[start..]).into_owned(), len)
 }
 
+/// Left-arrow navigation in the Setup settings tree. An expanded group
+/// collapses in place; an already-collapsed group or a leaf row moves focus
+/// back to the Modules pane on the left.
+fn tree_left_navigation(row: Option<TreeRow>, collapsed: &mut BTreeSet<String>, focus: &mut Focus) {
+    if *focus != Focus::Tree {
+        return;
+    }
+    if let Some(TreeRow::Group { group, .. }) = row {
+        if collapsed.contains(group.id) {
+            *focus = Focus::Modules;
+        } else {
+            collapsed.insert(group.id.to_string());
+        }
+    } else {
+        *focus = Focus::Modules;
+    }
+}
+
 impl App {
     pub fn new(ctx: Ctx, opts: TuiOptions) -> Self {
         let settings = ctx.settings.clone();
@@ -413,7 +685,7 @@ impl App {
         let selected = initial_selection(&settings);
         let first_selected = selected.iter().position(|b| *b).unwrap_or(1);
         let temp_dirs = vec![ctx.tmpdir.clone()];
-        Self {
+        let mut app = Self {
             settings,
             env,
             glyphs: Glyphs::detect(),
@@ -423,15 +695,19 @@ impl App {
             state_loaded: opts.state_loaded,
             config_set_proxy_url: opts.config_set_proxy_url,
             proxy_disabled_for_run: false,
-            active_tab: Tab::Setup,
+            active_tab: Tab::System,
             selected,
             setup: SetupState {
                 module_idx: first_selected,
                 ..SetupState::default()
             },
-            system: None,
+            system_state: SystemState::default(),
             health: HealthState::default(),
             health_rx: None,
+            services: ServicesState::default(),
+            network: NetworkState::default(),
+            logs: LogsState::default(),
+            tools: ToolsState::default(),
             revert: RevertState::default(),
             config_view: ConfigState::default(),
             overlay: None,
@@ -443,7 +719,12 @@ impl App {
             should_quit: false,
             aborted: false,
             tab_rects: Vec::new(),
-        }
+        };
+        crate::sys::metrics::start();
+        app.refresh_dashboard();
+        app.refresh_health();
+        app.refresh_processes();
+        app
     }
 
     pub fn set_status(&mut self, text: impl Into<String>, kind: StatusKind) {
@@ -520,6 +801,158 @@ impl App {
 
     /// Collect the health report on a worker thread: checks such as
     /// `podman compose -v` can take seconds and must never freeze the UI.
+    fn refresh_dashboard(&mut self) {
+        if self.system_state.dashboard_rx.is_some() {
+            return;
+        }
+        let (tx, rx) = channel::<SystemDashboard>();
+        self.system_state.dashboard_rx = Some(rx);
+        std::thread::spawn(move || {
+            let _ = tx.send(SystemDashboard::collect());
+        });
+    }
+
+    fn refresh_processes(&mut self) {
+        if self.system_state.process_rx.is_some() {
+            return;
+        }
+        let (tx, rx) = channel::<Vec<crate::procs::ProcInfo>>();
+        self.system_state.process_rx = Some(rx);
+        std::thread::spawn(move || {
+            let _ = tx.send(crate::procs::list_processes());
+        });
+    }
+
+    fn refresh_services(&mut self) {
+        if self.services.rx.is_some() {
+            return;
+        }
+        let (tx, rx) = channel::<Vec<crate::services::ServiceRow>>();
+        self.services.rx = Some(rx);
+        std::thread::spawn(move || {
+            let _ = tx.send(crate::services::collect());
+        });
+    }
+
+    fn refresh_network(&mut self) {
+        if self.network.rx.is_some() {
+            return;
+        }
+        let (tx, rx) = channel::<crate::netinfo::NetworkSnapshot>();
+        self.network.rx = Some(rx);
+        std::thread::spawn(move || {
+            let _ = tx.send(crate::netinfo::collect_snapshot());
+        });
+    }
+
+    fn refresh_logs(&mut self) {
+        if self.logs.rx.is_some() {
+            return;
+        }
+        if self.logs.sources.is_empty() {
+            self.logs.sources = crate::logs::log_sources();
+        }
+        let Some(source) = self.logs.sources.get(self.logs.source_idx).cloned() else {
+            return;
+        };
+        let severity = self.logs.severity;
+        let (tx, rx) = channel::<Vec<String>>();
+        self.logs.rx = Some(rx);
+        std::thread::spawn(move || {
+            let _ = tx.send(crate::logs::read_system_log(&source, severity));
+        });
+    }
+
+    fn backup_base(&self) -> PathBuf {
+        let raw = self
+            .pending_ctx
+            .as_ref()
+            .map(|c| c.settings.backup_dir.clone())
+            .unwrap_or_else(|| self.settings.backup_dir.clone());
+        if raw.trim().is_empty() {
+            PathBuf::from("/var/backups")
+        } else {
+            PathBuf::from(raw)
+        }
+    }
+
+    fn refresh_cleanup(&mut self) {
+        if self.tools.cleanup.rx.is_some() {
+            return;
+        }
+        let base = self.backup_base();
+        let (tx, rx) = channel::<crate::cleanup::CleanupPlan>();
+        self.tools.cleanup.rx = Some(rx);
+        std::thread::spawn(move || {
+            let _ = tx.send(crate::cleanup::scan(&base));
+        });
+    }
+
+    fn refresh_vps(&mut self) {
+        if self.tools.vps.rx.is_some() {
+            return;
+        }
+        let (tx, rx) = channel::<crate::vpsinfo::VpsInfo>();
+        self.tools.vps.rx = Some(rx);
+        std::thread::spawn(move || {
+            let _ = tx.send(crate::vpsinfo::collect());
+        });
+    }
+
+    fn refresh_cron(&mut self) {
+        if self.tools.cron.rx.is_some() {
+            return;
+        }
+        let (tx, rx) = channel::<Vec<crate::cronjobs::CronEntry>>();
+        self.tools.cron.rx = Some(rx);
+        std::thread::spawn(move || {
+            let _ = tx.send(crate::cronjobs::collect());
+        });
+    }
+
+    fn current_proxy(&self) -> Option<String> {
+        if self.settings.flag("proxy_enabled") && !self.settings.proxy_url.trim().is_empty() {
+            Some(self.settings.proxy_url.clone())
+        } else {
+            None
+        }
+    }
+
+    fn refresh_update_check(&mut self) {
+        if self.tools.update.rx.is_some() {
+            return;
+        }
+        self.tools.update.checking = true;
+        self.tools.update.message = "Checking GitHub releases…".into();
+        let proxy = self.current_proxy();
+        let (tx, rx) = channel::<Result<Option<String>, String>>();
+        self.tools.update.rx = Some(rx);
+        std::thread::spawn(move || {
+            let current = env!("CARGO_PKG_VERSION");
+            let res = crate::selfupdate::check_latest(current, proxy.as_deref())
+                .map_err(|e| e.to_string());
+            let _ = tx.send(res);
+        });
+    }
+
+    fn install_update(&mut self, version: String) {
+        if self.tools.update.install_rx.is_some() {
+            return;
+        }
+        self.tools.update.installing = true;
+        self.tools.update.message = format!("Installing v{}…", version);
+        let proxy = self.current_proxy();
+        let (tx, rx) = channel::<Result<String, String>>();
+        self.tools.update.install_rx = Some(rx);
+        std::thread::spawn(move || {
+            let log = crate::sys::Logger::new(None, false, true, None);
+            let res = crate::selfupdate::perform_update(&version, proxy.as_deref(), &log)
+                .map(|_| version)
+                .map_err(|e| e.to_string());
+            let _ = tx.send(res);
+        });
+    }
+
     fn refresh_health(&mut self) {
         if self.health_rx.is_some() {
             return;
@@ -534,21 +967,191 @@ impl App {
     }
 
     pub fn poll_background(&mut self) {
-        let received = self.health_rx.as_ref().map(|rx| rx.try_recv());
-        match received {
-            Some(Ok(report)) => {
-                self.health.report = Some(report);
-                self.health_rx = None;
+        if let Some(rx) = &self.health_rx {
+            match rx.try_recv() {
+                Ok(report) => {
+                    self.health.report = Some(report);
+                    self.health_rx = None;
+                }
+                Err(TryRecvError::Disconnected) => self.health_rx = None,
+                Err(TryRecvError::Empty) => {}
             }
-            Some(Err(TryRecvError::Disconnected)) => {
-                self.health_rx = None;
-            }
-            Some(Err(TryRecvError::Empty)) | None => {}
         }
-    }
-
-    fn refresh_system(&mut self) {
-        self.system = Some(SystemDashboard::collect());
+        if let Some(rx) = &self.system_state.dashboard_rx {
+            match rx.try_recv() {
+                Ok(dash) => {
+                    self.system_state.dashboard = Some(dash);
+                    self.system_state.dashboard_rx = None;
+                }
+                Err(TryRecvError::Disconnected) => self.system_state.dashboard_rx = None,
+                Err(TryRecvError::Empty) => {}
+            }
+        }
+        if let Some(rx) = &self.system_state.process_rx {
+            match rx.try_recv() {
+                Ok(procs) => {
+                    self.system_state.processes = procs;
+                    self.system_state.process_rx = None;
+                }
+                Err(TryRecvError::Disconnected) => self.system_state.process_rx = None,
+                Err(TryRecvError::Empty) => {}
+            }
+        }
+        if let Some(rx) = &self.services.rx {
+            match rx.try_recv() {
+                Ok(rows) => {
+                    self.services.rows = rows;
+                    self.services.rx = None;
+                }
+                Err(TryRecvError::Disconnected) => self.services.rx = None,
+                Err(TryRecvError::Empty) => {}
+            }
+        }
+        if let Some(rx) = &self.network.rx {
+            match rx.try_recv() {
+                Ok(snap) => {
+                    self.network.snapshot = Some(snap);
+                    self.network.rx = None;
+                }
+                Err(TryRecvError::Disconnected) => self.network.rx = None,
+                Err(TryRecvError::Empty) => {}
+            }
+        }
+        if let Some(rx) = &self.logs.rx {
+            match rx.try_recv() {
+                Ok(lines) => {
+                    self.logs.lines = lines;
+                    self.logs.rx = None;
+                    self.logs.scroll = 0;
+                }
+                Err(TryRecvError::Disconnected) => self.logs.rx = None,
+                Err(TryRecvError::Empty) => {}
+            }
+        }
+        if let Some(rx) = &self.tools.cleanup.rx {
+            match rx.try_recv() {
+                Ok(plan) => {
+                    self.tools.cleanup.plan = Some(plan);
+                    self.tools.cleanup.rx = None;
+                    self.tools.cleanup.cursor = 0;
+                    self.tools.cleanup.scroll = 0;
+                }
+                Err(TryRecvError::Disconnected) => self.tools.cleanup.rx = None,
+                Err(TryRecvError::Empty) => {}
+            }
+        }
+        if let Some(rx) = &self.tools.cron.rx {
+            match rx.try_recv() {
+                Ok(entries) => {
+                    self.tools.cron.entries = entries;
+                    self.tools.cron.loaded = true;
+                    self.tools.cron.rx = None;
+                    self.tools.cron.selected = 0;
+                    self.tools.cron.scroll = 0;
+                }
+                Err(TryRecvError::Disconnected) => self.tools.cron.rx = None,
+                Err(TryRecvError::Empty) => {}
+            }
+        }
+        if let Some(rx) = &self.tools.vps.rx {
+            match rx.try_recv() {
+                Ok(info) => {
+                    self.tools.vps.info = Some(info);
+                    self.tools.vps.rx = None;
+                }
+                Err(TryRecvError::Disconnected) => self.tools.vps.rx = None,
+                Err(TryRecvError::Empty) => {}
+            }
+        }
+        let mut service_done: Option<Result<(), String>> = None;
+        if let Some(rx) = &self.services.action_rx {
+            match rx.try_recv() {
+                Ok(res) => {
+                    service_done = Some(res);
+                    self.services.action_rx = None;
+                }
+                Err(TryRecvError::Disconnected) => {
+                    self.services.action_rx = None;
+                }
+                Err(TryRecvError::Empty) => {}
+            }
+        }
+        if let Some(res) = service_done {
+            let label = self
+                .services
+                .action_label
+                .take()
+                .unwrap_or_else(|| "Service action".into());
+            match res {
+                Ok(()) => {
+                    self.set_status(format!("{} ok", label), StatusKind::Ok);
+                    self.services.rx = None;
+                    self.refresh_services();
+                }
+                Err(e) => {
+                    self.set_status(format!("{} failed: {}", label, e), StatusKind::Error);
+                }
+            }
+        }
+        let mut update_checked: Option<Result<Option<String>, String>> = None;
+        if let Some(rx) = &self.tools.update.rx {
+            match rx.try_recv() {
+                Ok(res) => {
+                    update_checked = Some(res);
+                    self.tools.update.rx = None;
+                }
+                Err(TryRecvError::Disconnected) => {
+                    self.tools.update.checking = false;
+                    self.tools.update.rx = None;
+                }
+                Err(TryRecvError::Empty) => {}
+            }
+        }
+        if let Some(res) = update_checked {
+            self.tools.update.checking = false;
+            match res {
+                Ok(Some(v)) => {
+                    self.tools.update.message =
+                        format!("Update available: v{} (press U to install)", v);
+                    self.tools.update.latest = Some(v);
+                }
+                Ok(None) => {
+                    self.tools.update.message =
+                        format!("temper v{} is up to date", env!("CARGO_PKG_VERSION"));
+                    self.tools.update.latest = None;
+                }
+                Err(e) => {
+                    self.tools.update.message = format!("Update check failed: {}", e);
+                }
+            }
+        }
+        let mut update_installed: Option<Result<String, String>> = None;
+        if let Some(rx) = &self.tools.update.install_rx {
+            match rx.try_recv() {
+                Ok(res) => {
+                    update_installed = Some(res);
+                    self.tools.update.install_rx = None;
+                }
+                Err(TryRecvError::Disconnected) => {
+                    self.tools.update.installing = false;
+                    self.tools.update.install_rx = None;
+                }
+                Err(TryRecvError::Empty) => {}
+            }
+        }
+        if let Some(res) = update_installed {
+            self.tools.update.installing = false;
+            match res {
+                Ok(v) => {
+                    self.tools.update.message = format!("Updated temper to v{}", v);
+                    self.set_status(format!("Updated temper to v{}", v), StatusKind::Ok);
+                }
+                Err(e) => {
+                    self.tools.update.message = format!("Update failed: {}", e);
+                    self.set_status(format!("Update failed: {}", e), StatusKind::Error);
+                }
+            }
+        }
     }
 
     fn switch_tab(&mut self, tab: Tab) {
@@ -556,11 +1159,34 @@ impl App {
         self.status = None;
         match tab {
             Tab::System => {
-                if self.system.is_none() {
-                    self.refresh_system();
+                if self.system_state.dashboard.is_none() {
+                    self.refresh_dashboard();
+                }
+                if self.system_state.subview == 1 || self.health.report.is_none() {
+                    self.refresh_health();
+                }
+                if self.system_state.subview == 2 {
+                    self.refresh_processes();
                 }
             }
-            Tab::Health => self.refresh_health(),
+            Tab::Services => {
+                if self.services.rows.is_empty() && self.services.rx.is_none() {
+                    self.refresh_services();
+                }
+            }
+            Tab::Network => {
+                if self.network.snapshot.is_none() && self.network.rx.is_none() {
+                    self.refresh_network();
+                }
+            }
+            Tab::Logs => {
+                if self.logs.lines.is_empty() && self.logs.rx.is_none() {
+                    self.refresh_logs();
+                }
+            }
+            Tab::Tools => {
+                self.tools.audit.records = crate::audit::read(500);
+            }
             _ => {}
         }
     }
@@ -843,7 +1469,7 @@ impl App {
         }
         let is_ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         match key.code {
-            KeyCode::Char(c @ '1'..='6') if !is_ctrl => {
+            KeyCode::Char(c @ '1'..='7') if !is_ctrl => {
                 let idx = (c as u8 - b'1') as usize;
                 self.switch_tab(Tab::from_index(idx));
                 return;
@@ -861,17 +1487,19 @@ impl App {
             _ => {}
         }
         match self.active_tab {
-            Tab::Setup => self.key_setup(key),
             Tab::System => self.key_system(key),
-            Tab::Health => self.key_health(key),
-            Tab::Revert => self.key_revert(key),
-            Tab::Config => self.key_config(key),
+            Tab::Setup => self.key_setup(key),
+            Tab::Services => self.key_services(key),
+            Tab::Network => self.key_network(key),
+            Tab::Logs => self.key_logs(key),
+            Tab::Tools => self.key_tools(key),
             Tab::About => self.key_about(key),
         }
     }
 
     pub fn handle_mouse(&mut self, event: MouseEvent) {
-        if event.kind != MouseEventKind::Down(MouseButton::Left)
+        if matches!(event.kind, MouseEventKind::Moved)
+            || !matches!(event.kind, MouseEventKind::Down(MouseButton::Left))
             || self.overlay.is_some()
             || self.runner.is_some()
         {
@@ -914,8 +1542,12 @@ impl App {
                 match key.code {
                     KeyCode::Esc => {}
                     KeyCode::Enter => {
-                        let value = modal.value.trim().to_string();
-                        self.settings.set(&modal.key, value);
+                        if let Some(field) = modal.key.strip_prefix("quick:").map(str::to_string) {
+                            self.apply_quick_input(&field, &modal.value);
+                        } else {
+                            let value = modal.value.trim().to_string();
+                            self.settings.set(&modal.key, value);
+                        }
                     }
                     KeyCode::Backspace => {
                         modal.value.pop();
@@ -1086,6 +1718,50 @@ impl App {
                     }
                 }
             }
+            Overlay::Packages(mut modal) => {
+                let count = PackagesModal::flat_items().len();
+                match key.code {
+                    KeyCode::Esc => {}
+                    KeyCode::Up | KeyCode::Char('k') => {
+                        modal.cursor = modal.cursor.saturating_sub(1);
+                        self.overlay = Some(Overlay::Packages(modal));
+                    }
+                    KeyCode::Down | KeyCode::Char('j') => {
+                        if modal.cursor + 1 < count {
+                            modal.cursor += 1;
+                        }
+                        self.overlay = Some(Overlay::Packages(modal));
+                    }
+                    KeyCode::Char(' ') => {
+                        modal.toggle();
+                        self.overlay = Some(Overlay::Packages(modal));
+                    }
+                    KeyCode::Char('a') => {
+                        modal.selected = PackagesModal::flat_items()
+                            .iter()
+                            .map(|i| i.name.to_string())
+                            .collect();
+                        self.overlay = Some(Overlay::Packages(modal));
+                    }
+                    KeyCode::Char('n') => {
+                        modal.selected.clear();
+                        self.overlay = Some(Overlay::Packages(modal));
+                    }
+                    KeyCode::Enter => {
+                        let original = self.settings.packages.clone();
+                        self.settings.packages =
+                            crate::pkglist::sync_to_csv(&modal.selected, &original);
+                        self.set_status(
+                            format!(
+                                "Saved {} package(s) to TEMPER_PACKAGES",
+                                modal.selected.len()
+                            ),
+                            StatusKind::Ok,
+                        );
+                    }
+                    _ => self.overlay = Some(Overlay::Packages(modal)),
+                }
+            }
         }
     }
 
@@ -1154,6 +1830,7 @@ impl App {
                     remove_temper: true,
                 });
             }
+            ConfirmAction::Cleanup => self.apply_cleanup(),
         }
     }
 
@@ -1206,6 +1883,11 @@ impl App {
                 };
             }
             KeyCode::Char('p') => self.open_presets(),
+            KeyCode::Char('k') => {
+                self.overlay = Some(Overlay::Packages(PackagesModal::open(
+                    &self.settings.packages,
+                )));
+            }
             KeyCode::Char('r') if key.modifiers.contains(KeyModifiers::SHIFT) => {
                 self.open_reset_module_confirm();
             }
@@ -1241,27 +1923,14 @@ impl App {
                     }
                 }
             },
-            KeyCode::Left => match self.setup.focus {
-                Focus::Tree => {
-                    let is_group = matches!(
-                        self.current_tree_rows().get(self.setup.selected_row),
-                        Some(TreeRow::Group { .. })
-                    );
-                    if is_group {
-                        if let Some(TreeRow::Group { group, .. }) = self
-                            .current_tree_rows()
-                            .get(self.setup.selected_row)
-                            .cloned()
-                        {
-                            self.setup.collapsed.insert(group.id.to_string());
-                            self.clamp_tree_selection();
-                        }
-                    } else {
-                        self.setup.focus = Focus::Modules;
-                    }
-                }
-                Focus::Modules => {}
-            },
+            KeyCode::Left => {
+                let row = self
+                    .current_tree_rows()
+                    .get(self.setup.selected_row)
+                    .cloned();
+                tree_left_navigation(row, &mut self.setup.collapsed, &mut self.setup.focus);
+                self.clamp_tree_selection();
+            }
             KeyCode::Char('c') => {
                 if let Some(TreeRow::Group { group, .. }) = self
                     .current_tree_rows()
@@ -1322,9 +1991,135 @@ impl App {
 
     fn key_system(&mut self, key: KeyEvent) {
         match key.code {
+            KeyCode::Left => {
+                self.system_state.subview = (self.system_state.subview + 2) % 3;
+                self.system_state.scroll = 0;
+                self.refresh_system_subview();
+            }
+            KeyCode::Right | KeyCode::Tab => {
+                self.system_state.subview = (self.system_state.subview + 1) % 3;
+                self.system_state.scroll = 0;
+                self.refresh_system_subview();
+            }
             KeyCode::Char('r') => {
-                self.refresh_system();
+                self.refresh_system_force();
                 self.set_status("System metrics refreshed", StatusKind::Ok);
+            }
+            KeyCode::Up => self.scroll_system(-1),
+            KeyCode::Down => self.scroll_system(1),
+            KeyCode::PageUp => self.scroll_system(-10),
+            KeyCode::PageDown => self.scroll_system(10),
+            KeyCode::Home => self.scroll_system_to(0),
+            KeyCode::Char('q') | KeyCode::Esc => {
+                self.should_quit = true;
+                self.aborted = self.last_run.is_none();
+            }
+            _ => {}
+        }
+    }
+
+    fn scroll_system(&mut self, delta: isize) {
+        if self.system_state.subview == 1 {
+            if delta < 0 {
+                self.health.scroll = self.health.scroll.saturating_sub((-delta) as usize);
+            } else {
+                self.health.scroll = self.health.scroll.saturating_add(delta as usize);
+            }
+        } else if delta < 0 {
+            self.system_state.scroll = self.system_state.scroll.saturating_sub((-delta) as usize);
+        } else {
+            self.system_state.scroll = self.system_state.scroll.saturating_add(delta as usize);
+        }
+    }
+
+    fn scroll_system_to(&mut self, value: usize) {
+        if self.system_state.subview == 1 {
+            self.health.scroll = value;
+        } else {
+            self.system_state.scroll = value;
+        }
+    }
+
+    fn refresh_system_subview(&mut self) {
+        match self.system_state.subview {
+            0 => {
+                if self.system_state.dashboard.is_none() {
+                    self.refresh_dashboard();
+                }
+            }
+            1 => {
+                if self.health.report.is_none() {
+                    self.refresh_health();
+                }
+            }
+            _ => {
+                if self.system_state.processes.is_empty() {
+                    self.refresh_processes();
+                }
+            }
+        }
+    }
+
+    fn refresh_system_force(&mut self) {
+        match self.system_state.subview {
+            0 => {
+                self.system_state.dashboard_rx = None;
+                self.refresh_dashboard();
+            }
+            1 => {
+                self.health_rx = None;
+                self.refresh_health();
+            }
+            _ => {
+                self.system_state.process_rx = None;
+                self.refresh_processes();
+            }
+        }
+    }
+
+    fn key_services(&mut self, key: KeyEvent) {
+        match key.code {
+            KeyCode::Up => {
+                self.services.selected = self.services.selected.saturating_sub(1);
+            }
+            KeyCode::Down => {
+                let len = self.services.rows.len();
+                if self.services.selected + 1 < len {
+                    self.services.selected += 1;
+                }
+            }
+            KeyCode::PageUp => self.services.selected = self.services.selected.saturating_sub(10),
+            KeyCode::PageDown => {
+                let len = self.services.rows.len();
+                if len > 0 {
+                    self.services.selected = (self.services.selected + 10).min(len - 1);
+                }
+            }
+            KeyCode::Home => self.services.selected = 0,
+            KeyCode::End => {
+                self.services.selected = self.services.rows.len().saturating_sub(1);
+            }
+            KeyCode::Char('s') => {
+                let verb = match self.services.rows.get(self.services.selected) {
+                    Some(row) if row.is_active() => "stop",
+                    Some(_) => "start",
+                    None => return,
+                };
+                self.service_action(verb);
+            }
+            KeyCode::Char('e') => {
+                let verb = match self.services.rows.get(self.services.selected) {
+                    Some(row) if row.is_enabled() => "disable",
+                    Some(_) => "enable",
+                    None => return,
+                };
+                self.service_action(verb);
+            }
+            KeyCode::Char('R') => self.service_action("restart"),
+            KeyCode::Char('r') => {
+                self.services.rx = None;
+                self.refresh_services();
+                self.set_status("Refreshing services…", StatusKind::Info);
             }
             KeyCode::Char('q') | KeyCode::Esc => {
                 self.should_quit = true;
@@ -1334,21 +2129,679 @@ impl App {
         }
     }
 
-    fn key_health(&mut self, key: KeyEvent) {
+    fn service_action(&mut self, verb: &str) {
+        if self.services.action_rx.is_some() {
+            self.set_status("Another service action is still running", StatusKind::Warn);
+            return;
+        }
+        let Some(row) = self.services.rows.get(self.services.selected).cloned() else {
+            self.set_status("No service selected", StatusKind::Warn);
+            return;
+        };
+        if !crate::services::valid_unit(&row.unit) {
+            self.set_status(
+                format!("Invalid unit name: {}", row.unit),
+                StatusKind::Error,
+            );
+            return;
+        }
+        let mut ctx = self.make_action_ctx();
+        let unit = row.unit.clone();
+        let verb_owned = verb.to_string();
+        let (tx, rx) = channel::<Result<(), String>>();
+        self.services.action_rx = Some(rx);
+        self.services.action_label = Some(format!("systemctl {} {}", verb, unit));
+        self.set_status(format!("systemctl {} {}…", verb, unit), StatusKind::Info);
+        std::thread::spawn(move || {
+            let res =
+                crate::services::action(&mut ctx, &unit, &verb_owned).map_err(|e| e.to_string());
+            let _ = tx.send(res);
+        });
+    }
+
+    fn key_network(&mut self, key: KeyEvent) {
         match key.code {
-            KeyCode::Char('r') => {
-                self.refresh_health();
-                self.set_status("Health report refreshed", StatusKind::Ok);
+            KeyCode::Left => {
+                self.network.subview = (self.network.subview + 4) % 5;
+                self.network.selected = 0;
+                self.network.scroll = 0;
+                self.ensure_network();
             }
-            KeyCode::Up => self.health.scroll = self.health.scroll.saturating_sub(1),
-            KeyCode::Down => self.health.scroll = self.health.scroll.saturating_add(1),
-            KeyCode::PageUp => self.health.scroll = self.health.scroll.saturating_sub(10),
-            KeyCode::PageDown => self.health.scroll = self.health.scroll.saturating_add(10),
-            KeyCode::Home => self.health.scroll = 0,
+            KeyCode::Right | KeyCode::Tab => {
+                self.network.subview = (self.network.subview + 1) % 5;
+                self.network.selected = 0;
+                self.network.scroll = 0;
+                self.ensure_network();
+            }
+            KeyCode::Up => self.network.selected = self.network.selected.saturating_sub(1),
+            KeyCode::Down => self.network_move_selection(1),
+            KeyCode::PageUp => self.network_move_selection(-10),
+            KeyCode::PageDown => self.network_move_selection(10),
+            KeyCode::Home => self.network.selected = 0,
+            KeyCode::Char('d') => self.network_delete_selected(),
+            KeyCode::Char('b') => self.network_ban_selected(),
+            KeyCode::Char('r') => {
+                self.network.rx = None;
+                self.refresh_network();
+                self.set_status("Refreshing network data…", StatusKind::Info);
+            }
             KeyCode::Char('q') | KeyCode::Esc => {
                 self.should_quit = true;
                 self.aborted = self.last_run.is_none();
             }
+            _ => {}
+        }
+    }
+
+    fn ensure_network(&mut self) {
+        if self.network.snapshot.is_none() && self.network.rx.is_none() {
+            self.refresh_network();
+        }
+    }
+
+    fn network_len(&self) -> usize {
+        let Some(snap) = &self.network.snapshot else {
+            return 0;
+        };
+        match self.network.subview {
+            0 => snap.interfaces.len(),
+            1 => snap.ports.len(),
+            2 => snap.remotes.len(),
+            3 => snap.firewall.len(),
+            _ => snap.logins.len(),
+        }
+    }
+
+    fn network_move_selection(&mut self, delta: isize) {
+        let len = self.network_len();
+        if len == 0 {
+            self.network.selected = 0;
+            return;
+        }
+        if delta < 0 {
+            self.network.selected = self.network.selected.saturating_sub((-delta) as usize);
+        } else {
+            self.network.selected =
+                (self.network.selected.saturating_add(delta as usize)).min(len - 1);
+        }
+    }
+
+    fn network_delete_selected(&mut self) {
+        if self.network.subview != 3 {
+            self.set_status(
+                "Switch to the Firewall section to delete a rule",
+                StatusKind::Info,
+            );
+            return;
+        }
+        let Some(rule) = self
+            .network
+            .snapshot
+            .as_ref()
+            .and_then(|s| s.firewall.get(self.network.selected))
+            .cloned()
+        else {
+            self.set_status("No firewall rule selected", StatusKind::Warn);
+            return;
+        };
+        let port = if self.settings.ssh_port.trim().is_empty() {
+            "22".to_string()
+        } else {
+            self.settings.ssh_port.trim().to_string()
+        };
+        let client = self
+            .network
+            .snapshot
+            .as_ref()
+            .and_then(|s| s.ssh_client.clone());
+        if let Err(e) = crate::firewall::guard_delete(&rule, &port, client.as_deref()) {
+            self.set_status(e.to_string(), StatusKind::Warn);
+            return;
+        }
+        let mut ctx = self.make_action_ctx();
+        match crate::firewall::delete_rule(&mut ctx, &rule) {
+            Ok(()) => {
+                self.set_status(
+                    format!("Deleted firewall rule #{}", rule.num),
+                    StatusKind::Ok,
+                );
+                self.network.snapshot = None;
+                self.network.selected = 0;
+                self.refresh_network();
+            }
+            Err(e) => self.set_status(format!("Delete failed: {}", e), StatusKind::Error),
+        }
+    }
+
+    fn network_ban_selected(&mut self) {
+        let ip = match self.network.subview {
+            2 => self
+                .network
+                .snapshot
+                .as_ref()
+                .and_then(|s| s.remotes.get(self.network.selected))
+                .map(|r| r.ip.clone()),
+            3 => self
+                .network
+                .snapshot
+                .as_ref()
+                .and_then(|s| s.firewall.get(self.network.selected))
+                .map(|r| r.from.clone())
+                .filter(|f| !crate::firewall::is_blanket(f)),
+            _ => {
+                self.set_status(
+                    "Select a remote IP in Connections or Firewall to ban",
+                    StatusKind::Info,
+                );
+                return;
+            }
+        };
+        let Some(ip) = ip else {
+            self.set_status("No remote IP selected", StatusKind::Warn);
+            return;
+        };
+        let client = self
+            .network
+            .snapshot
+            .as_ref()
+            .and_then(|s| s.ssh_client.clone());
+        if let Err(e) = crate::firewall::guard_ban(&ip, client.as_deref()) {
+            self.set_status(e.to_string(), StatusKind::Warn);
+            return;
+        }
+        let mut ctx = self.make_action_ctx();
+        match crate::firewall::ban_ip(&mut ctx, &ip) {
+            Ok(()) => {
+                self.set_status(format!("Banned {}", ip), StatusKind::Ok);
+                self.network.snapshot = None;
+                self.refresh_network();
+            }
+            Err(e) => self.set_status(format!("Ban failed: {}", e), StatusKind::Error),
+        }
+    }
+
+    fn key_logs(&mut self, key: KeyEvent) {
+        match key.code {
+            KeyCode::Left | KeyCode::Right | KeyCode::Tab => {
+                if !self.logs.sources.is_empty() {
+                    let n = self.logs.sources.len();
+                    self.logs.source_idx = if key.code == KeyCode::Left {
+                        (self.logs.source_idx + n - 1) % n
+                    } else {
+                        (self.logs.source_idx + 1) % n
+                    };
+                }
+                self.logs.scroll = 0;
+                self.logs.rx = None;
+                self.refresh_logs();
+            }
+            KeyCode::Char('f') => {
+                self.logs.severity = self.logs.severity.next();
+                self.logs.scroll = 0;
+                self.logs.rx = None;
+                self.refresh_logs();
+                self.set_status(
+                    format!("Severity filter: {}", self.logs.severity.label()),
+                    StatusKind::Info,
+                );
+            }
+            KeyCode::Char('r') => {
+                self.logs.rx = None;
+                self.refresh_logs();
+                self.set_status("Refreshing logs…", StatusKind::Info);
+            }
+            KeyCode::Up => self.logs.scroll = self.logs.scroll.saturating_sub(1),
+            KeyCode::Down => self.logs.scroll = self.logs.scroll.saturating_add(1),
+            KeyCode::PageUp => self.logs.scroll = self.logs.scroll.saturating_sub(10),
+            KeyCode::PageDown => self.logs.scroll = self.logs.scroll.saturating_add(10),
+            KeyCode::Home => self.logs.scroll = 0,
+            KeyCode::Char('q') | KeyCode::Esc => {
+                self.should_quit = true;
+                self.aborted = self.last_run.is_none();
+            }
+            _ => {}
+        }
+    }
+
+    fn key_tools(&mut self, key: KeyEvent) {
+        if key.code == KeyCode::Char('q') {
+            self.should_quit = true;
+            self.aborted = self.last_run.is_none();
+            return;
+        }
+        if key.code == KeyCode::Esc {
+            if self.tools.active.is_some() {
+                self.tools.active = None;
+                self.status = None;
+            } else {
+                self.should_quit = true;
+                self.aborted = self.last_run.is_none();
+            }
+            return;
+        }
+        let Some(kind) = self.tools.active else {
+            match key.code {
+                KeyCode::Up => self.tools.selected = self.tools.selected.saturating_sub(1),
+                KeyCode::Down => {
+                    if self.tools.selected + 1 < TOOL_ITEMS.len() {
+                        self.tools.selected += 1;
+                    }
+                }
+                KeyCode::Enter | KeyCode::Char(' ') => {
+                    if let Some((kind, _, _)) = TOOL_ITEMS.get(self.tools.selected) {
+                        self.open_tool(*kind);
+                    }
+                }
+                _ => {}
+            }
+            return;
+        };
+        match kind {
+            ToolKind::Quick => self.key_quick(key),
+            ToolKind::Cron => self.key_cron(key),
+            ToolKind::Cleanup => self.key_cleanup(key),
+            ToolKind::Vps => self.key_vps(key),
+            ToolKind::Revert => self.key_revert(key),
+            ToolKind::Config => self.key_config(key),
+            ToolKind::Audit => self.key_audit(key),
+            ToolKind::Update => self.key_update(key),
+        }
+    }
+
+    fn open_tool(&mut self, kind: ToolKind) {
+        self.tools.active = Some(kind);
+        self.status = None;
+        match kind {
+            ToolKind::Quick => {
+                self.quick_prefill_selected();
+            }
+            ToolKind::Cron => {
+                self.tools.cron.selected = 0;
+                self.tools.cron.scroll = 0;
+                if !self.tools.cron.loaded {
+                    self.refresh_cron();
+                }
+            }
+            ToolKind::Cleanup => {
+                self.tools.cleanup.rx = None;
+                self.tools.cleanup.cursor = 0;
+                self.tools.cleanup.scroll = 0;
+                self.refresh_cleanup();
+            }
+            ToolKind::Vps => {
+                self.tools.vps.scroll = 0;
+                if self.tools.vps.info.is_none() {
+                    self.refresh_vps();
+                }
+            }
+            ToolKind::Audit => {
+                self.tools.audit.records = crate::audit::read(500);
+                self.tools.audit.selected = 0;
+                self.tools.audit.scroll = 0;
+            }
+            ToolKind::Revert | ToolKind::Config => {}
+            ToolKind::Update => {
+                self.tools.update.checking = false;
+                self.tools.update.installing = false;
+                self.tools.update.message = format!(
+                    "Current version: v{}. Press u to check GitHub releases.",
+                    env!("CARGO_PKG_VERSION")
+                );
+            }
+        }
+    }
+
+    fn key_quick(&mut self, key: KeyEvent) {
+        let total = QUICK_FIELDS.len() + 1;
+        match key.code {
+            KeyCode::Up => {
+                self.tools.quick.selected = self.tools.quick.selected.saturating_sub(1);
+            }
+            KeyCode::Down => {
+                if self.tools.quick.selected + 1 < total {
+                    self.tools.quick.selected += 1;
+                }
+            }
+            KeyCode::Enter => {
+                self.quick_prefill_selected();
+                if let Some((field, label, desc)) = QUICK_FIELDS.get(self.tools.quick.selected) {
+                    let value = self.quick_current_value(field);
+                    self.overlay = Some(Overlay::Input(InputModal {
+                        title: format!("Quick Host Settings — {}", label),
+                        prompt: desc.to_string(),
+                        value,
+                        masked: *field == "password",
+                        multiline: false,
+                        key: format!("quick:{}", field),
+                    }));
+                } else {
+                    self.quick_sync_now();
+                }
+            }
+            KeyCode::Char(' ') => self.quick_sync_now(),
+            KeyCode::Char('s') => self.quick_sync_now(),
+            KeyCode::Char('r') => {
+                self.set_status("Quick host settings refreshed", StatusKind::Info);
+            }
+            _ => {}
+        }
+    }
+
+    fn quick_prefill_selected(&mut self) {}
+
+    fn quick_current_value(&self, field: &str) -> String {
+        match field {
+            "hostname" => crate::quick::read_hostname(),
+            "hosts" => {
+                let text = fs::read_to_string("/etc/hosts").unwrap_or_default();
+                for line in crate::quick::parse_hosts(&text) {
+                    if let crate::quick::HostsLine::Entry(entry) = line {
+                        if entry.ip == "127.0.1.1" {
+                            return format!("{} {}", entry.ip, entry.names.join(" "));
+                        }
+                    }
+                }
+                format!("127.0.1.1 {}", crate::quick::read_hostname())
+            }
+            "dns" => crate::quick::read_dns_servers().join(", "),
+            "timezone" => self
+                .system_state
+                .dashboard
+                .as_ref()
+                .map(|d| d.timezone.clone())
+                .or_else(|| {
+                    fs::read_to_string("/etc/timezone")
+                        .ok()
+                        .map(|t| t.trim().to_string())
+                })
+                .unwrap_or_else(|| "UTC".into()),
+            "ntp" => String::new(),
+            _ => String::new(),
+        }
+    }
+
+    fn quick_sync_now(&mut self) {
+        let mut ctx = self.make_action_ctx();
+        match crate::quick::sync_now(&mut ctx) {
+            Ok(()) => {
+                self.set_status("Clock sync triggered", StatusKind::Ok);
+                self.health_rx = None;
+                self.refresh_health();
+            }
+            Err(e) => self.set_status(format!("Clock sync failed: {}", e), StatusKind::Error),
+        }
+    }
+
+    fn apply_quick_input(&mut self, field: &str, value: &str) {
+        let mut ctx = self.make_action_ctx();
+        let result = match field {
+            "hostname" => crate::quick::set_hostname(&mut ctx, value),
+            "hosts" => {
+                let hostname = value.split_whitespace().nth(1).unwrap_or("").to_string();
+                let entry_line = crate::quick::parse_hosts(value);
+                let entry = entry_line.into_iter().find_map(|l| match l {
+                    crate::quick::HostsLine::Entry(e) => Some(e),
+                    _ => None,
+                });
+                match entry {
+                    Some(entry)
+                        if entry.ip.parse::<std::net::IpAddr>().is_ok()
+                            && !entry.names.is_empty() =>
+                    {
+                        let existing = fs::read_to_string("/etc/hosts").unwrap_or_default();
+                        let mut lines = crate::quick::parse_hosts(&existing);
+                        let mut replaced = false;
+                        for line in lines.iter_mut() {
+                            if let crate::quick::HostsLine::Entry(old) = line {
+                                if old.ip == entry.ip {
+                                    *old = entry.clone();
+                                    replaced = true;
+                                }
+                            }
+                        }
+                        if !replaced {
+                            lines.push(crate::quick::HostsLine::Entry(entry));
+                        }
+                        let _ = hostname;
+                        crate::quick::set_hosts(&mut ctx, &lines)
+                    }
+                    _ => Err(anyhow::anyhow!(
+                        "expected '<ip> <hostname> [aliases...]' with a valid IP"
+                    )),
+                }
+            }
+            "dns" => {
+                let res = crate::quick::validate_dns_servers(value);
+                match res {
+                    Ok(servers) => crate::quick::set_dns(&mut ctx, &servers),
+                    Err(e) => Err(e),
+                }
+            }
+            "timezone" => crate::quick::set_timezone(&mut ctx, value),
+            "ntp" => crate::quick::set_ntp(&mut ctx, value),
+            "password" => {
+                let user = if self.settings.admin_user.trim().is_empty() {
+                    "root".to_string()
+                } else {
+                    self.settings.admin_user.clone()
+                };
+                crate::quick::change_password(&mut ctx, &user, value)
+            }
+            _ => Ok(()),
+        };
+        match result {
+            Ok(()) => {
+                self.set_status(format!("Updated {}", field), StatusKind::Ok);
+                self.health_rx = None;
+                self.refresh_health();
+                self.system_state.dashboard_rx = None;
+                self.refresh_dashboard();
+            }
+            Err(e) => self.set_status(format!("{} failed: {}", field, e), StatusKind::Error),
+        }
+    }
+
+    fn key_cron(&mut self, key: KeyEvent) {
+        let len = self.tools.cron.entries.len();
+        match key.code {
+            KeyCode::Up => {
+                self.tools.cron.selected = self.tools.cron.selected.saturating_sub(1);
+            }
+            KeyCode::Down => {
+                if self.tools.cron.selected + 1 < len {
+                    self.tools.cron.selected += 1;
+                }
+            }
+            KeyCode::PageUp => {
+                self.tools.cron.selected = self.tools.cron.selected.saturating_sub(10);
+            }
+            KeyCode::PageDown => {
+                if len > 0 {
+                    self.tools.cron.selected = (self.tools.cron.selected + 10).min(len - 1);
+                }
+            }
+            KeyCode::Home => self.tools.cron.selected = 0,
+            KeyCode::End => self.tools.cron.selected = len.saturating_sub(1),
+            KeyCode::Char('r') => {
+                self.tools.cron.rx = None;
+                self.tools.cron.loaded = false;
+                self.refresh_cron();
+            }
+            _ => {}
+        }
+    }
+
+    fn key_cleanup(&mut self, key: KeyEvent) {
+        let len = self
+            .tools
+            .cleanup
+            .plan
+            .as_ref()
+            .map(|p| p.candidates.len())
+            .unwrap_or(0);
+        match key.code {
+            KeyCode::Up => {
+                self.tools.cleanup.cursor = self.tools.cleanup.cursor.saturating_sub(1);
+            }
+            KeyCode::Down => {
+                if self.tools.cleanup.cursor + 1 < len {
+                    self.tools.cleanup.cursor += 1;
+                }
+            }
+            KeyCode::Char(' ') => {
+                let cursor = self.tools.cleanup.cursor;
+                if let Some(plan) = self.tools.cleanup.plan.as_mut() {
+                    if let Some(c) = plan.candidates.get_mut(cursor) {
+                        c.selected = !c.selected;
+                    }
+                }
+            }
+            KeyCode::Char('a') => {
+                if let Some(plan) = self.tools.cleanup.plan.as_mut() {
+                    plan.select_all(true);
+                }
+            }
+            KeyCode::Char('n') => {
+                if let Some(plan) = self.tools.cleanup.plan.as_mut() {
+                    plan.select_all(false);
+                }
+            }
+            KeyCode::Char('r') => {
+                self.tools.cleanup.rx = None;
+                self.refresh_cleanup();
+            }
+            KeyCode::Enter => {
+                let Some(plan) = self.tools.cleanup.plan.as_ref() else {
+                    self.set_status("Cleanup scan still running…", StatusKind::Info);
+                    return;
+                };
+                if !plan.candidates.iter().any(|c| c.selected) {
+                    self.set_status("Select at least one cleanup item", StatusKind::Warn);
+                    return;
+                }
+                let total = crate::cleanup::format_size(plan.total_bytes());
+                let count = plan.candidates.iter().filter(|c| c.selected).count();
+                let mut lines = vec![
+                    format!("Clean {} selected item(s), reclaiming ~{}.", count, total),
+                    "Only provably disposable caches, old logs, stale temp files and old backups are touched."
+                        .to_string(),
+                    "Running containers, named volumes and the earliest backup baseline are never touched."
+                        .to_string(),
+                ];
+                if self.dry_run {
+                    lines.push("[DRY-RUN] preview only — nothing will be deleted.".to_string());
+                }
+                self.overlay = Some(Overlay::Confirm(ConfirmModal {
+                    title: "Review & Confirm Disk Cleanup".into(),
+                    lines,
+                    action: ConfirmAction::Cleanup,
+                    scroll: 0,
+                }));
+            }
+            _ => {}
+        }
+    }
+
+    fn apply_cleanup(&mut self) {
+        let Some(plan) = self.tools.cleanup.plan.clone() else {
+            return;
+        };
+        let mut ctx = self.make_action_ctx();
+        match crate::cleanup::apply(&mut ctx, &plan) {
+            Ok(n) => {
+                let msg = if self.dry_run {
+                    format!(
+                        "[dry-run] cleanup previewed {} action(s) — nothing deleted",
+                        n
+                    )
+                } else {
+                    format!(
+                        "Cleanup completed: {} action(s) reclaimed ~{}",
+                        n,
+                        crate::cleanup::format_size(plan.total_bytes())
+                    )
+                };
+                self.tools.cleanup.message = Some(msg.clone());
+                self.set_status(msg, StatusKind::Ok);
+                self.tools.cleanup.rx = None;
+                self.refresh_cleanup();
+            }
+            Err(e) => {
+                self.tools.cleanup.message = Some(format!("Cleanup failed: {}", e));
+                self.set_status(format!("Cleanup failed: {}", e), StatusKind::Error);
+            }
+        }
+    }
+
+    fn key_vps(&mut self, key: KeyEvent) {
+        match key.code {
+            KeyCode::Up => self.tools.vps.scroll = self.tools.vps.scroll.saturating_sub(1),
+            KeyCode::Down => self.tools.vps.scroll = self.tools.vps.scroll.saturating_add(1),
+            KeyCode::PageUp => self.tools.vps.scroll = self.tools.vps.scroll.saturating_sub(10),
+            KeyCode::PageDown => self.tools.vps.scroll = self.tools.vps.scroll.saturating_add(10),
+            KeyCode::Home => self.tools.vps.scroll = 0,
+            KeyCode::Char('r') => {
+                self.tools.vps.rx = None;
+                self.refresh_vps();
+                self.set_status("Refreshing VPS diagnostics…", StatusKind::Info);
+            }
+            _ => {}
+        }
+    }
+
+    fn key_audit(&mut self, key: KeyEvent) {
+        let len =
+            crate::audit::filter(&self.tools.audit.records, "", self.tools.audit.filter).len();
+        match key.code {
+            KeyCode::Up => {
+                self.tools.audit.selected = self.tools.audit.selected.saturating_sub(1);
+            }
+            KeyCode::Down => {
+                if self.tools.audit.selected + 1 < len {
+                    self.tools.audit.selected += 1;
+                }
+            }
+            KeyCode::PageUp => {
+                self.tools.audit.selected = self.tools.audit.selected.saturating_sub(10);
+            }
+            KeyCode::PageDown => {
+                if len > 0 {
+                    self.tools.audit.selected = (self.tools.audit.selected + 10).min(len - 1);
+                }
+            }
+            KeyCode::Char('f') => {
+                self.tools.audit.filter = self.tools.audit.filter.next();
+                self.tools.audit.selected = 0;
+                self.tools.audit.scroll = 0;
+                self.set_status(
+                    format!("Audit filter: {}", self.tools.audit.filter.label()),
+                    StatusKind::Info,
+                );
+            }
+            KeyCode::Char('r') => {
+                self.tools.audit.records = crate::audit::read(500);
+                self.tools.audit.selected = 0;
+                self.tools.audit.scroll = 0;
+                self.set_status("Audit trail refreshed", StatusKind::Ok);
+            }
+            _ => {}
+        }
+    }
+
+    fn key_update(&mut self, key: KeyEvent) {
+        match key.code {
+            KeyCode::Char('u') => self.refresh_update_check(),
+            KeyCode::Char('U') => {
+                if let Some(version) = self.tools.update.latest.clone() {
+                    self.install_update(version);
+                } else {
+                    self.set_status(
+                        "No update available — press u to check first",
+                        StatusKind::Info,
+                    );
+                }
+            }
+            KeyCode::Char('r') => self.refresh_update_check(),
             _ => {}
         }
     }
@@ -1495,6 +2948,17 @@ impl App {
 
     fn key_about(&mut self, key: KeyEvent) {
         match key.code {
+            KeyCode::Char('u') => self.refresh_update_check(),
+            KeyCode::Char('U') => {
+                if let Some(version) = self.tools.update.latest.clone() {
+                    self.install_update(version);
+                } else {
+                    self.set_status(
+                        "No update available — press u to check first",
+                        StatusKind::Info,
+                    );
+                }
+            }
             KeyCode::Char('q') | KeyCode::Esc => {
                 self.should_quit = true;
                 self.aborted = self.last_run.is_none();
@@ -1801,7 +3265,9 @@ impl App {
         let full_uninstall = finished.full_uninstall;
         self.last_run = Some(finished.clone());
         self.runner = None;
-        self.active_tab = Tab::Health;
+        self.active_tab = Tab::System;
+        self.system_state.subview = 1;
+        self.system_state.scroll = 0;
         if ssh_guard_armed && !self.dry_run && modules::ssh::guard_active() {
             let deadline = modules::ssh::guard_deadline_epoch()
                 .unwrap_or_else(|| epoch_now().saturating_add(120));
@@ -1889,5 +3355,64 @@ impl App {
             last_run: self.last_run.take(),
             temp_dirs: std::mem::take(&mut self.temp_dirs),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn group_row(group: &'static meta::GroupMeta) -> TreeRow {
+        TreeRow::Group {
+            group,
+            toggle: None,
+            open: true,
+            dimmed: false,
+            modified_count: 0,
+        }
+    }
+
+    #[test]
+    fn left_arrow_collapses_expanded_parent_then_leaves_to_modules() {
+        let mut collapsed = BTreeSet::new();
+        let mut focus = Focus::Tree;
+        let group = &meta::GROUPS[0];
+        // Expanded parent: collapse in place, focus stays in the tree.
+        tree_left_navigation(Some(group_row(group)), &mut collapsed, &mut focus);
+        assert!(collapsed.contains(group.id));
+        assert_eq!(focus, Focus::Tree);
+        // Collapsed parent: second ← moves focus to the Modules pane.
+        tree_left_navigation(Some(group_row(group)), &mut collapsed, &mut focus);
+        assert_eq!(focus, Focus::Modules);
+    }
+
+    #[test]
+    fn left_arrow_on_non_group_row_moves_focus_to_modules() {
+        let mut collapsed = BTreeSet::new();
+        let mut focus = Focus::Tree;
+        tree_left_navigation(None, &mut collapsed, &mut focus);
+        assert_eq!(focus, Focus::Modules);
+        assert!(collapsed.is_empty());
+    }
+
+    #[test]
+    fn packages_modal_checklist_syncs_to_csv_and_preserves_custom_entries() {
+        let mut modal = PackagesModal::open("curl,jq,custom-tool");
+        assert!(modal.selected.contains("curl"));
+        assert!(modal.selected.contains("jq"));
+        assert!(!modal.selected.contains("tmux"));
+        let tmux_idx = PackagesModal::flat_items()
+            .iter()
+            .position(|item| item.name == "tmux")
+            .unwrap();
+        modal.cursor = tmux_idx;
+        modal.toggle();
+        assert!(modal.selected.contains("tmux"));
+        modal.selected.remove("jq");
+        let csv = crate::pkglist::sync_to_csv(&modal.selected, "curl,jq,custom-tool");
+        assert!(csv.contains("curl"));
+        assert!(csv.contains("tmux"));
+        assert!(csv.contains("custom-tool"));
+        assert!(!csv.contains("jq"));
     }
 }

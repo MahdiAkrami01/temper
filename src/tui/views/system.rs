@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
+use crate::procs::format_rss;
 use crate::sys::{cmd::have, current_ssh_client_ip, format_mb, ram_available_mb, ram_total_mb};
 use crate::tui::app::App;
 use crate::tui::theme;
@@ -329,11 +330,50 @@ fn status_style(color: ratatui::style::Color) -> Style {
     Style::default().fg(color).bg(theme::BG)
 }
 
-pub fn render(frame: &mut Frame, area: Rect, app: &mut App) {
-    if app.system.is_none() {
-        app.system = Some(SystemDashboard::collect());
+fn render_subview_bar(frame: &mut Frame, area: Rect, app: &App) {
+    let labels = ["Overview", "Health", "Processes"];
+    let g = app.glyphs;
+    let sep = if g.utf8 { " │ " } else { " | " };
+    let mut spans: Vec<Span> = vec![Span::styled(" ", theme::base())];
+    for (idx, label) in labels.iter().enumerate() {
+        if idx > 0 {
+            spans.push(Span::styled(sep, theme::dim()));
+        }
+        let style = if idx == app.system_state.subview {
+            Style::default()
+                .fg(theme::ACCENT)
+                .add_modifier(ratatui::style::Modifier::BOLD)
+        } else {
+            theme::muted()
+        };
+        spans.push(Span::styled(*label, style));
     }
-    let Some(data) = app.system.clone() else {
+    let used: usize =
+        labels.iter().map(|l| l.chars().count()).sum::<usize>() + (labels.len() - 1) * 3 + 1;
+    let hint = "  ←/→ switch • r refresh";
+    if used + hint.chars().count() <= area.width as usize {
+        spans.push(Span::styled(hint, theme::dim()));
+    }
+    frame.render_widget(
+        Paragraph::new(Line::from(spans)).style(theme::base()),
+        Rect::new(area.x, area.y, area.width, 1),
+    );
+}
+
+fn render_overview(frame: &mut Frame, area: Rect, app: &mut App) {
+    let Some(data) = app.system_state.dashboard.clone() else {
+        let block = card_block("System Overview", theme::accent());
+        let inner = block.inner(area);
+        frame.render_widget(block, area);
+        frame.render_widget(
+            Paragraph::new(Line::from(Span::styled(
+                " Collecting system information…",
+                theme::muted(),
+            )))
+            .style(theme::base())
+            .scroll((app.system_state.scroll.min(u16::MAX as usize) as u16, 0)),
+            inner,
+        );
         return;
     };
     let width = area.width as usize;
@@ -371,7 +411,7 @@ pub fn render(frame: &mut Frame, area: Rect, app: &mut App) {
             (
                 "Disk /",
                 format!(
-                    "{} / {} ({})",
+                    "{} / {} ({}%)",
                     data.disk_used, data.disk_total, data.disk_percent
                 ),
             ),
@@ -388,7 +428,12 @@ pub fn render(frame: &mut Frame, area: Rect, app: &mut App) {
                 Span::styled(trunc(&value, max), theme::base()),
             ]));
         }
-        frame.render_widget(Paragraph::new(lines).style(theme::base()), inner);
+        frame.render_widget(
+            Paragraph::new(lines)
+                .style(theme::base())
+                .scroll((app.system_state.scroll.min(u16::MAX as usize) as u16, 0)),
+            inner,
+        );
         return;
     }
     let outer = Layout::vertical([Constraint::Min(0), Constraint::Length(9)]).split(area);
@@ -562,8 +607,75 @@ pub fn render(frame: &mut Frame, area: Rect, app: &mut App) {
         Span::styled(trunc(&data.firewall, nw.saturating_sub(14)), theme::base()),
     ]));
     lines.push(Line::from(Span::styled(
-        " Press [r] to refresh live metrics",
+        " Press [r] to refresh system information",
         theme::dim(),
     )));
     frame.render_widget(Paragraph::new(lines).style(theme::base()), net_inner);
+}
+
+fn render_processes(frame: &mut Frame, area: Rect, app: &App) {
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_style(theme::border_focus())
+        .style(theme::base())
+        .title(Span::styled(
+            " Processes — live (read-only from /proc) ",
+            theme::accent(),
+        ));
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+    let width = inner.width.saturating_sub(1).max(1) as usize;
+    let height = inner.height as usize;
+    let mut lines: Vec<Line> = Vec::new();
+    lines.push(Line::from(Span::styled(
+        if app.system_state.processes.is_empty() {
+            " Collecting process list…"
+        } else {
+            " PID    USER       CPU%  MEM%  RSS      COMMAND"
+        },
+        theme::bold(),
+    )));
+    let max_scroll = app
+        .system_state
+        .processes
+        .len()
+        .saturating_sub(height.saturating_sub(1));
+    let scroll = app.system_state.scroll.min(max_scroll);
+    for proc in app
+        .system_state
+        .processes
+        .iter()
+        .skip(scroll)
+        .take(height.saturating_sub(1))
+    {
+        let cmd_w = width.saturating_sub(42).max(4);
+        let line = format!(
+            " {:<6} {:<10} {:>5.1} {:>5.1} {:>8} {}",
+            proc.pid,
+            trunc(&proc.user, 10),
+            proc.cpu_pct,
+            proc.mem_pct,
+            format_rss(proc.rss_kb),
+            trunc(&proc.command, cmd_w),
+        );
+        let style = if proc.cpu_pct >= 50.0 {
+            theme::err()
+        } else if proc.cpu_pct >= 15.0 {
+            theme::warn()
+        } else {
+            theme::base()
+        };
+        lines.push(Line::from(Span::styled(line, style)));
+    }
+    frame.render_widget(Paragraph::new(lines).style(theme::base()), inner);
+}
+
+pub fn render(frame: &mut Frame, area: Rect, app: &mut App) {
+    let chunks = Layout::vertical([Constraint::Length(1), Constraint::Min(0)]).split(area);
+    render_subview_bar(frame, chunks[0], app);
+    match app.system_state.subview {
+        0 => render_overview(frame, chunks[1], app),
+        1 => super::health::render(frame, chunks[1], app),
+        _ => render_processes(frame, chunks[1], app),
+    }
 }

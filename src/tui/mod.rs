@@ -12,7 +12,7 @@ use app::App;
 use crossterm::cursor::{Hide, Show};
 use crossterm::event::{
     self, DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture,
-    Event, KeyEventKind,
+    Event, KeyEventKind, MouseEventKind,
 };
 use crossterm::execute;
 use crossterm::terminal::{
@@ -81,8 +81,9 @@ fn draw(frame: &mut ratatui::Frame, app: &mut App) {
     let area = frame.area();
     let chunks = Layout::vertical([
         Constraint::Length(1),
-        Constraint::Length(1),
+        Constraint::Length(2),
         Constraint::Min(0),
+        Constraint::Length(1),
         Constraint::Length(1),
     ])
     .split(area);
@@ -92,17 +93,30 @@ fn draw(frame: &mut ratatui::Frame, app: &mut App) {
         views::runner::render(frame, chunks[2], app);
     } else {
         match app.active_tab {
-            app::Tab::Setup => views::setup::render(frame, chunks[2], app),
             app::Tab::System => views::system::render(frame, chunks[2], app),
-            app::Tab::Health => views::health::render(frame, chunks[2], app),
-            app::Tab::Revert => views::revert::render(frame, chunks[2], app),
-            app::Tab::Config => views::config::render(frame, chunks[2], app),
+            app::Tab::Setup => views::setup::render(frame, chunks[2], app),
+            app::Tab::Services => views::services::render(frame, chunks[2], app),
+            app::Tab::Network => views::network::render(frame, chunks[2], app),
+            app::Tab::Logs => views::logs::render(frame, chunks[2], app),
+            app::Tab::Tools => views::tools::render(frame, chunks[2], app),
             app::Tab::About => views::about::render(frame, chunks[2], app),
         }
     }
-    widgets::render_footer(frame, chunks[3], app);
+    widgets::render_telemetry(frame, chunks[3], app);
+    widgets::render_footer(frame, chunks[4], app);
     if app.overlay.is_some() {
         widgets::render_overlay(frame, area, app);
+    }
+}
+
+fn handle_event(app: &mut App, ev: Event) {
+    match ev {
+        Event::Key(key) if key.kind == KeyEventKind::Press => app.handle_key(key),
+        Event::Paste(text) => app.handle_paste(&text),
+        Event::Mouse(mouse) if !matches!(mouse.kind, MouseEventKind::Moved) => {
+            app.handle_mouse(mouse);
+        }
+        _ => {}
     }
 }
 
@@ -121,12 +135,22 @@ pub fn run_tui(ctx: crate::sys::Ctx, opts: TuiOptions) -> Result<TuiOutcome> {
         if app.should_quit {
             break;
         }
-        if event::poll(Duration::from_millis(100)).context("terminal event poll failed")? {
-            match event::read().context("terminal event read failed")? {
-                Event::Key(key) if key.kind == KeyEventKind::Press => app.handle_key(key),
-                Event::Paste(text) => app.handle_paste(&text),
-                Event::Mouse(mouse) => app.handle_mouse(mouse),
-                _ => {}
+        // Wait for the next event (short timeout so background refreshes and the
+        // 1s telemetry sampler repaint quickly), then drain everything queued in
+        // one burst so mouse motion and key repeats never build a lag backlog.
+        if event::poll(Duration::from_millis(50)).context("terminal event poll failed")? {
+            handle_event(
+                &mut app,
+                event::read().context("terminal event read failed")?,
+            );
+            while event::poll(Duration::ZERO).context("terminal event poll failed")? {
+                handle_event(
+                    &mut app,
+                    event::read().context("terminal event read failed")?,
+                );
+                if app.should_quit {
+                    break;
+                }
             }
         }
     }
