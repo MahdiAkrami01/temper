@@ -1,0 +1,169 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+use crate::sys::LogLevel;
+use crate::tui::app::{App, RunStatus};
+use crate::tui::theme;
+use ratatui::layout::{Constraint, Layout, Rect};
+use ratatui::text::{Line, Span};
+use ratatui::widgets::{Block, Borders, Gauge, Paragraph};
+use ratatui::Frame;
+
+fn truncate(text: &str, max: usize) -> String {
+    if max == 0 {
+        return String::new();
+    }
+    if text.chars().count() <= max {
+        text.to_string()
+    } else if max == 1 {
+        "…".to_string()
+    } else {
+        let mut out: String = text.chars().take(max - 1).collect();
+        out.push('…');
+        out
+    }
+}
+
+fn log_style(level: LogLevel) -> ratatui::style::Style {
+    match level {
+        LogLevel::Info => theme::base(),
+        LogLevel::Ok => theme::ok(),
+        LogLevel::Warn => theme::warn(),
+        LogLevel::Error => theme::err(),
+        LogLevel::Debug => theme::dim(),
+        LogLevel::Section => theme::accent(),
+    }
+}
+
+pub fn render(frame: &mut Frame, area: Rect, app: &mut App) {
+    let Some(r) = app.runner.as_mut() else {
+        return;
+    };
+    let chunks = Layout::vertical([
+        Constraint::Length(3),
+        Constraint::Length(6),
+        Constraint::Min(0),
+    ])
+    .split(area);
+
+    let completed = r
+        .modules
+        .iter()
+        .filter(|m| matches!(m.status, RunStatus::Ok | RunStatus::Fail))
+        .count();
+    let total = r.total.max(1);
+    let pct = ((completed * 100) / total).min(100) as u16;
+    let elapsed = r.started.elapsed().as_secs_f32();
+    let current = if completed >= r.modules.len() {
+        "finished".to_string()
+    } else if let Some(idx) = r.current {
+        r.modules
+            .get(idx)
+            .map(|m| m.module.clone())
+            .unwrap_or_else(|| "running".into())
+    } else {
+        "starting".into()
+    };
+    let label = format!(
+        "{:>3}%  •  {}  •  {}/{} modules  •  {:.1}s",
+        pct,
+        current,
+        completed,
+        r.modules.len(),
+        elapsed
+    );
+    let gauge_block = Block::default()
+        .borders(Borders::ALL)
+        .border_style(theme::border_focus())
+        .style(theme::base())
+        .title(Span::styled(" Running modules ", theme::accent()));
+    let gauge = Gauge::default()
+        .block(gauge_block)
+        .percent(pct)
+        .label(Span::styled(label, theme::bold()))
+        .gauge_style(theme::accent())
+        .style(theme::base());
+    frame.render_widget(gauge, chunks[0]);
+
+    let modules_block = Block::default()
+        .borders(Borders::ALL)
+        .border_style(theme::border())
+        .style(theme::base())
+        .title(Span::styled(
+            format!(" Modules ({}/{}) ", completed, r.modules.len()),
+            theme::bold(),
+        ));
+    let modules_inner = modules_block.inner(chunks[1]);
+    frame.render_widget(modules_block, chunks[1]);
+    let col_w = (modules_inner.width as usize / 3).max(8);
+    let mut module_lines = Vec::new();
+    for row in 0..3 {
+        let mut spans = Vec::new();
+        for col in 0..3 {
+            let idx = row * 3 + col;
+            if let Some(m) = r.modules.get(idx) {
+                let (symbol, style) = match m.status {
+                    RunStatus::Pending => ("·", theme::dim()),
+                    RunStatus::Running => ("▶", theme::accent()),
+                    RunStatus::Ok => ("✓", theme::ok()),
+                    RunStatus::Fail => ("✗", theme::err()),
+                };
+                let elapsed_txt = m
+                    .elapsed_ms
+                    .map(|ms| format!(" {:.1}s", ms as f64 / 1000.0))
+                    .unwrap_or_default();
+                let cell = format!(" {} {}{}", symbol, m.module, elapsed_txt);
+                let fitted = format!(
+                    "{:<width$}",
+                    truncate(&cell, col_w.saturating_sub(1)),
+                    width = col_w
+                );
+                spans.push(Span::styled(fitted, style));
+            } else {
+                spans.push(Span::raw(" ".repeat(col_w)));
+            }
+        }
+        module_lines.push(Line::from(spans));
+    }
+    frame.render_widget(
+        Paragraph::new(module_lines).style(theme::base()),
+        modules_inner,
+    );
+
+    let log_block = Block::default()
+        .borders(Borders::ALL)
+        .border_style(theme::border())
+        .style(theme::base())
+        .title(Span::styled(" Live log ", theme::bold()));
+    let log_inner = log_block.inner(chunks[2]);
+    frame.render_widget(log_block, chunks[2]);
+    let view_h = log_inner.height as usize;
+    if view_h == 0 {
+        return;
+    }
+    let max_start = r.logs.len().saturating_sub(view_h);
+    let start = if r.auto_scroll {
+        max_start
+    } else {
+        r.log_scroll.min(max_start)
+    };
+    let mut lines: Vec<Line> = Vec::new();
+    if r.logs.is_empty() {
+        lines.push(Line::from(Span::styled(
+            " Waiting for module output...",
+            theme::muted(),
+        )));
+    } else {
+        for (level, text) in r.logs.iter().skip(start).take(view_h) {
+            let prefix = match level {
+                LogLevel::Debug => "  · ",
+                LogLevel::Section => "── ",
+                _ => "  ",
+            };
+            lines.push(Line::from(Span::styled(
+                format!("{}{}", prefix, text),
+                log_style(*level),
+            )));
+        }
+    }
+    frame.render_widget(Paragraph::new(lines).style(theme::base()), log_inner);
+}

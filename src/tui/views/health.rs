@@ -1,0 +1,96 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+use crate::health::{self, Status};
+use crate::tui::app::App;
+use crate::tui::theme;
+use crate::tui::widgets::wrap_text;
+use ratatui::layout::Rect;
+use ratatui::style::Style;
+use ratatui::text::{Line, Span};
+use ratatui::widgets::{Block, Borders, Paragraph};
+use ratatui::Frame;
+
+fn push_wrapped(lines: &mut Vec<Line<'static>>, text: &str, style: Style, width: usize) {
+    for part in wrap_text(text, width) {
+        lines.push(Line::from(Span::styled(part, style)));
+    }
+}
+
+pub fn render(frame: &mut Frame, area: Rect, app: &mut App) {
+    if app.health.report.is_none() {
+        app.health.report = Some(health::collect(&app.settings));
+    }
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_style(theme::border_focus())
+        .style(theme::base())
+        .title(Span::styled(
+            " Health Check — live status (read-only) ",
+            theme::accent(),
+        ));
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+    let width = inner.width.saturating_sub(1).max(1) as usize;
+    let mut lines: Vec<Line<'static>> = Vec::new();
+
+    if !app.health.reminder.is_empty() {
+        for reminder in &app.health.reminder {
+            let style = if reminder.starts_with("Run finished with errors") {
+                theme::err()
+            } else if reminder.starts_with("Run finished successfully") {
+                theme::ok()
+            } else if reminder.starts_with("REBOOT REQUIRED") || reminder.starts_with("IMPORTANT") {
+                theme::warn()
+            } else {
+                theme::base()
+            };
+            push_wrapped(&mut lines, &format!("▶ {}", reminder), style, width);
+        }
+        lines.push(Line::from(""));
+    }
+
+    if let Some(report) = &app.health.report {
+        push_wrapped(&mut lines, "System information", theme::accent(), width);
+        for line in report.info.lines() {
+            push_wrapped(&mut lines, &line, theme::base(), width);
+        }
+        lines.push(Line::from(""));
+        push_wrapped(
+            &mut lines,
+            "Verification & health report",
+            theme::accent(),
+            width,
+        );
+        push_wrapped(
+            &mut lines,
+            &format!("  {:<6} {:<26} {}", "STATUS", "CHECK", "LIVE STATE"),
+            theme::bold(),
+            width,
+        );
+        for row in &report.rows {
+            let style = match row.status {
+                Status::Ok => theme::ok(),
+                Status::Warn => theme::warn(),
+                Status::Skip => theme::dim(),
+                Status::Fail => theme::err(),
+            };
+            let text = format!(
+                "  [{:<4}] {:<26} {}",
+                row.status.label(),
+                row.check,
+                row.detail
+            );
+            push_wrapped(&mut lines, &text, style, width);
+        }
+    }
+
+    let inner_h = inner.height as usize;
+    let max_scroll = lines.len().saturating_sub(inner_h);
+    if app.health.scroll > max_scroll {
+        app.health.scroll = max_scroll;
+    }
+    let paragraph = Paragraph::new(lines)
+        .style(theme::base())
+        .scroll((app.health.scroll.min(u16::MAX as usize) as u16, 0));
+    frame.render_widget(paragraph, inner);
+}
