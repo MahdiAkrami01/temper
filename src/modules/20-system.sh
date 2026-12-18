@@ -338,7 +338,18 @@ system_qemu_agent() {
     fi
   fi
   if is_systemd && systemctl list-unit-files --no-legend qemu-guest-agent.service 2>/dev/null | grep -q '^qemu-guest-agent\.service'; then
-    service_enable_now qemu-guest-agent.service
+    local qga_state=""
+    qga_state=$(systemctl is-enabled qemu-guest-agent.service 2>/dev/null || true)
+    case "$qga_state" in
+      static | indirect)
+        # Debian ships this as a static udev-activated unit with no [Install]
+        # section, so `enable` only prints a warning. Starting it is enough.
+        run_cmd "Start qemu-guest-agent.service (${qga_state} unit, no enable needed)" systemctl start qemu-guest-agent.service
+        ;;
+      *)
+        service_enable_now qemu-guest-agent.service
+        ;;
+    esac
   else
     log_debug "qemu-guest-agent.service unit not available"
   fi
