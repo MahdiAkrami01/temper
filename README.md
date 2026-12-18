@@ -2,7 +2,7 @@
 
 `temper` is a single bash script that sets up, secures and tunes a fresh Linux server. It runs on Debian 12/13, Ubuntu 22.04/24.04+ and on RHEL 9+, AlmaLinux 9+, Rocky Linux 9+ and Fedora.
 
-It has an interactive menu (whiptail) and a fully unattended mode, so it works for one server or for a hundred.
+It has an interactive dashboard (whiptail), a Quick Setup mode with three questions, and a fully unattended mode, so it works for one server or for a hundred.
 
 ## Quick start
 
@@ -62,13 +62,13 @@ The last choices are saved to `/etc/temper/config.conf` (mode `0600`, root only)
 
 ## Screenshots
 
-| System information | Module checklist |
+| Main menu with live status | Module checklist |
 | --- | --- |
-| ![temper system information screen](docs/screenshots/01-system-info.png) | ![temper module checklist](docs/screenshots/02-checklist.png) |
+| ![temper main menu](docs/screenshots/01-dashboard.png) | ![temper module checklist](docs/screenshots/02-checklist.png) |
 
-| SSH key source | SSH TCP forwarding choice |
+| One settings hub per module | SSH key source |
 | --- | --- |
-| ![temper SSH key source selection](docs/screenshots/03-ssh-key-source.png) | ![temper SSH TCP forwarding choices](docs/screenshots/04-ssh-tcp-forwarding.png) |
+| ![temper SSH settings hub](docs/screenshots/03-ssh-hub.png) | ![temper SSH key source selection](docs/screenshots/04-ssh-key-source.png) |
 
 | Execution plan | Confirm and run |
 | --- | --- |
@@ -84,6 +84,8 @@ docker compose -v      # same output when podman-docker is installed
 ```
 
 `podman compose` needs Podman 4.7 or newer. On older Podman (for example Debian 12) you can still call `docker-compose` directly against the Podman socket.
+
+You can choose where packages come from: `TEMPER_DOCKER_REPO=official|distro`, `TEMPER_PODMAN_REPO=distro|backports` and `TEMPER_COMPOSE_SOURCE=github|distro`.
 
 ## Unattended mode (multiple servers)
 
