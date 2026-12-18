@@ -97,3 +97,66 @@ pub fn path_exists_or_symlink(path: &Path) -> bool {
 pub fn tmp_path(base: &Path, name: &str) -> PathBuf {
     base.join(name)
 }
+
+/// Snapshot regular file contents (or absence) so a risky change can be undone
+/// if a later validation step fails.
+pub fn snapshot_paths(paths: &[&str]) -> Vec<(String, Option<Vec<u8>>)> {
+    paths
+        .iter()
+        .map(|p| {
+            let content = match fs::symlink_metadata(p) {
+                Ok(meta) if meta.file_type().is_file() => fs::read(p).ok(),
+                _ => None,
+            };
+            (p.to_string(), content)
+        })
+        .collect()
+}
+
+/// Restore files captured by [`snapshot_paths`]: rewrite saved contents or
+/// remove paths that did not exist.
+pub fn restore_snapshot(snapshot: &[(String, Option<Vec<u8>>)]) -> io::Result<()> {
+    for (path, content) in snapshot {
+        let p = Path::new(path);
+        match content {
+            Some(bytes) => {
+                if let Some(parent) = p.parent() {
+                    fs::create_dir_all(parent)?;
+                }
+                fs::write(p, bytes)?;
+            }
+            None => {
+                if fs::symlink_metadata(p).is_ok() {
+                    let _ = fs::remove_file(p);
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn snapshot_restores_files_and_absence() {
+        let dir = std::env::temp_dir().join(format!("temper-files-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let kept = dir.join("kept.conf");
+        let removed = dir.join("new.conf");
+        fs::write(&kept, b"original").unwrap();
+        let kept_s = kept.to_string_lossy().to_string();
+        let removed_s = removed.to_string_lossy().to_string();
+        let missing_s = dir.join("missing.conf").to_string_lossy().to_string();
+        let snapshot = snapshot_paths(&[&kept_s, &removed_s, &missing_s]);
+        fs::write(&kept, b"changed").unwrap();
+        fs::write(&removed, b"created").unwrap();
+        restore_snapshot(&snapshot).unwrap();
+        assert_eq!(fs::read_to_string(&kept).unwrap(), "original");
+        assert!(!removed.exists());
+        assert!(!Path::new(&missing_s).exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+}

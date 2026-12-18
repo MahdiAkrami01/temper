@@ -864,10 +864,12 @@ restore_one() {
   fi
 }
 
+# Never stop temper-ssh-rollback.service here: when the timer runs us we ARE
+# that oneshot service, and stopping it would kill this cleanup halfway.
 disarm_and_cleanup() {
   if command -v systemctl >/dev/null 2>&1; then
-    systemctl stop temper-ssh-rollback.timer temper-ssh-rollback.service >/dev/null 2>&1 || true
-    systemctl disable temper-ssh-rollback.timer temper-ssh-rollback.service >/dev/null 2>&1 || true
+    systemctl stop temper-ssh-rollback.timer >/dev/null 2>&1 || true
+    systemctl disable temper-ssh-rollback.timer >/dev/null 2>&1 || true
   fi
   rm -f /etc/systemd/system/temper-ssh-rollback.timer
   rm -f /etc/systemd/system/temper-ssh-rollback.service
@@ -881,7 +883,8 @@ disarm_and_cleanup() {
 
 restore_ssh() {
   old_port="$(cat "$GUARD_DIR/old_port" 2>/dev/null || true)"
-  [ -n "$old_port" ] || old_port="22"
+  case "$old_port" in '' | *[!0-9]*) old_port=22 ;; esac
+  if [ "$old_port" -lt 1 ] || [ "$old_port" -gt 65535 ]; then old_port=22; fi
   restore_one "$SSHD_MAIN" "$GUARD_DIR/orig/sshd_config" "$GUARD_DIR/exists.sshd_config"
   restore_one "$HARDENING" "$GUARD_DIR/orig/99-temper-hardening.conf" "$GUARD_DIR/exists.hardening"
   restore_one "$LISTEN" "$GUARD_DIR/orig/listen.conf" "$GUARD_DIR/exists.listen"
@@ -905,7 +908,7 @@ restore_ssh() {
 
 new_login_detected() {
   armed_at="$(cat "$GUARD_DIR/armed_at" 2>/dev/null || true)"
-  [ -n "$armed_at" ] || armed_at="0"
+  case "$armed_at" in '' | *[!0-9]*) armed_at=0 ;; esac
   if command -v journalctl >/dev/null 2>&1; then
     if journalctl --since "@${armed_at}" -u ssh -u sshd -t sshd -t sshd-session --no-pager 2>/dev/null | grep -Eq 'Accepted (publickey|password|keyboard-interactive)'; then
       return 0
@@ -949,9 +952,11 @@ if [ "${auto_disarm:-1}" = "1" ] && new_login_detected; then
   exit 0
 fi
 
+# Epoch seconds are timezone independent; -u only makes the intent explicit.
 deadline="$(cat "$GUARD_DIR/deadline" 2>/dev/null || true)"
+case "$deadline" in '' | *[!0-9]*) deadline="" ;; esac
 if [ -n "$deadline" ]; then
-  now="$(date +%s)"
+  now="$(date -u +%s)"
   if [ "$now" -ge "$deadline" ]; then
     log_guard "SSH rollback guard deadline reached without verification - rolling back"
     restore_ssh
@@ -1023,6 +1028,26 @@ fn snapshot_file(target: &str, orig_name: &str, exists_flag: &str) -> Result<()>
     Ok(())
 }
 
+pub fn port_from_config_text(text: &str) -> Option<String> {
+    for line in text.lines() {
+        let t = line.trim();
+        if t.starts_with('#') {
+            continue;
+        }
+        if let Some(rest) = t.strip_prefix("Port") {
+            if !rest.starts_with([' ', '\t']) {
+                continue;
+            }
+            if let Some(p) = rest.split_whitespace().next() {
+                if valid_port(p) {
+                    return Some(p.to_string());
+                }
+            }
+        }
+    }
+    None
+}
+
 fn current_sshd_port() -> String {
     let bin = ssh_detect_binary();
     if !bin.is_empty() {
@@ -1044,14 +1069,13 @@ fn current_sshd_port() -> String {
             }
         }
     }
-    if let Ok(text) = fs::read_to_string("/etc/ssh/sshd_config") {
-        for line in text.lines() {
-            let t = line.trim();
-            if let Some(rest) = t.strip_prefix("Port ") {
-                let p = rest.trim();
-                if valid_port(p) {
-                    return p.to_string();
-                }
+    for candidate in [
+        "/etc/ssh/sshd_config.d/99-temper-hardening.conf",
+        "/etc/ssh/sshd_config",
+    ] {
+        if let Ok(text) = fs::read_to_string(candidate) {
+            if let Some(port) = port_from_config_text(&text) {
+                return port;
             }
         }
     }
@@ -1186,6 +1210,27 @@ fn arm_guard(ctx: &mut Ctx, old_port: &str) -> Result<()> {
     Ok(())
 }
 
+fn extend_guard_deadline(ctx: &mut Ctx) -> Result<()> {
+    if ctx.dry_run || !ctx.ssh_guard_armed {
+        return Ok(());
+    }
+    let deadline_file = Path::new(SSH_GUARD_DIR).join("deadline");
+    if !deadline_file.exists() {
+        return Ok(());
+    }
+    let timeout = ssh_rollback_timeout(&ctx.settings)?;
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    fs::write(&deadline_file, format!("{}\n", now + timeout))?;
+    ctx.log.debug(&format!(
+        "SSH rollback deadline extended to {}s after the SSH restart",
+        timeout
+    ));
+    Ok(())
+}
+
 fn harden_will_modify_config(ctx: &Ctx, pw_auth: &str, root_login: &str, port: &str) -> bool {
     let s = &ctx.settings;
     let expected = hardening_content(s, port, pw_auth, root_login);
@@ -1243,6 +1288,10 @@ pub fn confirm_guard(ctx: &mut Ctx) -> Result<()> {
             ctx.purge_file(path);
             removed = true;
         }
+    }
+    if crate::sys::files::path_exists_or_symlink(Path::new(SSH_GUARD_DIR)) {
+        ctx.purge_dir(SSH_GUARD_DIR);
+        removed = true;
     }
     if removed && ctx.is_systemd() {
         let _ = ctx.run_cmd(
@@ -1685,7 +1734,16 @@ fn harden(ctx: &mut Ctx) -> Result<()> {
     selinux_port(ctx, &port);
     preopen_firewall_port(ctx, &port);
 
-    if apply_listen(ctx, &port).is_err() {
+    let listen_result = apply_listen(ctx, &port);
+    if listen_result.is_ok() {
+        if let Err(e) = extend_guard_deadline(ctx) {
+            ctx.log.warn(&format!(
+                "Could not extend the SSH rollback deadline: {}",
+                e
+            ));
+        }
+    }
+    if listen_result.is_err() {
         ctx.log
             .error("Failed to apply SSH listening configuration - rolling back");
         rollback_configs(ctx);
@@ -1848,20 +1906,22 @@ pub fn run(ctx: &mut Ctx) -> Result<()> {
 
 pub fn uninstall(ctx: &mut Ctx, _purge_packages: bool) -> Result<()> {
     confirm_guard(ctx)?;
+    let snapshot = crate::sys::files::snapshot_paths(&[
+        "/etc/ssh/sshd_config",
+        "/etc/ssh/sshd_config.d/99-temper-hardening.conf",
+        "/etc/systemd/system/ssh.socket.d/listen.conf",
+    ]);
     crate::uninstall::apply_manifest_revert(ctx, "ssh");
-    ctx.purge_file("/etc/ssh/sshd_config.d/99-temper-hardening.conf");
-    ctx.purge_file("/etc/systemd/system/ssh.socket.d/listen.conf");
-    if let Some(entry) = ctx.manifest_entry("ssh") {
-        if let Some(modified) = entry
-            .modified
-            .iter()
-            .find(|m| m.path == "/etc/ssh/sshd_config")
-        {
-            if !modified.backup.is_empty() {
-                ctx.restore_backup_file(&modified.backup, "/etc/ssh/sshd_config");
-            }
-        }
-    }
+    crate::uninstall::purge_unmanifested(
+        ctx,
+        "ssh",
+        "/etc/ssh/sshd_config.d/99-temper-hardening.conf",
+    );
+    crate::uninstall::purge_unmanifested(
+        ctx,
+        "ssh",
+        "/etc/systemd/system/ssh.socket.d/listen.conf",
+    );
     if !ctx.dry_run {
         let sshd = ssh_detect_binary();
         if !sshd.is_empty() {
@@ -1874,6 +1934,15 @@ pub fn uninstall(ctx: &mut Ctx, _purge_packages: bool) -> Result<()> {
                 })
                 .unwrap_or(false);
             if !ok {
+                match crate::sys::files::restore_snapshot(&snapshot) {
+                    Ok(()) => ctx
+                        .log
+                        .warn("Restored the previous SSH configuration after a failed validation"),
+                    Err(e) => ctx.log.error(&format!(
+                        "Could not restore the previous SSH configuration: {}",
+                        e
+                    )),
+                }
                 ctx.log
                     .error("sshd -t validation failed after revert; not restarting SSH");
                 return Err(anyhow::anyhow!("sshd -t failed after revert"));
@@ -1959,6 +2028,18 @@ mod tests {
         assert!(script.contains("firewall-cmd --permanent --add-port"));
         assert!(script.contains("rm -f /etc/cron.d/temper-ssh-rollback"));
         assert!(script.contains("rm -f /usr/local/sbin/temper-ssh-confirm"));
+        // The watchdog must never stop the oneshot service it runs as.
+        assert!(!script.contains("stop temper-ssh-rollback.timer temper-ssh-rollback.service"));
+        assert!(script.contains("systemctl stop temper-ssh-rollback.timer"));
+        // Epoch values are validated and timezone independent.
+        assert!(script.contains("case \"$old_port\" in"));
+        assert!(script.contains("case \"$armed_at\" in"));
+        assert!(script.contains("case \"$deadline\" in"));
+        assert!(script.contains("date -u +%s"));
+        // The old port is reopened before SSH is restarted.
+        let ufw_pos = script.find("ufw allow").unwrap();
+        let restart_pos = script.find("systemctl restart").unwrap();
+        assert!(ufw_pos < restart_pos);
         let dir = std::env::temp_dir().join(format!("temper-watchdog-test-{}", std::process::id()));
         let _ = fs::create_dir_all(&dir);
         let path = dir.join("watchdog.sh");
@@ -1976,6 +2057,16 @@ mod tests {
             assert!(status.success(), "watchdog script failed shellcheck");
         }
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn port_from_config_text_reads_port_directive() {
+        assert_eq!(
+            port_from_config_text("# Port 2222\nPort 2200\nPort 2201\n").as_deref(),
+            Some("2200")
+        );
+        assert_eq!(port_from_config_text("Port 0\n"), None);
+        assert_eq!(port_from_config_text("PermitRootLogin no\n"), None);
     }
 
     #[test]
