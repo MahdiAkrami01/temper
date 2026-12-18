@@ -1,0 +1,381 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+//! Quick host settings: safe, single-action host tweaks with backups and audit.
+
+use crate::audit;
+use crate::sys::{cmd::have, Ctx};
+use anyhow::{anyhow, Result};
+use std::fs;
+use std::io::Write;
+use std::net::IpAddr;
+use std::path::Path;
+use std::process::{Command, Stdio};
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HostsLine {
+    Raw(String),
+    Entry(HostEntry),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HostEntry {
+    pub ip: String,
+    pub names: Vec<String>,
+}
+
+/// Parse `/etc/hosts` while preserving comments and blank lines verbatim.
+pub fn parse_hosts(text: &str) -> Vec<HostsLine> {
+    let mut out = Vec::new();
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            out.push(HostsLine::Raw(line.to_string()));
+            continue;
+        }
+        let content = line.split('#').next().unwrap_or("");
+        let mut parts = content.split_whitespace();
+        let Some(ip) = parts.next() else {
+            out.push(HostsLine::Raw(line.to_string()));
+            continue;
+        };
+        let names: Vec<String> = parts.map(str::to_string).collect();
+        if names.is_empty() {
+            out.push(HostsLine::Raw(line.to_string()));
+        } else {
+            out.push(HostsLine::Entry(HostEntry {
+                ip: ip.to_string(),
+                names,
+            }));
+        }
+    }
+    out
+}
+
+pub fn render_hosts(lines: &[HostsLine]) -> String {
+    let mut out = String::new();
+    for line in lines {
+        match line {
+            HostsLine::Raw(raw) => out.push_str(raw),
+            HostsLine::Entry(entry) => {
+                out.push_str(&format!("{}\t{}", entry.ip, entry.names.join(" ")));
+            }
+        }
+        out.push('\n');
+    }
+    out
+}
+
+/// Replace (or insert) the `127.0.1.1` hostname mapping.
+pub fn set_hostname_in_hosts(text: &str, name: &str) -> String {
+    let mut lines = parse_hosts(text);
+    let mut replaced = false;
+    for line in lines.iter_mut() {
+        if let HostsLine::Entry(entry) = line {
+            if entry.ip == "127.0.1.1" {
+                entry.names = vec![name.to_string()];
+                replaced = true;
+            }
+        }
+    }
+    if !replaced {
+        lines.push(HostsLine::Entry(HostEntry {
+            ip: "127.0.1.1".to_string(),
+            names: vec![name.to_string()],
+        }));
+    }
+    render_hosts(&lines)
+}
+
+pub fn validate_dns_servers(input: &str) -> Result<Vec<String>> {
+    let mut out = Vec::new();
+    for token in input.split(|c: char| c == ',' || c.is_whitespace()) {
+        let token = token.trim();
+        if token.is_empty() {
+            continue;
+        }
+        let ip: IpAddr = token
+            .parse()
+            .map_err(|_| anyhow!("'{}' is not a valid IPv4 or IPv6 address", token))?;
+        out.push(ip.to_string());
+    }
+    if out.is_empty() {
+        return Err(anyhow!("enter at least one DNS server address"));
+    }
+    Ok(out)
+}
+
+pub fn read_dns_servers() -> Vec<String> {
+    if let Ok(text) = fs::read_to_string("/etc/resolv.conf") {
+        return text
+            .lines()
+            .filter_map(|l| l.trim().strip_prefix("nameserver "))
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect();
+    }
+    Vec::new()
+}
+
+pub fn read_hostname() -> String {
+    crate::sys::hostname()
+}
+
+#[allow(dead_code)]
+pub fn timezones() -> Vec<String> {
+    if have("timedatectl") {
+        if let Ok(out) = Command::new("timedatectl").arg("list-timezones").output() {
+            if out.status.success() {
+                let list: Vec<String> = String::from_utf8_lossy(&out.stdout)
+                    .lines()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+                    .collect();
+                if !list.is_empty() {
+                    return list;
+                }
+            }
+        }
+    }
+    if let Ok(text) = fs::read_to_string("/usr/share/zoneinfo/zone.tab") {
+        let mut list: Vec<String> = text
+            .lines()
+            .filter(|l| !l.starts_with('#') && !l.trim().is_empty())
+            .filter_map(|l| l.split_whitespace().nth(2))
+            .map(str::to_string)
+            .collect();
+        list.sort();
+        list.dedup();
+        if !list.is_empty() {
+            return list;
+        }
+    }
+    vec!["UTC".to_string()]
+}
+
+fn audit_action(action: &str, target: &str, result: &Result<()>) {
+    audit::append(
+        "quick-settings",
+        action,
+        target,
+        result.is_ok(),
+        result
+            .as_ref()
+            .err()
+            .map(|e| e.to_string())
+            .unwrap_or_else(|| "applied".to_string()),
+    );
+}
+
+pub fn set_hostname(ctx: &mut Ctx, name: &str) -> Result<()> {
+    let name = name.trim();
+    if !crate::sys::valid_hostname(name) {
+        return Err(anyhow!("invalid hostname '{}'", name));
+    }
+    let result = (|| -> Result<()> {
+        if have("hostnamectl") {
+            ctx.run_cmd("Set hostname", &["hostnamectl", "set-hostname", name])?;
+        } else {
+            ctx.write_config_file("/etc/hostname", 0o644, &format!("{}\n", name));
+        }
+        let hosts = fs::read_to_string("/etc/hosts").unwrap_or_default();
+        let updated = set_hostname_in_hosts(&hosts, name);
+        ctx.write_config_file("/etc/hosts", 0o644, &updated);
+        Ok(())
+    })();
+    audit_action("set-hostname", name, &result);
+    result
+}
+
+pub fn set_dns(ctx: &mut Ctx, servers: &[String]) -> Result<()> {
+    if servers.is_empty() {
+        return Err(anyhow!("no DNS servers supplied"));
+    }
+    let result: Result<()> = {
+        if Path::new("/run/systemd/resolve").exists() || have("resolvectl") {
+            let mut content = String::from("# Managed by temper\n[Resolve]\n");
+            content.push_str(&format!("DNS={}\n", servers.join(" ")));
+            ctx.write_config_file(
+                "/etc/systemd/resolved.conf.d/99-temper-dns.conf",
+                0o644,
+                &content,
+            );
+            let _ = ctx.run_cmd(
+                "Restart systemd-resolved",
+                &["systemctl", "restart", "systemd-resolved"],
+            );
+        } else {
+            let mut content = String::from("# Managed by temper\n");
+            for server in servers {
+                content.push_str(&format!("nameserver {}\n", server));
+            }
+            ctx.write_config_file("/etc/resolv.conf", 0o644, &content);
+        }
+        Ok(())
+    };
+    audit_action("set-dns", &servers.join(","), &result);
+    result
+}
+
+pub fn set_hosts(ctx: &mut Ctx, lines: &[HostsLine]) -> Result<()> {
+    let content = render_hosts(lines);
+    let result: Result<()> = {
+        ctx.write_config_file("/etc/hosts", 0o644, &content);
+        Ok(())
+    };
+    audit_action("set-hosts", "entries", &result);
+    result
+}
+
+pub fn set_timezone(ctx: &mut Ctx, tz: &str) -> Result<()> {
+    let tz = tz.trim();
+    if tz.is_empty()
+        || !tz
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '/' | '_' | '-' | '+'))
+    {
+        return Err(anyhow!("invalid timezone '{}'", tz));
+    }
+    let result: Result<()> = {
+        if have("timedatectl") {
+            ctx.run_cmd("Set timezone", &["timedatectl", "set-timezone", tz])?;
+        } else {
+            ctx.write_config_file("/etc/timezone", 0o644, &format!("{}\n", tz));
+            let target = format!("/usr/share/zoneinfo/{}", tz);
+            if Path::new(&target).exists() {
+                let _ = std::fs::remove_file("/etc/localtime");
+                let _ = std::os::unix::fs::symlink(&target, "/etc/localtime");
+            }
+        }
+        Ok(())
+    };
+    audit_action("set-timezone", tz, &result);
+    result
+}
+
+pub fn set_ntp(ctx: &mut Ctx, server: &str) -> Result<()> {
+    let server = server.trim();
+    if server.is_empty()
+        || !server
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | ':' | '_'))
+    {
+        return Err(anyhow!("invalid NTP server '{}'", server));
+    }
+    let result: Result<()> = {
+        if have("chronyc") {
+            ctx.write_config_file(
+                "/etc/chrony/conf.d/99-temper-ntp.conf",
+                0o644,
+                &format!("server {} iburst\n", server),
+            );
+            let _ = ctx.run_cmd("Restart chrony", &["systemctl", "restart", "chrony"]);
+        } else {
+            let content = format!("# Managed by temper\n[Time]\nNTP={}\n", server);
+            ctx.write_config_file(
+                "/etc/systemd/timesyncd.conf.d/99-temper.conf",
+                0o644,
+                &content,
+            );
+            let _ = ctx.run_cmd(
+                "Restart systemd-timesyncd",
+                &["systemctl", "restart", "systemd-timesyncd"],
+            );
+        }
+        Ok(())
+    };
+    audit_action("set-ntp", server, &result);
+    result
+}
+
+pub fn sync_now(ctx: &mut Ctx) -> Result<()> {
+    let result = (|| -> Result<()> {
+        if have("chronyc") {
+            ctx.run_cmd("Step the clock with chrony", &["chronyc", "makestep"])?;
+        } else if ctx.is_systemd() {
+            ctx.run_cmd(
+                "Restart time sync",
+                &["systemctl", "restart", "systemd-timesyncd"],
+            )?;
+        } else {
+            return Err(anyhow!("no supported time sync service found"));
+        }
+        Ok(())
+    })();
+    audit_action("sync-now", "clock", &result);
+    result
+}
+
+pub fn change_password(ctx: &mut Ctx, user: &str, password: &str) -> Result<()> {
+    let user = user.trim();
+    if user.is_empty() || user.contains(':') {
+        return Err(anyhow!("invalid user name"));
+    }
+    if password.len() < 6 {
+        return Err(anyhow!("password must be at least 6 characters"));
+    }
+    let result = (|| -> Result<()> {
+        if ctx.dry_run {
+            ctx.log.info(&format!(
+                "[dry-run] would change the password for user {}",
+                user
+            ));
+            return Ok(());
+        }
+        let mut child = Command::new("chpasswd")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .map_err(|e| anyhow!("could not run chpasswd: {}", e))?;
+        if let Some(stdin) = child.stdin.as_mut() {
+            writeln!(stdin, "{}:{}", user, password)?;
+        }
+        let out = child
+            .wait_with_output()
+            .map_err(|e| anyhow!("chpasswd failed: {}", e))?;
+        if !out.status.success() {
+            return Err(anyhow!(
+                "chpasswd failed: {}",
+                String::from_utf8_lossy(&out.stderr).trim()
+            ));
+        }
+        Ok(())
+    })();
+    audit_action("change-password", user, &result);
+    result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hosts_parse_and_render_roundtrip() {
+        let text = "# header\n127.0.0.1\tlocalhost\n\n10.0.0.5 db.internal db # inline\n";
+        let parsed = parse_hosts(text);
+        let rendered = render_hosts(&parsed);
+        assert_eq!(parse_hosts(&rendered), parsed);
+        assert!(rendered.contains("10.0.0.5\tdb.internal db"));
+    }
+
+    #[test]
+    fn hostname_mapping_is_replaced_not_duplicated() {
+        let text = "127.0.0.1 localhost\n127.0.1.1 oldhost\n";
+        let updated = set_hostname_in_hosts(text, "newhost");
+        assert!(updated.contains("127.0.1.1\tnewhost"));
+        assert!(!updated.contains("oldhost"));
+        assert_eq!(updated.matches("127.0.1.1").count(), 1);
+    }
+
+    #[test]
+    fn dns_validation_is_strict() {
+        assert_eq!(
+            validate_dns_servers("1.1.1.1, 8.8.8.8 2606:4700:4700::1111").unwrap(),
+            vec!["1.1.1.1", "8.8.8.8", "2606:4700:4700::1111"]
+        );
+        assert!(validate_dns_servers("1.1.1.999").is_err());
+        assert!(validate_dns_servers("not-an-ip").is_err());
+        assert!(validate_dns_servers("   ").is_err());
+    }
+}

@@ -3,6 +3,7 @@
 pub mod cmd;
 pub mod files;
 pub mod http;
+pub mod metrics;
 pub mod pkg;
 
 use crate::config::{is_truthy, Settings};

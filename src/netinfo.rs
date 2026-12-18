@@ -1,0 +1,354 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+//! Network interfaces, listening sockets and remote-IP attack aggregation.
+
+use std::collections::BTreeMap;
+use std::fs;
+use std::process::Command;
+
+#[derive(Debug, Clone, Default)]
+pub struct Iface {
+    pub name: String,
+    pub up: bool,
+    pub ipv4: Vec<String>,
+    pub ipv6: Vec<String>,
+    pub mac: String,
+    pub mtu: u64,
+    pub rx_bytes: u64,
+    pub tx_bytes: u64,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct ListenPort {
+    pub port: u16,
+    pub proto: String,
+    pub bind: String,
+    pub process: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum FloodLevel {
+    #[default]
+    Normal,
+    High,
+    Flood,
+}
+
+impl FloodLevel {
+    pub fn label(self) -> &'static str {
+        match self {
+            FloodLevel::Normal => "",
+            FloodLevel::High => "⚠ HIGH",
+            FloodLevel::Flood => "🚨 FLOOD",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct RemoteActivity {
+    pub ip: String,
+    pub total: u32,
+    pub established: u32,
+    pub syn_recv: u32,
+    pub time_wait: u32,
+    pub level: FloodLevel,
+}
+
+fn read_trim(path: &str) -> String {
+    fs::read_to_string(path)
+        .map(|s| s.trim().to_string())
+        .unwrap_or_default()
+}
+
+fn read_num(path: &str) -> u64 {
+    read_trim(path).parse().unwrap_or(0)
+}
+
+fn run(program: &str, args: &[&str]) -> Option<String> {
+    Command::new(program)
+        .args(args)
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| String::from_utf8_lossy(&o.stdout).to_string())
+}
+
+/// Parse `ip -o addr show` into `name -> (ipv4, ipv6)`.
+pub fn parse_ip_addr(text: &str) -> BTreeMap<String, (Vec<String>, Vec<String>)> {
+    let mut map: BTreeMap<String, (Vec<String>, Vec<String>)> = BTreeMap::new();
+    for line in text.lines() {
+        let cols: Vec<&str> = line.split_whitespace().collect();
+        if cols.len() < 4 {
+            continue;
+        }
+        let name = cols[1].trim_end_matches(':').to_string();
+        let family = cols[2];
+        let addr = cols[3].split('/').next().unwrap_or(cols[3]).to_string();
+        let entry = map.entry(name).or_default();
+        if family == "inet" {
+            entry.0.push(addr);
+        } else if family == "inet6" {
+            entry.1.push(addr);
+        }
+    }
+    map
+}
+
+pub fn interfaces() -> Vec<Iface> {
+    let addrs = run("ip", &["-o", "addr", "show"])
+        .map(|t| parse_ip_addr(&t))
+        .unwrap_or_default();
+    let mut names: Vec<String> = Vec::new();
+    if let Ok(rd) = fs::read_dir("/sys/class/net") {
+        for entry in rd.flatten() {
+            names.push(entry.file_name().to_string_lossy().to_string());
+        }
+    }
+    for name in addrs.keys() {
+        if !names.contains(name) {
+            names.push(name.clone());
+        }
+    }
+    names.sort();
+    let mut out = Vec::new();
+    for name in names {
+        let base = format!("/sys/class/net/{}", name);
+        let (ipv4, ipv6) = addrs.get(&name).cloned().unwrap_or_default();
+        out.push(Iface {
+            up: read_trim(&format!("{}/operstate", base)) == "up",
+            mac: read_trim(&format!("{}/address", base)),
+            mtu: read_num(&format!("{}/mtu", base)),
+            rx_bytes: read_num(&format!("{}/statistics/rx_bytes", base)),
+            tx_bytes: read_num(&format!("{}/statistics/tx_bytes", base)),
+            name,
+            ipv4,
+            ipv6,
+        });
+    }
+    out
+}
+
+/// Split a `host:port` socket address, handling IPv6 `[::1]:22` and `:::22`.
+fn split_socket(addr: &str) -> (String, u16) {
+    let addr = addr.trim();
+    if let Some(rest) = addr.strip_prefix('[') {
+        if let Some((host, tail)) = rest.split_once(']') {
+            let port = tail.trim_start_matches(':').parse().unwrap_or(0);
+            return (host.to_string(), port);
+        }
+    }
+    match addr.rsplit_once(':') {
+        Some((host, port)) => (
+            host.trim_matches(|c| c == '[' || c == ']').to_string(),
+            port.parse().unwrap_or(0),
+        ),
+        None => (addr.to_string(), 0),
+    }
+}
+
+/// Parse the process column of `ss`, e.g. `users:(("sshd",pid=812,fd=3))`.
+fn parse_process(field: &str) -> String {
+    let Some(start) = field.find("((\"") else {
+        return String::new();
+    };
+    let rest = &field[start + 3..];
+    let name = rest.split('"').next().unwrap_or("");
+    let pid = rest
+        .split("pid=")
+        .nth(1)
+        .and_then(|s| s.split(|c: char| !c.is_ascii_digit()).next())
+        .unwrap_or("");
+    if pid.is_empty() {
+        name.to_string()
+    } else {
+        format!("{} ({})", name, pid)
+    }
+}
+
+pub fn parse_listening(text: &str) -> Vec<ListenPort> {
+    let mut out = Vec::new();
+    for line in text.lines().skip(1) {
+        let cols: Vec<&str> = line.split_whitespace().collect();
+        if cols.len() < 5 {
+            continue;
+        }
+        let proto = cols[0].to_string();
+        let local = cols[4];
+        let (bind, port) = split_socket(local);
+        if port == 0 {
+            continue;
+        }
+        let process = cols
+            .iter()
+            .find(|c| c.contains("users:"))
+            .map(|c| parse_process(c))
+            .unwrap_or_default();
+        out.push(ListenPort {
+            port,
+            proto,
+            bind,
+            process,
+        });
+    }
+    out.sort_by_key(|p| p.port);
+    out
+}
+
+pub fn listening_ports() -> Vec<ListenPort> {
+    run("ss", &["-tulnp"])
+        .or_else(|| run("ss", &["-tuln"]))
+        .map(|t| parse_listening(&t))
+        .unwrap_or_default()
+}
+
+/// Aggregate `ss -ntu` output by remote IP and flag floods.
+pub fn aggregate_connections(text: &str) -> Vec<RemoteActivity> {
+    let mut map: BTreeMap<String, RemoteActivity> = BTreeMap::new();
+    for line in text.lines() {
+        let cols: Vec<&str> = line.split_whitespace().collect();
+        if cols.len() < 6 {
+            continue;
+        }
+        let state = cols[1];
+        if !matches!(
+            state,
+            "ESTAB" | "SYN-RECV" | "SYN-SENT" | "TIME-WAIT" | "CLOSE-WAIT" | "FIN-WAIT-1"
+        ) {
+            continue;
+        }
+        let (ip, port) = split_socket(cols[5]);
+        if port == 0 || ip.is_empty() || ip == "*" || ip == "0.0.0.0" || ip == "::" {
+            continue;
+        }
+        let entry = map.entry(ip.clone()).or_insert_with(|| RemoteActivity {
+            ip,
+            ..Default::default()
+        });
+        entry.total += 1;
+        match state {
+            "ESTAB" => entry.established += 1,
+            "SYN-RECV" => entry.syn_recv += 1,
+            "TIME-WAIT" => entry.time_wait += 1,
+            _ => {}
+        }
+    }
+    let mut out: Vec<RemoteActivity> = map.into_values().collect();
+    for row in &mut out {
+        row.level = flood_level(row.total, row.syn_recv);
+    }
+    out.sort_by_key(|a| std::cmp::Reverse(a.total));
+    out
+}
+
+pub fn flood_level(total: u32, syn_recv: u32) -> FloodLevel {
+    if total >= 150 || syn_recv >= 30 {
+        FloodLevel::Flood
+    } else if total >= 50 || syn_recv >= 10 {
+        FloodLevel::High
+    } else {
+        FloodLevel::Normal
+    }
+}
+
+pub fn remote_activity() -> Vec<RemoteActivity> {
+    run("ss", &["-ntu"])
+        .map(|t| aggregate_connections(&t))
+        .unwrap_or_default()
+}
+
+/// A single snapshot of everything the Network tab renders. Collecting it
+/// shells out to `ip`, `ss`, `ufw` and `journalctl`, so callers run it on a
+/// background thread.
+#[derive(Debug, Clone, Default)]
+pub struct NetworkSnapshot {
+    pub interfaces: Vec<Iface>,
+    pub ports: Vec<ListenPort>,
+    pub remotes: Vec<RemoteActivity>,
+    pub firewall: Vec<crate::firewall::Rule>,
+    pub firewall_status: String,
+    #[allow(dead_code)]
+    pub firewall_active: bool,
+    pub logins: Vec<crate::logs::LoginEvent>,
+    pub ssh_client: Option<String>,
+}
+
+pub fn collect_snapshot() -> NetworkSnapshot {
+    let firewall_status = crate::firewall::status_text();
+    NetworkSnapshot {
+        interfaces: interfaces(),
+        ports: listening_ports(),
+        remotes: remote_activity(),
+        firewall: crate::firewall::rules(),
+        firewall_active: firewall_status.contains("Status: active"),
+        firewall_status,
+        logins: crate::logs::read_ssh_logs(),
+        ssh_client: crate::sys::current_ssh_client_ip(),
+    }
+}
+
+pub fn format_bytes(bytes: u64) -> String {
+    const UNITS: [&str; 5] = ["B", "KB", "MB", "GB", "TB"];
+    let mut value = bytes as f64;
+    let mut unit = 0;
+    while value >= 1024.0 && unit < UNITS.len() - 1 {
+        value /= 1024.0;
+        unit += 1;
+    }
+    if unit == 0 {
+        format!("{} {}", bytes, UNITS[unit])
+    } else {
+        format!("{:.1} {}", value, UNITS[unit])
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn listening_parser_handles_ipv4_and_ipv6() {
+        let text = "\
+Netid State  Recv-Q Send-Q Local Address:Port Peer Address:Port Process
+tcp   LISTEN 0      4096   0.0.0.0:22         0.0.0.0:*    users:((\"sshd\",pid=812,fd=3))
+udp   UNCONN 0      0      [::]:68            [::]:*       users:((\"dhclient\",pid=900,fd=7))
+";
+        let rows = parse_listening(text);
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].port, 22);
+        assert_eq!(rows[0].process, "sshd (812)");
+        assert_eq!(rows[1].port, 68);
+        assert_eq!(rows[1].bind, "::");
+    }
+
+    #[test]
+    fn connection_aggregation_flags_floods() {
+        let mut text = String::from("Netid State Recv-Q Send-Q Local Peer\n");
+        for _ in 0..60 {
+            text.push_str("tcp ESTAB 0 0 10.0.0.1:22 1.2.3.4:5000\n");
+        }
+        for _ in 0..12 {
+            text.push_str("tcp SYN-RECV 0 0 10.0.0.1:443 5.6.7.8:6000\n");
+        }
+        let rows = aggregate_connections(&text);
+        assert_eq!(rows.len(), 2);
+        let high = rows.iter().find(|r| r.ip == "1.2.3.4").unwrap();
+        assert_eq!(high.total, 60);
+        assert_eq!(high.level, FloodLevel::High);
+        let flood = rows.iter().find(|r| r.ip == "5.6.7.8").unwrap();
+        assert_eq!(flood.syn_recv, 12);
+        assert_eq!(flood.level, FloodLevel::High);
+        assert_eq!(flood_level(160, 0), FloodLevel::Flood);
+        assert_eq!(flood_level(1, 31), FloodLevel::Flood);
+        assert_eq!(flood_level(1, 1), FloodLevel::Normal);
+    }
+
+    #[test]
+    fn ip_addr_parser() {
+        let text = "2: eth0    inet 10.0.0.5/24 brd 10.0.0.255 scope global eth0\n\
+                    2: eth0    inet6 fe80::1/64 scope link\n";
+        let map = parse_ip_addr(text);
+        let (v4, v6) = map.get("eth0").unwrap();
+        assert_eq!(v4, &vec!["10.0.0.5".to_string()]);
+        assert_eq!(v6, &vec!["fe80::1".to_string()]);
+    }
+}

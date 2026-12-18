@@ -30,15 +30,11 @@ fn install_essentials(ctx: &mut Ctx) -> Result<()> {
     }
     let mut required: Vec<String> = Vec::new();
     let mut optional: Vec<String> = Vec::new();
-    for item in ctx.settings.packages.split(',') {
-        let item = item.trim();
-        if item.is_empty() {
-            continue;
-        }
+    for item in crate::pkglist::parse_selected(&ctx.settings.packages) {
         if item == "btop" {
-            optional.push("btop".into());
+            optional.push(item);
         } else {
-            required.push(item.to_string());
+            required.push(item);
         }
     }
     let extras = ctx.settings.extra_packages.replace(',', " ");

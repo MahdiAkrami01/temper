@@ -69,6 +69,18 @@ pub struct Cli {
     #[arg(long = "purge-packages")]
     pub purge_packages: bool,
 
+    /// Check GitHub releases for a newer temper version and exit
+    #[arg(long = "check-update")]
+    pub check_update: bool,
+
+    /// Download, verify and install the latest temper release (pair with --dry-run to preview)
+    #[arg(long = "update")]
+    pub update: bool,
+
+    /// Scan and reclaim safe disk space (caches, old logs, temp files, old backups; pair with --dry-run to preview)
+    #[arg(long = "cleanup")]
+    pub cleanup: bool,
+
     /// Verbose output
     #[arg(short = 'v', long)]
     pub verbose: bool,

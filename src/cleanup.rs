@@ -1,0 +1,635 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+//! Safe disk cleanup. The scanner only ever proposes paths it can prove are
+//! disposable: package caches, rotated logs, stale temp files, dangling
+//! container images and old temper backup snapshots. It never touches running
+//! containers, named volumes, or the earliest (baseline) backup snapshot.
+
+use crate::sys::cmd::have;
+use crate::sys::Ctx;
+use anyhow::{anyhow, Result};
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::time::{Duration, SystemTime};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Category {
+    AptCache,
+    Journal,
+    RotatedLogs,
+    TmpFiles,
+    DanglingImages,
+    Backups,
+}
+
+impl Category {
+    pub fn label(self) -> &'static str {
+        match self {
+            Category::AptCache => "Package cache",
+            Category::Journal => "Journal",
+            Category::RotatedLogs => "Rotated logs",
+            Category::TmpFiles => "Temp files",
+            Category::DanglingImages => "Dangling images",
+            Category::Backups => "Backup snapshots",
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct Candidate {
+    pub category: Category,
+    pub target: String,
+    pub size_bytes: u64,
+    pub detail: String,
+    pub selected: bool,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct CleanupPlan {
+    pub candidates: Vec<Candidate>,
+    pub skipped: Vec<String>,
+}
+
+impl CleanupPlan {
+    pub fn total_bytes(&self) -> u64 {
+        self.candidates
+            .iter()
+            .filter(|c| c.selected)
+            .map(|c| c.size_bytes)
+            .sum()
+    }
+
+    pub fn select_all(&mut self, on: bool) {
+        for c in &mut self.candidates {
+            c.selected = on;
+        }
+    }
+}
+
+fn dir_size(path: &Path) -> u64 {
+    let mut total = 0u64;
+    let Ok(rd) = fs::read_dir(path) else {
+        return 0;
+    };
+    for entry in rd.flatten() {
+        let Ok(meta) = entry.metadata() else { continue };
+        if meta.is_dir() {
+            total += dir_size(&entry.path());
+        } else {
+            total += meta.len();
+        }
+    }
+    total
+}
+
+fn age_of(meta: &fs::Metadata) -> Duration {
+    meta.modified()
+        .ok()
+        .and_then(|m| SystemTime::now().duration_since(m).ok())
+        .unwrap_or_default()
+}
+
+fn older_than(meta: &fs::Metadata, days: u64) -> bool {
+    age_of(meta) >= Duration::from_secs(days * 86_400)
+}
+
+/// Collect `*.deb` archives from the apt cache.
+pub fn scan_apt_cache(root: &Path) -> Option<Candidate> {
+    if !root.is_dir() {
+        return None;
+    }
+    let mut size = 0u64;
+    let mut count = 0usize;
+    if let Ok(rd) = fs::read_dir(root) {
+        for entry in rd.flatten() {
+            let path = entry.path();
+            if path.extension().and_then(|e| e.to_str()) == Some("deb") {
+                if let Ok(meta) = entry.metadata() {
+                    size += meta.len();
+                    count += 1;
+                }
+            }
+        }
+    }
+    if count == 0 {
+        return None;
+    }
+    Some(Candidate {
+        category: Category::AptCache,
+        target: root.to_string_lossy().to_string(),
+        size_bytes: size,
+        detail: format!("{} archived .deb package(s)", count),
+        selected: true,
+    })
+}
+
+/// Rotated logs older than `days`, plus `*.gz`/`*.old` siblings.
+pub fn scan_rotated_logs(root: &Path, days: u64) -> Option<Candidate> {
+    if !root.is_dir() {
+        return None;
+    }
+    let mut size = 0u64;
+    let mut count = 0usize;
+    let Ok(rd) = fs::read_dir(root) else {
+        return None;
+    };
+    for entry in rd.flatten() {
+        let path = entry.path();
+        if !path.is_file() {
+            continue;
+        }
+        let name = entry.file_name().to_string_lossy().to_string();
+        let rotated = name.ends_with(".gz")
+            || name.ends_with(".old")
+            || name.ends_with(".1")
+            || name.ends_with(".2")
+            || name.ends_with(".3");
+        if !rotated {
+            continue;
+        }
+        if let Ok(meta) = entry.metadata() {
+            if older_than(&meta, days) {
+                size += meta.len();
+                count += 1;
+            }
+        }
+    }
+    if count == 0 {
+        return None;
+    }
+    Some(Candidate {
+        category: Category::RotatedLogs,
+        target: root.to_string_lossy().to_string(),
+        size_bytes: size,
+        detail: format!("{} rotated file(s) older than {} days", count, days),
+        selected: true,
+    })
+}
+
+/// Files under `/tmp` (and `/var/tmp`) untouched for `days`.
+pub fn scan_tmp(root: &Path, days: u64) -> Option<Candidate> {
+    if !root.is_dir() {
+        return None;
+    }
+    let mut size = 0u64;
+    let mut count = 0usize;
+    let Ok(rd) = fs::read_dir(root) else {
+        return None;
+    };
+    for entry in rd.flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            continue;
+        }
+        let Ok(meta) = entry.metadata() else { continue };
+        if older_than(&meta, days) {
+            size += meta.len();
+            count += 1;
+        }
+    }
+    if count == 0 {
+        return None;
+    }
+    Some(Candidate {
+        category: Category::TmpFiles,
+        target: root.to_string_lossy().to_string(),
+        size_bytes: size,
+        detail: format!("{} stale file(s) older than {} days", count, days),
+        selected: true,
+    })
+}
+
+fn output(program: &str, args: &[&str]) -> String {
+    Command::new(program)
+        .args(args)
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| String::from_utf8_lossy(&o.stdout).to_string())
+        .unwrap_or_default()
+}
+
+/// Dangling (untagged, unused) images only. Volumes and running containers are
+/// never included: `--volumes` is deliberately absent from the prune call.
+pub fn scan_dangling_images() -> Option<Candidate> {
+    let (program, format) = if have("docker") {
+        ("docker", "{{.Size}}")
+    } else if have("podman") {
+        ("podman", "{{.Size}}")
+    } else {
+        return None;
+    };
+    let ids = output(program, &["images", "-q", "--filter", "dangling=true"]);
+    let count = ids.lines().filter(|l| !l.trim().is_empty()).count();
+    if count == 0 {
+        return None;
+    }
+    let sizes = output(
+        program,
+        &["images", "--filter", "dangling=true", "--format", format],
+    );
+    let size = sizes.lines().filter_map(parse_size).sum::<u64>();
+    Some(Candidate {
+        category: Category::DanglingImages,
+        target: program.to_string(),
+        size_bytes: size,
+        detail: format!("{} dangling image(s) (no volumes touched)", count),
+        selected: true,
+    })
+}
+
+fn parse_size(text: &str) -> Option<u64> {
+    let text = text.trim();
+    let (num, unit) = text.split_at(text.find(|c: char| c.is_alphabetic()).unwrap_or(text.len()));
+    let value: f64 = num
+        .trim()
+        .trim_end_matches(|c: char| c.is_alphabetic())
+        .parse()
+        .ok()?;
+    let mult = match unit.trim().to_ascii_uppercase().as_str() {
+        "B" | "" => 1.0,
+        "KB" | "K" => 1024.0,
+        "MB" | "M" => 1024.0 * 1024.0,
+        "GB" | "G" => 1024.0 * 1024.0 * 1024.0,
+        "TB" | "T" => 1024.0 * 1024.0 * 1024.0 * 1024.0,
+        _ => return None,
+    };
+    Some((value * mult) as u64)
+}
+
+/// Every `temper-YYYYmmdd-HHMMSS` directory under `base`, oldest first.
+pub fn backup_dirs(base: &Path) -> Vec<PathBuf> {
+    let mut out: Vec<PathBuf> = Vec::new();
+    let Ok(rd) = fs::read_dir(base) else {
+        return out;
+    };
+    for entry in rd.flatten() {
+        let path = entry.path();
+        if !path.is_dir() {
+            continue;
+        }
+        let name = entry.file_name().to_string_lossy().to_string();
+        if name.starts_with("temper-") {
+            out.push(path);
+        }
+    }
+    out.sort();
+    out
+}
+
+/// Which backup directories may be removed. The earliest one is the baseline
+/// snapshot that revert relies on, so it is always kept.
+pub fn select_removable_backups(dirs: &[PathBuf], keep_extra: usize) -> Vec<PathBuf> {
+    if dirs.len() <= 1 {
+        return Vec::new();
+    }
+    // Always keep `dirs[0]` (the earliest manifest baseline backup) and the
+    // newest `keep_extra` snapshots. Anything strictly between may be removed.
+    let keep_newest = keep_extra.min(dirs.len() - 1);
+    let end = dirs.len() - keep_newest;
+    if end <= 1 {
+        return Vec::new();
+    }
+    dirs[1..end].to_vec()
+}
+
+pub fn scan_backups(base: &Path, keep_extra: usize) -> Option<Candidate> {
+    let dirs = backup_dirs(base);
+    let removable = select_removable_backups(&dirs, keep_extra);
+    if removable.is_empty() {
+        return None;
+    }
+    let size: u64 = removable.iter().map(|p| dir_size(p)).sum();
+    Some(Candidate {
+        category: Category::Backups,
+        target: base.to_string_lossy().to_string(),
+        size_bytes: size,
+        detail: format!(
+            "{} old snapshot(s); baseline + {} recent kept",
+            removable.len(),
+            keep_extra
+        ),
+        selected: true,
+    })
+}
+
+pub fn scan(backup_base: &Path) -> CleanupPlan {
+    let mut plan = CleanupPlan::default();
+    if let Some(c) = scan_apt_cache(Path::new("/var/cache/apt/archives")) {
+        plan.candidates.push(c);
+    }
+    if have("journalctl") {
+        let size = output("journalctl", &["--disk-usage"]);
+        if let Some(bytes) = parse_journal_size(&size) {
+            if bytes > 0 {
+                plan.candidates.push(Candidate {
+                    category: Category::Journal,
+                    target: "journalctl --vacuum-time=7d".to_string(),
+                    size_bytes: bytes,
+                    detail: "journal entries older than 7 days".to_string(),
+                    selected: true,
+                });
+            }
+        }
+    }
+    if let Some(c) = scan_rotated_logs(Path::new("/var/log"), 14) {
+        plan.candidates.push(c);
+    }
+    if let Some(c) = scan_tmp(Path::new("/tmp"), 7) {
+        plan.candidates.push(c);
+    }
+    if let Some(c) = scan_tmp(Path::new("/var/tmp"), 14) {
+        plan.candidates.push(c);
+    }
+    if let Some(c) = scan_dangling_images() {
+        plan.candidates.push(c);
+    }
+    if let Some(c) = scan_backups(backup_base, 2) {
+        plan.candidates.push(c);
+    }
+    if plan.candidates.is_empty() {
+        plan.skipped
+            .push("nothing to reclaim — the disk is already tidy".to_string());
+    }
+    plan
+}
+
+fn parse_journal_size(text: &str) -> Option<u64> {
+    // "Archived and active journals take up 128.0M in the file system."
+    for token in text.split_whitespace() {
+        if let Some(v) = parse_size(token) {
+            return Some(v);
+        }
+    }
+    None
+}
+
+/// A guard so a runaway path can never be removed.
+pub fn is_protected_path(path: &Path) -> bool {
+    let text = path.to_string_lossy();
+    matches!(
+        text.as_ref(),
+        "/" | "/bin"
+            | "/boot"
+            | "/dev"
+            | "/etc"
+            | "/home"
+            | "/lib"
+            | "/lib64"
+            | "/proc"
+            | "/root"
+            | "/run"
+            | "/sbin"
+            | "/srv"
+            | "/sys"
+            | "/usr"
+            | "/var"
+            | "/var/log"
+            | "/var/lib"
+            | "/var/cache"
+    )
+}
+
+/// Reclaim the selected candidates. Returns the number of actions performed.
+pub fn apply(ctx: &mut Ctx, plan: &CleanupPlan) -> Result<usize> {
+    let mut done = 0usize;
+    for row in plan.candidates.iter().filter(|c| c.selected) {
+        if is_protected_path(Path::new(&row.target)) {
+            ctx.log
+                .warn(&format!("Refusing to clean protected path {}", row.target));
+            continue;
+        }
+        match row.category {
+            Category::AptCache => {
+                ctx.run_cmd("Clean the apt cache", &["apt-get", "clean"])?;
+                done += 1;
+            }
+            Category::Journal => {
+                ctx.run_cmd(
+                    "Vacuum the systemd journal",
+                    &["journalctl", "--vacuum-time=7d"],
+                )?;
+                done += 1;
+            }
+            Category::RotatedLogs => {
+                done += remove_rotated(Path::new(&row.target), 14, ctx.dry_run)?;
+            }
+            Category::TmpFiles => {
+                done += remove_stale(Path::new(&row.target), 7, ctx.dry_run)?;
+            }
+            Category::DanglingImages => {
+                let program = if have("docker") { "docker" } else { "podman" };
+                ctx.run_cmd(
+                    "Prune dangling container images",
+                    &[program, "image", "prune", "-f"],
+                )?;
+                done += 1;
+            }
+            Category::Backups => {
+                let base = PathBuf::from(&row.target);
+                let removable = select_removable_backups(&backup_dirs(&base), 2);
+                for dir in removable {
+                    if is_protected_path(&dir) {
+                        continue;
+                    }
+                    if ctx.dry_run {
+                        ctx.log
+                            .info(&format!("[dry-run] would remove {}", dir.display()));
+                    } else {
+                        let _ = fs::remove_dir_all(&dir);
+                        ctx.log.info(&format!("Removed snapshot {}", dir.display()));
+                    }
+                    done += 1;
+                }
+            }
+        }
+    }
+    if done == 0 {
+        return Err(anyhow!("nothing selected to clean"));
+    }
+    Ok(done)
+}
+
+fn remove_rotated(root: &Path, days: u64, dry_run: bool) -> Result<usize> {
+    let mut removed = 0usize;
+    let Ok(rd) = fs::read_dir(root) else {
+        return Ok(0);
+    };
+    for entry in rd.flatten() {
+        let path = entry.path();
+        if !path.is_file() {
+            continue;
+        }
+        let name = entry.file_name().to_string_lossy().to_string();
+        let rotated = name.ends_with(".gz")
+            || name.ends_with(".old")
+            || name.ends_with(".1")
+            || name.ends_with(".2")
+            || name.ends_with(".3");
+        if !rotated {
+            continue;
+        }
+        let Ok(meta) = entry.metadata() else { continue };
+        if !older_than(&meta, days) {
+            continue;
+        }
+        if dry_run {
+            continue;
+        }
+        if fs::remove_file(&path).is_ok() {
+            removed += 1;
+        }
+    }
+    Ok(removed)
+}
+
+fn remove_stale(root: &Path, days: u64, dry_run: bool) -> Result<usize> {
+    let mut removed = 0usize;
+    let Ok(rd) = fs::read_dir(root) else {
+        return Ok(0);
+    };
+    for entry in rd.flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            continue;
+        }
+        let Ok(meta) = entry.metadata() else { continue };
+        if !older_than(&meta, days) {
+            continue;
+        }
+        if dry_run {
+            continue;
+        }
+        if fs::remove_file(&path).is_ok() {
+            removed += 1;
+        }
+    }
+    Ok(removed)
+}
+
+pub fn format_size(bytes: u64) -> String {
+    const UNITS: [&str; 5] = ["B", "KB", "MB", "GB", "TB"];
+    let mut value = bytes as f64;
+    let mut unit = 0;
+    while value >= 1024.0 && unit < UNITS.len() - 1 {
+        value /= 1024.0;
+        unit += 1;
+    }
+    if unit == 0 {
+        format!("{} {}", bytes, UNITS[unit])
+    } else {
+        format!("{:.1} {}", value, UNITS[unit])
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn dirs(names: &[&str]) -> Vec<PathBuf> {
+        names.iter().map(PathBuf::from).collect()
+    }
+
+    #[test]
+    fn baseline_backup_is_never_removable() {
+        let all = dirs(&[
+            "/var/backups/temper-20250101-000000",
+            "/var/backups/temper-20250201-000000",
+            "/var/backups/temper-20250301-000000",
+            "/var/backups/temper-20250401-000000",
+        ]);
+        let removable = select_removable_backups(&all, 2);
+        assert_eq!(removable.len(), 1);
+        assert_eq!(
+            removable[0],
+            PathBuf::from("/var/backups/temper-20250201-000000")
+        );
+        // Earliest baseline and the two newest snapshots are kept.
+        assert!(!removable.contains(&PathBuf::from("/var/backups/temper-20250101-000000")));
+    }
+
+    #[test]
+    fn single_or_no_backup_is_kept() {
+        assert!(select_removable_backups(&dirs(&["/b/temper-1"]), 2).is_empty());
+        assert!(select_removable_backups(&[], 2).is_empty());
+    }
+
+    #[test]
+    fn critical_roots_are_protected() {
+        assert!(is_protected_path(Path::new("/")));
+        assert!(is_protected_path(Path::new("/etc")));
+        assert!(is_protected_path(Path::new("/var/log")));
+        assert!(!is_protected_path(Path::new("/var/cache/apt/archives")));
+        assert!(!is_protected_path(Path::new("/tmp")));
+    }
+
+    #[test]
+    fn sizes_and_journal_usage_parse() {
+        assert_eq!(format_size(512), "512 B");
+        assert_eq!(format_size(2048), "2.0 KB");
+        assert_eq!(
+            parse_journal_size("take up 128.0M in the file system."),
+            Some(134_217_728)
+        );
+        assert_eq!(parse_size("1.5G"), Some(1_610_612_736));
+        assert_eq!(parse_size("oops"), None);
+    }
+
+    #[test]
+    fn dry_run_removal_never_deletes_files() {
+        let dir = std::env::temp_dir().join(format!("temper-cleanup-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("stale.tmp");
+        fs::write(&file, b"stale").unwrap();
+        // days=0 makes every file eligible regardless of timestamp.
+        assert_eq!(remove_stale(&dir, 0, true).unwrap(), 0);
+        assert!(file.exists(), "dry-run must not delete temp files");
+        assert_eq!(remove_stale(&dir, 0, false).unwrap(), 1);
+        assert!(!file.exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn baseline_is_kept_even_when_newest_window_overlaps() {
+        let two = dirs(&["/b/temper-20250101-000000", "/b/temper-20250201-000000"]);
+        assert!(select_removable_backups(&two, 2).is_empty());
+        let three = dirs(&[
+            "/b/temper-20250101-000000",
+            "/b/temper-20250201-000000",
+            "/b/temper-20250301-000000",
+        ]);
+        assert!(select_removable_backups(&three, 2).is_empty());
+        assert_eq!(
+            select_removable_backups(&three, 1),
+            vec![PathBuf::from("/b/temper-20250201-000000")]
+        );
+    }
+
+    #[test]
+    fn selection_total_only_counts_selected() {
+        let mut plan = CleanupPlan {
+            candidates: vec![
+                Candidate {
+                    category: Category::AptCache,
+                    target: "/var/cache/apt/archives".into(),
+                    size_bytes: 100,
+                    detail: String::new(),
+                    selected: true,
+                },
+                Candidate {
+                    category: Category::TmpFiles,
+                    target: "/tmp".into(),
+                    size_bytes: 50,
+                    detail: String::new(),
+                    selected: false,
+                },
+            ],
+            skipped: Vec::new(),
+        };
+        assert_eq!(plan.total_bytes(), 100);
+        plan.select_all(true);
+        assert_eq!(plan.total_bytes(), 150);
+    }
+}

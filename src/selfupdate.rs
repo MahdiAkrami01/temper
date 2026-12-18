@@ -1,0 +1,197 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+//! Version comparison and self-update. Updating downloads the matching
+//! prebuilt binary, verifies it against the release's `SHA256SUMS`, and swaps
+//! it into `/usr/local/bin/temper` atomically.
+
+use crate::sys::http;
+use crate::sys::Logger;
+use anyhow::{anyhow, Context, Result};
+use std::cmp::Ordering;
+use std::fs;
+use std::path::Path;
+
+pub const REPO: &str = "MahdiAkrami01/temper";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub struct SemVer {
+    pub major: u64,
+    pub minor: u64,
+    pub patch: u64,
+}
+
+impl SemVer {
+    /// Parse `2.2.0`, `v2.2.0`, or `2.2.0-rc1` (pre-release suffix ignored).
+    pub fn parse(text: &str) -> Option<Self> {
+        let t = text.trim().trim_start_matches(['v', 'V']);
+        let core = t.split(['-', '+']).next()?;
+        let mut parts = core.split('.');
+        let major = parts.next()?.parse().ok()?;
+        let minor = parts.next()?.parse().ok()?;
+        let patch = parts.next().unwrap_or("0").parse().ok()?;
+        Some(SemVer {
+            major,
+            minor,
+            patch,
+        })
+    }
+
+    #[allow(dead_code)]
+    pub fn label(self) -> String {
+        format!("{}.{}.{}", self.major, self.minor, self.patch)
+    }
+}
+
+pub fn compare(a: &str, b: &str) -> Option<Ordering> {
+    Some(SemVer::parse(a)?.cmp(&SemVer::parse(b)?))
+}
+
+/// True when `latest` is strictly greater than `current` (numeric, not
+/// lexicographic: 2.10.0 > 2.2.0).
+pub fn is_newer(latest: &str, current: &str) -> bool {
+    matches!(compare(latest, current), Some(Ordering::Greater))
+}
+
+pub fn asset_name() -> &'static str {
+    match std::env::consts::ARCH {
+        "aarch64" => "temper-linux-arm64",
+        _ => "temper-linux-amd64",
+    }
+}
+
+/// Pick the hex digest for `asset` out of a `SHA256SUMS` file.
+pub fn parse_sha256sums(text: &str, asset: &str) -> Option<String> {
+    for line in text.lines() {
+        let mut parts = line.split_whitespace();
+        let digest = parts.next()?;
+        let name = parts.next()?.trim_start_matches('*');
+        if name == asset && digest.len() == 64 && digest.chars().all(|c| c.is_ascii_hexdigit()) {
+            return Some(digest.to_ascii_lowercase());
+        }
+    }
+    None
+}
+
+pub fn sha256_hex(bytes: &[u8]) -> String {
+    use sha2::{Digest, Sha256};
+    let mut h = Sha256::new();
+    h.update(bytes);
+    let out = h.finalize();
+    let mut s = String::with_capacity(64);
+    for b in out {
+        use std::fmt::Write;
+        let _ = write!(&mut s, "{:02x}", b);
+    }
+    s
+}
+
+/// Check GitHub for a newer release. Returns the new version tag (without the
+/// leading `v`) when one exists.
+pub fn check_latest(current: &str, proxy: Option<&str>) -> Result<Option<String>> {
+    let tag = http::resolve_latest_tag(REPO, proxy)?;
+    let version = tag.trim().trim_start_matches(['v', 'V']).to_string();
+    if is_newer(&version, current) {
+        Ok(Some(version))
+    } else {
+        Ok(None)
+    }
+}
+
+/// Replace `/usr/local/bin/temper` with `bytes` atomically, keeping 0755.
+pub fn replace_self(bytes: &[u8], dest: &Path) -> Result<()> {
+    let parent = dest
+        .parent()
+        .ok_or_else(|| anyhow!("install path has no parent"))?;
+    fs::create_dir_all(parent)?;
+    let tmp = dest.with_extension(format!("new.{}", std::process::id()));
+    fs::write(&tmp, bytes)?;
+    use std::os::unix::fs::PermissionsExt;
+    fs::set_permissions(&tmp, fs::Permissions::from_mode(0o755))?;
+    fs::rename(&tmp, dest)?;
+    Ok(())
+}
+
+/// Download, verify and install the requested release version.
+pub fn perform_update(version: &str, proxy: Option<&str>, log: &Logger) -> Result<()> {
+    let tag = if version.starts_with('v') {
+        version.to_string()
+    } else {
+        format!("v{}", version)
+    };
+    let asset = asset_name();
+    let base = format!("https://github.com/{}/releases/download/{}", REPO, tag);
+    log.info(&format!("Downloading {} from {} ...", asset, tag));
+    let bytes = http::download_bytes(&format!("{}/{}", base, asset), proxy)
+        .with_context(|| format!("failed to download {}", asset))?;
+    let sums = http::download_bytes(&format!("{}/SHA256SUMS", base), proxy)
+        .context("failed to download SHA256SUMS")?;
+    let sums_text = String::from_utf8_lossy(&sums);
+    let expected = parse_sha256sums(&sums_text, asset)
+        .ok_or_else(|| anyhow!("no checksum for {} in SHA256SUMS", asset))?;
+    let actual = sha256_hex(&bytes);
+    if actual != expected {
+        return Err(anyhow!(
+            "checksum mismatch for {}: expected {}, got {}",
+            asset,
+            expected,
+            actual
+        ));
+    }
+    let dest = Path::new("/usr/local/bin/temper");
+    replace_self(&bytes, dest)?;
+    let _ = crate::sys::files::selinux_relabel(dest);
+    log.ok(&format!("Updated temper to {} at {}", tag, dest.display()));
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn semantic_version_comparison_is_numeric() {
+        assert!(is_newer("2.2.1", "2.2.0"));
+        assert!(is_newer("2.10.0", "2.2.0"));
+        assert!(!is_newer("2.2.0", "2.2.0"));
+        assert!(!is_newer("2.1.9", "2.2.0"));
+        assert!(is_newer("v3.0.0", "2.99.99"));
+        assert!(is_newer("2.2.0-rc1", "2.1.0"));
+        assert_eq!(compare("2.2.0", "2.2.0"), Some(Ordering::Equal));
+        assert_eq!(SemVer::parse("junk"), None);
+        assert_eq!(
+            SemVer::parse("v2.2.0-beta.1"),
+            Some(SemVer {
+                major: 2,
+                minor: 2,
+                patch: 0
+            })
+        );
+    }
+
+    #[test]
+    fn sha256sums_selects_the_right_asset() {
+        let sums = "\
+aaaa  temper-linux-amd64
+bbbb  temper-linux-arm64
+";
+        assert_eq!(parse_sha256sums(sums, "temper-linux-arm64"), None);
+        let long = format!("{}  temper-linux-amd64\n", "a".repeat(64));
+        assert_eq!(
+            parse_sha256sums(&long, "temper-linux-amd64"),
+            Some("a".repeat(64))
+        );
+        let arm = format!("{}  temper-linux-arm64\n", "b".repeat(64));
+        assert_eq!(
+            parse_sha256sums(&arm, "temper-linux-arm64"),
+            Some("b".repeat(64))
+        );
+    }
+
+    #[test]
+    fn sha256_hex_known_digest() {
+        assert_eq!(
+            sha256_hex(b"abc"),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+    }
+}

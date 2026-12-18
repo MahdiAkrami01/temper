@@ -1,0 +1,160 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+//! Read-only host diagnostics for the VPS inspector: hardware identity,
+//! virtualization flags, disks and kernel boot options.
+
+use std::fs;
+use std::path::Path;
+
+#[derive(Debug, Clone, Default)]
+pub struct DiskInfo {
+    pub name: String,
+    pub size_gb: f64,
+    pub rotational: bool,
+    pub model: String,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct VpsInfo {
+    pub virt: String,
+    pub product: String,
+    pub vendor: String,
+    pub board: String,
+    pub cpu_model: String,
+    pub cores: usize,
+    pub threads: usize,
+    pub flags: Vec<String>,
+    pub aes: bool,
+    pub virt_flags: bool,
+    pub mem_total_mb: u64,
+    pub swap_total_mb: u64,
+    pub disks: Vec<DiskInfo>,
+    pub kernel_cmdline: String,
+    pub timezone: String,
+    pub init: String,
+    pub pkg_mgr: String,
+}
+
+fn read_trim(path: &str) -> String {
+    fs::read_to_string(path)
+        .map(|s| s.trim().to_string())
+        .unwrap_or_default()
+}
+
+fn read_u64(path: &str) -> u64 {
+    read_trim(path).parse().unwrap_or(0)
+}
+
+pub fn parse_cpuinfo(text: &str) -> (String, usize, Vec<String>) {
+    let mut model = String::new();
+    let mut logical = 0usize;
+    let mut flags: Vec<String> = Vec::new();
+    for line in text.lines() {
+        if let Some((k, v)) = line.split_once(':') {
+            let key = k.trim();
+            let value = v.trim();
+            match key {
+                "processor" => logical += 1,
+                "model name" if model.is_empty() => model = value.to_string(),
+                "flags" if flags.is_empty() => {
+                    flags = value.split_whitespace().map(str::to_string).collect();
+                }
+                _ => {}
+            }
+        }
+    }
+    (model, logical, flags)
+}
+
+/// Parse `/sys/block/<dev>/size` (512-byte sectors) into GiB.
+pub fn sectors_to_gb(sectors: u64) -> f64 {
+    sectors as f64 * 512.0 / (1024.0 * 1024.0 * 1024.0)
+}
+
+pub fn collect() -> VpsInfo {
+    let cpuinfo = fs::read_to_string("/proc/cpuinfo").unwrap_or_default();
+    let (cpu_model, threads, flags) = parse_cpuinfo(&cpuinfo);
+    let cores = crate::sys::cpu_cores();
+
+    let mem_total_kb = crate::sys::meminfo_kb("MemTotal");
+    let swap_total_kb = crate::sys::meminfo_kb("SwapTotal");
+
+    let mut disks = Vec::new();
+    if let Ok(rd) = fs::read_dir("/sys/block") {
+        let mut names: Vec<String> = rd
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().to_string())
+            .filter(|n| !n.starts_with("loop") && !n.starts_with("ram") && !n.starts_with("zram"))
+            .collect();
+        names.sort();
+        for name in names {
+            let base = format!("/sys/block/{}", name);
+            if !Path::new(&base).exists() {
+                continue;
+            }
+            disks.push(DiskInfo {
+                size_gb: sectors_to_gb(read_u64(&format!("{}/size", base))),
+                rotational: read_u64(&format!("{}/queue/rotational", base)) == 1,
+                model: read_trim(&format!("{}/device/model", base)),
+                name,
+            });
+        }
+    }
+
+    let virt_flag = flags
+        .iter()
+        .any(|f| f == "vmx" || f == "svm" || f == "hypervisor");
+    let aes = flags.iter().any(|f| f == "aes");
+    let hypervisor = crate::sys::EnvInfo::detect();
+
+    VpsInfo {
+        virt: hypervisor.virt_type,
+        product: read_trim("/sys/class/dmi/id/product_name"),
+        vendor: read_trim("/sys/class/dmi/id/sys_vendor"),
+        board: read_trim("/sys/class/dmi/id/board_name"),
+        cpu_model,
+        cores,
+        threads,
+        aes,
+        virt_flags: virt_flag,
+        flags,
+        mem_total_mb: mem_total_kb / 1024,
+        swap_total_mb: swap_total_kb / 1024,
+        disks,
+        kernel_cmdline: read_trim("/proc/cmdline"),
+        timezone: read_trim("/etc/timezone"),
+        init: if Path::new("/run/systemd/system").exists() {
+            "systemd".into()
+        } else {
+            "sysv/openrc".into()
+        },
+        pkg_mgr: hypervisor.pkg_mgr,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cpuinfo_parses_model_threads_and_flags() {
+        let text = "\
+processor\t: 0
+model name\t: AMD EPYC 7763
+flags\t\t: fpu vme aes vmx
+
+processor\t: 1
+model name\t: AMD EPYC 7763
+";
+        let (model, threads, flags) = parse_cpuinfo(text);
+        assert_eq!(model, "AMD EPYC 7763");
+        assert_eq!(threads, 2);
+        assert!(flags.contains(&"aes".to_string()));
+        assert!(flags.contains(&"vmx".to_string()));
+    }
+
+    #[test]
+    fn sectors_convert_to_gib() {
+        assert!((sectors_to_gb(2 * 1024 * 1024) - 1.0).abs() < 0.001);
+    }
+}

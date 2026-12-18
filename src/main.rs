@@ -1,13 +1,26 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
+mod audit;
+mod cleanup;
 mod cli;
 mod config;
+mod cronjobs;
+mod fail2ban;
+mod firewall;
 mod health;
+mod logs;
 mod manifest;
 mod modules;
+mod netinfo;
+mod pkglist;
+mod procs;
+mod quick;
+mod selfupdate;
+mod services;
 mod sys;
 mod tui;
 mod uninstall;
+mod vpsinfo;
 
 use clap::Parser;
 use cli::Cli;
@@ -348,8 +361,35 @@ fn real_main() -> i32 {
         return 0;
     }
 
+    let explicit_proxy =
+        if ctx.settings.flag("proxy_enabled") && !ctx.settings.proxy_url.trim().is_empty() {
+            Some(ctx.settings.proxy_url.clone())
+        } else {
+            None
+        };
+
+    if cli.check_update {
+        match crate::selfupdate::check_latest(env!("CARGO_PKG_VERSION"), explicit_proxy.as_deref())
+        {
+            Ok(Some(latest)) => ctx.log.ok(&format!(
+                "Update available: v{} (installed v{})",
+                latest,
+                env!("CARGO_PKG_VERSION")
+            )),
+            Ok(None) => ctx.log.ok(&format!(
+                "temper v{} is up to date",
+                env!("CARGO_PKG_VERSION")
+            )),
+            Err(e) => ctx
+                .log
+                .warn(&format!("Could not check for updates (offline?): {}", e)),
+        }
+        return 0;
+    }
+
     let has_proxy_action = cli.proxy_off || cli.proxy_on.is_some();
-    let has_action = has_proxy_action || cli.confirm_ssh || cli.uninstall.is_some();
+    let has_action =
+        has_proxy_action || cli.confirm_ssh || cli.uninstall.is_some() || cli.update || cli.cleanup;
     if !unattended && !has_action && !cli.install && !std::io::stdin().is_terminal() {
         if reattach_tty() {
             // stdin now points at the controlling terminal
@@ -378,6 +418,86 @@ fn real_main() -> i32 {
             return 1;
         }
         return 0;
+    }
+
+    if cli.update {
+        match crate::selfupdate::check_latest(env!("CARGO_PKG_VERSION"), explicit_proxy.as_deref())
+        {
+            Ok(Some(latest)) => {
+                if dry_run {
+                    ctx.log.info(&format!(
+                        "[dry-run] would update temper v{} to v{}",
+                        env!("CARGO_PKG_VERSION"),
+                        latest
+                    ));
+                    return 0;
+                }
+                match crate::selfupdate::perform_update(
+                    &latest,
+                    explicit_proxy.as_deref(),
+                    &ctx.log,
+                ) {
+                    Ok(()) => return 0,
+                    Err(e) => {
+                        ctx.log.error(&format!("Update failed: {}", e));
+                        return 1;
+                    }
+                }
+            }
+            Ok(None) => {
+                ctx.log.ok(&format!(
+                    "temper v{} is already up to date",
+                    env!("CARGO_PKG_VERSION")
+                ));
+                return 0;
+            }
+            Err(e) => {
+                ctx.log
+                    .error(&format!("Could not check for updates: {}", e));
+                return 1;
+            }
+        }
+    }
+
+    if cli.cleanup {
+        ctx.log.section("Disk cleanup");
+        let plan = crate::cleanup::scan(&ctx.backup_root);
+        if plan.candidates.is_empty() {
+            ctx.log.ok("Nothing to clean — the disk is already tidy");
+            return 0;
+        }
+        for cand in plan.candidates.iter().filter(|c| c.selected) {
+            ctx.log.info(&format!(
+                "{} {}  {:<17} {} ({})",
+                if dry_run { "[dry-run]" } else { "clean" },
+                crate::cleanup::format_size(cand.size_bytes),
+                cand.category.label(),
+                cand.target,
+                cand.detail
+            ));
+        }
+        if dry_run {
+            ctx.log.info(&format!(
+                "[dry-run] would reclaim ~{} across {} item(s); nothing deleted",
+                crate::cleanup::format_size(plan.total_bytes()),
+                plan.candidates.iter().filter(|c| c.selected).count()
+            ));
+            return 0;
+        }
+        match crate::cleanup::apply(&mut ctx, &plan) {
+            Ok(n) => {
+                ctx.log.ok(&format!(
+                    "Cleanup completed: {} action(s), reclaimed ~{}",
+                    n,
+                    crate::cleanup::format_size(plan.total_bytes())
+                ));
+                return 0;
+            }
+            Err(e) => {
+                ctx.log.error(&format!("Cleanup failed: {}", e));
+                return 1;
+            }
+        }
     }
 
     if cli.confirm_ssh {
