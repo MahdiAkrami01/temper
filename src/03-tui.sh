@@ -7,6 +7,7 @@ TUI_ENGINE="ansi"
 TUI_HEIGHT=22
 TUI_WIDTH=80
 TUI_TEXT_WIDTH=72
+TUI_BACKTITLE=""
 
 tui_init() {
   TUI_ENGINE="ansi"
@@ -63,7 +64,19 @@ tui_init() {
       TUI_TEXT_WIDTH=40
     fi
   fi
+  tui_refresh_backtitle
   log_debug "TUI engine: $TUI_ENGINE (${TUI_WIDTH}x${TUI_HEIGHT})"
+}
+
+# Context line shown on top of every whiptail dialog.
+tui_refresh_backtitle() {
+  local proxy_badge="OFF" host=""
+  if declare -F proxy_badge_text >/dev/null 2>&1; then
+    proxy_badge=$(proxy_badge_text 2>/dev/null || true)
+    [ -n "$proxy_badge" ] || proxy_badge="OFF"
+  fi
+  host=$(hostname 2>/dev/null || printf 'unknown')
+  TUI_BACKTITLE=" temper ${TEMPER_VERSION} | ${OS_ID:-linux}${OS_VERSION_ID:+ ${OS_VERSION_ID}} | Proxy: ${proxy_badge} | Host: ${host} "
 }
 
 # Echo "on" when the given value is truthy, otherwise "off" (for checklists).
@@ -132,7 +145,7 @@ tui_msgbox() {
     # moves focus away from <Ok> and a plain Enter no longer dismisses the box.
     local wrapped
     wrapped=$(tui_wrap_text "$text")
-    whiptail --title "$title" --msgbox "${wrapped}"$'\n' "$TUI_HEIGHT" "$TUI_WIDTH" 3>&1 1>&2 2>&3 || true
+    whiptail --backtitle "$TUI_BACKTITLE" --title "$title" --msgbox "${wrapped}"$'\n' "$TUI_HEIGHT" "$TUI_WIDTH" 3>&1 1>&2 2>&3 || true
   else
     {
       printf '\n============================================================\n'
@@ -207,7 +220,7 @@ tui_yesno() {
     fi
     local wrapped rc=0
     wrapped=$(tui_wrap_text "$text")
-    whiptail --title "$title" "${extra[@]}" --yesno "${wrapped}"$'\n' "$TUI_HEIGHT" "$TUI_WIDTH" 3>&1 1>&2 2>&3 || rc=$?
+    whiptail --backtitle "$TUI_BACKTITLE" --title "$title" "${extra[@]}" --yesno "${wrapped}"$'\n' "$TUI_HEIGHT" "$TUI_WIDTH" 3>&1 1>&2 2>&3 || rc=$?
     if [ "$rc" -eq 0 ]; then
       return 0
     elif [ "$rc" -eq 1 ]; then
@@ -241,7 +254,7 @@ tui_inputbox() {
   if [ "$TUI_ENGINE" = "whiptail" ]; then
     local wrapped result=""
     wrapped=$(tui_wrap_text "$prompt")
-    if result=$(whiptail --title "$title" --inputbox "${wrapped}"$'\n' "$TUI_HEIGHT" "$TUI_WIDTH" "$default" 3>&1 1>&2 2>&3); then
+    if result=$(whiptail --backtitle "$TUI_BACKTITLE" --title "$title" --inputbox "${wrapped}"$'\n' "$TUI_HEIGHT" "$TUI_WIDTH" "$default" 3>&1 1>&2 2>&3); then
       printf '%s\n' "$result"
       return 0
     fi
@@ -270,7 +283,7 @@ tui_passwordbox() {
   if [ "$TUI_ENGINE" = "whiptail" ]; then
     local wrapped result=""
     wrapped=$(tui_wrap_text "$prompt")
-    if result=$(whiptail --title "$title" --passwordbox "${wrapped}"$'\n' "$TUI_HEIGHT" "$TUI_WIDTH" 3>&1 1>&2 2>&3); then
+    if result=$(whiptail --backtitle "$TUI_BACKTITLE" --title "$title" --passwordbox "${wrapped}"$'\n' "$TUI_HEIGHT" "$TUI_WIDTH" 3>&1 1>&2 2>&3); then
       printf '%s\n' "$result"
       return 0
     fi
@@ -415,7 +428,7 @@ tui_menu() {
       height="$TUI_HEIGHT"
     fi
     local result=""
-    if result=$(whiptail --title "$title" --menu "${wrapped_prompt}"$'\n' "$height" "$TUI_WIDTH" "$list_height" "${args[@]}" 3>&1 1>&2 2>&3); then
+    if result=$(whiptail --backtitle "$TUI_BACKTITLE" --title "$title" --menu "${wrapped_prompt}"$'\n' "$height" "$TUI_WIDTH" "$list_height" "${args[@]}" 3>&1 1>&2 2>&3); then
       printf '%s\n' "$result"
       return 0
     fi

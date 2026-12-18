@@ -292,8 +292,113 @@ proxy_remove_all() {
   log_ok "temper-managed proxy configuration removed"
 }
 
+# --- TUI switch -------------------------------------------------------------
+# Global, not saved: set when the user turns the proxy OFF from the TUI.
+PROXY_DISABLED_FOR_RUN=0
+
+# proxy_switch_menu <live|plan>
+#   live: on/off are applied to the system immediately (dashboard)
+#   plan: on/off only change what the upcoming run will do
+proxy_switch_menu() {
+  local mode="${1:-live}"
+  local status="" choice="" url=""
+  local -a items=(
+    "on" "Enable / Turn ON (one step when a URL is saved)"
+    "off" "Disable / Turn OFF (keeps the URL saved)"
+    "edit" "Edit URL and targets"
+    "session" "Use for this run only (session)"
+  )
+  if [ "$mode" = "plan" ]; then
+    items=("done" "Continue with these settings" "${items[@]}")
+  fi
+  status=$(proxy_badge_text)
+  if ! choice=$(tui_menu "Proxy switch" "Current status: ${status}
+Saved URL: ${TEMPER_PROXY_URL:-none}" "${items[@]}"); then
+    return 1
+  fi
+  case "$choice" in
+    done)
+      return 0
+      ;;
+    on)
+      if [ -z "${TEMPER_PROXY_URL:-}" ]; then
+        if ! url=$(tui_inputbox "Proxy URL" "Proxy URL (http://, https://, socks5://, socks5h://):" ""); then
+          return 1
+        fi
+        TEMPER_PROXY_URL="$url"
+      fi
+      if ! valid_proxy_url "$TEMPER_PROXY_URL"; then
+        tui_msgbox "Invalid proxy URL" "The URL '${TEMPER_PROXY_URL}' is not valid."
+        return 1
+      fi
+      TEMPER_PROXY_ENABLED=1
+      PROXY_DISABLED_FOR_RUN=0
+      if [ "$mode" = "live" ]; then
+        if [ "${TEMPER_PROXY_SCOPE,,}" = "session" ]; then
+          proxy_export_session
+          log_ok "Proxy exported for this run only"
+        elif ! module_proxy_run; then
+          tui_msgbox "Proxy error" "Could not apply the proxy configuration. See ${LOG_FILE} for details."
+        fi
+      fi
+      ;;
+    off)
+      TEMPER_PROXY_ENABLED=0
+      PROXY_DISABLED_FOR_RUN=1
+      if [ "$mode" = "live" ]; then
+        if proxy_remove_all; then
+          log_ok "Proxy is OFF (URL kept for later)"
+        else
+          tui_msgbox "Proxy error" "Could not remove the proxy configuration. See ${LOG_FILE} for details."
+        fi
+      fi
+      ;;
+    edit)
+      proxy_edit_settings || return 1
+      ;;
+    session)
+      if [ -z "${TEMPER_PROXY_URL:-}" ]; then
+        if ! url=$(tui_inputbox "Proxy URL" "Proxy URL for this run only:" ""); then
+          return 1
+        fi
+        TEMPER_PROXY_URL="$url"
+      fi
+      if ! valid_proxy_url "$TEMPER_PROXY_URL"; then
+        tui_msgbox "Invalid proxy URL" "The URL '${TEMPER_PROXY_URL}' is not valid."
+        return 1
+      fi
+      TEMPER_PROXY_SCOPE="session"
+      PROXY_DISABLED_FOR_RUN=0
+      proxy_export_session
+      ;;
+  esac
+  tui_refresh_backtitle
+  if [ "$mode" = "live" ] && ! is_dry_run; then
+    state_save || true
+  fi
+  return 0
+}
+
 # --- TUI configuration ------------------------------------------------------
 module_proxy_configure() {
+  local choice=""
+  while true; do
+    if ! choice=$(tui_menu "Proxy" "Status: $(proxy_badge_text)
+Saved URL: ${TEMPER_PROXY_URL:-none}" \
+      "done" "Continue with these settings" \
+      "switch" "Turn ON / OFF or use session only (one step)" \
+      "edit" "Edit URL, scope and targets"); then
+      return 1
+    fi
+    case "$choice" in
+      done) return 0 ;;
+      switch) proxy_switch_menu plan || return 1 ;;
+      edit) proxy_edit_settings || return 1 ;;
+    esac
+  done
+}
+
+proxy_edit_settings() {
   local url="" scope="" selected="" tag
   if ! url=$(tui_inputbox "Proxy configuration" "Proxy URL (http://, https://, socks5://, socks5h://, optional user:pass@host:port).
 Leave empty to skip proxy setup." "$TEMPER_PROXY_URL"); then
@@ -381,6 +486,10 @@ module_proxy_summary() {
 
 # --- Module entry point -----------------------------------------------------
 module_proxy_run() {
+  if [ "${PROXY_DISABLED_FOR_RUN:-0}" -eq 1 ]; then
+    log_info "Proxy was turned off in the switch - skipping the proxy module"
+    return 0
+  fi
   if is_true "$TEMPER_PROXY_REMOVE"; then
     log_info "Removing temper-managed proxy configuration"
     proxy_remove_all
