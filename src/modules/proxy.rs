@@ -629,6 +629,40 @@ pub fn run(ctx: &mut Ctx) -> Result<()> {
     Ok(())
 }
 
+pub fn uninstall(ctx: &mut Ctx, _purge_packages: bool) -> Result<()> {
+    crate::uninstall::apply_manifest_revert(ctx, "proxy");
+    for path in [
+        "/etc/apt/apt.conf.d/99proxy",
+        "/etc/profile.d/99-temper-proxy.sh",
+        "/etc/systemd/system/docker.service.d/http-proxy.conf",
+        "/etc/containers/containers.conf.d/99-temper-proxy.conf",
+    ] {
+        ctx.purge_file(path);
+    }
+    if !crate::uninstall::manifest_handled(ctx, "proxy", "/etc/dnf/dnf.conf") {
+        if let Ok(existing) = fs::read_to_string("/etc/dnf/dnf.conf") {
+            let (out, _) = dnf_conf_content(Some(&existing), "", "", "");
+            if out != existing {
+                ctx.purge_write_file("/etc/dnf/dnf.conf", 0o644, &out);
+            }
+        }
+    }
+    for pc in ["/etc/proxychains4.conf", "/etc/proxychains.conf"] {
+        if let Ok(text) = fs::read_to_string(pc) {
+            if text
+                .lines()
+                .next()
+                .map(|l| l.trim_start().starts_with("# Managed by temper"))
+                .unwrap_or(false)
+            {
+                ctx.purge_file(pc);
+            }
+        }
+    }
+    ctx.log.info("Proxy module reverted");
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

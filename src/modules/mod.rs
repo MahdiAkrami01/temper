@@ -67,6 +67,7 @@ pub fn run_selected(
         ));
         let started = Instant::now();
         let selected_memory = selected.iter().any(|m| m == "memory");
+        ctx.current_module = Some(module.clone());
         let result = match module.as_str() {
             "proxy" => proxy::run(ctx),
             "system" => system::run(ctx),
@@ -82,6 +83,13 @@ pub fn run_selected(
         let ms = started.elapsed().as_millis();
         let ok = result.is_ok();
         let error = result.err().map(|e| e.to_string());
+        ctx.current_module = None;
+        if ok {
+            ctx.mark_module_applied(module);
+        }
+        if let Err(e) = ctx.save_manifest() {
+            ctx.log.warn(&format!("Could not update manifest: {}", e));
+        }
         if ok {
             ctx.log
                 .ok(&format!("Module '{}' done in {}s", module, ms / 1000));

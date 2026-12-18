@@ -5,6 +5,7 @@ use crate::sys::cmd::have;
 use crate::sys::pkg::{pkg_is_installed, pm_install, pm_refresh_once};
 use crate::sys::{current_ssh_client_ip, valid_firewall_port, valid_port, Ctx};
 use anyhow::Result;
+use std::fs;
 use std::path::Path;
 use std::process::{Command, Stdio};
 
@@ -210,12 +211,37 @@ fn firewall_configure(ctx: &mut Ctx) -> Result<()> {
         ));
         return Ok(());
     }
+    let was_active = if ctx.env.os_family == "debian" {
+        Command::new("ufw")
+            .arg("status")
+            .output()
+            .map(|o| {
+                String::from_utf8_lossy(&o.stdout)
+                    .lines()
+                    .next()
+                    .map(|l| l.starts_with("Status: active"))
+                    .unwrap_or(false)
+            })
+            .unwrap_or(false)
+    } else {
+        Command::new("firewall-cmd")
+            .arg("--state")
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false)
+    };
     firewall_install_tool(ctx)?;
     if ctx.env.os_family == "debian" {
-        firewall_configure_ufw(ctx, &ports)
+        firewall_configure_ufw(ctx, &ports)?;
     } else {
-        firewall_configure_firewalld(ctx, &ports)
+        firewall_configure_firewalld(ctx, &ports)?;
     }
+    if !was_active {
+        ctx.record_meta("firewall_enabled_by_temper", "1");
+    }
+    Ok(())
 }
 
 const DOCKER_GUARD_SCRIPT: &str = r#"#!/bin/sh
@@ -789,6 +815,62 @@ pub fn run(ctx: &mut Ctx) -> Result<()> {
     } else {
         Ok(())
     }
+}
+
+pub fn uninstall(ctx: &mut Ctx, _purge_packages: bool) -> Result<()> {
+    let firewall_enabled_by_temper = ctx
+        .manifest_entry("security")
+        .and_then(|e| e.meta.get("firewall_enabled_by_temper").cloned())
+        .map(|v| is_truthy(&v))
+        .unwrap_or(false);
+    crate::uninstall::apply_manifest_revert(ctx, "security");
+    ctx.purge_file("/etc/fail2ban/jail.d/99-temper.local");
+    ctx.purge_file("/usr/local/sbin/temper-docker-firewall.sh");
+    ctx.purge_file("/etc/systemd/system/temper-docker-firewall.service");
+    if ctx.is_systemd() {
+        if systemd_unit_listed("temper-docker-firewall.service") {
+            let _ = ctx.run_cmd(
+                "Disable temper-docker-firewall.service",
+                &[
+                    "systemctl",
+                    "disable",
+                    "--now",
+                    "temper-docker-firewall.service",
+                ],
+            );
+        }
+        let _ = ctx.run_cmd(
+            "Reload systemd manager configuration",
+            &["systemctl", "daemon-reload"],
+        );
+    }
+    ctx.purge_file("/etc/apt/apt.conf.d/52-temper-unattended-upgrades");
+    if !crate::uninstall::manifest_handled(ctx, "security", "/etc/apt/apt.conf.d/20auto-upgrades") {
+        ctx.purge_file("/etc/apt/apt.conf.d/20auto-upgrades");
+    }
+    if !crate::uninstall::manifest_handled(ctx, "security", "/etc/dnf/automatic.conf") {
+        if let Ok(text) = fs::read_to_string("/etc/dnf/automatic.conf") {
+            if text.contains("Managed by temper") {
+                ctx.purge_file("/etc/dnf/automatic.conf");
+            }
+        }
+    }
+    if firewall_enabled_by_temper {
+        if have("ufw") {
+            let _ = ctx.run_cmd("Disable UFW firewall", &["ufw", "disable"]);
+        }
+        if have("firewall-cmd") && ctx.is_systemd() {
+            let _ = ctx.run_cmd(
+                "Stop and disable firewalld",
+                &["systemctl", "disable", "--now", "firewalld"],
+            );
+        }
+    } else {
+        ctx.log
+            .info("Firewall was not enabled by temper; leaving firewall state unchanged");
+    }
+    ctx.log.info("security module reverted");
+    Ok(())
 }
 
 #[cfg(test)]

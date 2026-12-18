@@ -212,8 +212,20 @@ fn set_timezone(ctx: &mut Ctx) -> Result<()> {
         ));
         return Ok(());
     }
+    let localtime_existed =
+        Path::new("/etc/localtime").exists() || std::fs::symlink_metadata("/etc/localtime").is_ok();
     ctx.backup_file("/etc/localtime");
+    let localtime_backup = ctx
+        .backup_root
+        .join("etc/localtime")
+        .to_string_lossy()
+        .to_string();
     let _ = files::symlink_force(Path::new(&zonefile), Path::new("/etc/localtime"));
+    if localtime_existed {
+        ctx.record_modified_path("/etc/localtime", &localtime_backup);
+    } else {
+        ctx.record_created_path("/etc/localtime");
+    }
     ctx.write_config_file("/etc/timezone", 0o644, &format!("{}\n", tz));
     ctx.log
         .ok(&format!("Timezone set to {} (non-systemd fallback)", tz));
@@ -585,4 +597,12 @@ pub fn summary(ctx: &Ctx) -> String {
         s.qemu_agent,
         ctx.env.virt_label()
     )
+}
+
+pub fn uninstall(ctx: &mut Ctx, _purge_packages: bool) -> Result<()> {
+    crate::uninstall::apply_manifest_revert(ctx, "system");
+    ctx.log.info(
+        "System module reverted (backed-up hosts, locale and timezone files restored; OS packages were not downgraded)",
+    );
+    Ok(())
 }

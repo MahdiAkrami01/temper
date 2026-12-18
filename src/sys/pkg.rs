@@ -94,8 +94,13 @@ fn pm_install_with(ctx: &mut Ctx, packages: &[String], no_recommends: bool) -> R
     if packages.is_empty() {
         return Ok(());
     }
+    let newly: Vec<String> = packages
+        .iter()
+        .filter(|p| !pkg_is_installed(ctx, p))
+        .cloned()
+        .collect();
     let joined = packages.join(" ");
-    match ctx.env.pkg_mgr.as_str() {
+    let result = match ctx.env.pkg_mgr.as_str() {
         "apt" => {
             let mut args: Vec<String> = vec!["apt-get".into(), "install".into(), "-y".into()];
             if no_recommends {
@@ -125,6 +130,39 @@ fn pm_install_with(ctx: &mut Ctx, packages: &[String], no_recommends: bool) -> R
                 format!("Install packages: {}", joined)
             };
             ctx.run_cmd(&desc, &args)
+        }
+        _ => {
+            ctx.log.error("No supported package manager found");
+            anyhow::bail!("No supported package manager found")
+        }
+    };
+    if result.is_ok() && !ctx.dry_run {
+        for package in newly {
+            ctx.record_package(&package);
+        }
+    }
+    result
+}
+
+pub fn pm_remove(ctx: &mut Ctx, packages: &[String]) -> Result<()> {
+    if packages.is_empty() {
+        return Ok(());
+    }
+    let joined = packages.join(" ");
+    match ctx.env.pkg_mgr.as_str() {
+        "apt" => ctx.run_cmd_env(
+            &format!("Remove packages: {}", joined),
+            &[("DEBIAN_FRONTEND", "noninteractive")],
+            &{
+                let mut args: Vec<String> = vec!["apt-get".into(), "remove".into(), "-y".into()];
+                args.extend(packages.iter().cloned());
+                args
+            },
+        ),
+        "dnf" => {
+            let mut args: Vec<String> = vec!["dnf".into(), "remove".into(), "-y".into()];
+            args.extend(packages.iter().cloned());
+            ctx.run_cmd(&format!("Remove packages: {}", joined), &args)
         }
         _ => {
             ctx.log.error("No supported package manager found");

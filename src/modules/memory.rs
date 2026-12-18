@@ -587,7 +587,8 @@ fn setup_swapfile(ctx: &mut Ctx) -> Result<()> {
         ctx.log
             .debug(&format!("Swapfile {} is already active", path));
     } else {
-        if !Path::new(&path).is_file() {
+        let swapfile_existed = Path::new(&path).is_file();
+        if !swapfile_existed {
             let mut allocated = false;
             if crate::sys::cmd::have("fallocate") {
                 let ok = Command::new("fallocate")
@@ -624,10 +625,14 @@ fn setup_swapfile(ctx: &mut Ctx) -> Result<()> {
             }
         }
         let _ = crate::sys::files::set_mode(Path::new(&path), 0o600);
+        if !swapfile_existed {
+            ctx.record_created_path(&path);
+        }
         ctx.run_cmd(&format!("Format swapfile {}", path), &["mkswap", &path])?;
+        let args = swapon_args(&prio, &path);
         ctx.run_cmd(
             &format!("Activate swapfile {} (priority {})", path, prio),
-            &["swapon", "-p", prio.as_str(), path.as_str()],
+            &args,
         )?;
         ctx.log
             .ok(&format!("Swapfile {} activated (priority {})", path, prio));
@@ -663,9 +668,143 @@ pub fn summary(ctx: &Ctx) -> String {
     out
 }
 
+pub fn swapon_args(prio: &str, path: &str) -> Vec<String> {
+    vec![
+        "swapon".to_string(),
+        "-p".to_string(),
+        prio.to_string(),
+        path.to_string(),
+    ]
+}
+
+fn remove_fstab_entry(ctx: &mut Ctx, path: &str) {
+    let Ok(existing) = fs::read_to_string("/etc/fstab") else {
+        return;
+    };
+    let mut out = String::new();
+    let mut changed = false;
+    for line in existing.lines() {
+        let first = line.split_whitespace().next().unwrap_or("");
+        if first == path {
+            changed = true;
+            continue;
+        }
+        out.push_str(line);
+        out.push('\n');
+    }
+    if changed {
+        ctx.purge_write_file("/etc/fstab", 0o644, &out);
+    }
+}
+
+fn swap_device_active(path: &str) -> bool {
+    Command::new("swapon")
+        .args(["--show=NAME", "--noheadings"])
+        .output()
+        .map(|o| {
+            String::from_utf8_lossy(&o.stdout)
+                .lines()
+                .any(|l| l.trim() == path)
+        })
+        .unwrap_or(false)
+}
+
+fn systemd_unit_present(unit: &str) -> bool {
+    Command::new("systemctl")
+        .args(["list-unit-files", "--no-legend", unit])
+        .output()
+        .map(|o| {
+            String::from_utf8_lossy(&o.stdout)
+                .lines()
+                .any(|l| l.starts_with(unit))
+        })
+        .unwrap_or(false)
+}
+
+pub fn uninstall(ctx: &mut Ctx, purge_packages: bool) -> Result<()> {
+    let _ = purge_packages;
+    let swap_path = ctx.settings.swapfile_path.trim().to_string();
+    let manifest = ctx.manifest_entry("memory");
+    let swap_created_by_temper = manifest
+        .as_ref()
+        .map(|m| m.created.iter().any(|p| p == &swap_path))
+        .unwrap_or(false);
+    let fallback_swap = manifest.is_none()
+        && !swap_path.is_empty()
+        && swap_path != "/"
+        && is_truthy(&ctx.settings.swapfile);
+
+    if crate::sys::is_zram_active() || crate::sys::zram_device_exists() {
+        if ctx.is_systemd() {
+            for unit in [
+                "dev-zram0.swap",
+                "systemd-zram-setup@zram0.service",
+                "zramswap.service",
+                "temper-zram.service",
+            ] {
+                if unit.starts_with("dev-zram0") || systemd_unit_present(unit) {
+                    let _ = ctx.run_cmd(&format!("Stop {}", unit), &["systemctl", "stop", unit]);
+                }
+            }
+        }
+        if crate::sys::is_zram_active() {
+            let _ = ctx.run_cmd("Turn off ZRAM swap", &["swapoff", "/dev/zram0"]);
+        }
+    }
+
+    if !swap_path.is_empty() && swap_path != "/" && swap_device_active(&swap_path) {
+        let _ = ctx.run_cmd(
+            &format!("Turn off swapfile {}", swap_path),
+            &["swapoff", &swap_path],
+        );
+    }
+
+    crate::uninstall::apply_manifest_revert(ctx, "memory");
+    for path in [
+        "/etc/systemd/zram-generator.conf",
+        "/etc/default/zramswap",
+        "/etc/modules-load.d/temper-zram.conf",
+        "/usr/local/sbin/temper-zram-setup",
+        "/etc/systemd/system/temper-zram.service",
+    ] {
+        ctx.purge_file(path);
+    }
+    if ctx.is_systemd() {
+        if systemd_unit_present("zramswap.service") {
+            let _ = ctx.run_cmd(
+                "Disable zramswap.service",
+                &["systemctl", "disable", "zramswap.service"],
+            );
+        }
+        if systemd_unit_present("temper-zram.service") {
+            let _ = ctx.run_cmd(
+                "Disable temper-zram.service",
+                &["systemctl", "disable", "temper-zram.service"],
+            );
+        }
+        let _ = ctx.run_cmd(
+            "Reload systemd manager configuration",
+            &["systemctl", "daemon-reload"],
+        );
+    }
+    if (swap_created_by_temper || fallback_swap) && !swap_path.is_empty() && swap_path != "/" {
+        remove_fstab_entry(ctx, &swap_path);
+        ctx.purge_file(&swap_path);
+    }
+    ctx.log.info("memory module reverted");
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn swapon_arguments_are_separate_tokens() {
+        let args = swapon_args("10", "/swapfile");
+        assert_eq!(args, vec!["swapon", "-p", "10", "/swapfile"]);
+        assert!(!args.iter().any(|a| a.contains(' ')));
+    }
 
     #[test]
     fn zram_size_formula_and_minimum() {

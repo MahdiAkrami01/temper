@@ -733,28 +733,567 @@ fn ensure_main_include(ctx: &mut Ctx) {
     ctx.write_config_file(main, 0o600, &content);
 }
 
-fn write_dropin(ctx: &mut Ctx, pw_auth: &str, root_login: &str) {
-    let s = ctx.settings.clone();
-    let port = ctx.ssh_port_effective.clone();
-    let content = format!(
+fn hardening_content(settings: &Settings, port: &str, pw_auth: &str, root_login: &str) -> String {
+    format!(
         "# Managed by temper - SSH hardening\nPort {}\nPermitRootLogin {}\nPasswordAuthentication {}\nPubkeyAuthentication yes\nKbdInteractiveAuthentication no\nPermitEmptyPasswords {}\nAllowTcpForwarding {}\nAllowAgentForwarding {}\nX11Forwarding {}\nMaxAuthTries {}\nLoginGraceTime {}\nClientAliveInterval {}\nClientAliveCountMax {}\n",
         port,
         root_login,
         pw_auth,
-        s.ssh_permit_empty_passwords,
-        s.ssh_allow_tcp_forwarding,
-        s.ssh_allow_agent_forwarding,
-        s.ssh_x11_forwarding,
-        s.ssh_max_auth_tries,
-        s.ssh_login_grace_time,
-        s.ssh_client_alive_interval,
-        s.ssh_client_alive_count_max
-    );
+        settings.ssh_permit_empty_passwords,
+        settings.ssh_allow_tcp_forwarding,
+        settings.ssh_allow_agent_forwarding,
+        settings.ssh_x11_forwarding,
+        settings.ssh_max_auth_tries,
+        settings.ssh_login_grace_time,
+        settings.ssh_client_alive_interval,
+        settings.ssh_client_alive_count_max
+    )
+}
+
+fn listen_dropin_content(port: &str) -> String {
+    format!(
+        "# Managed by temper - socket-activated SSH listening port\n[Socket]\nListenStream=\nListenStream={}\n",
+        port
+    )
+}
+
+fn write_dropin(ctx: &mut Ctx, pw_auth: &str, root_login: &str) {
+    let s = ctx.settings.clone();
+    let port = ctx.ssh_port_effective.clone();
+    let content = hardening_content(&s, &port, pw_auth, root_login);
     ctx.write_config_file(
         "/etc/ssh/sshd_config.d/99-temper-hardening.conf",
         0o644,
         &content,
     );
+}
+
+pub const SSH_GUARD_DIR: &str = "/var/lib/temper/ssh-guard";
+pub const SSH_GUARD_CONFIRM_BIN: &str = "/usr/local/sbin/temper-ssh-confirm";
+pub const SSH_GUARD_CRON: &str = "/etc/cron.d/temper-ssh-rollback";
+pub const SSH_GUARD_SERVICE: &str = "/etc/systemd/system/temper-ssh-rollback.service";
+pub const SSH_GUARD_TIMER: &str = "/etc/systemd/system/temper-ssh-rollback.timer";
+
+pub fn ssh_rollback_enabled(settings: &Settings, unattended: bool) -> bool {
+    let mode = settings.ssh_rollback.trim().to_ascii_lowercase();
+    match mode.as_str() {
+        "yes" | "1" | "true" | "on" => true,
+        "no" | "0" | "false" | "off" => false,
+        "" | "auto" => !unattended,
+        _ => false,
+    }
+}
+
+pub fn ssh_rollback_timeout(settings: &Settings) -> Result<u64> {
+    let raw = settings.ssh_rollback_timeout.trim();
+    let raw = if raw.is_empty() { "120" } else { raw };
+    if !raw.chars().all(|c| c.is_ascii_digit()) {
+        anyhow::bail!("invalid TEMPER_SSH_ROLLBACK_TIMEOUT '{}'", raw);
+    }
+    let secs: u64 = raw.parse().unwrap_or(0);
+    if !(10..=3600).contains(&secs) {
+        anyhow::bail!(
+            "TEMPER_SSH_ROLLBACK_TIMEOUT '{}' is outside 10-3600 seconds",
+            raw
+        );
+    }
+    Ok(secs)
+}
+
+pub fn ssh_rollback_validate(settings: &Settings) -> Result<()> {
+    let mode = settings.ssh_rollback.trim().to_ascii_lowercase();
+    if !matches!(
+        mode.as_str(),
+        "" | "auto" | "yes" | "no" | "1" | "0" | "true" | "false" | "on" | "off"
+    ) {
+        anyhow::bail!(
+            "Invalid TEMPER_SSH_ROLLBACK '{}' (auto | yes | no)",
+            settings.ssh_rollback
+        );
+    }
+    ssh_rollback_timeout(settings)?;
+    let auto = settings
+        .ssh_rollback_auto_disarm
+        .trim()
+        .to_ascii_lowercase();
+    if !matches!(
+        auto.as_str(),
+        "" | "auto" | "yes" | "no" | "1" | "0" | "true" | "false" | "on" | "off"
+    ) {
+        anyhow::bail!(
+            "Invalid TEMPER_SSH_ROLLBACK_AUTO_DISARM '{}' (1 | 0)",
+            settings.ssh_rollback_auto_disarm
+        );
+    }
+    Ok(())
+}
+
+pub fn watchdog_script() -> String {
+    r#"#!/bin/sh
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Managed by temper - temporary SSH lockout safety guard.
+set -eu
+
+GUARD_DIR="/var/lib/temper/ssh-guard"
+LOG_FILE="/var/log/temper.log"
+SSHD_MAIN="/etc/ssh/sshd_config"
+HARDENING="/etc/ssh/sshd_config.d/99-temper-hardening.conf"
+LISTEN="/etc/systemd/system/ssh.socket.d/listen.conf"
+CONFIRMED="$GUARD_DIR/confirmed"
+
+log_guard() {
+  printf '%s [ssh-guard] %s
+' "$(date -u '+%Y-%m-%dT%H:%M:%SZ')" "$1" >>"$LOG_FILE" 2>/dev/null || true
+}
+
+restore_one() {
+  target="$1"
+  snapshot="$2"
+  exists_flag="$3"
+  if [ -f "$exists_flag" ] && [ "$(cat "$exists_flag" 2>/dev/null || true)" = "1" ] && [ -f "$snapshot" ]; then
+    mkdir -p "$(dirname "$target")" 2>/dev/null || true
+    cp "$snapshot" "$target"
+    case "$target" in
+      "$SSHD_MAIN") chmod 0600 "$target" 2>/dev/null || true ;;
+      *) chmod 0644 "$target" 2>/dev/null || true ;;
+    esac
+    log_guard "Restored $target from rollback snapshot"
+  else
+    rm -f "$target"
+    log_guard "Removed newly created $target"
+  fi
+}
+
+disarm_and_cleanup() {
+  if command -v systemctl >/dev/null 2>&1; then
+    systemctl stop temper-ssh-rollback.timer temper-ssh-rollback.service >/dev/null 2>&1 || true
+    systemctl disable temper-ssh-rollback.timer temper-ssh-rollback.service >/dev/null 2>&1 || true
+  fi
+  rm -f /etc/systemd/system/temper-ssh-rollback.timer
+  rm -f /etc/systemd/system/temper-ssh-rollback.service
+  if [ -d /run/systemd/system ] && command -v systemctl >/dev/null 2>&1; then
+    systemctl daemon-reload >/dev/null 2>&1 || true
+  fi
+  rm -f /etc/cron.d/temper-ssh-rollback
+  rm -f /usr/local/sbin/temper-ssh-confirm
+  rm -rf "$GUARD_DIR"
+}
+
+restore_ssh() {
+  old_port="$(cat "$GUARD_DIR/old_port" 2>/dev/null || true)"
+  [ -n "$old_port" ] || old_port="22"
+  restore_one "$SSHD_MAIN" "$GUARD_DIR/orig/sshd_config" "$GUARD_DIR/exists.sshd_config"
+  restore_one "$HARDENING" "$GUARD_DIR/orig/99-temper-hardening.conf" "$GUARD_DIR/exists.hardening"
+  restore_one "$LISTEN" "$GUARD_DIR/orig/listen.conf" "$GUARD_DIR/exists.listen"
+  if command -v ufw >/dev/null 2>&1 && ufw status 2>/dev/null | grep -q '^Status: active'; then
+    ufw allow "${old_port}/tcp" >/dev/null 2>&1 || true
+  fi
+  if command -v firewall-cmd >/dev/null 2>&1 && firewall-cmd --state >/dev/null 2>&1; then
+    firewall-cmd --permanent --add-port="${old_port}/tcp" >/dev/null 2>&1 || true
+    firewall-cmd --reload >/dev/null 2>&1 || true
+  fi
+  if [ -d /run/systemd/system ] && command -v systemctl >/dev/null 2>&1; then
+    systemctl daemon-reload >/dev/null 2>&1 || true
+    for unit in ssh.socket ssh.service sshd.service; do
+      if systemctl list-unit-files --no-legend "$unit" 2>/dev/null | grep -q "^${unit}"; then
+        systemctl restart "$unit" >/dev/null 2>&1 || true
+      fi
+    done
+  fi
+  log_guard "SSH rollback completed (restored old configuration and reopened port ${old_port}/tcp)"
+}
+
+new_login_detected() {
+  armed_at="$(cat "$GUARD_DIR/armed_at" 2>/dev/null || true)"
+  [ -n "$armed_at" ] || armed_at="0"
+  if command -v journalctl >/dev/null 2>&1; then
+    if journalctl --since "@${armed_at}" -u ssh -u sshd -t sshd -t sshd-session --no-pager 2>/dev/null | grep -Eq 'Accepted (publickey|password|keyboard-interactive)'; then
+      return 0
+    fi
+  else
+    for auth_log in /var/log/auth.log /var/log/secure; do
+      if [ -r "$auth_log" ] && grep -Eq 'Accepted (publickey|password|keyboard-interactive)' "$auth_log" 2>/dev/null; then
+        return 0
+      fi
+    done
+  fi
+  return 1
+}
+
+case "${1:-}" in
+  --confirm)
+    mkdir -p "$GUARD_DIR" 2>/dev/null || true
+    : >"$CONFIRMED"
+    log_guard "SSH rollback guard confirmed manually"
+    disarm_and_cleanup
+    exit 0
+    ;;
+  --rollback)
+    log_guard "SSH rollback triggered manually"
+    restore_ssh
+    disarm_and_cleanup
+    exit 0
+    ;;
+esac
+
+if [ -e "$CONFIRMED" ]; then
+  log_guard "SSH rollback guard confirmed"
+  disarm_and_cleanup
+  exit 0
+fi
+
+auto_disarm="$(cat "$GUARD_DIR/auto_disarm" 2>/dev/null || true)"
+if [ "${auto_disarm:-1}" = "1" ] && new_login_detected; then
+  log_guard "SSH rollback guard disarmed automatically: new SSH login detected"
+  disarm_and_cleanup
+  exit 0
+fi
+
+deadline="$(cat "$GUARD_DIR/deadline" 2>/dev/null || true)"
+if [ -n "$deadline" ]; then
+  now="$(date +%s)"
+  if [ "$now" -ge "$deadline" ]; then
+    log_guard "SSH rollback guard deadline reached without verification - rolling back"
+    restore_ssh
+    disarm_and_cleanup
+    exit 0
+  fi
+fi
+exit 0
+"#
+    .to_string()
+}
+
+fn confirm_script() -> String {
+    r#"#!/bin/sh
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Managed by temper - confirm and disarm the temporary SSH rollback guard.
+set -eu
+GUARD_DIR="/var/lib/temper/ssh-guard"
+if [ -x "$GUARD_DIR/watchdog.sh" ]; then
+  exec /bin/sh "$GUARD_DIR/watchdog.sh" --confirm
+fi
+if [ ! -d "$GUARD_DIR" ]; then
+  printf 'temper-ssh-confirm: no active SSH rollback guard
+'
+  exit 0
+fi
+rm -f /etc/systemd/system/temper-ssh-rollback.timer /etc/systemd/system/temper-ssh-rollback.service /etc/cron.d/temper-ssh-rollback /usr/local/sbin/temper-ssh-confirm
+if [ -d /run/systemd/system ] && command -v systemctl >/dev/null 2>&1; then
+  systemctl stop temper-ssh-rollback.timer temper-ssh-rollback.service >/dev/null 2>&1 || true
+  systemctl daemon-reload >/dev/null 2>&1 || true
+fi
+rm -rf "$GUARD_DIR"
+"#
+    .to_string()
+}
+
+fn write_direct(path: &str, mode: u32, content: &str) -> Result<()> {
+    let p = Path::new(path);
+    if let Some(parent) = p.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    fs::write(p, content)?;
+    fs::set_permissions(p, fs::Permissions::from_mode(mode))?;
+    let _ = crate::sys::files::selinux_relabel(p);
+    Ok(())
+}
+
+fn snapshot_file(target: &str, orig_name: &str, exists_flag: &str) -> Result<()> {
+    let guard = Path::new(SSH_GUARD_DIR);
+    let orig_dir = guard.join("orig");
+    fs::create_dir_all(&orig_dir)?;
+    let target_path = Path::new(target);
+    let exists = fs::symlink_metadata(target_path).is_ok();
+    fs::write(
+        guard.join(exists_flag),
+        if exists {
+            "1
+"
+        } else {
+            "0
+"
+        },
+    )?;
+    if exists {
+        fs::copy(target_path, orig_dir.join(orig_name))?;
+    } else {
+        let _ = fs::remove_file(orig_dir.join(orig_name));
+    }
+    Ok(())
+}
+
+fn current_sshd_port() -> String {
+    let bin = ssh_detect_binary();
+    if !bin.is_empty() {
+        if let Ok(out) = Command::new(&bin)
+            .arg("-T")
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .output()
+        {
+            for line in String::from_utf8_lossy(&out.stdout).lines() {
+                let mut parts = line.split_whitespace();
+                if parts.next() == Some("port") {
+                    if let Some(p) = parts.next() {
+                        if valid_port(p) {
+                            return p.to_string();
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if let Ok(text) = fs::read_to_string("/etc/ssh/sshd_config") {
+        for line in text.lines() {
+            let t = line.trim();
+            if let Some(rest) = t.strip_prefix("Port ") {
+                let p = rest.trim();
+                if valid_port(p) {
+                    return p.to_string();
+                }
+            }
+        }
+    }
+    "22".to_string()
+}
+
+fn socket_uses_dropin(ctx: &Ctx) -> bool {
+    ctx.is_systemd()
+        && unit_file_exists("ssh.socket")
+        && (ctx.service_enabled("ssh.socket") || ctx.service_active("ssh.socket"))
+}
+
+fn arm_guard(ctx: &mut Ctx, old_port: &str) -> Result<()> {
+    if ctx.dry_run {
+        return Ok(());
+    }
+    let guard = Path::new(SSH_GUARD_DIR);
+    let already_armed = guard.join("armed_at").exists();
+    fs::create_dir_all(guard)?;
+    fs::set_permissions(guard, fs::Permissions::from_mode(0o700))?;
+    if !already_armed {
+        snapshot_file("/etc/ssh/sshd_config", "sshd_config", "exists.sshd_config")?;
+        snapshot_file(
+            "/etc/ssh/sshd_config.d/99-temper-hardening.conf",
+            "99-temper-hardening.conf",
+            "exists.hardening",
+        )?;
+        snapshot_file(
+            "/etc/systemd/system/ssh.socket.d/listen.conf",
+            "listen.conf",
+            "exists.listen",
+        )?;
+        fs::write(
+            guard.join("old_port"),
+            format!(
+                "{}
+",
+                old_port
+            ),
+        )?;
+    }
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let timeout = ssh_rollback_timeout(&ctx.settings)?;
+    let auto_disarm = if is_truthy(&ctx.settings.ssh_rollback_auto_disarm) {
+        "1"
+    } else {
+        "0"
+    };
+    fs::write(
+        guard.join("armed_at"),
+        format!(
+            "{}
+",
+            now
+        ),
+    )?;
+    fs::write(
+        guard.join("deadline"),
+        format!(
+            "{}
+",
+            now + timeout
+        ),
+    )?;
+    fs::write(
+        guard.join("auto_disarm"),
+        format!(
+            "{}
+",
+            auto_disarm
+        ),
+    )?;
+    let _ = fs::remove_file(guard.join("confirmed"));
+    write_direct(
+        &guard.join("watchdog.sh").to_string_lossy(),
+        0o700,
+        &watchdog_script(),
+    )?;
+    write_direct(SSH_GUARD_CONFIRM_BIN, 0o755, &confirm_script())?;
+
+    let service = "[Unit]\nDescription=temper temporary SSH rollback safety guard\n\n[Service]\nType=oneshot\nExecStart=/var/lib/temper/ssh-guard/watchdog.sh\n";
+    let timer = "[Unit]\nDescription=temper temporary SSH rollback safety guard timer\n\n[Timer]\nOnActiveSec=10s\nOnUnitActiveSec=10s\nAccuracySec=1s\nUnit=temper-ssh-rollback.service\n\n[Install]\nWantedBy=timers.target\n";
+    let mut scheduled = false;
+    if ctx.is_systemd() {
+        write_direct(SSH_GUARD_SERVICE, 0o644, service)?;
+        write_direct(SSH_GUARD_TIMER, 0o644, timer)?;
+        let reload = ctx.run_cmd(
+            "Reload systemd for SSH rollback guard",
+            &["systemctl", "daemon-reload"],
+        );
+        let start = reload.and_then(|_| {
+            ctx.run_cmd(
+                "Enable and start SSH rollback guard timer",
+                &["systemctl", "enable", "--now", "temper-ssh-rollback.timer"],
+            )
+        });
+        if start.is_ok() {
+            scheduled = true;
+        } else {
+            ctx.log
+                .warn("SSH rollback guard timer failed to start; falling back to cron.d watchdog");
+            let _ = ctx.run_cmd(
+                "Stop failed SSH rollback guard timer",
+                &[
+                    "systemctl",
+                    "disable",
+                    "--now",
+                    "temper-ssh-rollback.timer",
+                    "temper-ssh-rollback.service",
+                ],
+            );
+        }
+    }
+    if !scheduled {
+        write_direct(
+            SSH_GUARD_CRON,
+            0o644,
+            "* * * * * root /var/lib/temper/ssh-guard/watchdog.sh
+",
+        )?;
+        ctx.log
+            .info("SSH rollback guard scheduled via /etc/cron.d/temper-ssh-rollback");
+    }
+    ctx.ssh_guard_armed = true;
+    ctx.log.ok(&format!(
+        "SSH auto-rollback guard armed (old port {}, timeout {}s; confirm with: sudo temper-ssh-confirm)",
+        old_port, timeout
+    ));
+    Ok(())
+}
+
+fn harden_will_modify_config(ctx: &Ctx, pw_auth: &str, root_login: &str, port: &str) -> bool {
+    let s = &ctx.settings;
+    let expected = hardening_content(s, port, pw_auth, root_login);
+    let dropin_same = fs::read_to_string("/etc/ssh/sshd_config.d/99-temper-hardening.conf")
+        .map(|c| c == expected)
+        .unwrap_or(false);
+    let main_ok = fs::read_to_string("/etc/ssh/sshd_config")
+        .map(|c| main_include_ok(&c))
+        .unwrap_or(true);
+    let listen_same = if socket_uses_dropin(ctx) {
+        fs::read_to_string("/etc/systemd/system/ssh.socket.d/listen.conf")
+            .map(|c| c == listen_dropin_content(port))
+            .unwrap_or(false)
+    } else {
+        true
+    };
+    !(dropin_same && main_ok && listen_same)
+}
+
+pub fn guard_active() -> bool {
+    Path::new(SSH_GUARD_DIR).exists()
+}
+
+pub fn guard_deadline_epoch() -> Option<u64> {
+    fs::read_to_string(Path::new(SSH_GUARD_DIR).join("deadline"))
+        .ok()
+        .and_then(|t| t.trim().parse::<u64>().ok())
+}
+
+pub fn confirm_guard(ctx: &mut Ctx) -> Result<()> {
+    if ctx.dry_run {
+        ctx.log
+            .info("[dry-run] would confirm and disarm the SSH rollback guard");
+        return Ok(());
+    }
+    let watchdog = Path::new(SSH_GUARD_DIR).join("watchdog.sh");
+    if watchdog.exists() {
+        ctx.run_cmd(
+            "Confirm and disarm SSH rollback guard",
+            &["/bin/sh", watchdog.to_string_lossy().as_ref(), "--confirm"],
+        )?;
+        ctx.ssh_guard_armed = false;
+        ctx.log.ok("SSH rollback guard disarmed");
+        return Ok(());
+    }
+    let leftovers = [
+        SSH_GUARD_SERVICE,
+        SSH_GUARD_TIMER,
+        SSH_GUARD_CRON,
+        SSH_GUARD_CONFIRM_BIN,
+    ];
+    let mut removed = false;
+    for path in leftovers {
+        if Path::new(path).exists() {
+            ctx.purge_file(path);
+            removed = true;
+        }
+    }
+    if removed && ctx.is_systemd() {
+        let _ = ctx.run_cmd(
+            "Reload systemd after removing SSH rollback guard",
+            &["systemctl", "daemon-reload"],
+        );
+    }
+    ctx.ssh_guard_armed = false;
+    if removed {
+        ctx.log.ok("Removed leftover SSH rollback guard files");
+    } else {
+        ctx.log.info("No active SSH rollback guard");
+    }
+    Ok(())
+}
+
+pub fn watchdog_action(action: &str) -> Result<()> {
+    let watchdog = Path::new(SSH_GUARD_DIR).join("watchdog.sh");
+    if !watchdog.exists() {
+        anyhow::bail!("No active SSH rollback guard");
+    }
+    let status = Command::new("/bin/sh")
+        .arg(&watchdog)
+        .arg(action)
+        .status()?;
+    if !status.success() {
+        anyhow::bail!("SSH rollback watchdog action '{}' failed", action);
+    }
+    Ok(())
+}
+
+#[allow(dead_code)]
+pub fn rollback_guard_now(ctx: &mut Ctx) -> Result<()> {
+    if ctx.dry_run {
+        ctx.log
+            .info("[dry-run] would trigger immediate SSH rollback from the guard");
+        return Ok(());
+    }
+    let watchdog = Path::new(SSH_GUARD_DIR).join("watchdog.sh");
+    if !watchdog.exists() {
+        ctx.log.warn("No active SSH rollback guard to roll back");
+        return Ok(());
+    }
+    ctx.run_cmd(
+        "Trigger immediate SSH rollback",
+        &["/bin/sh", watchdog.to_string_lossy().as_ref(), "--rollback"],
+    )?;
+    ctx.ssh_guard_armed = false;
+    ctx.log
+        .ok("SSH rollback guard restored the previous SSH configuration");
+    Ok(())
 }
 
 fn selinux_port(ctx: &mut Ctx, port: &str) {
@@ -913,10 +1452,7 @@ fn apply_listen(ctx: &mut Ctx, port: &str) -> Result<()> {
     if unit_file_exists("ssh.socket")
         && (ctx.service_enabled("ssh.socket") || ctx.service_active("ssh.socket"))
     {
-        let content = format!(
-            "# Managed by temper - socket-activated SSH listening port\n[Socket]\nListenStream=\nListenStream={}\n",
-            port
-        );
+        let content = listen_dropin_content(port);
         ctx.write_config_file(
             "/etc/systemd/system/ssh.socket.d/listen.conf",
             0o644,
@@ -949,6 +1485,10 @@ fn harden(ctx: &mut Ctx) -> Result<()> {
     if !is_truthy(&ctx.settings.ssh_harden) {
         ctx.log.info("SSH hardening disabled (TEMPER_SSH_HARDEN=0)");
         return Ok(());
+    }
+    if let Err(e) = ssh_rollback_validate(&ctx.settings) {
+        ctx.log.error(&e.to_string());
+        return Err(e);
     }
     let s = ctx.settings.clone();
     let want_pw = s.ssh_password_auth.to_ascii_lowercase();
@@ -1092,6 +1632,30 @@ fn harden(ctx: &mut Ctx) -> Result<()> {
         return Err(anyhow::anyhow!("sshd not installed"));
     }
 
+    let rollback_requested = ssh_rollback_enabled(&ctx.settings, ctx.unattended);
+    if rollback_requested
+        && harden_will_modify_config(ctx, &eff_pw, &eff_root, &ctx.ssh_port_effective)
+    {
+        let old_port = current_sshd_port();
+        if let Err(e) = arm_guard(ctx, &old_port) {
+            ctx.log
+                .error(&format!("Could not arm SSH rollback safety guard: {}", e));
+            return Err(e);
+        }
+    } else if rollback_requested {
+        ctx.log
+            .debug("SSH config unchanged; SSH rollback guard not armed");
+    } else if ctx.unattended
+        && ctx
+            .settings
+            .ssh_rollback
+            .trim()
+            .eq_ignore_ascii_case("auto")
+    {
+        ctx.log
+            .info("SSH rollback guard disabled by default in unattended mode (set TEMPER_SSH_ROLLBACK=yes to enable)");
+    }
+
     let _ = fs::create_dir_all("/run/sshd");
     let _ = fs::set_permissions("/run/sshd", fs::Permissions::from_mode(0o755));
     let _ = crate::sys::files::selinux_relabel(Path::new("/run/sshd"));
@@ -1110,6 +1674,9 @@ fn harden(ctx: &mut Ctx) -> Result<()> {
         ctx.log
             .error("sshd -t validation failed - rolling back SSH configuration");
         rollback_configs(ctx);
+        if ctx.ssh_guard_armed {
+            let _ = confirm_guard(ctx);
+        }
         return Err(anyhow::anyhow!("sshd -t failed"));
     }
     ctx.log.ok("sshd -t configuration test passed");
@@ -1122,6 +1689,9 @@ fn harden(ctx: &mut Ctx) -> Result<()> {
         ctx.log
             .error("Failed to apply SSH listening configuration - rolling back");
         rollback_configs(ctx);
+        if ctx.ssh_guard_armed {
+            let _ = confirm_guard(ctx);
+        }
         if ctx.is_systemd() {
             let _ = ctx.run_cmd(
                 "Reload systemd manager configuration",
@@ -1276,6 +1846,80 @@ pub fn run(ctx: &mut Ctx) -> Result<()> {
     }
 }
 
+pub fn uninstall(ctx: &mut Ctx, _purge_packages: bool) -> Result<()> {
+    confirm_guard(ctx)?;
+    crate::uninstall::apply_manifest_revert(ctx, "ssh");
+    ctx.purge_file("/etc/ssh/sshd_config.d/99-temper-hardening.conf");
+    ctx.purge_file("/etc/systemd/system/ssh.socket.d/listen.conf");
+    if let Some(entry) = ctx.manifest_entry("ssh") {
+        if let Some(modified) = entry
+            .modified
+            .iter()
+            .find(|m| m.path == "/etc/ssh/sshd_config")
+        {
+            if !modified.backup.is_empty() {
+                ctx.restore_backup_file(&modified.backup, "/etc/ssh/sshd_config");
+            }
+        }
+    }
+    if !ctx.dry_run {
+        let sshd = ssh_detect_binary();
+        if !sshd.is_empty() {
+            let ok = Command::new(&sshd)
+                .arg("-t")
+                .output()
+                .map(|o| {
+                    append_output_to_log(ctx, &o);
+                    o.status.success()
+                })
+                .unwrap_or(false);
+            if !ok {
+                ctx.log
+                    .error("sshd -t validation failed after revert; not restarting SSH");
+                return Err(anyhow::anyhow!("sshd -t failed after revert"));
+            }
+            ctx.log.info("sshd -t validation passed after revert");
+        } else {
+            ctx.log
+                .warn("sshd binary not found; skipping sshd -t validation");
+        }
+    } else {
+        ctx.log
+            .info("[dry-run] would validate restored SSH configuration with sshd -t");
+    }
+    if ctx.is_systemd() {
+        let _ = ctx.run_cmd(
+            "Reload systemd manager configuration",
+            &["systemctl", "daemon-reload"],
+        );
+        for unit in ["ssh.socket", "ssh.service", "sshd.service"] {
+            if unit_file_exists(unit) {
+                let _ = ctx.run_cmd(
+                    &format!("Restart {}", unit),
+                    &["systemctl", "restart", unit],
+                );
+            }
+        }
+    }
+    if let Ok(rd) = fs::read_dir("/etc/sudoers.d") {
+        for entry in rd.flatten() {
+            let name = entry.file_name().to_string_lossy().to_string();
+            if name.starts_with("90-temper-") {
+                let path = entry.path();
+                ctx.purge_file(&path.to_string_lossy());
+            }
+        }
+    }
+    if !ctx.settings.admin_user.trim().is_empty() {
+        ctx.log.info(&format!(
+            "User account '{}' and its home directory were left intact (remove manually if no longer needed)",
+            ctx.settings.admin_user
+        ));
+    }
+    ctx.log.info("ssh module reverted");
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1302,6 +1946,52 @@ mod tests {
             "Port 22\nInclude /etc/ssh/sshd_config.d/*.conf\n"
         ));
         assert!(!main_include_ok("Port 22\n"));
+    }
+
+    #[test]
+    fn ssh_rollback_watchdog_script_generation_and_shellcheck() {
+        let script = watchdog_script();
+        assert!(script.starts_with("#!/bin/sh\n"));
+        assert!(script.contains("disarm_and_cleanup"));
+        assert!(script.contains("journalctl --since"));
+        assert!(script.contains("Accepted (publickey|password|keyboard-interactive)"));
+        assert!(script.contains("ufw allow"));
+        assert!(script.contains("firewall-cmd --permanent --add-port"));
+        assert!(script.contains("rm -f /etc/cron.d/temper-ssh-rollback"));
+        assert!(script.contains("rm -f /usr/local/sbin/temper-ssh-confirm"));
+        let dir = std::env::temp_dir().join(format!("temper-watchdog-test-{}", std::process::id()));
+        let _ = fs::create_dir_all(&dir);
+        let path = dir.join("watchdog.sh");
+        fs::write(&path, script).unwrap();
+        let sh_check = Command::new("sh")
+            .arg("-n")
+            .arg(&path)
+            .status()
+            .expect("sh -n should run");
+        assert!(sh_check.success(), "watchdog script failed sh -n");
+        if let Ok(status) = Command::new("shellcheck")
+            .args(["-s", "sh", path.to_str().unwrap()])
+            .status()
+        {
+            assert!(status.success(), "watchdog script failed shellcheck");
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rollback_mode_and_timeout_validation() {
+        let mut s = Settings::default();
+        assert!(ssh_rollback_enabled(&s, false));
+        assert!(!ssh_rollback_enabled(&s, true));
+        s.ssh_rollback = "yes".into();
+        assert!(ssh_rollback_enabled(&s, true));
+        s.ssh_rollback = "no".into();
+        assert!(!ssh_rollback_enabled(&s, false));
+        assert_eq!(ssh_rollback_timeout(&s).unwrap(), 120);
+        s.ssh_rollback_timeout = "5".into();
+        assert!(ssh_rollback_timeout(&s).is_err());
+        s.ssh_rollback_timeout = "abc".into();
+        assert!(ssh_rollback_timeout(&s).is_err());
     }
 
     #[test]

@@ -554,6 +554,46 @@ pub fn run(ctx: &mut Ctx, selected_memory: bool) -> Result<()> {
     apply_profile(ctx, &ctx.settings.tuned_profile.clone())
 }
 
+pub fn uninstall(ctx: &mut Ctx, _purge_packages: bool) -> Result<()> {
+    crate::uninstall::apply_manifest_revert(ctx, "tuned");
+    let profile = {
+        let p = ctx.settings.tuned_profile.trim();
+        if p.is_empty() {
+            "temper".to_string()
+        } else {
+            p.to_string()
+        }
+    };
+    let mut names = vec![profile];
+    if !names.iter().any(|n| n == "temper") {
+        names.push("temper".to_string());
+    }
+    for name in names {
+        ctx.purge_dir(&format!("/etc/tuned/profiles/{}", name));
+        ctx.purge_dir(&format!("/etc/tuned/{}", name));
+    }
+    ctx.purge_file("/etc/modules-load.d/temper-bbr.conf");
+    if have("tuned-adm") {
+        if ctx.dry_run {
+            ctx.log
+                .info("[dry-run] would switch tuned to auto_profile (or balanced if unavailable)");
+        } else if ctx
+            .run_cmd(
+                "Switch tuned to auto_profile",
+                &["tuned-adm", "profile", "auto_profile"],
+            )
+            .is_err()
+        {
+            let _ = ctx.run_cmd(
+                "Switch tuned to balanced",
+                &["tuned-adm", "profile", "balanced"],
+            );
+        }
+    }
+    ctx.log.info("tuned module reverted");
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

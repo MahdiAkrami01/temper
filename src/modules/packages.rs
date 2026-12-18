@@ -219,8 +219,12 @@ fn install_lsd_from_github(ctx: &mut Ctx, tag: &str) -> Result<()> {
     if let Some(parent) = dest.parent() {
         let _ = fs::create_dir_all(parent);
     }
+    let lsd_existed = dest.exists();
     fs::copy(&bin, dest)?;
     crate::sys::files::set_mode(dest, 0o755)?;
+    if !lsd_existed {
+        ctx.record_created_path("/usr/local/bin/lsd");
+    }
     let _ = crate::sys::files::selinux_relabel(dest);
     let _ = fs::remove_dir_all(&tmpdir);
     ctx.log
@@ -334,6 +338,7 @@ fn lsd_ensure_user_symlink(ctx: &mut Ctx, user: &str, home: &str) {
     lchown(Path::new(&cfgdir), user);
     lchown(Path::new(&dir), user);
     let _ = crate::sys::files::symlink_force(Path::new(canonical), Path::new(&link));
+    ctx.record_created_path(&link);
     lchown(Path::new(&link), user);
     ctx.log
         .debug(&format!("Linked {} -> {} ({})", link, canonical, user));
@@ -366,6 +371,7 @@ fn deploy_lsd_config(ctx: &mut Ctx) {
         }
         let _ = fs::create_dir_all("/etc/skel/.config/lsd");
         let _ = crate::sys::files::symlink_force(Path::new(canonical), Path::new(skel_link));
+        ctx.record_created_path(skel_link);
     }
 
     if let Ok(passwd) = fs::read_to_string("/etc/passwd") {
@@ -499,6 +505,91 @@ pub fn summary(ctx: &Ctx) -> String {
         s.install_lsd, s.lsd_version, LSD_CONFIG_CANONICAL, s.install_aliases, s.aliases_file
     ));
     out
+}
+
+fn strip_temper_alias_block(text: &str) -> String {
+    let mut out = String::new();
+    let mut inside = false;
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if trimmed == "# >>> temper aliases >>>" {
+            inside = true;
+            continue;
+        }
+        if inside {
+            if trimmed == "# <<< temper aliases <<<" {
+                inside = false;
+            }
+            continue;
+        }
+        out.push_str(line);
+        out.push('\n');
+    }
+    out
+}
+
+fn remove_lsd_symlink(ctx: &mut Ctx, path: &str) {
+    let p = Path::new(path);
+    if let Ok(target) = fs::read_link(p) {
+        if target == Path::new(LSD_CONFIG_CANONICAL) {
+            ctx.purge_file(path);
+        }
+    }
+}
+
+pub fn uninstall(ctx: &mut Ctx, purge_packages: bool) -> Result<()> {
+    crate::uninstall::apply_manifest_revert_with(ctx, "packages", &["/usr/local/bin/lsd"]);
+    let aliases = {
+        let a = ctx.settings.aliases_file.trim();
+        if a.is_empty() {
+            "/etc/profile.d/aliases.sh".to_string()
+        } else {
+            a.to_string()
+        }
+    };
+    ctx.purge_file(&aliases);
+    ctx.purge_file("/etc/profile.d/aliases.sh");
+    for rc in ["/etc/zsh/zshrc", "/etc/zshrc"] {
+        if let Ok(existing) = fs::read_to_string(rc) {
+            if existing.contains("# >>> temper aliases >>>") {
+                let stripped = strip_temper_alias_block(&existing);
+                if stripped != existing {
+                    ctx.purge_write_file(rc, 0o644, &stripped);
+                }
+            }
+        }
+    }
+    ctx.purge_file(LSD_CONFIG_CANONICAL);
+    ctx.purge_file("/etc/xdg/lsd/config.yaml");
+    let custom = ctx.settings.lsd_config_path.trim().to_string();
+    if !custom.is_empty() && custom != LSD_CONFIG_CANONICAL && custom != "/etc/xdg/lsd/config.yaml"
+    {
+        ctx.purge_file(&custom);
+    }
+    remove_lsd_symlink(ctx, "/root/.config/lsd/config.yaml");
+    remove_lsd_symlink(ctx, "/etc/skel/.config/lsd/config.yaml");
+    if let Ok(passwd) = fs::read_to_string("/etc/passwd") {
+        for line in passwd.lines() {
+            let fields: Vec<&str> = line.split(':').collect();
+            if fields.len() < 7 {
+                continue;
+            }
+            let (uid, home) = (fields[2], fields[5]);
+            if uid.parse::<u32>().map(|u| u >= 1000).unwrap_or(false) && !home.is_empty() {
+                remove_lsd_symlink(ctx, &format!("{}/.config/lsd/config.yaml", home));
+            }
+        }
+    }
+    if purge_packages {
+        ctx.purge_file("/usr/local/bin/lsd");
+        if let Some(entry) = ctx.manifest_entry("packages") {
+            if !entry.packages.is_empty() {
+                crate::sys::pkg::pm_remove(ctx, &entry.packages)?;
+            }
+        }
+    }
+    ctx.log.info("packages module reverted");
+    Ok(())
 }
 
 #[cfg(test)]

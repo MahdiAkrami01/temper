@@ -52,6 +52,23 @@ pub struct Cli {
     #[arg(long)]
     pub install: bool,
 
+    /// Confirm and disarm an active SSH rollback safety guard
+    #[arg(long = "confirm-ssh")]
+    pub confirm_ssh: bool,
+
+    /// Revert modules and uninstall temper (optionally a comma list of modules)
+    #[arg(
+        long = "uninstall",
+        value_name = "MODULES",
+        num_args = 0..=1,
+        default_missing_value = "all"
+    )]
+    pub uninstall: Option<String>,
+
+    /// Also remove packages installed by temper during --uninstall
+    #[arg(long = "purge-packages")]
+    pub purge_packages: bool,
+
     /// Verbose output
     #[arg(short = 'v', long)]
     pub verbose: bool,

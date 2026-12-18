@@ -948,11 +948,15 @@ fn compose_install_binary(ctx: &mut Ctx) -> Result<()> {
         let _ = fs::create_dir_all(parent);
     }
     let _ = fs::create_dir_all("/usr/libexec/docker/cli-plugins");
+    let compose_existed = Path::new(DOCKER_COMPOSE_BIN).exists();
     if let Err(e) = fs::write(DOCKER_COMPOSE_BIN, &bytes) {
         ctx.log
             .error(&format!("Failed to write {}: {}", DOCKER_COMPOSE_BIN, e));
         let _ = fs::remove_dir_all(&tmpdir);
         return Err(anyhow!("compose install write failed"));
+    }
+    if !compose_existed {
+        ctx.record_created_path(DOCKER_COMPOSE_BIN);
     }
     let _ = fs::set_permissions(DOCKER_COMPOSE_BIN, fs::Permissions::from_mode(0o755));
     let _ = crate::sys::files::selinux_relabel(Path::new(DOCKER_COMPOSE_BIN));
@@ -1358,6 +1362,61 @@ pub fn run(ctx: &mut Ctx) -> Result<()> {
             Err(anyhow!("invalid container runtime"))
         }
     }
+}
+
+fn unit_present_for_uninstall(unit: &str) -> bool {
+    Command::new("systemctl")
+        .args(["list-unit-files", "--no-legend", unit])
+        .output()
+        .map(|o| {
+            String::from_utf8_lossy(&o.stdout)
+                .lines()
+                .any(|l| l.starts_with(unit))
+        })
+        .unwrap_or(false)
+}
+
+pub fn uninstall(ctx: &mut Ctx, purge_packages: bool) -> Result<()> {
+    crate::uninstall::apply_manifest_revert_with(
+        ctx,
+        "containers",
+        &["/usr/local/bin/docker-compose"],
+    );
+    ctx.purge_file("/etc/containers/nodocker");
+    ctx.purge_file("/etc/tmpfiles.d/temper-podman-docker.conf");
+    ctx.purge_file("/etc/profile.d/99-temper-podman-docker.sh");
+    ctx.purge_file("/usr/libexec/docker/cli-plugins/docker-compose");
+    if purge_packages {
+        ctx.purge_file("/usr/local/bin/docker-compose");
+        if ctx.is_systemd() {
+            for unit in [
+                "docker.service",
+                "docker.socket",
+                "podman.socket",
+                "podman.service",
+            ] {
+                if unit_present_for_uninstall(unit) {
+                    let _ = ctx.run_cmd(
+                        &format!("Stop and disable {}", unit),
+                        &["systemctl", "disable", "--now", unit],
+                    );
+                }
+            }
+        }
+        if let Some(entry) = ctx.manifest_entry("containers") {
+            if !entry.packages.is_empty() {
+                crate::sys::pkg::pm_remove(ctx, &entry.packages)?;
+            }
+        }
+    }
+    if ctx.is_systemd() {
+        let _ = ctx.run_cmd(
+            "Reload systemd manager configuration",
+            &["systemctl", "daemon-reload"],
+        );
+    }
+    ctx.log.info("containers module reverted");
+    Ok(())
 }
 
 #[cfg(test)]

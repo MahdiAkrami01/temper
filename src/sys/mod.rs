@@ -6,6 +6,7 @@ pub mod http;
 pub mod pkg;
 
 use crate::config::{is_truthy, Settings};
+use crate::manifest::ModuleManifest;
 use std::collections::{BTreeMap, HashSet};
 use std::fs;
 use std::io::{IsTerminal, Write};
@@ -403,6 +404,9 @@ pub struct Ctx {
     pub proxy_disabled_for_run: bool,
     pub config_set_proxy_url: bool,
     pub compose_bin_effective: String,
+    pub manifest: crate::manifest::Manifest,
+    pub current_module: Option<String>,
+    pub ssh_guard_armed: bool,
 }
 
 impl Ctx {
@@ -499,6 +503,9 @@ impl Ctx {
             proxy_disabled_for_run: false,
             config_set_proxy_url: false,
             compose_bin_effective: String::new(),
+            manifest: crate::manifest::Manifest::load(),
+            current_module: None,
+            ssh_guard_armed: false,
         };
         if fallback_warn {
             ctx.log.warn(&format!(
@@ -562,6 +569,149 @@ impl Ctx {
             proxy_disabled_for_run: false,
             config_set_proxy_url: false,
             compose_bin_effective: String::new(),
+            manifest: crate::manifest::Manifest::load(),
+            current_module: None,
+            ssh_guard_armed: false,
+        }
+    }
+
+    pub fn manifest_entry(&self, module: &str) -> Option<ModuleManifest> {
+        self.manifest.entry(module).cloned()
+    }
+
+    pub fn record_created_path(&mut self, path: &str) {
+        if self.dry_run {
+            return;
+        }
+        if let Some(module) = self.current_module.clone() {
+            self.manifest.record_created(&module, path);
+        }
+    }
+
+    pub fn record_modified_path(&mut self, path: &str, backup: &str) {
+        if self.dry_run {
+            return;
+        }
+        if let Some(module) = self.current_module.clone() {
+            self.manifest.record_modified(&module, path, backup);
+        }
+    }
+
+    pub fn record_package(&mut self, package: &str) {
+        if self.dry_run {
+            return;
+        }
+        if let Some(module) = self.current_module.clone() {
+            self.manifest.record_package(&module, package);
+        }
+    }
+
+    pub fn record_meta(&mut self, key: &str, value: &str) {
+        if self.dry_run {
+            return;
+        }
+        if let Some(module) = self.current_module.clone() {
+            self.manifest.set_meta(&module, key, value);
+        }
+    }
+
+    pub fn mark_module_applied(&mut self, module: &str) {
+        if !self.dry_run {
+            self.manifest.mark_applied(module);
+        }
+    }
+
+    pub fn save_manifest(&mut self) -> anyhow::Result<()> {
+        if self.dry_run {
+            return Ok(());
+        }
+        let path = crate::manifest::manifest_path();
+        if self.manifest.modules.is_empty() && !path.exists() {
+            return Ok(());
+        }
+        // Merge with the manifest on disk so concurrent/earlier runs are kept.
+        let existing = crate::manifest::Manifest::load_from(&path);
+        let mut merged = existing;
+        merged.merge(&self.manifest);
+        merged.save_to(&path)?;
+        self.manifest = merged;
+        Ok(())
+    }
+
+    pub fn purge_file(&mut self, path: &str) {
+        let p = Path::new(path);
+        if !files::path_exists_or_symlink(p) {
+            return;
+        }
+        if self.dry_run {
+            self.log.info(&format!("[dry-run] would remove {}", path));
+            return;
+        }
+        let _ = fs::remove_file(p);
+        self.log.info(&format!("Removed {}", path));
+    }
+
+    pub fn purge_dir(&mut self, path: &str) {
+        let p = Path::new(path);
+        if !files::path_exists_or_symlink(p) {
+            return;
+        }
+        if self.dry_run {
+            self.log
+                .info(&format!("[dry-run] would remove directory {}", path));
+            return;
+        }
+        let _ = fs::remove_dir_all(p);
+        self.log.info(&format!("Removed directory {}", path));
+    }
+
+    pub fn purge_write_file(&mut self, path: &str, mode: u32, content: &str) {
+        let p = Path::new(path);
+        if let Ok(existing) = fs::read(p) {
+            if existing == content.as_bytes() {
+                return;
+            }
+        }
+        if self.dry_run {
+            self.log.info(&format!(
+                "[dry-run] would write {} (mode {:04o})",
+                path, mode
+            ));
+            return;
+        }
+        if let Err(e) = files::write_atomic(p, mode, content.as_bytes()) {
+            self.log.error(&format!("Could not write {}: {}", path, e));
+            return;
+        }
+        let _ = files::selinux_relabel(p);
+        self.log
+            .info(&format!("Wrote {} (mode {:04o})", path, mode));
+    }
+
+    pub fn restore_backup_file(&mut self, backup: &str, destination: &str) -> bool {
+        let bak = Path::new(backup);
+        if !files::path_exists_or_symlink(bak) {
+            return false;
+        }
+        if self.dry_run {
+            self.log.info(&format!(
+                "[dry-run] would restore {} from {}",
+                destination, backup
+            ));
+            return true;
+        }
+        match files::copy_recursive(bak, Path::new(destination)) {
+            Ok(()) => {
+                let _ = files::selinux_relabel(Path::new(destination));
+                self.log
+                    .ok(&format!("Restored {} from {}", destination, backup));
+                true
+            }
+            Err(e) => {
+                self.log
+                    .warn(&format!("Could not restore {}: {}", destination, e));
+                false
+            }
         }
     }
 
@@ -589,7 +739,11 @@ impl Ctx {
                         self.log
                             .info(&format!("[dry-run] would chmod {:04o} {}", mode, path));
                     } else {
+                        self.backup_file(path);
                         let _ = fs::set_permissions(p, fs::Permissions::from_mode(mode));
+                        let rel = path.trim_start_matches('/');
+                        let backup = self.backup_root.join(rel).to_string_lossy().to_string();
+                        self.record_modified_path(path, &backup);
                         self.log
                             .info(&format!("Adjusted permissions on {} to {:04o}", path, mode));
                     }
@@ -607,10 +761,18 @@ impl Ctx {
             ));
             return true;
         }
-        if !p.exists() && fs::symlink_metadata(p).is_err() {
+        let existed = p.exists() || fs::symlink_metadata(p).is_ok();
+        if !existed {
             self.created.insert(path.to_string());
         }
         self.backup_file(path);
+        let rel = path.trim_start_matches('/');
+        let backup = self.backup_root.join(rel).to_string_lossy().to_string();
+        if existed {
+            self.record_modified_path(path, &backup);
+        } else {
+            self.record_created_path(path);
+        }
         if let Err(e) = files::write_atomic(p, mode, content.as_bytes()) {
             self.log.error(&format!("Could not write {}: {}", path, e));
         }
@@ -630,6 +792,9 @@ impl Ctx {
             return;
         }
         self.backup_file(path);
+        let rel = path.trim_start_matches('/');
+        let backup = self.backup_root.join(rel).to_string_lossy().to_string();
+        self.record_modified_path(path, &backup);
         let _ = fs::remove_file(p);
         self.log.info(&format!("Removed {}", path));
     }

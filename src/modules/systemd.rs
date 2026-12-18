@@ -169,3 +169,29 @@ pub fn run(ctx: &mut Ctx) -> Result<()> {
     ctx.log.ok("Systemd and logging settings applied");
     Ok(())
 }
+
+pub fn uninstall(ctx: &mut Ctx, _purge_packages: bool) -> Result<()> {
+    crate::uninstall::apply_manifest_revert(ctx, "systemd");
+    for path in [
+        "/etc/systemd/journald.conf.d/99-temper.conf",
+        "/etc/systemd/system.conf.d/99-temper.conf",
+        "/etc/systemd/user.conf.d/99-temper.conf",
+        "/etc/security/limits.d/99-temper.conf",
+    ] {
+        ctx.purge_file(path);
+    }
+    if ctx.is_systemd() {
+        if ctx.service_active("systemd-journald") {
+            let _ = ctx.run_cmd(
+                "Restart systemd-journald after reverting its drop-in",
+                &["systemctl", "restart", "systemd-journald"],
+            );
+        }
+        let _ = ctx.run_cmd(
+            "Reload systemd manager configuration",
+            &["systemctl", "daemon-reload"],
+        );
+    }
+    ctx.log.info("systemd module reverted");
+    Ok(())
+}

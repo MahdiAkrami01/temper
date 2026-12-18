@@ -3,9 +3,11 @@
 mod cli;
 mod config;
 mod health;
+mod manifest;
 mod modules;
 mod sys;
 mod tui;
+mod uninstall;
 
 use clap::Parser;
 use cli::Cli;
@@ -347,7 +349,8 @@ fn real_main() -> i32 {
     }
 
     let has_proxy_action = cli.proxy_off || cli.proxy_on.is_some();
-    if !unattended && !has_proxy_action && !cli.install && !std::io::stdin().is_terminal() {
+    let has_action = has_proxy_action || cli.confirm_ssh || cli.uninstall.is_some();
+    if !unattended && !has_action && !cli.install && !std::io::stdin().is_terminal() {
         if reattach_tty() {
             // stdin now points at the controlling terminal
         } else if dry_run {
@@ -373,6 +376,61 @@ fn real_main() -> i32 {
         if let Err(e) = install_binary(dry_run, &ctx.log) {
             ctx.log.error(&format!("Could not install binary: {}", e));
             return 1;
+        }
+        return 0;
+    }
+
+    if cli.confirm_ssh {
+        if let Err(e) = modules::ssh::confirm_guard(&mut ctx) {
+            ctx.log
+                .error(&format!("Could not confirm SSH rollback guard: {}", e));
+            return 1;
+        }
+        return 0;
+    }
+
+    if let Some(spec) = cli.uninstall.as_deref() {
+        let (selected, all_modules) = uninstall::parse_uninstall_spec(spec);
+        if selected.is_empty() {
+            ctx.log
+                .error(&format!("No valid modules in --uninstall '{}'", spec));
+            return 1;
+        }
+        ctx.log.info(&format!(
+            "Uninstall modules: {}{}",
+            selected.join(", "),
+            if cli.purge_packages {
+                " (with package removal)"
+            } else {
+                ""
+            }
+        ));
+        let (outcomes, all_ok) = uninstall::run_uninstall(
+            &mut ctx,
+            &selected,
+            cli.purge_packages,
+            all_modules,
+            |_, _, _| {},
+            |_, _, _| {},
+        );
+        if !all_ok {
+            let failed: Vec<String> = outcomes
+                .into_iter()
+                .filter(|o| !o.ok)
+                .map(|o| o.module)
+                .collect();
+            if all_modules {
+                eprintln!("temper: uninstall failed for: {}", failed.join(", "));
+            } else {
+                ctx.log.error(&format!(
+                    "Uninstall failed for modules: {}",
+                    failed.join(", ")
+                ));
+            }
+            return 1;
+        }
+        if !all_modules {
+            ctx.log.ok("Selected modules reverted");
         }
         return 0;
     }
@@ -517,7 +575,43 @@ fn real_main() -> i32 {
     };
     let mut exit_code = 0;
     if let Some(last) = &outcome.last_run {
-        if last.dry_run {
+        if last.revert {
+            if last.dry_run {
+                let log = Logger::new(last.log_file.clone(), verbose, true, None);
+                log.section("Dry-run complete - no changes were made");
+            } else if last.full_uninstall {
+                if !last.all_ok {
+                    eprintln!("temper: full uninstall finished with errors");
+                    exit_code = 1;
+                }
+            } else {
+                let log = Logger::new(last.log_file.clone(), verbose, true, None);
+                log.section("Summary");
+                log.info(&format!(
+                    "Reverted modules: {}",
+                    if last.selected.is_empty() {
+                        "none".to_string()
+                    } else {
+                        last.selected.join(", ")
+                    }
+                ));
+                if let Some(lf) = &last.log_file {
+                    log.info(&format!("Full log: {}", lf.display()));
+                }
+                let failed: Vec<String> = last
+                    .outcomes
+                    .iter()
+                    .filter(|o| !o.ok)
+                    .map(|o| o.module.clone())
+                    .collect();
+                if !failed.is_empty() {
+                    log.error(&format!("Modules with errors: {}", failed.join(" ")));
+                    exit_code = 1;
+                } else {
+                    log.ok("Selected modules reverted successfully");
+                }
+            }
+        } else if last.dry_run {
             let log = Logger::new(last.log_file.clone(), verbose, true, None);
             log.section("Dry-run complete - no changes were made");
             let failed: Vec<String> = last
