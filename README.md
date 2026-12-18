@@ -256,7 +256,7 @@ Every option is optional and has a safe default. Booleans accept `1/0`, `true/fa
 
 | Variable | Default | Description |
 | --- | --- | --- |
-| `TEMPER_CONTAINER_RUNTIME` | `none` | `none`, `docker` (Docker CE) or `podman` (Podman + official Compose v2 binary). |
+| `TEMPER_CONTAINER_RUNTIME` | `none` | `none`, `docker` (Docker CE) or `podman` (Podman + official Docker Compose binary). |
 | `TEMPER_DOCKER_GROUP` | `1` | Add the admin user to the `docker` group (root-equivalent; explicit choice). |
 | `TEMPER_DOCKER_LOG_MAX_SIZE` | `10m` | `daemon.json` `log-opts.max-size`. |
 | `TEMPER_DOCKER_LOG_MAX_FILE` | `3` | `daemon.json` `log-opts.max-file`. |

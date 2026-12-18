@@ -823,6 +823,26 @@ pm_install() {
   esac
 }
 
+# Install packages without weak/recommended dependencies. Used where a
+# distro package would otherwise pull in something we do not want (for example
+# Debian's podman-docker recommending the legacy python docker-compose).
+pm_install_no_recommends() {
+  [ "$#" -gt 0 ] || return 0
+  case "$PKG_MGR" in
+    apt)
+      run_cmd "Install packages (no recommends): $*" env DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+        -o Dpkg::Options::="--force-confdef" -o Dpkg::Options::="--force-confold" "$@"
+      ;;
+    dnf)
+      run_cmd "Install packages (weak deps off): $*" dnf install -y --setopt=install_weak_deps=False "$@"
+      ;;
+    *)
+      log_error "No supported package manager found"
+      return 1
+      ;;
+  esac
+}
+
 pkg_install_missing() {
   local -a missing=()
   local p mapped

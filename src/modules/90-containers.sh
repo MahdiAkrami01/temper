@@ -337,7 +337,7 @@ compose_binary_is_official() {
     return 1
   fi
   out=$("$bin" version 2>&1 || true)
-  if [[ "$out" =~ Docker\ Compose\ version\ ([0-9]+)\.[0-9]+ ]]; then
+  if [[ "$out" =~ Docker\ Compose\ version\ v?([0-9]+)\.[0-9]+ ]]; then
     [ "${BASH_REMATCH[1]}" -ge 2 ]
     return
   fi
@@ -363,10 +363,8 @@ compose_detect_effective() {
 compose_ensure_cli_plugin() {
   local src="$1"
   [ -n "$src" ] || return 0
-  if [ -e /usr/libexec/docker/cli-plugins/docker-compose ]; then
-    return 0
-  fi
   mkdir -p /usr/libexec/docker/cli-plugins
+  # Always refresh the link so an upgrade never leaves a stale plugin binary.
   ln -sfn "$src" /usr/libexec/docker/cli-plugins/docker-compose
 }
 
@@ -445,11 +443,8 @@ compose_install_binary() {
   log_ok "Verified Docker Compose ${tag} SHA-256 checksum"
   mkdir -p "$(dirname "$DOCKER_COMPOSE_BIN")" /usr/libexec/docker/cli-plugins
   install -m 0755 "$binary" "$DOCKER_COMPOSE_BIN"
-  if [ ! -e /usr/libexec/docker/cli-plugins/docker-compose ]; then
-    install -m 0755 "$binary" /usr/libexec/docker/cli-plugins/docker-compose
-  fi
   selinux_relabel_path "$DOCKER_COMPOSE_BIN"
-  selinux_relabel_path /usr/libexec/docker/cli-plugins/docker-compose
+  compose_ensure_cli_plugin "$DOCKER_COMPOSE_BIN"
   rm -rf "$tmpdir"
   COMPOSE_BIN_EFFECTIVE="$DOCKER_COMPOSE_BIN"
   if "$DOCKER_COMPOSE_BIN" version >/dev/null 2>&1; then
@@ -560,7 +555,14 @@ podman_install_docker_compat() {
   if ! is_true "$TEMPER_PODMAN_DOCKER_SOCKET"; then
     return 0
   fi
-  pkg_install_optional podman-docker
+  if [ "$OS_FAMILY" = "debian" ]; then
+    # --no-install-recommends keeps Debian's old python docker-compose out.
+    if ! pkg_is_installed podman-docker; then
+      pm_install_no_recommends podman-docker || log_warn "Could not install podman-docker (optional)"
+    fi
+  else
+    pkg_install_optional podman-docker
+  fi
   # The marker file tells the docker CLI shim not to print the emulation warning.
   write_config_file "/etc/containers/nodocker" 0644 </dev/null
   return 0

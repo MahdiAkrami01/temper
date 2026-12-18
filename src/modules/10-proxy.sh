@@ -10,6 +10,7 @@ PROXY_PORT=""
 PROXY_USER=""
 PROXY_PASS=""
 PROXY_URL_CLEAN=""
+PROXY_URL_NOAUTH=""
 
 _proxy_configured() {
   [ -n "${TEMPER_PROXY_URL:-}" ]
