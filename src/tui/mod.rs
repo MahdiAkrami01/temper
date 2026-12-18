@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
 pub mod app;
+pub mod glyphs;
+pub mod meta;
 pub mod theme;
 pub mod views;
 pub mod widgets;
@@ -78,25 +80,29 @@ impl Drop for TerminalGuard {
 fn draw(frame: &mut ratatui::Frame, app: &mut App) {
     let area = frame.area();
     let chunks = Layout::vertical([
-        Constraint::Length(4),
+        Constraint::Length(1),
+        Constraint::Length(1),
         Constraint::Min(0),
-        Constraint::Length(2),
+        Constraint::Length(1),
     ])
     .split(area);
     widgets::render_header(frame, chunks[0], app);
-    match app.screen {
-        app::Screen::Dashboard => views::dashboard::render(frame, chunks[1], app),
-        app::Screen::Quick => views::quick::render(frame, chunks[1], app),
-        app::Screen::Setup => views::setup::render(frame, chunks[1], app),
-        app::Screen::Proxy => views::proxy::render(frame, chunks[1], app),
-        app::Screen::Plan => views::setup::render_plan(frame, chunks[1], app),
-        app::Screen::Runner => views::runner::render(frame, chunks[1], app),
-        app::Screen::Health => views::health::render(frame, chunks[1], app),
-        app::Screen::Config => views::config::render(frame, chunks[1], app),
+    widgets::render_tab_bar(frame, chunks[1], app);
+    if app.runner.is_some() {
+        views::runner::render(frame, chunks[2], app);
+    } else {
+        match app.active_tab {
+            app::Tab::Setup => views::setup::render(frame, chunks[2], app),
+            app::Tab::System => views::system::render(frame, chunks[2], app),
+            app::Tab::Health => views::health::render(frame, chunks[2], app),
+            app::Tab::Revert => views::revert::render(frame, chunks[2], app),
+            app::Tab::Config => views::config::render(frame, chunks[2], app),
+            app::Tab::About => views::about::render(frame, chunks[2], app),
+        }
     }
-    widgets::render_footer(frame, chunks[2], app);
-    if app.modal.is_some() {
-        widgets::render_input_modal(frame, area, app);
+    widgets::render_footer(frame, chunks[3], app);
+    if app.overlay.is_some() {
+        widgets::render_overlay(frame, area, app);
     }
 }
 
@@ -107,6 +113,7 @@ pub fn run_tui(ctx: crate::sys::Ctx, opts: TuiOptions) -> Result<TuiOutcome> {
     let mut app = App::new(ctx, opts);
     loop {
         app.poll_runner();
+        app.poll_overlays();
         terminal
             .draw(|frame| draw(frame, &mut app))
             .context("terminal draw failed")?;
@@ -117,6 +124,7 @@ pub fn run_tui(ctx: crate::sys::Ctx, opts: TuiOptions) -> Result<TuiOutcome> {
             match event::read().context("terminal event read failed")? {
                 Event::Key(key) if key.kind == KeyEventKind::Press => app.handle_key(key),
                 Event::Paste(text) => app.handle_paste(&text),
+                Event::Mouse(mouse) => app.handle_mouse(mouse),
                 _ => {}
             }
         }

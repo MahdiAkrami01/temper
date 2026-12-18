@@ -35,11 +35,17 @@ pub fn render(frame: &mut Frame, area: Rect, app: &mut App) {
 
     if !app.health.reminder.is_empty() {
         for reminder in &app.health.reminder {
-            let style = if reminder.starts_with("Run finished with errors") {
+            let style = if reminder.contains("with errors") || reminder.contains("failed") {
                 theme::err()
-            } else if reminder.starts_with("Run finished successfully") {
+            } else if reminder.starts_with("Run finished successfully")
+                || reminder.starts_with("Revert finished successfully")
+                || reminder.starts_with("Full uninstall complete")
+            {
                 theme::ok()
-            } else if reminder.starts_with("REBOOT REQUIRED") || reminder.starts_with("IMPORTANT") {
+            } else if reminder.starts_with("REBOOT REQUIRED")
+                || reminder.starts_with("IMPORTANT")
+                || reminder.starts_with("SSH auto-rollback guard")
+            {
                 theme::warn()
             } else {
                 theme::base()

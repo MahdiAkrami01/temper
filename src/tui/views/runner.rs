@@ -75,7 +75,7 @@ pub fn render(frame: &mut Frame, area: Rect, app: &mut App) {
         .borders(Borders::ALL)
         .border_style(theme::border_focus())
         .style(theme::base())
-        .title(Span::styled(" Running modules ", theme::accent()));
+        .title(Span::styled(format!(" {} ", r.title), theme::accent()));
     let gauge = Gauge::default()
         .block(gauge_block)
         .percent(pct)

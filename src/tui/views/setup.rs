@@ -1,236 +1,15 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
-use crate::config::is_truthy;
-use crate::modules;
 use crate::sys::MODULE_ORDER;
-use crate::tui::app::App;
+use crate::tui::app::{App, Focus};
+use crate::tui::meta::{self, GroupMeta, SettingKind, SettingMeta, TreeRow};
 use crate::tui::theme;
 use crate::tui::widgets::wrap_text;
 use ratatui::layout::{Constraint, Layout, Rect};
+use ratatui::style::Style;
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Paragraph};
 use ratatui::Frame;
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum FieldKind {
-    Bool,
-    Text,
-    Password,
-}
-
-#[derive(Debug, Clone, Copy)]
-pub struct FieldDef {
-    pub key: &'static str,
-    pub label: &'static str,
-    pub kind: FieldKind,
-}
-
-const B: FieldKind = FieldKind::Bool;
-const T: FieldKind = FieldKind::Text;
-const P: FieldKind = FieldKind::Password;
-
-const fn f(key: &'static str, label: &'static str, kind: FieldKind) -> FieldDef {
-    FieldDef { key, label, kind }
-}
-
-const PROXY_FIELDS: &[FieldDef] = &[
-    f("TEMPER_PROXY_URL", "Proxy URL", T),
-    f("TEMPER_PROXY_ENABLED", "Proxy enabled", B),
-    f("TEMPER_NO_PROXY", "no_proxy list", T),
-    f("TEMPER_PROXY_SCOPE", "Scope (persistent|session)", T),
-    f("TEMPER_PROXY_APT", "Configure APT", B),
-    f("TEMPER_PROXY_DNF", "Configure DNF", B),
-    f("TEMPER_PROXY_ENV", "Configure shell env", B),
-    f("TEMPER_PROXY_CONTAINERS", "Configure containers", B),
-    f("TEMPER_PROXY_PROXYCHAINS", "Configure proxychains4", B),
-    f("TEMPER_PROXYCHAINS_CONF", "proxychains conf path", T),
-    f("TEMPER_PROXY_REMOVE", "Remove managed proxy", B),
-];
-
-const SYSTEM_FIELDS: &[FieldDef] = &[
-    f("TEMPER_UPDATE", "Apply package updates", B),
-    f("TEMPER_DISTRO_UPGRADE", "Smart distro upgrade", B),
-    f("TEMPER_CLEANUP", "Cleanup orphaned packages", B),
-    f("TEMPER_TIMEZONE", "Timezone", T),
-    f("TEMPER_NTP", "Enable NTP", B),
-    f("TEMPER_HOSTNAME", "Hostname (empty=keep)", T),
-    f("TEMPER_LOCALE", "UTF-8 locale", T),
-    f("TEMPER_QEMU_AGENT", "qemu-guest-agent (auto|yes|no)", T),
-];
-
-const PACKAGES_FIELDS: &[FieldDef] = &[
-    f("TEMPER_PACKAGES", "Package list", T),
-    f("TEMPER_EXTRA_PACKAGES", "Extra packages", T),
-    f("TEMPER_INSTALL_LSD", "Install lsd", B),
-    f("TEMPER_LSD_VERSION", "lsd version (latest|tag)", T),
-    f("TEMPER_LSD_CONFIG_PATH", "lsd config path", T),
-    f("TEMPER_INSTALL_ALIASES", "Install global aliases", B),
-    f("TEMPER_ALIASES_FILE", "Aliases file path", T),
-];
-
-const MEMORY_FIELDS: &[FieldDef] = &[
-    f("TEMPER_ZRAM", "Enable ZRAM", B),
-    f("TEMPER_ZRAM_SIZE", "ZRAM size formula", T),
-    f("TEMPER_ZRAM_ALGO", "ZRAM algorithm", T),
-    f("TEMPER_ZRAM_PRIORITY", "ZRAM swap priority", T),
-    f(
-        "TEMPER_ZRAM_METHOD",
-        "ZRAM method (auto|generator|zram-tools|unit)",
-        T,
-    ),
-    f("TEMPER_SWAPFILE", "Enable emergency swapfile", B),
-    f("TEMPER_SWAPFILE_SIZE", "Swapfile size (G/M/MiB)", T),
-    f("TEMPER_SWAPFILE_PATH", "Swapfile path", T),
-    f("TEMPER_SWAPFILE_PRIORITY", "Swapfile priority", T),
-];
-
-const TUNED_FIELDS: &[FieldDef] = &[
-    f("TEMPER_TUNED", "Manage tuned profile", B),
-    f("TEMPER_TUNED_PROFILE", "Profile name", T),
-    f("TEMPER_TUNED_BASE_PROFILE", "Base profile (auto|name)", T),
-    f("TEMPER_BBR", "Enable TCP BBR/FQ", B),
-    f("TEMPER_SOMAXCONN", "net.core.somaxconn", T),
-    f("TEMPER_NETDEV_MAX_BACKLOG", "netdev_max_backlog", T),
-    f("TEMPER_TCP_MAX_SYN_BACKLOG", "tcp_max_syn_backlog", T),
-    f("TEMPER_TCP_FASTOPEN", "tcp_fastopen", T),
-    f("TEMPER_TCP_TW_REUSE", "tcp_tw_reuse", T),
-    f("TEMPER_RP_FILTER", "rp_filter", T),
-    f("TEMPER_INOTIFY_WATCHES", "inotify max_user_watches", T),
-    f("TEMPER_INOTIFY_INSTANCES", "inotify max_user_instances", T),
-    f("TEMPER_FILE_MAX", "fs.file-max", T),
-    f("TEMPER_SWAPPINESS_ZRAM", "swappiness with ZRAM", T),
-    f("TEMPER_SWAPPINESS_DISK", "swappiness with disk swap", T),
-    f("TEMPER_VFS_CACHE_PRESSURE", "vfs_cache_pressure", T),
-    f("TEMPER_DIRTY_BACKGROUND_RATIO", "dirty_background_ratio", T),
-    f("TEMPER_DIRTY_RATIO", "dirty_ratio", T),
-];
-
-const SYSTEMD_FIELDS: &[FieldDef] = &[
-    f("TEMPER_SYSTEMD", "Manage systemd & limits", B),
-    f(
-        "TEMPER_JOURNALD_STORAGE",
-        "journald Storage (persistent|volatile|auto)",
-        T,
-    ),
-    f("TEMPER_JOURNALD_SYSTEM_MAX_USE", "SystemMaxUse", T),
-    f("TEMPER_JOURNALD_RUNTIME_MAX_USE", "RuntimeMaxUse", T),
-    f("TEMPER_JOURNALD_MAX_RETENTION", "MaxRetentionSec", T),
-    f("TEMPER_JOURNALD_COMPRESS", "Compress (yes|no)", T),
-    f(
-        "TEMPER_JOURNALD_RATE_LIMIT_INTERVAL",
-        "RateLimitIntervalSec",
-        T,
-    ),
-    f("TEMPER_JOURNALD_RATE_LIMIT_BURST", "RateLimitBurst", T),
-    f("TEMPER_STOP_TIMEOUT", "DefaultTimeoutStopSec", T),
-    f("TEMPER_SYSTEM_NOFILE", "system.conf nofile", T),
-    f("TEMPER_USER_NOFILE", "user.conf nofile", T),
-    f("TEMPER_LIMITS_NOFILE", "limits.conf nofile", T),
-];
-
-const SSH_FIELDS: &[FieldDef] = &[
-    f("TEMPER_ADMIN_USER", "Non-root admin username", T),
-    f("TEMPER_ADMIN_PASSWORD", "Admin password", P),
-    f("TEMPER_SUDO_GROUP", "Sudo group (auto|name)", T),
-    f("TEMPER_SUDO_NOPASSWD", "Passwordless sudo", B),
-    f("TEMPER_SSH_PUBKEY", "SSH public key (multiline ok)", T),
-    f("TEMPER_SSH_KEY_FILE", "SSH key file path", T),
-    f("TEMPER_SSH_KEY_URL", "SSH key URL", T),
-    f(
-        "TEMPER_SSH_IMPORT_ROOT_KEYS",
-        "Import root authorized_keys",
-        B,
-    ),
-    f("TEMPER_SSH_KEY_TARGET_USER", "Key target user override", T),
-    f("TEMPER_SSH_HARDEN", "Harden sshd", B),
-    f("TEMPER_SSH_PORT", "SSH port", T),
-    f("TEMPER_PERMIT_ROOT_LOGIN", "PermitRootLogin", T),
-    f("TEMPER_SSH_PASSWORD_AUTH", "PasswordAuthentication", T),
-    f("TEMPER_SSH_ALLOW_TCP_FORWARDING", "AllowTcpForwarding", T),
-    f(
-        "TEMPER_SSH_ALLOW_AGENT_FORWARDING",
-        "AllowAgentForwarding",
-        T,
-    ),
-    f("TEMPER_SSH_X11_FORWARDING", "X11Forwarding", T),
-    f("TEMPER_SSH_MAX_AUTH_TRIES", "MaxAuthTries", T),
-    f("TEMPER_SSH_LOGIN_GRACE_TIME", "LoginGraceTime", T),
-    f("TEMPER_SSH_CLIENT_ALIVE_INTERVAL", "ClientAliveInterval", T),
-    f(
-        "TEMPER_SSH_CLIENT_ALIVE_COUNT_MAX",
-        "ClientAliveCountMax",
-        T,
-    ),
-    f(
-        "TEMPER_SSH_PERMIT_EMPTY_PASSWORDS",
-        "PermitEmptyPasswords",
-        T,
-    ),
-];
-
-const SECURITY_FIELDS: &[FieldDef] = &[
-    f("TEMPER_FIREWALL", "Configure firewall", B),
-    f("TEMPER_FIREWALL_PORTS", "Extra firewall ports", T),
-    f("TEMPER_FIREWALL_DOCKER_PROTECT", "DOCKER-USER guard", B),
-    f("TEMPER_FAIL2BAN", "Install/configure fail2ban", B),
-    f("TEMPER_FAIL2BAN_BACKEND", "fail2ban backend", T),
-    f("TEMPER_FAIL2BAN_BANACTION", "fail2ban banaction", T),
-    f("TEMPER_FAIL2BAN_BANTIME", "fail2ban bantime", T),
-    f("TEMPER_FAIL2BAN_FINDTIME", "fail2ban findtime", T),
-    f("TEMPER_FAIL2BAN_MAXRETRY", "fail2ban maxretry", T),
-    f("TEMPER_FAIL2BAN_IGNOREIP", "fail2ban ignoreip extras", T),
-    f(
-        "TEMPER_FAIL2BAN_IGNORE_SSH_CLIENT",
-        "Ignore current SSH client",
-        T,
-    ),
-    f(
-        "TEMPER_UNATTENDED_UPGRADES",
-        "Automatic security updates",
-        B,
-    ),
-    f("TEMPER_UNATTENDED_AUTO_REBOOT", "Automatic reboot", B),
-    f("TEMPER_UNATTENDED_REBOOT_TIME", "Auto reboot time", T),
-    f("TEMPER_EPEL_ON_RHEL", "Enable EPEL on RHEL", B),
-];
-
-const CONTAINERS_FIELDS: &[FieldDef] = &[
-    f(
-        "TEMPER_CONTAINER_RUNTIME",
-        "Container runtime (none|docker|podman)",
-        T,
-    ),
-    f("TEMPER_DOCKER_REPO", "Docker repo (official|distro)", T),
-    f("TEMPER_PODMAN_REPO", "Podman repo (distro|backports)", T),
-    f("TEMPER_COMPOSE_SOURCE", "Compose source (github|distro)", T),
-    f("TEMPER_DOCKER_GROUP", "Add admin to docker group", B),
-    f("TEMPER_DOCKER_LOG_MAX_SIZE", "Docker log max-size", T),
-    f("TEMPER_DOCKER_LOG_MAX_FILE", "Docker log max-file", T),
-    f("TEMPER_DOCKER_LIVE_RESTORE", "Docker live-restore", T),
-    f("TEMPER_DOCKER_USERLAND_PROXY", "Docker userland-proxy", T),
-    f(
-        "TEMPER_COMPOSE_VERSION",
-        "Compose version (latest|vX.Y.Z)",
-        T,
-    ),
-    f("TEMPER_PODMAN_LINGER", "Enable Podman linger", B),
-    f("TEMPER_PODMAN_DOCKER_SOCKET", "Podman Docker socket", B),
-];
-
-pub fn module_fields(module: &str) -> &'static [FieldDef] {
-    match module {
-        "proxy" => PROXY_FIELDS,
-        "system" => SYSTEM_FIELDS,
-        "packages" => PACKAGES_FIELDS,
-        "memory" => MEMORY_FIELDS,
-        "tuned" => TUNED_FIELDS,
-        "systemd" => SYSTEMD_FIELDS,
-        "ssh" => SSH_FIELDS,
-        "security" => SECURITY_FIELDS,
-        "containers" => CONTAINERS_FIELDS,
-        _ => &[],
-    }
-}
 
 fn truncate(text: &str, max: usize) -> String {
     if max == 0 {
@@ -247,202 +26,469 @@ fn truncate(text: &str, max: usize) -> String {
     }
 }
 
-fn display_value(kind: FieldKind, value: &str) -> String {
-    match kind {
-        FieldKind::Bool => {
-            if is_truthy(value) {
-                "[on]".to_string()
-            } else {
-                "[off]".to_string()
-            }
-        }
-        FieldKind::Password => {
-            if value.is_empty() {
-                "(not set)".to_string()
-            } else {
-                "••••••••".to_string()
-            }
-        }
-        FieldKind::Text => {
-            if value.is_empty() {
-                "(empty)".to_string()
-            } else {
-                value.replace(['\r', '\n'], " ↵ ")
-            }
-        }
-    }
+fn fg(color: ratatui::style::Color) -> Style {
+    Style::default().fg(color)
 }
 
-pub fn render(frame: &mut Frame, area: Rect, app: &mut App) {
-    let chunks = Layout::horizontal([Constraint::Percentage(35), Constraint::Percentage(65)])
-        .spacing(1)
-        .split(area);
-
-    // Checklist pane
-    let left_focused = !app.setup.editor_focus;
-    let left_title = format!(" Modules ({}/9) ", app.selection_count());
-    let left_block = Block::default()
-        .borders(Borders::ALL)
-        .border_style(if left_focused {
-            theme::border_focus()
-        } else {
-            theme::border()
-        })
-        .style(theme::base())
-        .title(Span::styled(left_title, theme::bold()));
-    let left_inner = left_block.inner(chunks[0]);
-    frame.render_widget(left_block, chunks[0]);
-    let mut left_lines = Vec::new();
-    for (idx, module) in MODULE_ORDER.iter().enumerate() {
-        let mark = if app.selected[idx] { "✓" } else { " " };
-        let text = format!(
-            " [{}] {:<10} {}",
-            mark,
-            module,
-            truncate(
-                modules::label(module),
-                left_inner.width.saturating_sub(15) as usize
-            )
-        );
-        let style = if idx == app.setup.module {
-            theme::selected()
-        } else if app.selected[idx] {
-            theme::base()
-        } else {
-            theme::muted()
-        };
-        left_lines.push(Line::from(Span::styled(text, style)));
+fn module_row_spans(app: &App, module: &'static str) -> Vec<Span<'static>> {
+    let g = app.glyphs;
+    let info = meta::module_info(module);
+    let idx = MODULE_ORDER.iter().position(|m| *m == module).unwrap_or(0);
+    let selected = app.selected.get(idx).copied().unwrap_or(false);
+    let modified = meta::module_modified_count(&app.settings, module);
+    let check = if selected {
+        g.box_checked()
+    } else {
+        g.box_unchecked()
+    };
+    let mut spans = vec![
+        Span::styled(
+            format!(" {}", check),
+            fg(if selected { theme::OK } else { theme::MUTED }),
+        ),
+        Span::styled(format!(" {}", g.module_emoji(module)), fg(theme::TEXT)),
+        Span::styled(
+            format!("{:<10}", info.map(|i| i.short).unwrap_or(module)),
+            if selected {
+                fg(theme::TEXT).add_modifier(ratatui::style::Modifier::BOLD)
+            } else {
+                fg(theme::MUTED)
+            },
+        ),
+    ];
+    if modified > 0 {
+        spans.push(Span::styled(
+            format!(" {}{}", g.modified_dot(), modified),
+            fg(theme::WARN).add_modifier(ratatui::style::Modifier::BOLD),
+        ));
     }
-    left_lines.push(Line::from(""));
-    left_lines.push(Line::from(Span::styled(
-        " Space toggle • Tab/→ settings",
-        theme::dim(),
-    )));
-    frame.render_widget(Paragraph::new(left_lines).style(theme::base()), left_inner);
-
-    // Settings pane
-    let module = MODULE_ORDER
-        .get(app.setup.module)
-        .copied()
-        .unwrap_or(MODULE_ORDER[0]);
-    let fields = module_fields(module);
-    let right_focused = app.setup.editor_focus;
-    let right_title = format!(" {} settings ({}) ", module, fields.len());
-    let right_block = Block::default()
-        .borders(Borders::ALL)
-        .border_style(if right_focused {
-            theme::border_focus()
-        } else {
-            theme::border()
-        })
-        .style(theme::base())
-        .title(Span::styled(right_title, theme::bold()));
-    let right_inner = right_block.inner(chunks[1]);
-    frame.render_widget(right_block, chunks[1]);
-
-    let view_h = right_inner.height as usize;
-    if view_h > 0 {
-        let idx = app.setup.editor_index;
-        if idx < app.setup.editor_scroll {
-            app.setup.editor_scroll = idx;
-        } else if idx >= app.setup.editor_scroll + view_h {
-            app.setup.editor_scroll = idx + 1 - view_h;
-        }
-        if fields.is_empty() {
-            app.setup.editor_scroll = 0;
-        }
-    }
-    let inner_width = right_inner.width.saturating_sub(1) as usize;
-    let label_width = (inner_width / 3).clamp(12, 32);
-    let value_width = inner_width.saturating_sub(label_width + 3).max(4);
-    let mut lines = Vec::new();
-    let start = app.setup.editor_scroll.min(fields.len());
-    let end = (app.setup.editor_scroll + view_h).min(fields.len());
-    for (idx, def) in fields.iter().enumerate().take(end).skip(start) {
-        let selected_row = idx == app.setup.editor_index;
-        let val = display_value(def.kind, app.settings.get(def.key));
-        let row_text = format!(
-            " {} {:<label_width$} {}",
-            if selected_row { "›" } else { " " },
-            truncate(def.label, label_width),
-            truncate(&val, value_width)
-        );
-        let line = if selected_row {
-            Line::from(Span::styled(row_text, theme::selected()))
-        } else {
-            let val_style = match def.kind {
-                FieldKind::Bool => {
-                    if is_truthy(app.settings.get(def.key)) {
-                        theme::ok()
-                    } else {
-                        theme::dim()
-                    }
-                }
-                FieldKind::Password => theme::muted(),
-                FieldKind::Text => theme::base(),
-            };
-            Line::from(vec![
-                Span::styled(
-                    format!("   {:<label_width$} ", truncate(def.label, label_width)),
-                    theme::muted(),
-                ),
-                Span::styled(truncate(&val, value_width), val_style),
-            ])
-        };
-        lines.push(line);
-    }
-    if fields.is_empty() {
-        lines.push(Line::from(Span::styled(
-            " No settings exposed for this module",
-            theme::muted(),
-        )));
-    }
-    if right_focused && !fields.is_empty() {
-        let def = &fields[app.setup.editor_index.min(fields.len() - 1)];
-        lines.push(Line::from(""));
-        lines.push(Line::from(Span::styled(
-            format!(" {}={}", def.key, app.settings.get(def.key)),
-            theme::dim(),
-        )));
-    }
-    frame.render_widget(Paragraph::new(lines).style(theme::base()), right_inner);
+    spans
 }
 
-pub fn render_plan(frame: &mut Frame, area: Rect, app: &mut App) {
+fn render_modules(frame: &mut Frame, area: Rect, app: &mut App) {
+    let focused = app.setup.focus == Focus::Modules;
+    let title = format!(" Modules ({}/9) ", app.selection_count());
     let block = Block::default()
         .borders(Borders::ALL)
-        .border_style(theme::border_focus())
+        .border_style(if focused {
+            theme::border_focus()
+        } else {
+            theme::border()
+        })
         .style(theme::base())
-        .title(Span::styled(" Review & Confirm Plan ", theme::accent()));
+        .title(Span::styled(title, theme::bold()));
     let inner = block.inner(area);
     frame.render_widget(block, area);
-    let width = inner.width.saturating_sub(1).max(1) as usize;
-    let mut lines: Vec<Line> = Vec::new();
-    for raw in app.plan_text().lines() {
-        let style = if raw.starts_with("[x]") {
-            theme::ok()
-        } else if raw.starts_with("[ ]") {
-            theme::dim()
-        } else if raw.starts_with("Nothing has been changed") {
-            theme::warn()
-        } else if raw.starts_with("OS:") || raw.starts_with("Virtualization:") {
-            theme::bold()
-        } else if raw.starts_with("  ") {
-            theme::muted()
+    if inner.height == 0 || inner.width == 0 {
+        return;
+    }
+    let filter_extra = if !app.setup.filter.is_empty() || app.setup.filter_editing {
+        1u16
+    } else {
+        0
+    };
+    let list_area = Rect::new(
+        inner.x,
+        inner.y,
+        inner.width,
+        inner.height.saturating_sub(filter_extra),
+    );
+    let visible = app.visible_modules();
+    let current_pos = visible
+        .iter()
+        .position(|i| *i == app.setup.module_idx)
+        .unwrap_or(0);
+    let row_h = list_area.height as usize;
+    if row_h > 0 {
+        if current_pos < app.setup.module_scroll {
+            app.setup.module_scroll = current_pos;
+        } else if current_pos >= app.setup.module_scroll + row_h {
+            app.setup.module_scroll = current_pos + 1 - row_h;
+        }
+        let max_scroll = visible.len().saturating_sub(row_h);
+        if app.setup.module_scroll > max_scroll {
+            app.setup.module_scroll = max_scroll;
+        }
+        let main_w = list_area.width.saturating_sub(1).max(1);
+        let main_area = Rect::new(list_area.x, list_area.y, main_w, list_area.height);
+        let scroll_area = Rect::new(
+            list_area.x + main_w,
+            list_area.y,
+            1.min(list_area.width),
+            list_area.height,
+        );
+        let mut lines: Vec<Line> = Vec::new();
+        let start = app.setup.module_scroll.min(visible.len());
+        let end = (app.setup.module_scroll + row_h).min(visible.len());
+        for &idx in visible.iter().take(end).skip(start) {
+            let module = MODULE_ORDER[idx];
+            let focused_row = idx == app.setup.module_idx && focused;
+            let spans = module_row_spans(app, module);
+            let line = Line::from(spans).style(if idx == app.setup.module_idx {
+                if focused_row {
+                    theme::selected()
+                } else {
+                    Style::default().fg(theme::TEXT).bg(theme::PANEL_BG)
+                }
+            } else {
+                theme::base()
+            });
+            lines.push(line);
+        }
+        if visible.is_empty() {
+            lines.push(Line::from(Span::styled(
+                " No modules match the filter",
+                theme::muted(),
+            )));
+        }
+        frame.render_widget(Paragraph::new(lines).style(theme::base()), main_area);
+        if visible.len() > row_h {
+            let bar = app.glyphs.scrollbar(
+                app.setup.module_scroll,
+                visible.len(),
+                list_area.height as usize,
+            );
+            frame.render_widget(Paragraph::new(bar).style(theme::border()), scroll_area);
+        }
+    }
+    if filter_extra > 0 {
+        let y = inner.y + inner.height.saturating_sub(1);
+        let line = if app.setup.filter_editing {
+            format!(" /{}▏", app.setup.filter)
         } else {
-            theme::base()
+            format!(" Filter: {} (Esc clear)", app.setup.filter)
         };
-        for wrapped in wrap_text(raw, width) {
+        let style = if app.setup.filter_editing {
+            theme::accent()
+        } else {
+            theme::muted()
+        };
+        frame.render_widget(
+            Paragraph::new(Line::from(Span::styled(
+                truncate(&line, inner.width.saturating_sub(1) as usize),
+                style,
+            )))
+            .style(theme::base()),
+            Rect::new(inner.x, y, inner.width, 1),
+        );
+    }
+}
+
+fn tree_row_text(app: &App, row: &TreeRow, width: usize) -> String {
+    let g = app.glyphs;
+    match row {
+        TreeRow::Group {
+            group,
+            toggle,
+            open,
+            modified_count,
+            ..
+        } => {
+            let arrow = if *open {
+                g.tree_open()
+            } else {
+                g.tree_closed()
+            };
+            let mut text = format!("{} {}", arrow, group.title);
+            if let Some(meta) = toggle {
+                text.push(' ');
+                text.push_str(&meta::formatted_value(&app.settings, meta));
+            }
+            if *modified_count > 0 {
+                text.push(' ');
+                text.push_str(g.modified_dot());
+                text.push_str(&modified_count.to_string());
+            }
+            truncate(&text, width)
+        }
+        TreeRow::Setting {
+            meta,
+            depth,
+            modified,
+            last_child,
+            leaf,
+            ..
+        } => {
+            let prefix = if *leaf {
+                format!(" {} ", g.bullet())
+            } else if *depth == 0 {
+                "  ".to_string()
+            } else if *last_child {
+                format!(" {} ", g.branch_last())
+            } else {
+                format!(" {} ", g.branch_mid())
+            };
+            let marker = if *modified {
+                format!("{} ", g.modified_dot())
+            } else {
+                String::new()
+            };
+            let value = meta::formatted_value(&app.settings, meta);
+            let fixed = format!("{}{}{}  ", prefix, marker, meta.label);
+            let fixed_len = fixed.chars().count();
+            let value_room = width.saturating_sub(fixed_len).max(4);
+            format!("{}{}", fixed, truncate(&value, value_room))
+        }
+    }
+}
+
+fn tree_row_style(row: &TreeRow, is_selected: bool) -> Style {
+    if is_selected {
+        return theme::selected();
+    }
+    match row {
+        TreeRow::Group {
+            dimmed,
+            modified_count,
+            ..
+        } => {
+            if *dimmed {
+                theme::dim()
+            } else if *modified_count > 0 {
+                theme::warn()
+            } else {
+                theme::bold()
+            }
+        }
+        TreeRow::Setting {
+            dimmed, modified, ..
+        } => {
+            if *dimmed {
+                theme::dim()
+            } else if *modified {
+                theme::warn()
+            } else {
+                theme::base()
+            }
+        }
+    }
+}
+
+fn render_tree(frame: &mut Frame, area: Rect, app: &mut App) {
+    let focused = app.setup.focus == Focus::Tree;
+    let module = app.current_module();
+    let info = meta::module_info(module);
+    let emoji = app.glyphs.module_emoji(module);
+    let title = format!(
+        " {}{} settings ",
+        emoji,
+        info.map(|i| i.name).unwrap_or(module)
+    );
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_style(if focused {
+            theme::border_focus()
+        } else {
+            theme::border()
+        })
+        .style(theme::base())
+        .title(Span::styled(title, theme::bold()));
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+    if inner.height == 0 || inner.width == 0 {
+        return;
+    }
+    let inner_w = inner.width.saturating_sub(1).max(1) as usize;
+    let desc = info.map(|i| i.desc).unwrap_or("");
+    let desc_lines = wrap_text(desc, inner_w);
+    let desc_count = desc_lines.len().min(2) as u16;
+    let desc_area = Rect::new(inner.x, inner.y, inner.width, desc_count.min(inner.height));
+    let mut desc_rendered: Vec<Line> = Vec::new();
+    for line in desc_lines.into_iter().take(2) {
+        desc_rendered.push(Line::from(Span::styled(line, theme::muted())));
+    }
+    frame.render_widget(
+        Paragraph::new(desc_rendered).style(theme::base()),
+        desc_area,
+    );
+    let rows_area_y = inner.y + desc_count;
+    if rows_area_y >= inner.y + inner.height {
+        return;
+    }
+    let rows_area = Rect::new(
+        inner.x,
+        rows_area_y,
+        inner.width,
+        inner.height.saturating_sub(desc_count),
+    );
+    let rows = app.current_tree_rows();
+    let row_h = rows_area.height as usize;
+    if row_h > 0 {
+        if app.setup.selected_row < app.setup.tree_scroll {
+            app.setup.tree_scroll = app.setup.selected_row;
+        } else if app.setup.selected_row >= app.setup.tree_scroll + row_h {
+            app.setup.tree_scroll = app.setup.selected_row + 1 - row_h;
+        }
+        let max_scroll = rows.len().saturating_sub(row_h);
+        if app.setup.tree_scroll > max_scroll {
+            app.setup.tree_scroll = max_scroll;
+        }
+        let main_w = rows_area.width.saturating_sub(1).max(1);
+        let main_area = Rect::new(rows_area.x, rows_area.y, main_w, rows_area.height);
+        let scroll_area = Rect::new(
+            rows_area.x + main_w,
+            rows_area.y,
+            1.min(rows_area.width),
+            rows_area.height,
+        );
+        let mut lines: Vec<Line> = Vec::new();
+        for (idx, row) in rows
+            .iter()
+            .enumerate()
+            .skip(app.setup.tree_scroll)
+            .take(row_h)
+        {
+            let selected = idx == app.setup.selected_row;
+            let text = tree_row_text(app, row, main_w.saturating_sub(1) as usize);
+            lines.push(Line::from(Span::styled(
+                text,
+                tree_row_style(row, selected),
+            )));
+        }
+        if rows.is_empty() {
+            lines.push(Line::from(Span::styled(
+                " No matching settings in this module",
+                theme::muted(),
+            )));
+        }
+        frame.render_widget(Paragraph::new(lines).style(theme::base()), main_area);
+        if rows.len() > row_h {
+            let bar =
+                app.glyphs
+                    .scrollbar(app.setup.tree_scroll, rows.len(), rows_area.height as usize);
+            frame.render_widget(Paragraph::new(bar).style(theme::border()), scroll_area);
+        }
+    }
+}
+
+fn group_inspector_lines(
+    app: &App,
+    group: &GroupMeta,
+    toggle: Option<&'static SettingMeta>,
+    width: usize,
+) -> Vec<Line<'static>> {
+    let mut raw: Vec<(String, Style)> = Vec::new();
+    if let Some(meta) = toggle {
+        raw.extend(meta_inspector_raw(app, meta, width));
+        raw.push((format!(" Group: {}", group.desc), theme::muted()));
+    } else {
+        raw.push((format!(" {} — {}", group.title, group.desc), theme::base()));
+        raw.push((
+            " Enter or Space expands / collapses this group; ←/→ or c also work.".to_string(),
+            theme::dim(),
+        ));
+    }
+    let mut lines = Vec::new();
+    for (text, style) in raw {
+        for wrapped in wrap_text(&text, width) {
             lines.push(Line::from(Span::styled(wrapped, style)));
         }
     }
-    let inner_h = inner.height as usize;
-    let max_scroll = lines.len().saturating_sub(inner_h);
-    if app.plan.scroll > max_scroll {
-        app.plan.scroll = max_scroll;
+    lines
+}
+
+fn meta_inspector_raw(app: &App, meta: &'static SettingMeta, width: usize) -> Vec<(String, Style)> {
+    let modified = meta::is_modified(&app.settings, meta);
+    let raw_default = meta::default_value(meta);
+    let default = if raw_default.is_empty() {
+        "(empty)".to_string()
+    } else {
+        raw_default
+    };
+    let current = meta::formatted_value(&app.settings, meta);
+    let mut out = Vec::new();
+    let title = if modified {
+        format!(
+            " {} {}  (modified — default: {})",
+            app.glyphs.modified_dot(),
+            meta.label,
+            default
+        )
+    } else {
+        format!(" {}  (default: {})", meta.label, default)
+    };
+    out.push((
+        title,
+        if modified {
+            theme::warn()
+        } else {
+            theme::bold()
+        },
+    ));
+    out.push((format!(" Env var: {}", meta.env), theme::accent()));
+    for wrapped in wrap_text(meta.desc, width.saturating_sub(1)) {
+        out.push((format!(" {}", wrapped), theme::base()));
     }
-    let paragraph = Paragraph::new(lines)
+    if let SettingKind::Enum(options) = meta.kind {
+        let choices: Vec<&str> = options.iter().map(|o| o.value).collect();
+        out.push((format!(" Choices: {}", choices.join(" | ")), theme::muted()));
+    } else {
+        out.push((format!(" Format: {}", meta.hint), theme::muted()));
+    }
+    if modified {
+        out.push((
+            format!(" Current: {} (default: {})", current, default),
+            theme::warn(),
+        ));
+    }
+    let _ = width;
+    out
+}
+
+fn setting_inspector_lines(
+    app: &App,
+    meta: &'static SettingMeta,
+    width: usize,
+) -> Vec<Line<'static>> {
+    let mut lines = Vec::new();
+    for (raw, style) in meta_inspector_raw(app, meta, width) {
+        for wrapped in wrap_text(&raw, width) {
+            lines.push(Line::from(Span::styled(wrapped, style)));
+        }
+    }
+    lines.push(Line::from(Span::styled(
+        " [Enter] edit  [Space] toggle/cycle  [Backspace] reset  [R] reset module",
+        theme::dim(),
+    )));
+    lines
+}
+
+fn render_inspector(frame: &mut Frame, area: Rect, app: &mut App) {
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_style(theme::border())
         .style(theme::base())
-        .scroll((app.plan.scroll.min(u16::MAX as usize) as u16, 0));
-    frame.render_widget(paragraph, inner);
+        .title(Span::styled(" Inspector ", theme::bold()));
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+    if inner.height == 0 || inner.width == 0 {
+        return;
+    }
+    let width = inner.width.saturating_sub(1).max(1) as usize;
+    let rows = app.current_tree_rows();
+    let lines = match rows.get(app.setup.selected_row).cloned() {
+        Some(TreeRow::Setting { meta, .. }) => setting_inspector_lines(app, meta, width),
+        Some(TreeRow::Group { group, toggle, .. }) => {
+            group_inspector_lines(app, group, toggle, width)
+        }
+        None => vec![Line::from(Span::styled(
+            " No setting highlighted",
+            theme::muted(),
+        ))],
+    };
+    let max_lines = inner.height as usize;
+    let rendered: Vec<Line> = lines.into_iter().take(max_lines).collect();
+    frame.render_widget(Paragraph::new(rendered).style(theme::base()), inner);
+}
+
+pub fn render(frame: &mut Frame, area: Rect, app: &mut App) {
+    app.ensure_visible_module();
+    let left_w = if area.width < 90 { 24 } else { 26 };
+    let chunks = Layout::horizontal([Constraint::Length(left_w), Constraint::Min(0)])
+        .spacing(1)
+        .split(area);
+    render_modules(frame, chunks[0], app);
+    let right = Layout::vertical([Constraint::Min(0), Constraint::Length(8)]).split(chunks[1]);
+    render_tree(frame, right[0], app);
+    render_inspector(frame, right[1], app);
 }
