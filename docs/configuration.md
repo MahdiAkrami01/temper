@@ -18,6 +18,9 @@ interactive dashboard. Booleans accept `1/0`, `true/false`, `yes/no` and
 | `--no-state` | Ignore saved state for this run and do not write it. |
 | `--reset-state` | Delete saved state before starting; the new run choices are saved when it completes/confirms. |
 | `--install` | Copy the running binary to `/usr/local/bin/temper` (mode `0755`). |
+| `--confirm-ssh` | Confirm and disarm an active SSH rollback safety guard immediately (same as running `sudo temper-ssh-confirm`). |
+| `--uninstall [MODULES]` | Revert selected modules (comma list), or all modules when omitted/`all`. Full `--uninstall` also removes `/etc/temper/`, `/var/log/temper.log` and `/usr/local/bin/temper`. Honors `--dry-run`. |
+| `--purge-packages` | With `--uninstall`, also remove packages recorded as installed by temper (off by default). |
 | `-v`, `--verbose` | Print debug log lines. |
 | `-h`, `--help` | Show help. |
 | `-V`, `--version` | Show the version. |
@@ -49,6 +52,10 @@ keys). URLs are fetched with the proxy when the proxy is enabled.
   path with `TEMPER_STATE_FILE`. `TEMPER_ADMIN_PASSWORD` and
   `TEMPER_SSH_PUBKEY` are never written to it. Last selected modules and last
   run timestamp are saved.
+- Manifest: `/etc/temper/manifest.toml`, mode `0600`. Records applied modules,
+  files created vs modified per module, the earliest backup path for every
+  modified file, newly installed packages and module metadata used by revert.
+  Override with `TEMPER_MANIFEST_FILE` (mainly for tests).
 - Log: `/var/log/temper.log` (mode `0640`), or `${TMPDIR}/temper.<...>/temper-dry-run.log`
   in dry-run mode. Override with `TEMPER_LOG_FILE`.
 - Backups: the first time a run modifies an existing file, it is copied once
@@ -56,27 +63,95 @@ keys). URLs are fetched with the proxy when the proxy is enabled.
   `TEMPER_BACKUP_DIR`). Dry-run makes no backups and writes nothing to the
   system.
 
-## TUI keys
+## TUI tabs and keys
 
-- Dashboard: arrow keys move between the nine module cards; `Enter` edits the
-  selected module; `1` Quick Setup; `2` Custom Setup; `3` Proxy Switch;
-  `4` Health Check; `5` Saved Config; `q`/`Esc` quit.
-- Custom Setup: `Space` toggles the highlighted module in the checklist or a
-  boolean setting; `Tab`/`→` focus the settings pane; `←` returns to the
-  checklist; `Enter` edits text or toggles a boolean; `r` opens Review &
-  Confirm Plan; `Esc` goes back. The input modal supports paste, password
-  masking and `Ctrl+U` to clear.
-- Quick Setup: `↑/↓` choose a field, `←/→` cycle choices, `Enter` edits or
-  continues to the plan.
-- Proxy Switch: `o` turn on, `f` turn off (URL stays saved), `e` edit URL,
-  `t` toggle persistent/session scope, `s` use for this run only.
-- Review & Confirm Plan: `↑/↓`/`PgUp`/`PgDn` scroll, `Enter`/`y` run,
-  `b`/`Esc` back, `q` abort.
-- Health Check: `↑/↓`/`PgUp`/`PgDn` scroll, `r` refresh, `Esc`/`q` back.
-- During a run the Runner view shows live logs, overall progress and per-module
-  status; on completion it moves to Health Check with backup, log and reboot
-  reminders.
-- Saved Config: `d` deletes saved state (confirm with `y`), `↑/↓` scroll.
+The interactive UI uses a one-line header, a single-line clickable tab bar and
+a minimal keycap footer. Tabs switch with `1`-`6`, `[` / `]`, or a mouse click.
+UTF-8 locales get emoji and tree glyphs; `C`/`POSIX` locales automatically use
+plain ASCII fallback.
+
+- `1 🛠️ Setup` (default): left pane lists modules with checkboxes and modified
+  counters (`●N`). Right pane shows a collapsible tree of settings grouped into
+  sections with a fixed inspector box underneath. `↑/↓` move; `Space` toggles a
+  module or setting, cycles enums inline or opens an editor; `Enter` toggles,
+  opens the typed Enum select picker, or edits text/password/multiline values;
+  `←/→` or `c` expand/collapse groups; `Tab` switches module/tree focus; `/`
+  filters modules or settings by name, env var or value; `p` opens Presets
+  (Fresh VPS Recommended, Minimal Security Only, Docker Host, Podman Host,
+  Select All, Select None); `a`/`n` select all/no modules; `Backspace`/`d`
+  resets the highlighted field to default; `R` resets the current module with
+  confirmation; `r` opens Review & Confirm Plan; `o`/`f` apply proxy ON/OFF
+  immediately inside the Proxy module. Modified fields are amber with a `●`
+  prefix and show their default in the inspector. All fixed-choice settings use
+  the typed Enum picker (`●`/`○`, `(default)` tag and description per choice).
+- `2 💻 System`: live telemetry with OS/hardware details, RAM/Swap/ZRAM/Disk
+  gauges and network/firewall/SSH access info. `r` refreshes live metrics.
+- `3 🩺 Health`: scrollable color-coded verification table (`OK`, `WARN`,
+  `SKIP`, `FAIL`). `↑/↓`/`PgUp`/`PgDn` scroll; `r` refreshes.
+- `4 ♻️ Revert`: per-module revert list with live managed-file status. `Space`
+  toggles the highlighted module or the package-purge option; `p` toggles
+  `Also remove packages installed by temper`; `a`/`n` select all/none;
+  `r` opens Review & Confirm Revert Plan; `u` opens Full Uninstall (revert all
+  modules and remove temper). Confirmed reverts execute in the live Runner
+  view.
+- `5 💾 Config`: scrollable viewer switching between `/etc/temper/config.toml`
+  and `/etc/temper/manifest.toml` with `Tab` or `m`; `↑/↓`/`PgUp`/`PgDn` scroll;
+  `d` resets saved config with `y/N` confirmation.
+- `6 ℹ️ About`: version, description, license, repository, active paths and
+  shortcut overview.
+- `?` opens the full Keybindings Help overlay from any tab.
+- Runner view: live logs, overall gauge, per-module status and elapsed time;
+  `↑/↓`/`PgUp`/`PgDn` scroll, `End` follows the tail, `Home` jumps to top.
+- SSH verification countdown: after an SSH-changing run, a modal shows the new
+  port/user and a ticking countdown. A successful new SSH login turns it green
+  automatically (`✔ New SSH login detected — guard disarmed!`); `Enter`/`y`
+  confirms manually; `r` triggers immediate rollback.
+
+## SSH auto-rollback safety guard
+
+When interactive SSH configuration changes are about to be written, temper
+arms a temporary dead-man's switch (controlled by `TEMPER_SSH_ROLLBACK`,
+default `auto`, which is enabled in interactive mode and off in `--unattended`
+runs unless explicitly set to `yes`/`1`). It snapshots the current
+`/etc/ssh/sshd_config`, hardening drop-in and socket drop-in, old port and
+timestamps under `/var/lib/temper/ssh-guard/`, writes a self-contained POSIX
+watchdog (`/var/lib/temper/ssh-guard/watchdog.sh`, `0700`) and a manual confirm
+command (`/usr/local/sbin/temper-ssh-confirm`, `0755`).
+
+While armed, a temporary systemd timer/service (or `/etc/cron.d` fallback)
+checks every 10 seconds (or every minute on cron fallback):
+
+1. A new successful SSH login after arming (journalctl across `ssh`/`sshd`
+   units and `sshd`/`sshd-session` tags, with `/var/log/auth.log` or
+   `/var/log/secure` fallback) disarms the guard when auto-disarm is enabled.
+2. If the deadline expires first, the original SSH files are restored (or
+   newly created drop-ins deleted), the old port is re-allowed in an active
+   UFW/firewalld, systemd is reloaded and SSH is restarted, and the rollback is
+   logged to `/var/log/temper.log`.
+3. `disarm_and_cleanup` always removes the temporary systemd timer/service,
+   `/etc/cron.d/temper-ssh-rollback`, `/usr/local/sbin/temper-ssh-confirm` and
+   `/var/lib/temper/ssh-guard/` — no permanent timer or cron job is left behind.
+
+The guard is only armed when SSH configuration actually changes, and is skipped
+in `--dry-run`. `--confirm-ssh` or `sudo temper-ssh-confirm` disarms it
+immediately.
+
+## Revert and uninstall
+
+Per-module revert uses `/etc/temper/manifest.toml` to restore the earliest
+backup of each modified file, delete temper-created files and (with
+`--purge-packages` / the Revert tab toggle) remove packages recorded as
+installed by temper. If no manifest exists, known temper-managed drop-ins and
+configuration files are still cleaned up. User accounts and home directories
+are never deleted automatically.
+
+- `--uninstall proxy,tuned` reverts only those modules and keeps temper and the
+  manifest entries for other modules.
+- `--uninstall` or `--uninstall all` reverts every module, removes
+  `/etc/temper/`, `/var/log/temper.log` and `/usr/local/bin/temper`.
+- `--uninstall ... --purge-packages` additionally removes packages installed by
+  temper (for example `lsd` from `/usr/local/bin/lsd` and Docker/Podman
+  packages recorded by the manifest). System packages are never downgraded.
 
 ## Environment variables
 
@@ -214,6 +289,9 @@ keys). URLs are fetched with the proxy when the proxy is enabled.
 | `TEMPER_SSH_CLIENT_ALIVE_INTERVAL` | `300` | `ClientAliveInterval` (seconds). |
 | `TEMPER_SSH_CLIENT_ALIVE_COUNT_MAX` | `2` | `ClientAliveCountMax`. |
 | `TEMPER_SSH_PERMIT_EMPTY_PASSWORDS` | `no` | `PermitEmptyPasswords`. |
+| `TEMPER_SSH_ROLLBACK` | `auto` | Temporary SSH rollback guard mode: `auto` (on in interactive, off in unattended), `yes`, or `no`. |
+| `TEMPER_SSH_ROLLBACK_TIMEOUT` | `120` | Seconds before an unverified SSH change is automatically rolled back (10-3600). |
+| `TEMPER_SSH_ROLLBACK_AUTO_DISARM` | `1` | Automatically disarm the guard when a new successful SSH login is detected. |
 
 ### Firewall, fail2ban & automatic updates (module 8 / `security`)
 
@@ -260,3 +338,14 @@ keys). URLs are fetched with the proxy when the proxy is enabled.
 | --- | --- | --- |
 | `TEMPER_RELEASE_TAG` | `latest` | Release tag to download (for example `v2.0.0`). |
 | `TEMPER_REPO` | `MahdiAkrami01/temper` | GitHub repository that hosts release assets. |
+
+## Build from source
+
+Install a Rust toolchain and the `x86_64-unknown-linux-musl` target (plus a
+musl C compiler for the TLS crypto dependency on x86_64), then:
+
+```bash
+cargo build --release --locked --target x86_64-unknown-linux-musl
+```
+
+The binary is written to `target/x86_64-unknown-linux-musl/release/temper`.
