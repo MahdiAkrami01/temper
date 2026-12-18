@@ -1,0 +1,91 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*.*.*'
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Release tag/version to publish (e.g. v1.0.0)'
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    name: Build & publish temper.sh
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Determine version
+        id: version
+        run: |
+          set -euo pipefail
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            v="${{ inputs.version }}"
+          else
+            v="${GITHUB_REF_NAME}"
+          fi
+          if [[ ! "$v" =~ ^v[0-9]+\.[0-9]+\.[0-9]+([A-Za-z0-9.+-]*)$ ]]; then
+            echo "::error::Invalid release version '${v}' (expected e.g. v1.2.3 or v1.2.3-rc1)"
+            exit 1
+          fi
+          echo "version=${v}" >> "$GITHUB_OUTPUT"
+          echo "Releasing temper ${v}"
+
+      - name: Install ShellCheck 0.10.0
+        run: |
+          curl -fsSL -o /tmp/shellcheck.tar.xz \
+            https://github.com/koalaman/shellcheck/releases/download/v0.10.0/shellcheck-v0.10.0.linux.x86_64.tar.xz
+          tar -xJf /tmp/shellcheck.tar.xz -C /tmp
+          sudo install -m 0755 /tmp/shellcheck-v0.10.0/shellcheck /usr/local/bin/shellcheck
+          shellcheck --version
+
+      - name: Lint sources
+        run: |
+          find src scripts -name '*.sh' -print0 | xargs -0 shellcheck -x
+
+      - name: Build dist/temper.sh
+        run: bash scripts/build.sh "${{ steps.version.outputs.version }}"
+
+      - name: Verify bundle
+        run: |
+          set -euo pipefail
+          bash -n dist/temper.sh
+          shellcheck dist/temper.sh
+          test "$(head -n 1 dist/temper.sh)" = '#!/usr/bin/env bash'
+          grep -q 'SPDX-License-Identifier: AGPL-3.0-or-later' dist/temper.sh
+          dist/temper.sh --version | grep -Fq "${{ steps.version.outputs.version }}"
+          dist/temper.sh --dry-run --unattended >/tmp/dry-run.log 2>&1
+          grep -q 'Dry-run complete' /tmp/dry-run.log
+
+      - name: Generate checksums
+        working-directory: dist
+        run: |
+          set -euo pipefail
+          sha256sum temper.sh > temper.sh.sha256
+          cp temper.sh.sha256 SHA256SUMS
+          chmod 0644 temper.sh temper.sh.sha256 SHA256SUMS
+          cat temper.sh.sha256
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ steps.version.outputs.version }}
+        run: |
+          set -euo pipefail
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" \
+              dist/temper.sh dist/temper.sh.sha256 dist/SHA256SUMS --clobber
+          else
+            gh release create "$TAG" \
+              dist/temper.sh dist/temper.sh.sha256 dist/SHA256SUMS \
+              --title "temper ${TAG}" --generate-notes
+          fi

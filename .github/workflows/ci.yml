@@ -1,0 +1,89 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  lint-build:
+    name: ShellCheck & build verification
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install ShellCheck 0.10.0
+        run: |
+          curl -fsSL -o /tmp/shellcheck.tar.xz \
+            https://github.com/koalaman/shellcheck/releases/download/v0.10.0/shellcheck-v0.10.0.linux.x86_64.tar.xz
+          tar -xJf /tmp/shellcheck.tar.xz -C /tmp
+          sudo install -m 0755 /tmp/shellcheck-v0.10.0/shellcheck /usr/local/bin/shellcheck
+          shellcheck --version
+
+      - name: ShellCheck all source files
+        run: |
+          find src scripts -name '*.sh' -print0 | xargs -0 shellcheck -x
+
+      - name: Build single-file bundle
+        run: bash scripts/build.sh 0.0.0-ci
+
+      - name: Verify bundle
+        run: |
+          set -euo pipefail
+          test -x dist/temper.sh
+          bash -n dist/temper.sh
+          shellcheck dist/temper.sh
+          head -n 1 dist/temper.sh | grep -qx '#!/usr/bin/env bash'
+          test "$(grep -c '^#!/usr/bin/env bash' dist/temper.sh)" -eq 1
+          grep -q 'SPDX-License-Identifier: AGPL-3.0-or-later' dist/temper.sh
+          grep -q 'TEMPER_VERSION="0.0.0-ci"' dist/temper.sh
+          dist/temper.sh --version | grep -q '0.0.0-ci'
+          dist/temper.sh --help >/dev/null
+          dist/temper.sh --dry-run --unattended >/tmp/dry-run.log 2>&1
+          grep -q 'Dry-run complete' /tmp/dry-run.log
+
+      - name: Upload bundle artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: temper.sh
+          path: dist/temper.sh
+          if-no-files-found: error
+          retention-days: 7
+
+  smoke:
+    name: Container smoke test (${{ matrix.image }})
+    needs: lint-build
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        image:
+          - debian:12
+          - debian:13
+          - ubuntu:24.04
+          - rockylinux:9
+          - fedora:latest
+    steps:
+      - name: Download bundle
+        uses: actions/download-artifact@v4
+        with:
+          name: temper.sh
+          path: dist
+
+      - name: Smoke test in ${{ matrix.image }}
+        run: |
+          chmod +x dist/temper.sh
+          docker run --rm -v "$PWD/dist:/dist:ro" "${{ matrix.image }}" bash -c '
+            set -euo pipefail
+            bash /dist/temper.sh --version
+            bash /dist/temper.sh --help >/dev/null
+            bash /dist/temper.sh --dry-run --unattended >/tmp/dry.log 2>&1
+            grep -q "Dry-run complete" /tmp/dry.log
+            bash /dist/temper.sh --dry-run --unattended >/tmp/dry2.log 2>&1 || true
+            echo "Smoke test OK on $(. /etc/os-release && printf "%s" "${PRETTY_NAME:-unknown}")"
+          '
