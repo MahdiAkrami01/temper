@@ -49,8 +49,10 @@ pub fn parse_login_line(line: &str) -> Option<LoginEvent> {
     if user.is_empty() || source_ip.is_empty() {
         return None;
     }
-    let time = if line.len() >= 15 {
-        line[..15].trim().to_string()
+    // Byte slicing here would panic when a multibyte UTF-8 character crosses
+    // the 15-byte boundary; `get` returns None instead and we fall back.
+    let time = if let Some(prefix) = line.get(..15) {
+        prefix.trim().to_string()
     } else {
         line.split_whitespace()
             .take(3)
@@ -339,6 +341,17 @@ mod tests {
     fn non_login_lines_are_ignored() {
         assert!(parse_login_line("Jan 1 host systemd[1]: Started session.").is_none());
         assert!(parse_login_line("Accepted garbage").is_none());
+    }
+
+    #[test]
+    fn multibyte_prefix_never_panics() {
+        // A hostile or unusual log line with a wide character inside the first
+        // 15 bytes used to panic on a non-char-boundary slice.
+        let line = "🅰🅱 Accepted publickey for root from 203.0.113.5 port 1 ssh2";
+        let ev = parse_login_line(line).expect("login still parsed");
+        assert_eq!(ev.user, "root");
+        assert_eq!(ev.source_ip, "203.0.113.5");
+        assert!(!ev.time.is_empty());
     }
 
     #[test]
