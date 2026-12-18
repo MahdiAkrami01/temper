@@ -132,6 +132,16 @@ pub fn collect() -> Vec<ServiceRow> {
     rows
 }
 
+/// Units whose stop/disable can lock the operator out or destabilize the
+/// host: SSH access, the journal, and the message bus / login manager.
+pub fn is_critical_unit(unit: &str) -> bool {
+    let base = unit.split(['.', '@']).next().unwrap_or("");
+    matches!(
+        base,
+        "ssh" | "sshd" | "systemd-journald" | "dbus" | "dbus-broker" | "systemd-logind"
+    )
+}
+
 pub fn valid_unit(unit: &str) -> bool {
     let unit = unit.trim();
     if unit.is_empty() || unit.len() > 256 || unit.starts_with('-') || unit.contains('/') {
@@ -209,6 +219,31 @@ apache2.service       disabled        disabled
         merge_unit_files(&mut rows, &states);
         assert_eq!(rows[0].enabled, "enabled");
         assert!(states.contains_key("apache2.service"));
+    }
+
+    #[test]
+    fn critical_units_are_recognised() {
+        for unit in [
+            "ssh.service",
+            "sshd.service",
+            "ssh.socket",
+            "ssh@instance.service",
+            "systemd-journald.service",
+            "dbus.service",
+            "dbus.socket",
+            "dbus-broker.service",
+            "systemd-logind.service",
+        ] {
+            assert!(is_critical_unit(unit), "{} should be critical", unit);
+        }
+        for unit in [
+            "cron.service",
+            "nginx.service",
+            "getty@tty1.service",
+            "docker.socket",
+        ] {
+            assert!(!is_critical_unit(unit), "{} should not be critical", unit);
+        }
     }
 
     #[test]

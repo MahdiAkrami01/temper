@@ -145,13 +145,26 @@ pub struct HelpModal {
 #[derive(Debug, Clone, Default)]
 pub struct PackagesModal {
     pub selected: BTreeSet<String>,
+    /// Names from TEMPER_PACKAGES that are not in the curated checklist. They
+    /// are never shown, so they are carried through untouched.
+    pub custom: BTreeSet<String>,
     pub installed: BTreeSet<String>,
     pub cursor: usize,
 }
 
 impl PackagesModal {
     pub fn open(packages_csv: &str) -> Self {
-        let selected = crate::pkglist::parse_selected(packages_csv);
+        let all = crate::pkglist::parse_selected(packages_csv);
+        let selected = all
+            .iter()
+            .filter(|p| crate::pkglist::is_known(p))
+            .cloned()
+            .collect();
+        let custom = all
+            .iter()
+            .filter(|p| !crate::pkglist::is_known(p))
+            .cloned()
+            .collect();
         let installed = crate::pkglist::all_items()
             .iter()
             .filter(|i| crate::sys::cmd::have(i.binary))
@@ -159,6 +172,7 @@ impl PackagesModal {
             .collect();
         Self {
             selected,
+            custom,
             installed,
             cursor: 0,
         }
@@ -176,6 +190,21 @@ impl PackagesModal {
             }
         }
     }
+
+    /// The TEMPER_PACKAGES value this checklist saves: curated names in
+    /// display order, then every custom entry.
+    pub fn to_csv(&self) -> String {
+        let mut out = crate::pkglist::sync_to_csv(&self.selected, "");
+        for custom in &self.custom {
+            if !out.split(',').any(|t| t.trim() == custom) {
+                if !out.is_empty() {
+                    out.push(',');
+                }
+                out.push_str(custom);
+            }
+        }
+        out
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -185,6 +214,7 @@ pub enum ConfirmAction {
     RevertSelected,
     FullUninstall,
     Cleanup,
+    ServiceAction,
 }
 
 #[derive(Debug, Clone)]
@@ -614,6 +644,8 @@ pub struct App {
     pub should_quit: bool,
     pub aborted: bool,
     pub tab_rects: Vec<Rect>,
+    /// Unit and verb awaiting confirmation before a dangerous service action.
+    pending_service: Option<(String, String)>,
 }
 
 fn initial_selection(settings: &Settings) -> [bool; 9] {
@@ -646,18 +678,26 @@ fn epoch_now() -> u64 {
 }
 
 fn read_appended_log(path: &Option<PathBuf>, offset: u64) -> (String, u64) {
+    use std::io::{Read, Seek, SeekFrom};
     let Some(path) = path else {
         return (String::new(), offset);
     };
-    let Ok(data) = fs::read(path) else {
+    // Seek instead of reading the whole (possibly huge) log on every frame.
+    let Ok(mut file) = fs::File::open(path) else {
         return (String::new(), offset);
     };
-    let len = data.len() as u64;
+    let len = file.metadata().map(|m| m.len()).unwrap_or(0);
     if len <= offset {
         return (String::new(), offset);
     }
-    let start = offset as usize;
-    (String::from_utf8_lossy(&data[start..]).into_owned(), len)
+    if file.seek(SeekFrom::Start(offset)).is_err() {
+        return (String::new(), offset);
+    }
+    let mut buf = Vec::new();
+    if file.read_to_end(&mut buf).is_err() {
+        return (String::new(), offset);
+    }
+    (String::from_utf8_lossy(&buf).into_owned(), len)
 }
 
 /// Left-arrow navigation in the Setup settings tree. An expanded group
@@ -719,6 +759,7 @@ impl App {
             should_quit: false,
             aborted: false,
             tab_rects: Vec::new(),
+            pending_service: None,
         };
         crate::sys::metrics::start();
         app.refresh_dashboard();
@@ -936,6 +977,14 @@ impl App {
     }
 
     fn install_update(&mut self, version: String) {
+        if self.dry_run {
+            self.tools.update.message = format!("[dry-run] would install v{}", version);
+            self.set_status(
+                format!("[dry-run] would install temper v{}", version),
+                StatusKind::Info,
+            );
+            return;
+        }
         if self.tools.update.install_rx.is_some() {
             return;
         }
@@ -1449,6 +1498,15 @@ impl App {
         if key.modifiers.contains(KeyModifiers::CONTROL)
             && matches!(key.code, KeyCode::Char('c') | KeyCode::Char('C'))
         {
+            if self.runner.is_some() {
+                // Exiting now would kill the worker thread mid-apply and could
+                // leave the system half-configured; wait for it to finish.
+                self.set_status(
+                    "Wait for the current run to finish before quitting",
+                    StatusKind::Warn,
+                );
+                return;
+            }
             self.should_quit = true;
             if self.last_run.is_none() {
                 self.aborted = true;
@@ -1463,28 +1521,33 @@ impl App {
             self.key_runner(key);
             return;
         }
-        if matches!(key.code, KeyCode::Char('?')) {
-            self.open_help();
-            return;
-        }
-        let is_ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
-        match key.code {
-            KeyCode::Char(c @ '1'..='7') if !is_ctrl => {
-                let idx = (c as u8 - b'1') as usize;
-                self.switch_tab(Tab::from_index(idx));
+        // While editing the Setup filter every printable key belongs to the
+        // filter: `1`-`7`, `[`, `]` and `?` must not switch tabs or open help.
+        let editing_filter = self.active_tab == Tab::Setup && self.setup.filter_editing;
+        if !editing_filter {
+            if matches!(key.code, KeyCode::Char('?')) {
+                self.open_help();
                 return;
             }
-            KeyCode::Char('[') => {
-                let idx = (self.active_tab.index() + Tab::ALL.len() - 1) % Tab::ALL.len();
-                self.switch_tab(Tab::from_index(idx));
-                return;
+            let is_ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+            match key.code {
+                KeyCode::Char(c @ '1'..='7') if !is_ctrl => {
+                    let idx = (c as u8 - b'1') as usize;
+                    self.switch_tab(Tab::from_index(idx));
+                    return;
+                }
+                KeyCode::Char('[') => {
+                    let idx = (self.active_tab.index() + Tab::ALL.len() - 1) % Tab::ALL.len();
+                    self.switch_tab(Tab::from_index(idx));
+                    return;
+                }
+                KeyCode::Char(']') => {
+                    let idx = (self.active_tab.index() + 1) % Tab::ALL.len();
+                    self.switch_tab(Tab::from_index(idx));
+                    return;
+                }
+                _ => {}
             }
-            KeyCode::Char(']') => {
-                let idx = (self.active_tab.index() + 1) % Tab::ALL.len();
-                self.switch_tab(Tab::from_index(idx));
-                return;
-            }
-            _ => {}
         }
         match self.active_tab {
             Tab::System => self.key_system(key),
@@ -1748,13 +1811,15 @@ impl App {
                         self.overlay = Some(Overlay::Packages(modal));
                     }
                     KeyCode::Enter => {
-                        let original = self.settings.packages.clone();
-                        self.settings.packages =
-                            crate::pkglist::sync_to_csv(&modal.selected, &original);
+                        self.settings.packages = modal.to_csv();
                         self.set_status(
                             format!(
                                 "Saved {} package(s) to TEMPER_PACKAGES",
-                                modal.selected.len()
+                                self.settings
+                                    .packages
+                                    .split(',')
+                                    .filter(|s| !s.is_empty())
+                                    .count()
                             ),
                             StatusKind::Ok,
                         );
@@ -1831,6 +1896,11 @@ impl App {
                 });
             }
             ConfirmAction::Cleanup => self.apply_cleanup(),
+            ConfirmAction::ServiceAction => {
+                if let Some((unit, verb)) = self.pending_service.take() {
+                    self.run_service_action(unit, verb);
+                }
+            }
         }
     }
 
@@ -2130,10 +2200,6 @@ impl App {
     }
 
     fn service_action(&mut self, verb: &str) {
-        if self.services.action_rx.is_some() {
-            self.set_status("Another service action is still running", StatusKind::Warn);
-            return;
-        }
         let Some(row) = self.services.rows.get(self.services.selected).cloned() else {
             self.set_status("No service selected", StatusKind::Warn);
             return;
@@ -2145,16 +2211,43 @@ impl App {
             );
             return;
         }
+        // One keystroke must not be able to lock the operator out of SSH or
+        // blind the journal without an explicit confirmation.
+        if matches!(verb, "stop" | "disable") && crate::services::is_critical_unit(&row.unit) {
+            let warn = if crate::sys::current_ssh_client_ip().is_some() {
+                "You are connected over SSH right now: this can drop your session."
+            } else {
+                "This can lock you out of the server or break logging."
+            };
+            self.pending_service = Some((row.unit.clone(), verb.to_string()));
+            self.overlay = Some(Overlay::Confirm(ConfirmModal {
+                title: format!("Critical service: {} {}", verb, row.unit),
+                lines: vec![
+                    format!("This will run: systemctl {} {}", verb, row.unit),
+                    warn.to_string(),
+                    "If access is lost, recover from your provider's console.".to_string(),
+                    format!("Really {} {}?", verb, row.unit),
+                ],
+                action: ConfirmAction::ServiceAction,
+                scroll: 0,
+            }));
+            return;
+        }
+        self.run_service_action(row.unit, verb.to_string());
+    }
+
+    fn run_service_action(&mut self, unit: String, verb: String) {
+        if self.services.action_rx.is_some() {
+            self.set_status("Another service action is still running", StatusKind::Warn);
+            return;
+        }
         let mut ctx = self.make_action_ctx();
-        let unit = row.unit.clone();
-        let verb_owned = verb.to_string();
         let (tx, rx) = channel::<Result<(), String>>();
         self.services.action_rx = Some(rx);
         self.services.action_label = Some(format!("systemctl {} {}", verb, unit));
         self.set_status(format!("systemctl {} {}…", verb, unit), StatusKind::Info);
         std::thread::spawn(move || {
-            let res =
-                crate::services::action(&mut ctx, &unit, &verb_owned).map_err(|e| e.to_string());
+            let res = crate::services::action(&mut ctx, &unit, &verb).map_err(|e| e.to_string());
             let _ = tx.send(res);
         });
     }
@@ -3373,6 +3466,25 @@ mod tests {
     }
 
     #[test]
+    fn appended_log_read_seeks_from_offset() {
+        let dir = std::env::temp_dir().join(format!("temper-app-log-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("temper.log");
+        fs::write(&path, "first line\n").unwrap();
+        let offset = fs::metadata(&path).unwrap().len();
+        fs::write(&path, "first line\nsecond line\n").unwrap();
+        let (text, new_offset) = read_appended_log(&Some(path.clone()), offset);
+        assert_eq!(text, "second line\n");
+        assert_eq!(new_offset, fs::metadata(&path).unwrap().len());
+        let (text, same) = read_appended_log(&Some(path.clone()), new_offset);
+        assert!(text.is_empty());
+        assert_eq!(same, new_offset);
+        assert!(read_appended_log(&None, 7).1 == 7);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn left_arrow_collapses_expanded_parent_then_leaves_to_modules() {
         let mut collapsed = BTreeSet::new();
         let mut focus = Focus::Tree;
@@ -3401,6 +3513,8 @@ mod tests {
         assert!(modal.selected.contains("curl"));
         assert!(modal.selected.contains("jq"));
         assert!(!modal.selected.contains("tmux"));
+        // Custom entries live outside the curated checklist but are kept.
+        assert!(modal.custom.contains("custom-tool"));
         let tmux_idx = PackagesModal::flat_items()
             .iter()
             .position(|item| item.name == "tmux")
@@ -3409,10 +3523,18 @@ mod tests {
         modal.toggle();
         assert!(modal.selected.contains("tmux"));
         modal.selected.remove("jq");
-        let csv = crate::pkglist::sync_to_csv(&modal.selected, "curl,jq,custom-tool");
+        let csv = modal.to_csv();
         assert!(csv.contains("curl"));
         assert!(csv.contains("tmux"));
         assert!(csv.contains("custom-tool"));
         assert!(!csv.contains("jq"));
+        // Select-all / select-none only touch the visible checklist.
+        modal.selected = PackagesModal::flat_items()
+            .iter()
+            .map(|i| i.name.to_string())
+            .collect();
+        assert!(modal.to_csv().contains("custom-tool"));
+        modal.selected.clear();
+        assert_eq!(modal.to_csv(), "custom-tool");
     }
 }
