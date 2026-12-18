@@ -9,23 +9,25 @@ It has an interactive menu (whiptail) and a fully unattended mode, so it works f
 Normal run on a server where `sudo` is installed:
 
 ```bash
-sudo bash <(curl -fsSL https://github.com/MahdiAkrami01/temper/releases/latest/download/temper.sh)
+curl -fsSL https://github.com/MahdiAkrami01/temper/releases/latest/download/temper.sh | sudo bash
 ```
+
+> Use the pipe form. `sudo bash <(curl ...)` can fail with `/dev/fd/63: No such file or directory` because sudo closes extra file descriptors.
 
 Fresh root server (you are already root and `wget` exists, but maybe not `curl`):
 
 ```bash
-bash <(wget -qO- https://github.com/MahdiAkrami01/temper/releases/latest/download/temper.sh)
+wget -qO- https://github.com/MahdiAkrami01/temper/releases/latest/download/temper.sh | bash
 ```
 
 Very small image with neither `curl` nor `wget`:
 
 ```bash
 # Debian / Ubuntu
-apt-get update && apt-get install -y curl && bash <(curl -fsSL https://github.com/MahdiAkrami01/temper/releases/latest/download/temper.sh)
+apt-get update && apt-get install -y curl && curl -fsSL https://github.com/MahdiAkrami01/temper/releases/latest/download/temper.sh | bash
 
 # RHEL / Rocky / Alma / Fedora
-dnf install -y curl && bash <(curl -fsSL https://github.com/MahdiAkrami01/temper/releases/latest/download/temper.sh)
+dnf install -y curl && curl -fsSL https://github.com/MahdiAkrami01/temper/releases/latest/download/temper.sh | bash
 ```
 
 Preview only. It changes nothing and also works without root:

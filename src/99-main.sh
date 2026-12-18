@@ -23,15 +23,15 @@ Usage:
   bash temper.sh [options]          # when you are already root
 
 Quick start:
-  # Normal run (sudo is installed)
-  sudo bash <(curl -fsSL https://github.com/MahdiAkrami01/temper/releases/latest/download/temper.sh)
+  # Normal run (sudo is installed) - pipe, do not use sudo bash <(curl ...)
+  curl -fsSL https://github.com/MahdiAkrami01/temper/releases/latest/download/temper.sh | sudo bash
 
   # Fresh root VPS where only wget is installed
-  bash <(wget -qO- https://github.com/MahdiAkrami01/temper/releases/latest/download/temper.sh)
+  wget -qO- https://github.com/MahdiAkrami01/temper/releases/latest/download/temper.sh | bash
 
   # Very small image with neither curl nor wget
-  apt-get update && apt-get install -y curl && bash <(curl -fsSL https://github.com/MahdiAkrami01/temper/releases/latest/download/temper.sh)   # Debian/Ubuntu
-  dnf install -y curl && bash <(curl -fsSL https://github.com/MahdiAkrami01/temper/releases/latest/download/temper.sh)                         # RHEL/Rocky/Alma/Fedora
+  apt-get update && apt-get install -y curl && curl -fsSL https://github.com/MahdiAkrami01/temper/releases/latest/download/temper.sh | bash   # Debian/Ubuntu
+  dnf install -y curl && curl -fsSL https://github.com/MahdiAkrami01/temper/releases/latest/download/temper.sh | bash                         # RHEL/Rocky/Alma/Fedora
 
 Options:
   -y, --unattended        Run without questions. Every setting comes from
@@ -750,4 +750,7 @@ main() {
   exit 0
 }
 
+# Keep this as the very last line of the file. With piped input
+# (curl ... | sudo bash) main() may reattach stdin to /dev/tty, and nothing
+# after this call may still need to be read from stdin.
 main "$@"
