@@ -9,57 +9,69 @@ Set up, harden, and tune a fresh Linux VPS (Debian & RedHat)
 [![License](https://img.shields.io/badge/License-AGPL--3.0-blue?style=flat-square)](LICENSE)
 ![Linux](https://img.shields.io/badge/Linux-amd64%20%7C%20arm64-informational?style=flat-square)
 
-<img src="docs/screenshots/setup.png" alt="temper tabbed setup view" width="900">
+<img src="docs/screenshots/setup.png" alt="temper setup view" width="900">
 
 </div>
 
-One static binary for Debian 12/13, Ubuntu 22.04/24.04+ and RHEL 9+, AlmaLinux 9+, Rocky Linux 9+ and Fedora. Use the full-screen tabbed interface or run unattended across your fleet.
+temper prepares a fresh Linux server from one static binary and a single command. It works on Debian, Ubuntu, RHEL, Rocky Linux, AlmaLinux and Fedora. Use the full-screen tabbed server manager or run it unattended across your fleet.
 
 ## 🚀 Quick start
+
 ```bash
 curl -fsSL https://github.com/MahdiAkrami01/temper/releases/latest/download/run.sh | sudo sh
 ```
-Already root and using `wget`:
+
+Already root? Use `wget`:
+
 ```bash
 wget -qO- https://github.com/MahdiAkrami01/temper/releases/latest/download/run.sh | sh
 ```
-Very small image with neither `curl` nor `wget`:
+
+Install the binary once, then run it anytime:
+
 ```bash
-apt-get update && apt-get install -y curl    # Debian / Ubuntu
-dnf install -y curl                          # RHEL / Rocky / Alma / Fedora
+curl -fsSL https://github.com/MahdiAkrami01/temper/releases/latest/download/run.sh | sudo sh -s -- --install
+sudo temper
+sudo temper --update          # fetch, verify with SHA256SUMS and install the latest release
 ```
+
 Preview without changing anything (works without root):
+
 ```bash
 curl -fsSL https://github.com/MahdiAkrami01/temper/releases/latest/download/run.sh | sh -s -- --dry-run
 ```
-## 🌐 Proxy on/off
-```bash
-curl -fsSL https://github.com/MahdiAkrami01/temper/releases/latest/download/run.sh | sudo sh -s -- --proxy-on
-curl -fsSL https://github.com/MahdiAkrami01/temper/releases/latest/download/run.sh | sudo sh -s -- --proxy-on socks5h://host:1080
-curl -fsSL https://github.com/MahdiAkrami01/temper/releases/latest/download/run.sh | sudo sh -s -- --proxy-off
-```
-`--proxy-off` removes the managed proxy configuration and keeps the URL saved for later.
 
-## ✨ What it sets up
+## 💻 Supported systems
 
-- 🌐 **Proxy:** APT, DNF, shell environment, container runtime and proxychains4, saved on disk or for this run only.
-- ✨ **System:** updates, timezone, NTP, hostname, UTF-8 locale and the QEMU guest agent on KVM/Proxmox.
-- 🛠️ **Packages & tools:** common admin tools, `lsd` with one shared config for all users and safe shell aliases.
-- ⚡ **Memory:** ZRAM swap with zstd (`zram-generator`, `zram-tools` or a small systemd unit) and an optional disk swapfile.
-- 🚀 **Tuned:** a tuned profile with TCP BBR/FQ and kernel network limits.
-- 💻 **systemd:** journald retention, manager timeouts and open-file limits.
-- 🔒 **SSH:** admin user, sudo, SSH keys, hardening and a temporary auto-rollback safety guard.
-- ♻️ **Security:** firewall, fail2ban and security-only automatic updates.
-- 🐳 **Containers:** Docker CE, or Podman with the official Docker Compose binary (never `podman-compose`).
-- 📄 **Tracking:** a manifest of applied modules, created/modified files, earliest backups and installed packages for clean reverts.
+| Family | Distributions |
+| --- | --- |
+| Debian | Debian 12 (bookworm), Debian 13 (trixie), Ubuntu 22.04 LTS, Ubuntu 24.04 LTS |
+| Red Hat | RHEL 9+, Rocky Linux 9+, AlmaLinux 9+, Fedora |
+
+Both `amd64` and `arm64` are supported on Linux with a static musl binary. The launcher checks `SHA256SUMS` before running. A very small image with neither `curl` nor `wget` needs one package first: `apt-get update && apt-get install -y curl` or `dnf install -y curl`.
+
+## ✨ Features
+
+- 🌐 **Network & proxy:** APT/DNF proxy settings, shell environment and container configs, plus hostname, DNS, `/etc/hosts`, timezone, NTP and QEMU guest agent.
+- 🛠️ **Packages & shell:** grouped checklist of admin tools with `[installed]` badges, `lsd` with one shared config for all users and safe shell aliases.
+- ⚡ **Memory & performance:** ZRAM swap with zstd and an optional disk swapfile, a tuned profile with TCP BBR/FQ and kernel network limits, journald retention and limits.
+- 🔒 **SSH & rollback guard:** admin user, sudo, SSH keys, OpenSSH hardening and a temporary auto-rollback watchdog that restores the old config if no new login succeeds.
+- ♻️ **Security & updates:** firewall rules, fail2ban with incremental bans that never lock out the active SSH client, and security-only automatic updates.
+- 🐳 **Containers (optional):** Docker CE, or Podman with the official Docker Compose binary.
+- 📊 **Live server manager:** seven tabs for system, setup, services, network, logs, tools and about, with live CPU/RAM/disk/network telemetry and tools for Quick Host Settings, cron jobs, firewall rules, remote-IP attack monitoring, SSH logins, audit trail, disk cleanup, VPS diagnostics, revert/uninstall and self-update.
+
+Every module is reversible. The manifest at `/etc/temper/manifest.toml` records applied modules, changed files, earliest backups and installed packages. The first backup of each modified file is preserved.
 
 ## 🛠️ Screenshots
 
-<img src="docs/screenshots/system.png" alt="temper live system info tab" width="900">
+<img src="docs/screenshots/setup.png" alt="temper setup checklist" width="900">
 
-## 💻 Unattended mode
+<img src="docs/screenshots/system.png" alt="temper live system dashboard" width="900">
 
-Every setting is an environment variable. This sets an admin user, your key, a new SSH port and extra firewall ports:
+## 💻 CLI & unattended mode
+
+Every setting is an environment variable, TOML key or interactive field. Unattended changes use the same safe plan:
+
 ```bash
 curl -fsSL https://github.com/MahdiAkrami01/temper/releases/latest/download/run.sh | sudo env \
   TEMPER_ADMIN_USER=ops \
@@ -69,46 +81,33 @@ curl -fsSL https://github.com/MahdiAkrami01/temper/releases/latest/download/run.
   TEMPER_FIREWALL_PORTS="80/tcp,443/tcp" \
   sh -s -- --unattended
 ```
-Or keep settings in a file or URL and pass `--config`:
+
+Keep settings in a file or URL and pass `--config`:
+
 ```bash
-curl -fsSL https://github.com/MahdiAkrami01/temper/releases/latest/download/run.sh | sudo sh -s -- --unattended --config /etc/temper/fleet.conf
 sudo temper --unattended --config /etc/temper/fleet.conf
 curl -fsSL https://github.com/MahdiAkrami01/temper/releases/latest/download/run.sh | sudo env TEMPER_CONFIG_URL="https://config.example.com/web.conf" sh -s -- --unattended
 ```
+
 The last choices are saved in `/etc/temper/config.toml` (mode `0600`, root only); `--no-state` ignores them and `--reset-state` deletes them. Passwords and SSH public keys are never saved. Logs go to `/var/log/temper.log`; modified files are backed up under `/var/backups/temper-<timestamp>/` and tracked in `/etc/temper/manifest.toml`.
 
-## 🔒 SSH auto-rollback
+Useful commands:
 
-When an interactive run changes SSH configuration, temper arms a temporary watchdog before applying changes. Log in from a second terminal and the guard disarms automatically; if nothing verified the new login before `TEMPER_SSH_ROLLBACK_TIMEOUT` (default `120s`), the previous SSH files are restored and the old port is re-allowed in the firewall. No permanent cron job or timer is left behind.
 ```bash
-sudo temper --confirm-ssh          # or: sudo temper-ssh-confirm
+sudo temper --check-update                 # compare with the latest GitHub release
+sudo temper --update                       # verify and replace the installed binary
+sudo temper --dry-run --cleanup            # preview safe disk cleanup
+sudo temper --cleanup                      # reclaim caches, old logs, temp files and old backups
+sudo temper --health                       # print the live verification report
+sudo temper --confirm-ssh                  # disarm an active SSH rollback guard
+sudo temper --uninstall proxy,tuned        # revert selected modules only
+sudo temper --uninstall --purge-packages   # revert everything and remove temper
 ```
-Use `TEMPER_SSH_ROLLBACK=yes` to enable the guard in unattended runs (`auto` enables it only interactively; `no` disables it).
 
-## ♻️ Revert & uninstall
-```bash
-sudo temper --uninstall proxy,tuned          # revert selected modules only
-sudo temper --uninstall                      # revert all modules and remove temper
-sudo temper --uninstall --purge-packages     # also remove temper-installed packages
-sudo temper --uninstall --dry-run            # preview without changing anything
-```
-Per-module revert restores the earliest backup from the manifest and deletes temper-created files. User accounts and home directories are never deleted automatically. The same actions are available in the `♻️ Revert` tab.
+When an interactive run changes SSH configuration, temper arms a temporary watchdog before applying changes. Log in from a second terminal and the guard disarms automatically; if nothing verifies the new login before `TEMPER_SSH_ROLLBACK_TIMEOUT` (default `120s`), the previous SSH files are restored and the old port is re-allowed in the firewall. No permanent cron job or timer is left behind. Use `TEMPER_SSH_ROLLBACK=yes` to enable it in unattended runs.
 
-## 🐳 Podman + official Compose
+Disk cleanup is conservative: it never touches running containers or named volumes, and it always preserves the earliest manifest baseline backup. `--dry-run` makes no changes.
 
-Picking Podman installs Podman and the official Docker Compose binary (checksum checked), then points `podman compose` and `docker compose` at it:
-```bash
-podman compose -v
-docker compose -v
-```
-On older Podman (for example Debian 12) call `docker-compose` directly against `DOCKER_HOST=unix:///run/podman/podman.sock`. Package sources are selectable with `TEMPER_DOCKER_REPO=official|distro`, `TEMPER_PODMAN_REPO=distro|backports` and `TEMPER_COMPOSE_SOURCE=github|distro`.
-
-## ⚡ Install, health & shortcuts
-```bash
-sudo temper --install        # copy the binary to /usr/local/bin/temper
-sudo temper --health         # print the live verification report
-temper                       # open the tabbed dashboard (1-6 / [ ] switch tabs, ? help)
-```
 ## 📄 Documentation & license
 
 All flags, environment variables, config formats, saved state, manifest, logging, backups, SSH rollback details, revert/uninstall behavior and keyboard shortcuts are in [docs/configuration.md](docs/configuration.md).
