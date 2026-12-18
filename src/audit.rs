@@ -9,6 +9,10 @@ use std::path::{Path, PathBuf};
 
 pub const DEFAULT_AUDIT_PATH: &str = "/var/lib/temper/audit.jsonl";
 
+/// Rotate once the trail reaches this size so a long-lived server cannot fill
+/// its disk with audit lines. The previous file is kept as `audit.jsonl.1`.
+pub const MAX_AUDIT_BYTES: u64 = 2 * 1024 * 1024;
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct AuditRecord {
     #[serde(default)]
@@ -52,12 +56,32 @@ pub fn default_path() -> PathBuf {
 
 /// Append one record. Never fails the caller: audit logging is best effort.
 pub fn append_to(path: &Path, record: &AuditRecord) -> std::io::Result<()> {
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
     }
+    rotate_if_large(path)?;
     let line = serde_json::to_string(record).unwrap_or_else(|_| "{}".to_string());
-    let mut file = OpenOptions::new().create(true).append(true).open(path)?;
+    let mut file = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .mode(0o600)
+        .open(path)?;
+    // The mode above only applies to a new file; tighten an existing one.
+    let _ = file.set_permissions(fs::Permissions::from_mode(0o600));
     writeln!(file, "{}", line)
+}
+
+fn rotate_if_large(path: &Path) -> std::io::Result<()> {
+    let Ok(meta) = fs::metadata(path) else {
+        return Ok(());
+    };
+    if meta.len() < MAX_AUDIT_BYTES {
+        return Ok(());
+    }
+    let old = path.with_extension("jsonl.1");
+    let _ = fs::remove_file(&old);
+    fs::rename(path, &old)
 }
 
 pub fn append(
@@ -163,6 +187,34 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         dir.join("audit.jsonl")
+    }
+
+    #[test]
+    fn audit_file_is_root_only_and_rotates() {
+        use std::os::unix::fs::PermissionsExt;
+        let path = temp_path("permissions");
+        // A pre-existing world-readable file is tightened on the next append.
+        fs::write(&path, b"").unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+        append_to(
+            &path,
+            &AuditRecord::new("ssh", "ban", "1.2.3.4", true, "ok"),
+        )
+        .unwrap();
+        let mode = fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+        // Oversized trails are rotated to audit.jsonl.1 and start fresh.
+        fs::write(&path, vec![b'x'; MAX_AUDIT_BYTES as usize + 1]).unwrap();
+        append_to(
+            &path,
+            &AuditRecord::new("ssh", "ban", "5.6.7.8", true, "ok"),
+        )
+        .unwrap();
+        let rotated = path.with_extension("jsonl.1");
+        assert!(rotated.exists(), "old trail not rotated");
+        assert!(fs::metadata(&path).unwrap().len() < MAX_AUDIT_BYTES);
+        assert_eq!(read_from(&path, 0).len(), 1);
+        let _ = fs::remove_dir_all(path.parent().unwrap());
     }
 
     #[test]
