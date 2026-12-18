@@ -4,10 +4,17 @@
 #               with TCP BBR + FQ and tuned sysctl (no conflicting sysctl.d)
 # ---------------------------------------------------------------------------
 
+# tuned 2.23 moved stock profiles to /usr/lib/tuned/profiles and custom ones to
+# /etc/tuned/profiles. Older releases use /usr/lib/tuned/<name> and /etc/tuned/<name>.
 tuned_profile_available() {
   local name="$1"
   local p
-  for p in "/usr/lib/tuned/${name}/tuned.conf" "/usr/share/tuned/profiles/${name}/tuned.conf" "/etc/tuned/${name}/tuned.conf"; do
+  for p in \
+    "/usr/lib/tuned/profiles/${name}/tuned.conf" \
+    "/etc/tuned/profiles/${name}/tuned.conf" \
+    "/usr/lib/tuned/${name}/tuned.conf" \
+    "/etc/tuned/${name}/tuned.conf" \
+    "/usr/share/tuned/profiles/${name}/tuned.conf"; do
     if [ -f "$p" ]; then
       return 0
     fi
@@ -16,6 +23,66 @@ tuned_profile_available() {
     return 0
   fi
   return 1
+}
+
+# Compare dotted versions: version_ge 2.24.0 2.23
+version_ge() {
+  local have_v="$1"
+  local need="$2"
+  awk -v a="$have_v" -v b="$need" 'BEGIN {
+    n = split(a, x, "."); m = split(b, y, ".");
+    for (i = 1; i <= (n > m ? n : m); i++) {
+      xv = (i <= n) ? x[i] + 0 : 0
+      yv = (i <= m) ? y[i] + 0 : 0
+      if (xv > yv) exit 0
+      if (xv < yv) exit 1
+    }
+    exit 0
+  }'
+}
+
+tuned_version() {
+  local out="" ver=""
+  if have tuned-adm; then
+    out=$(tuned-adm --version 2>/dev/null || true)
+    ver=$(printf '%s' "$out" | grep -oE '[0-9]+\.[0-9]+(\.[0-9]+)?' | head -n 1 || true)
+  fi
+  if [ -z "$ver" ] && have tuned; then
+    out=$(tuned --version 2>/dev/null || true)
+    ver=$(printf '%s' "$out" | grep -oE '[0-9]+\.[0-9]+(\.[0-9]+)?' | head -n 1 || true)
+  fi
+  printf '%s' "$ver"
+}
+
+# Directory where a custom tuned profile must live on this system.
+tuned_profile_base_dir() {
+  if [ -d /etc/tuned/profiles ] || [ -d /usr/lib/tuned/profiles ]; then
+    printf '/etc/tuned/profiles'
+    return 0
+  fi
+  local ver=""
+  ver=$(tuned_version)
+  if [ -n "$ver" ] && version_ge "$ver" 2.23; then
+    printf '/etc/tuned/profiles'
+    return 0
+  fi
+  printf '/etc/tuned'
+}
+
+# Remove a stale profile left in the old location by an earlier temper run.
+tuned_cleanup_stale_profile() {
+  local base="$1"
+  local stale="/etc/tuned/${TEMPER_TUNED_PROFILE}/tuned.conf"
+  [ "$base" = "/etc/tuned/profiles" ] || return 0
+  [ -f "$stale" ] || return 0
+  if head -n 1 "$stale" 2>/dev/null | grep -q 'Managed by temper'; then
+    log_debug "Removing stale tuned profile from the old path: ${stale}"
+    remove_file "$stale"
+    rmdir "$(dirname "$stale")" 2>/dev/null || true
+  else
+    log_debug "Old tuned profile exists at ${stale} but was not written by temper; leaving it alone"
+  fi
+  return 0
 }
 
 tuned_resolve_base_profile() {
@@ -103,7 +170,10 @@ tuned_write_profile() {
   local bbr="$2"
   local swappiness="$3"
   local zram="$4"
-  local profile_dir="/etc/tuned/${TEMPER_TUNED_PROFILE}"
+  local base_dir
+  base_dir=$(tuned_profile_base_dir)
+  tuned_cleanup_stale_profile "$base_dir"
+  local profile_dir="${base_dir}/${TEMPER_TUNED_PROFILE}"
   local tmp
   tmp=$(mktemp "${TEMPER_TMPDIR}/tuned.XXXXXX")
 
@@ -265,7 +335,13 @@ EOF
   fi
 
   tuned_write_profile "$base" "$bbr_ok" "$swappiness" "$zram_flag"
-  log_ok "Wrote /etc/tuned/${TEMPER_TUNED_PROFILE}/tuned.conf (base=${base}, bbr=${bbr_ok}, zram=${zram_flag}, swappiness=${swappiness})"
+  log_ok "Wrote $(tuned_profile_base_dir)/${TEMPER_TUNED_PROFILE}/tuned.conf (base=${base}, bbr=${bbr_ok}, zram=${zram_flag}, swappiness=${swappiness})"
+
+  # tuned caches the profile list; restart it when the profile just changed so
+  # the first `tuned-adm profile` attempt succeeds on new tuned versions.
+  if [ "$WRITE_CHANGED" -eq 1 ] && is_systemd && service_active tuned; then
+    run_cmd "Restart tuned to pick up the updated profile" systemctl restart tuned || true
+  fi
 
   if is_dry_run; then
     log_info "[dry-run] would enable tuned and activate profile '${TEMPER_TUNED_PROFILE}'"
