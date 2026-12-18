@@ -348,6 +348,7 @@ pub struct App {
     pub setup: SetupState,
     pub system: Option<SystemDashboard>,
     pub health: HealthState,
+    pub health_rx: Option<Receiver<HealthReport>>,
     pub revert: RevertState,
     pub config_view: ConfigState,
     pub overlay: Option<Overlay>,
@@ -430,6 +431,7 @@ impl App {
             },
             system: None,
             health: HealthState::default(),
+            health_rx: None,
             revert: RevertState::default(),
             config_view: ConfigState::default(),
             overlay: None,
@@ -502,13 +504,9 @@ impl App {
         )
     }
 
-    fn clamp_tree_selection(&mut self) {
-        let rows = self.current_tree_rows();
-        if rows.is_empty() {
-            self.setup.selected_row = 0;
-        } else if self.setup.selected_row >= rows.len() {
-            self.setup.selected_row = rows.len() - 1;
-        }
+    pub(crate) fn clamp_tree_selection(&mut self) {
+        let len = self.current_tree_rows().len();
+        meta::clamp_index(&mut self.setup.selected_row, len);
     }
 
     pub fn plan_text(&self) -> String {
@@ -520,8 +518,33 @@ impl App {
         )
     }
 
+    /// Collect the health report on a worker thread: checks such as
+    /// `podman compose -v` can take seconds and must never freeze the UI.
     fn refresh_health(&mut self) {
-        self.health.report = Some(health::collect(&self.settings));
+        if self.health_rx.is_some() {
+            return;
+        }
+        let settings = self.settings.clone();
+        let (tx, rx) = channel::<HealthReport>();
+        self.health_rx = Some(rx);
+        std::thread::spawn(move || {
+            let report = health::collect(&settings);
+            let _ = tx.send(report);
+        });
+    }
+
+    pub fn poll_background(&mut self) {
+        let received = self.health_rx.as_ref().map(|rx| rx.try_recv());
+        match received {
+            Some(Ok(report)) => {
+                self.health.report = Some(report);
+                self.health_rx = None;
+            }
+            Some(Err(TryRecvError::Disconnected)) => {
+                self.health_rx = None;
+            }
+            Some(Err(TryRecvError::Empty)) | None => {}
+        }
     }
 
     fn refresh_system(&mut self) {

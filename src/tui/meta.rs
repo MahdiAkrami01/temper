@@ -301,6 +301,7 @@ const COMPOSE_SOURCE_OPTS: &[EnumOption] = &[
 ];
 
 const ONLY_PERSISTENT: &[&str] = &["persistent"];
+const ONLY_ON: &[&str] = &["1", "true", "yes", "on"];
 const ONLY_DOCKER: &[&str] = &["docker"];
 const ONLY_PODMAN: &[&str] = &["podman"];
 
@@ -457,7 +458,7 @@ pub const GROUPS: &[GroupMeta] = &[
         "journald",
         None,
         None,
-        None,
+        Some(("systemd", ONLY_ON)),
         "Journald storage, retention and rate limits.",
     ),
     g(
@@ -466,7 +467,7 @@ pub const GROUPS: &[GroupMeta] = &[
         "Manager",
         None,
         None,
-        None,
+        Some(("systemd", ONLY_ON)),
         "Systemd manager stop timeout.",
     ),
     g(
@@ -475,7 +476,7 @@ pub const GROUPS: &[GroupMeta] = &[
         "Limits",
         None,
         None,
-        None,
+        Some(("systemd", ONLY_ON)),
         "Systemd and PAM open-file limits.",
     ),
     g(
@@ -2082,6 +2083,16 @@ impl TreeRow {
     }
 }
 
+/// Clamp a cursor index to a list length. Empty lists reset to zero so a
+/// filter or conditional group can never leave the cursor out of bounds.
+pub fn clamp_index(idx: &mut usize, len: usize) {
+    if len == 0 {
+        *idx = 0;
+    } else if *idx >= len {
+        *idx = len - 1;
+    }
+}
+
 pub fn build_tree(
     settings: &Settings,
     module: &str,
@@ -2168,13 +2179,29 @@ pub fn build_tree(
                 .filter(|meta| is_modified(settings, meta))
                 .count();
         if group.title.is_empty() {
+            // A title-less group is just a container: emit its toggle first so
+            // a master switch (for example TEMPER_SYSTEMD) is never lost.
+            let dimmed = group_dim_if(settings, group);
+            let mut emitted = 0usize;
+            if let Some(meta) = toggle {
+                emitted += 1;
+                rows.push(TreeRow::Setting {
+                    meta,
+                    depth: 0,
+                    dimmed,
+                    modified: is_modified(settings, meta),
+                    last_child: visible_children.is_empty(),
+                    leaf: true,
+                });
+            }
+            let total = emitted + visible_children.len();
             for (idx, meta) in visible_children.iter().enumerate() {
                 rows.push(TreeRow::Setting {
                     meta,
                     depth: 0,
-                    dimmed: group_dim_if(settings, group),
+                    dimmed,
                     modified: is_modified(settings, meta),
-                    last_child: idx + 1 == visible_children.len(),
+                    last_child: emitted + idx + 1 == total,
                     leaf: true,
                 });
             }
@@ -2332,6 +2359,13 @@ mod tests {
             assert_eq!(meta.env, env);
             assert!(!meta.label.is_empty());
             assert!(!meta.desc.is_empty());
+            assert_eq!(
+                METAS.iter().filter(|m| m.key == field).count(),
+                1,
+                "duplicate metadata for {}",
+                field
+            );
+            assert!(!meta.hint.is_empty());
         }
     }
 
@@ -2400,6 +2434,58 @@ mod tests {
         assert!(!podman_rows
             .iter()
             .any(|r| matches!(r, TreeRow::Group { group, .. } if group.id == "containers_docker")));
+
+        let s_off = Settings {
+            systemd: "0".into(),
+            ..Default::default()
+        };
+        let off_rows = build_tree(&s_off, "systemd", &closed, "");
+        assert!(off_rows.iter().any(|r| matches!(
+            r,
+            TreeRow::Setting {
+                meta,
+                dimmed: true,
+                ..
+            } if meta.key == "journald_storage"
+        )));
+    }
+
+    #[test]
+    fn empty_title_groups_keep_their_toggle() {
+        let s = Settings::default();
+        let rows = build_tree(&s, "systemd", &BTreeSet::new(), "");
+        assert!(rows
+            .iter()
+            .any(|r| matches!(r, TreeRow::Setting { meta, .. } if meta.key == "systemd")));
+        let proxy_rows = build_tree(&s, "proxy", &BTreeSet::new(), "");
+        assert!(proxy_rows
+            .iter()
+            .any(|r| matches!(r, TreeRow::Setting { meta, .. } if meta.key == "proxy_enabled")));
+    }
+
+    #[test]
+    fn cursor_clamps_when_tree_shrinks_or_filter_empties() {
+        let mut idx = 5usize;
+        clamp_index(&mut idx, 3);
+        assert_eq!(idx, 2);
+        clamp_index(&mut idx, 0);
+        assert_eq!(idx, 0);
+        let mut s = Settings {
+            container_runtime: "podman".into(),
+            ..Default::default()
+        };
+        let rows = build_tree(&s, "containers", &BTreeSet::new(), "");
+        let mut cursor = rows.len().saturating_sub(1);
+        s.container_runtime = "none".into();
+        let shrunk = build_tree(&s, "containers", &BTreeSet::new(), "");
+        assert!(shrunk.len() < rows.len());
+        clamp_index(&mut cursor, shrunk.len());
+        assert!(cursor < shrunk.len());
+        let mut filtered_cursor = 4usize;
+        let filtered = build_tree(&s, "containers", &BTreeSet::new(), "no-such-setting-xyz");
+        assert!(filtered.is_empty());
+        clamp_index(&mut filtered_cursor, filtered.len());
+        assert_eq!(filtered_cursor, 0);
     }
 
     #[test]

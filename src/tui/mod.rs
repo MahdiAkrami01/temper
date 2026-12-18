@@ -114,6 +114,7 @@ pub fn run_tui(ctx: crate::sys::Ctx, opts: TuiOptions) -> Result<TuiOutcome> {
     loop {
         app.poll_runner();
         app.poll_overlays();
+        app.poll_background();
         terminal
             .draw(|frame| draw(frame, &mut app))
             .context("terminal draw failed")?;

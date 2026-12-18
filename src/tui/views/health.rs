@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
-use crate::health::{self, Status};
+use crate::health::Status;
 use crate::tui::app::App;
 use crate::tui::theme;
 use crate::tui::widgets::wrap_text;
@@ -17,9 +17,6 @@ fn push_wrapped(lines: &mut Vec<Line<'static>>, text: &str, style: Style, width:
 }
 
 pub fn render(frame: &mut Frame, area: Rect, app: &mut App) {
-    if app.health.report.is_none() {
-        app.health.report = Some(health::collect(&app.settings));
-    }
     let block = Block::default()
         .borders(Borders::ALL)
         .border_style(theme::border_focus())
@@ -55,6 +52,14 @@ pub fn render(frame: &mut Frame, area: Rect, app: &mut App) {
         lines.push(Line::from(""));
     }
 
+    if app.health.report.is_none() {
+        push_wrapped(
+            &mut lines,
+            " Collecting health report in the background…",
+            theme::muted(),
+            width,
+        );
+    }
     if let Some(report) = &app.health.report {
         push_wrapped(&mut lines, "System information", theme::accent(), width);
         for line in report.info.lines() {

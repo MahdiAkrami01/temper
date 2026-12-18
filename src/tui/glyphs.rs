@@ -7,15 +7,9 @@ pub struct Glyphs {
 
 impl Glyphs {
     pub fn detect() -> Self {
-        let locale = std::env::var("LC_ALL")
-            .ok()
-            .filter(|v| !v.is_empty())
-            .or_else(|| std::env::var("LC_CTYPE").ok().filter(|v| !v.is_empty()))
-            .or_else(|| std::env::var("LANG").ok().filter(|v| !v.is_empty()))
-            .unwrap_or_default()
-            .to_ascii_lowercase();
-        let utf8 = locale.contains("utf-8") || locale.contains("utf8");
-        Self { utf8 }
+        Self {
+            utf8: crate::sys::unicode_locale(),
+        }
     }
 
     pub fn flame(self) -> &'static str {

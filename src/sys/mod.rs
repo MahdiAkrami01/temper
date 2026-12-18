@@ -352,9 +352,15 @@ impl Logger {
     }
     pub fn section(&self, title: &str) {
         let width = 78usize;
+        let unicode = unicode_locale();
+        let (tl, tr, bl, h) = if unicode {
+            ("╭", "╮", "╰", "─")
+        } else {
+            ("+", "+", "+", "-")
+        };
         let fill = width.saturating_sub(5 + title.chars().count()).max(4);
-        let top = format!("╭─ {} {}", title, "─".repeat(fill));
-        let bottom = format!("╰{}", "─".repeat(width - 2));
+        let top = format!("{} {} {}", tl, title, h.repeat(fill));
+        let bottom = format!("{}{}{}", bl, h.repeat(width - 2), tr);
         if self.console {
             if self.use_color() {
                 println!(
@@ -950,6 +956,20 @@ pub fn kernel_release() -> String {
             .into_owned();
     }
     "unknown".to_string()
+}
+
+/// True when the active locale advertises UTF-8, so box drawing and emoji
+/// are safe to print. C/POSIX locales fall back to plain ASCII.
+pub fn unicode_locale() -> bool {
+    for key in ["LC_ALL", "LC_CTYPE", "LANG"] {
+        if let Ok(value) = std::env::var(key) {
+            if !value.is_empty() {
+                let lower = value.to_ascii_lowercase();
+                return lower.contains("utf-8") || lower.contains("utf8");
+            }
+        }
+    }
+    false
 }
 
 pub fn hostname() -> String {

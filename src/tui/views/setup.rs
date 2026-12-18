@@ -483,6 +483,7 @@ fn render_inspector(frame: &mut Frame, area: Rect, app: &mut App) {
 
 pub fn render(frame: &mut Frame, area: Rect, app: &mut App) {
     app.ensure_visible_module();
+    app.clamp_tree_selection();
     let left_w = if area.width < 90 { 24 } else { 26 };
     let chunks = Layout::horizontal([Constraint::Length(left_w), Constraint::Min(0)])
         .spacing(1)
