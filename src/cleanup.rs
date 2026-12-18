@@ -73,11 +73,13 @@ fn dir_size(path: &Path) -> u64 {
         return 0;
     };
     for entry in rd.flatten() {
-        let Ok(meta) = entry.metadata() else { continue };
-        if meta.is_dir() {
+        // `file_type()` never follows symlinks, so a link cycle inside a
+        // backup snapshot cannot recurse forever.
+        let Ok(ft) = entry.file_type() else { continue };
+        if ft.is_dir() {
             total += dir_size(&entry.path());
-        } else {
-            total += meta.len();
+        } else if ft.is_file() {
+            total += entry.metadata().map(|m| m.len()).unwrap_or(0);
         }
     }
     total
@@ -178,8 +180,8 @@ pub fn scan_tmp(root: &Path, days: u64) -> Option<Candidate> {
         return None;
     };
     for entry in rd.flatten() {
-        let path = entry.path();
-        if path.is_dir() {
+        let Ok(ft) = entry.file_type() else { continue };
+        if !ft.is_file() {
             continue;
         }
         let Ok(meta) = entry.metadata() else { continue };
@@ -278,25 +280,53 @@ pub fn backup_dirs(base: &Path) -> Vec<PathBuf> {
     out
 }
 
-/// Which backup directories may be removed. The earliest one is the baseline
-/// snapshot that revert relies on, so it is always kept.
+/// Which backup directories may be removed, ignoring manifest protection.
+#[allow(dead_code)]
 pub fn select_removable_backups(dirs: &[PathBuf], keep_extra: usize) -> Vec<PathBuf> {
+    select_removable_backups_protected(dirs, keep_extra, &[])
+}
+
+pub fn select_removable_backups_protected(
+    dirs: &[PathBuf],
+    keep_extra: usize,
+    protected: &[PathBuf],
+) -> Vec<PathBuf> {
     if dirs.len() <= 1 {
         return Vec::new();
     }
     // Always keep `dirs[0]` (the earliest manifest baseline backup) and the
-    // newest `keep_extra` snapshots. Anything strictly between may be removed.
+    // newest `keep_extra` snapshots. Anything strictly between may be removed
+    // unless the manifest still points inside it.
     let keep_newest = keep_extra.min(dirs.len() - 1);
     let end = dirs.len() - keep_newest;
     if end <= 1 {
         return Vec::new();
     }
-    dirs[1..end].to_vec()
+    dirs[1..end]
+        .iter()
+        .filter(|dir| !protected.iter().any(|p| p.starts_with(dir)))
+        .cloned()
+        .collect()
+}
+
+/// Every backup path the manifest may need for revert.
+fn manifest_backup_paths() -> Vec<PathBuf> {
+    let manifest = crate::manifest::Manifest::load();
+    let mut out = Vec::new();
+    for entry in manifest.modules.values() {
+        for modified in &entry.modified {
+            if !modified.backup.trim().is_empty() {
+                out.push(PathBuf::from(&modified.backup));
+            }
+        }
+    }
+    out
 }
 
 pub fn scan_backups(base: &Path, keep_extra: usize) -> Option<Candidate> {
     let dirs = backup_dirs(base);
-    let removable = select_removable_backups(&dirs, keep_extra);
+    let protected = manifest_backup_paths();
+    let removable = select_removable_backups_protected(&dirs, keep_extra, &protected);
     if removable.is_empty() {
         return None;
     }
@@ -367,7 +397,19 @@ fn parse_journal_size(text: &str) -> Option<u64> {
 
 /// A guard so a runaway path can never be removed.
 pub fn is_protected_path(path: &Path) -> bool {
-    let text = path.to_string_lossy();
+    // Normalise `.`/`..` and trailing slashes first: "/var/log/" and
+    // "/var/log/.." must not sneak past the exact-match list.
+    let mut cleaned = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            std::path::Component::ParentDir => {
+                cleaned.pop();
+            }
+            std::path::Component::CurDir => {}
+            other => cleaned.push(other.as_os_str()),
+        }
+    }
+    let text = cleaned.to_string_lossy();
     matches!(
         text.as_ref(),
         "/" | "/bin"
@@ -395,7 +437,10 @@ pub fn is_protected_path(path: &Path) -> bool {
 pub fn apply(ctx: &mut Ctx, plan: &CleanupPlan) -> Result<usize> {
     let mut done = 0usize;
     for row in plan.candidates.iter().filter(|c| c.selected) {
-        if is_protected_path(Path::new(&row.target)) {
+        // Only the backup branch deletes the candidate path itself; the other
+        // branches delete children inside it (e.g. rotated files in /var/log),
+        // so guarding their root would silently disable them.
+        if matches!(row.category, Category::Backups) && is_protected_path(Path::new(&row.target)) {
             ctx.log
                 .warn(&format!("Refusing to clean protected path {}", row.target));
             continue;
@@ -428,7 +473,9 @@ pub fn apply(ctx: &mut Ctx, plan: &CleanupPlan) -> Result<usize> {
             }
             Category::Backups => {
                 let base = PathBuf::from(&row.target);
-                let removable = select_removable_backups(&backup_dirs(&base), 2);
+                let protected = manifest_backup_paths();
+                let removable =
+                    select_removable_backups_protected(&backup_dirs(&base), 2, &protected);
                 for dir in removable {
                     if is_protected_path(&dir) {
                         continue;
@@ -457,10 +504,11 @@ fn remove_rotated(root: &Path, days: u64, dry_run: bool) -> Result<usize> {
         return Ok(0);
     };
     for entry in rd.flatten() {
-        let path = entry.path();
-        if !path.is_file() {
+        let Ok(ft) = entry.file_type() else { continue };
+        if !ft.is_file() {
             continue;
         }
+        let path = entry.path();
         let name = entry.file_name().to_string_lossy().to_string();
         let rotated = name.ends_with(".gz")
             || name.ends_with(".old")
@@ -475,6 +523,7 @@ fn remove_rotated(root: &Path, days: u64, dry_run: bool) -> Result<usize> {
             continue;
         }
         if dry_run {
+            removed += 1;
             continue;
         }
         if fs::remove_file(&path).is_ok() {
@@ -490,15 +539,19 @@ fn remove_stale(root: &Path, days: u64, dry_run: bool) -> Result<usize> {
         return Ok(0);
     };
     for entry in rd.flatten() {
-        let path = entry.path();
-        if path.is_dir() {
+        // Only regular files: never unlink an active socket, FIFO, device,
+        // mountpoint or symlink that a running service may still hold.
+        let Ok(ft) = entry.file_type() else { continue };
+        if !ft.is_file() {
             continue;
         }
+        let path = entry.path();
         let Ok(meta) = entry.metadata() else { continue };
         if !older_than(&meta, days) {
             continue;
         }
         if dry_run {
+            removed += 1;
             continue;
         }
         if fs::remove_file(&path).is_ok() {
@@ -584,11 +637,74 @@ mod tests {
         let file = dir.join("stale.tmp");
         fs::write(&file, b"stale").unwrap();
         // days=0 makes every file eligible regardless of timestamp.
-        assert_eq!(remove_stale(&dir, 0, true).unwrap(), 0);
+        assert_eq!(remove_stale(&dir, 0, true).unwrap(), 1);
         assert!(file.exists(), "dry-run must not delete temp files");
         assert_eq!(remove_stale(&dir, 0, false).unwrap(), 1);
         assert!(!file.exists());
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn stale_removal_skips_non_regular_files() {
+        let dir = std::env::temp_dir().join(format!("temper-cleanup-kinds-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let fifo = dir.join("active.fifo");
+        let cpath = std::ffi::CString::new(fifo.to_string_lossy().as_bytes()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(cpath.as_ptr(), 0o600) }, 0);
+        let target = dir.join("target.tmp");
+        fs::write(&target, b"x").unwrap();
+        let link = dir.join("link.tmp");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        let removed = remove_stale(&dir, 0, false).unwrap();
+        assert_eq!(removed, 1);
+        assert!(fifo.exists(), "active FIFO must never be unlinked");
+        assert!(
+            std::fs::symlink_metadata(&link).is_ok(),
+            "symlink must not be unlinked"
+        );
+        assert!(!target.exists());
+        let _ = fs::remove_file(&fifo);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn dir_size_does_not_follow_symlink_cycles() {
+        let dir = std::env::temp_dir().join(format!("temper-cleanup-cycle-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("a")).unwrap();
+        fs::write(dir.join("a/data.bin"), vec![0u8; 100]).unwrap();
+        std::os::unix::fs::symlink(&dir, dir.join("a/loop")).unwrap();
+        // Must terminate and count only the real 100-byte file.
+        assert_eq!(dir_size(&dir), 100);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn protected_backup_snapshots_are_never_removable() {
+        let all = dirs(&[
+            "/b/temper-20250101-000000",
+            "/b/temper-20250201-000000",
+            "/b/temper-20250301-000000",
+            "/b/temper-20250401-000000",
+        ]);
+        let protected = vec![PathBuf::from(
+            "/b/temper-20250201-000000/etc/ssh/sshd_config",
+        )];
+        let removable = select_removable_backups_protected(&all, 2, &protected);
+        assert!(removable.is_empty(), "{:?}", removable);
+        // Without the manifest reference the same snapshot is removable.
+        assert_eq!(select_removable_backups(&all, 2).len(), 1);
+    }
+
+    #[test]
+    fn protected_paths_are_normalised() {
+        assert!(is_protected_path(Path::new("/var/log")));
+        assert!(is_protected_path(Path::new("/var/log/")));
+        assert!(is_protected_path(Path::new("/var/log/.")));
+        assert!(is_protected_path(Path::new("/etc/../var/log")));
+        assert!(!is_protected_path(Path::new("/var/log/temper.log")));
+        assert!(!is_protected_path(Path::new("/var/backups/temper-1")));
     }
 
     #[test]

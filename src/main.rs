@@ -461,7 +461,14 @@ fn real_main() -> i32 {
 
     if cli.cleanup {
         ctx.log.section("Disk cleanup");
-        let plan = crate::cleanup::scan(&ctx.backup_root);
+        // `backup_root` is this run's `temper-<timestamp>` snapshot; backups
+        // are scanned from the parent directory that holds all of them.
+        let backup_base = ctx
+            .backup_root
+            .parent()
+            .map(std::path::Path::to_path_buf)
+            .unwrap_or_else(|| ctx.backup_root.clone());
+        let plan = crate::cleanup::scan(&backup_base);
         if plan.candidates.is_empty() {
             ctx.log.ok("Nothing to clean — the disk is already tidy");
             return 0;
