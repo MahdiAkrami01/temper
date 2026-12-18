@@ -431,6 +431,16 @@ pub fn proxychains_conf_path(settings: &Settings, os_family: &str) -> String {
     }
 }
 
+/// Proxy config files carry credentials when the URL has user:pass, so they
+/// must not be world-readable.
+fn proxy_file_mode(has_credentials: bool) -> u32 {
+    if has_credentials {
+        0o600
+    } else {
+        0o644
+    }
+}
+
 fn write_proxychains(ctx: &mut Ctx) -> Result<()> {
     let pkg = if ctx.env.os_family == "rhel" {
         "proxychains-ng"
@@ -468,7 +478,11 @@ fn write_proxychains(ctx: &mut Ctx) -> Result<()> {
         "# Managed by temper - proxychains4 configuration\nstrict_chain\nquiet_mode\nproxy_dns\nremote_dns_subnet 224\ntcp_read_time_out 15000\ntcp_connect_time_out 8000\nlocalnet 127.0.0.0/255.0.0.0\nlocalnet ::1/128\nlocalnet 10.0.0.0/255.0.0.0\nlocalnet 172.16.0.0/255.240.0.0\nlocalnet 192.168.0.0/255.255.0.0\n\n[ProxyList]\n{}\n",
         proxy_line
     );
-    ctx.write_config_file(&conf, 0o644, &content);
+    ctx.write_config_file(
+        &conf,
+        proxy_file_mode(!parts.user.is_empty() || !parts.pass.is_empty()),
+        &content,
+    );
     Ok(())
 }
 
@@ -676,6 +690,8 @@ mod tests {
         );
         s.proxychains_conf = "/custom/conf".into();
         assert_eq!(proxychains_conf_path(&s, "rhel"), "/custom/conf");
+        assert_eq!(proxy_file_mode(true), 0o600);
+        assert_eq!(proxy_file_mode(false), 0o644);
     }
 
     #[test]
