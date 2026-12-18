@@ -8,8 +8,22 @@
 # file sourced with `--config <file-or-url>` / TEMPER_CONFIG_URL.
 # ---------------------------------------------------------------------------
 
+# Remember which TEMPER_* variables were explicitly set in the caller's
+# environment before defaults are applied. This is what makes the precedence
+# "CLI flags > explicit env > --config > saved state > defaults" work.
+declare -gA TEMPER_ENV_EXPLICIT=()
+while IFS='=' read -r _temper_env_name _temper_env_value; do
+  case "${_temper_env_name:-}" in
+    TEMPER_*) TEMPER_ENV_EXPLICIT["$_temper_env_name"]="$_temper_env_value" ;;
+  esac
+done < <(env)
+unset _temper_env_name _temper_env_value
+
 # --- Runtime / general ------------------------------------------------------
 TEMPER_CONFIG_URL="${TEMPER_CONFIG_URL:-}"
+TEMPER_STATE_FILE="${TEMPER_STATE_FILE:-/etc/temper/config.conf}"
+TEMPER_LAST_MODULES="${TEMPER_LAST_MODULES:-}"
+TEMPER_LAST_RUN="${TEMPER_LAST_RUN:-}"
 TEMPER_LOG_FILE="${TEMPER_LOG_FILE:-}"
 TEMPER_BACKUP_DIR="${TEMPER_BACKUP_DIR:-/var/backups}"
 TEMPER_MODULES="${TEMPER_MODULES:-all}"
@@ -19,6 +33,7 @@ TEMPER_EXTRA_PACKAGES="${TEMPER_EXTRA_PACKAGES:-}"
 
 # --- Proxy (module 10) ------------------------------------------------------
 TEMPER_PROXY_URL="${TEMPER_PROXY_URL:-}"
+TEMPER_PROXY_ENABLED="${TEMPER_PROXY_ENABLED:-0}"
 TEMPER_NO_PROXY="${TEMPER_NO_PROXY:-localhost,127.0.0.1,::1,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16}"
 TEMPER_PROXY_SCOPE="${TEMPER_PROXY_SCOPE:-persistent}"      # persistent | session
 TEMPER_PROXY_REMOVE="${TEMPER_PROXY_REMOVE:-0}"              # 1 = remove managed proxy config and exit module

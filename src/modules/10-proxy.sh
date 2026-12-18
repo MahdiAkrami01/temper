@@ -23,6 +23,41 @@ _proxy_escape_dq() {
   printf '%s' "$s"
 }
 
+# --- Live proxy state -------------------------------------------------------
+proxy_is_active() {
+  [ -f /etc/apt/apt.conf.d/99proxy ] && return 0
+  [ -f /etc/profile.d/99-temper-proxy.sh ] && return 0
+  [ -f /etc/systemd/system/docker.service.d/http-proxy.conf ] && return 0
+  [ -f /etc/containers/containers.conf.d/99-temper-proxy.conf ] && return 0
+  if [ -f /etc/dnf/dnf.conf ] && grep -qE '^[[:space:]]*proxy[[:space:]]*=' /etc/dnf/dnf.conf 2>/dev/null; then
+    return 0
+  fi
+  if [ -f /etc/proxychains4.conf ] && grep -q 'Managed by temper' /etc/proxychains4.conf 2>/dev/null; then
+    return 0
+  fi
+  if [ -f /etc/proxychains.conf ] && grep -q 'Managed by temper' /etc/proxychains.conf 2>/dev/null; then
+    return 0
+  fi
+  return 1
+}
+
+# Short one-line description for the dashboard, backtitle and menus.
+proxy_badge_text() {
+  local state="OFF"
+  if proxy_is_active; then
+    state="ON"
+  fi
+  if [ -n "${TEMPER_PROXY_URL:-}" ]; then
+    if parse_proxy_url "$TEMPER_PROXY_URL" 2>/dev/null; then
+      printf '%s (%s://%s:%s)' "$state" "$PROXY_SCHEME" "$PROXY_HOST" "$PROXY_PORT"
+    else
+      printf '%s (saved URL is invalid)' "$state"
+    fi
+  else
+    printf '%s' "$state"
+  fi
+}
+
 # --- Persistent writers -----------------------------------------------------
 proxy_export_session() {
   export http_proxy="$TEMPER_PROXY_URL"
@@ -405,6 +440,7 @@ module_proxy_run() {
   if is_true "$TEMPER_PROXY_PROXYCHAINS"; then
     proxy_write_proxychains
   fi
+  export TEMPER_PROXY_ENABLED=1
   log_ok "Proxy configuration complete"
   return 0
 }

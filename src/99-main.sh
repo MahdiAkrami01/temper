@@ -10,6 +10,8 @@ SHOW_VERSION=0
 CLI_UNATTENDED=0
 CLI_DRY_RUN=0
 CLI_VERBOSE=0
+PROXY_ACTION=""
+PROXY_URL_ARG=""
 
 usage() {
   cat <<'USAGE_EOF'
@@ -39,6 +41,12 @@ Options:
       --dry-run           Show what would happen and change nothing.
       --config <src>      Load settings from a shell file (local path or
                           http(s) URL). Default: $TEMPER_CONFIG_URL.
+      --proxy-on [URL]    Turn the proxy on now (reuses the saved URL when
+                          omitted) and exit. Works well over SSH.
+      --proxy-off         Turn the proxy off now, keep the URL saved for later,
+                          and exit.
+      --no-state          Ignore the saved config for this run and do not save.
+      --reset-state       Delete the saved config and start from defaults.
   -v, --verbose           Print debug lines.
   -h, --help              Show this help.
   -V, --version           Show the version.
@@ -57,6 +65,7 @@ What it can set up:
 Settings:
   Every option is a TEMPER_* variable. Use --dry-run to see the full plan
   without touching the server. The README lists every variable.
+  The last choices are saved in /etc/temper/config.conf (see --no-state).
 
 Log:     /var/log/temper.log
 Backup:  /var/backups/temper-<timestamp>/
@@ -78,6 +87,20 @@ parse_args() {
         shift
         ;;
       --config=*) CONFIG_SOURCE="${1#*=}" ;;
+      --proxy-on)
+        PROXY_ACTION="on"
+        if [ "$#" -ge 2 ] && [[ "$2" != -* ]]; then
+          PROXY_URL_ARG="$2"
+          shift
+        fi
+        ;;
+      --proxy-on=*) PROXY_ACTION="on" ; PROXY_URL_ARG="${1#*=}" ;;
+      --proxy-off) PROXY_ACTION="off" ;;
+      --no-state) NO_STATE=1 ;;
+      --reset-state)
+        RESET_STATE=1
+        NO_STATE=1
+        ;;
       -v | --verbose) CLI_VERBOSE=1 ;;
       -h | --help) SHOW_HELP=1 ;;
       -V | --version) SHOW_VERSION=1 ;;
@@ -201,8 +224,12 @@ apply_checklist_selection() {
 }
 
 init_interactive_selection() {
-  if [ -n "${TEMPER_MODULES:-}" ] && [ "${TEMPER_MODULES}" != "all" ]; then
-    select_modules_from_list "$TEMPER_MODULES"
+  local seed="${TEMPER_MODULES:-all}"
+  if { [ "$seed" = "all" ] || [ -z "$seed" ]; } && [ -n "${TEMPER_LAST_MODULES:-}" ]; then
+    seed="$TEMPER_LAST_MODULES"
+  fi
+  if [ -n "$seed" ] && [ "$seed" != "all" ]; then
+    select_modules_from_list "$seed"
   else
     select_modules_from_list "system,packages,memory,tuned,systemd,ssh,security"
   fi
@@ -361,7 +388,10 @@ Disruptive options (distro upgrade, proxy, container runtime, disk swapfile) are
       return 1
     fi
     case "$choice" in
-      run) return 0 ;;
+      run)
+        state_save || true
+        return 0
+        ;;
       back) continue ;;
       abort)
         tui_msgbox "Aborted" "No changes were made."
@@ -652,6 +682,46 @@ verification_report() {
   printf '%s\n' "--------------------------------------------------------------------------------"
 }
 
+# --- Immediate proxy actions (--proxy-on / --proxy-off) ---------------------
+handle_proxy_action() {
+  case "$PROXY_ACTION" in
+    on)
+      if [ -n "$PROXY_URL_ARG" ]; then
+        TEMPER_PROXY_URL="$PROXY_URL_ARG"
+      fi
+      if [ -z "${TEMPER_PROXY_URL:-}" ]; then
+        log_error "--proxy-on needs a URL, or a saved TEMPER_PROXY_URL in $(state_file_path)"
+        return 1
+      fi
+      if ! valid_proxy_url "$TEMPER_PROXY_URL"; then
+        log_error "Invalid proxy URL: ${TEMPER_PROXY_URL}"
+        return 1
+      fi
+      export TEMPER_PROXY_ENABLED=1
+      module_proxy_run || return 1
+      log_ok "Proxy is ON: $(proxy_badge_text)"
+      if ! is_dry_run; then
+        state_save || log_warn "Could not save the proxy setting"
+      fi
+      ;;
+    off)
+      proxy_remove_all || return 1
+      export TEMPER_PROXY_ENABLED=0
+      if ! is_dry_run; then
+        state_save || log_warn "Could not save the proxy setting"
+      fi
+      log_ok "Proxy is OFF (the URL is still saved for --proxy-on)"
+      log_info "Run this in your current shell to drop the proxy environment:
+  unset http_proxy https_proxy all_proxy HTTP_PROXY HTTPS_PROXY ALL_PROXY"
+      ;;
+    *)
+      log_error "Unknown proxy action '${PROXY_ACTION}'"
+      return 1
+      ;;
+  esac
+  return 0
+}
+
 # --- Main -------------------------------------------------------------------
 main() {
   parse_args "$@"
@@ -665,10 +735,28 @@ main() {
   fi
 
   init_runtime
-  load_config_source
+  # Apply CLI flags once before logging so --dry-run never writes to
+  # /var/log/temper.log (they are applied again after config/state load).
   apply_cli_flags
+  init_logging
+  detect_all
+  if [ "$OS_FAMILY" = "unknown" ]; then
+    die "Unsupported distribution '${OS_ID:-unknown}'. Supported: Debian/Ubuntu family and RHEL/Rocky/Alma/Fedora family."
+  fi
 
-  if [ "$IS_UNATTENDED" -eq 0 ] && [ ! -t 0 ]; then
+  # Precedence: CLI flags > explicit env > --config > saved state > defaults.
+  state_load
+  load_config_source
+  apply_explicit_env_overrides
+  apply_cli_flags
+  if [ "$NO_STATE" -eq 1 ]; then
+    log_debug "Saved config disabled for this run"
+  fi
+  if [ "$RESET_STATE" -eq 1 ]; then
+    state_reset
+  fi
+
+  if [ "$IS_UNATTENDED" -eq 0 ] && [ -z "$PROXY_ACTION" ] && [ ! -t 0 ]; then
     if ( : </dev/tty ) 2>/dev/null; then
       exec </dev/tty
     elif is_dry_run; then
@@ -683,10 +771,9 @@ main() {
     die "temper must be run as root (use sudo). Use --dry-run to preview without root."
   fi
 
-  init_logging
-  detect_all
-  if [ "$OS_FAMILY" = "unknown" ]; then
-    die "Unsupported distribution '${OS_ID:-unknown}'. Supported: Debian/Ubuntu family and RHEL/Rocky/Alma/Fedora family."
+  if [ -n "$PROXY_ACTION" ]; then
+    handle_proxy_action
+    exit $?
   fi
 
   log_section "temper ${TEMPER_VERSION} - ${OS_PRETTY_NAME:-${OS_ID} ${OS_VERSION_ID}}"
@@ -713,6 +800,9 @@ main() {
 
   local rc=0
   run_selected_modules || rc=1
+  if [ "$IS_UNATTENDED" -eq 1 ] && ! is_dry_run && [ "$rc" -eq 0 ]; then
+    state_save || true
+  fi
 
   if is_dry_run; then
     log_section "Dry-run complete - no changes were made"

@@ -615,6 +615,123 @@ restore_from_backup() {
   return 0
 }
 
+# --- Saved config / state ---------------------------------------------------
+STATE_LOADED=0
+NO_STATE=0
+RESET_STATE=0
+
+state_file_path() {
+  printf '%s' "${TEMPER_STATE_FILE:-/etc/temper/config.conf}"
+}
+
+# Load the saved config into the shell. Explicit environment variables win,
+# and --config is sourced later so it wins over the saved values.
+state_load() {
+  local file
+  file=$(state_file_path)
+  STATE_LOADED=0
+  if [ "$NO_STATE" -eq 1 ]; then
+    log_debug "Ignoring saved config (--no-state)"
+    return 0
+  fi
+  if [ ! -r "$file" ]; then
+    return 0
+  fi
+  local -A explicit_snapshot=()
+  local k
+  for k in "${!TEMPER_ENV_EXPLICIT[@]}"; do
+    explicit_snapshot["$k"]="${!k}"
+  done
+  # shellcheck source=/dev/null
+  if ! source "$file"; then
+    log_warn "Could not read saved config ${file}; ignoring it"
+    return 0
+  fi
+  for k in "${!explicit_snapshot[@]}"; do
+    printf -v "$k" '%s' "${explicit_snapshot[$k]}"
+  done
+  STATE_LOADED=1
+  log_info "Loaded saved config from ${file}"
+  return 0
+}
+
+# Put explicitly-set environment variables back on top after --config.
+apply_explicit_env_overrides() {
+  local k
+  for k in "${!TEMPER_ENV_EXPLICIT[@]}"; do
+    printf -v "$k" '%s' "${TEMPER_ENV_EXPLICIT[$k]}"
+  done
+  return 0
+}
+
+state_reset() {
+  local file
+  file=$(state_file_path)
+  if [ ! -e "$file" ]; then
+    log_info "No saved config at ${file}"
+  elif is_dry_run; then
+    log_info "[dry-run] would delete saved config ${file}"
+  else
+    rm -f "$file"
+    log_ok "Deleted saved config ${file}"
+  fi
+  if [ "$STATE_LOADED" -eq 1 ]; then
+    log_debug "Forgetting the saved config loaded earlier in this run"
+  fi
+  STATE_LOADED=0
+  return 0
+}
+
+# Persist the settings users would otherwise have to type again. Secrets are
+# excluded on purpose (see README).
+state_save() {
+  if is_dry_run; then
+    log_debug "Not saving config in dry-run mode"
+    return 0
+  fi
+  if [ "$NO_STATE" -eq 1 ]; then
+    log_debug "Not saving config (--no-state)"
+    return 0
+  fi
+  local file dir tmp name value
+  file=$(state_file_path)
+  dir=$(dirname "$file")
+  tmp=$(mktemp "${TEMPER_TMPDIR}/state.XXXXXX")
+  {
+    printf '# temper saved config. Written automatically, root only (mode 0600).\n'
+    printf '# Loaded on the next run. Command-line flags and explicit environment variables still win.\n'
+    printf 'TEMPER_LAST_RUN=%s\n' "$(sh_single_quote "$(date -u '+%Y-%m-%dT%H:%M:%SZ')")"
+    printf 'TEMPER_LAST_MODULES=%s\n' "$(sh_single_quote "${SELECTED_LIST[*]:-}")"
+    local -a state_names=()
+    mapfile -t state_names < <(compgen -v TEMPER_ | sort -u)
+    for name in "${state_names[@]}"; do
+      case "$name" in
+        TEMPER_ADMIN_PASSWORD | TEMPER_SSH_PUBKEY | TEMPER_DRY_RUN | TEMPER_PROXY_REMOVE | \
+          TEMPER_TMPDIR | TEMPER_VERSION | TEMPER_PROGRAM | TEMPER_ENV_EXPLICIT | \
+          TEMPER_LAST_RUN | TEMPER_LAST_MODULES) continue ;;
+      esac
+      value="${!name}"
+      printf '%s=%s\n' "$name" "$(sh_single_quote "$value")"
+    done
+  } >"$tmp"
+  if ! mkdir -p "$dir" 2>/dev/null; then
+    rm -f "$tmp"
+    log_warn "Could not create ${dir} for the saved config"
+    return 1
+  fi
+  if install -m 0600 "$tmp" "$file" 2>/dev/null; then
+    selinux_relabel_path "$file"
+    log_ok "Saved config to ${file}"
+    STATE_LOADED=1
+  else
+    log_warn "Could not write saved config to ${file}"
+    rm -f "$tmp"
+    return 1
+  fi
+  rm -f "$tmp"
+  return 0
+}
+
 # --- Command execution ------------------------------------------------------
 # run_cmd "<description>" <command> [args...]
 # Captures output to the log; on failure prints the tail of the output.

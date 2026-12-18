@@ -37,6 +37,18 @@ sudo bash temper.sh --dry-run
 sudo bash temper.sh --unattended --dry-run
 ```
 
+## Proxy on/off
+
+```bash
+sudo bash temper.sh --proxy-on                      # reuses the saved URL
+sudo bash temper.sh --proxy-on socks5h://host:1080  # or set a new URL
+sudo bash temper.sh --proxy-off                     # removes proxy config, keeps the URL saved
+```
+
+## Saved config
+
+The last choices are saved to `/etc/temper/config.conf` (mode `0600`, root only) and loaded on the next run. `--no-state` ignores them for one run, `--reset-state` deletes them. Passwords and SSH public keys are never saved.
+
 ## What it sets up
 
 - **Proxy (optional):** APT, DNF, shell environment, container runtime and proxychains4, either for this run only or saved on disk.
@@ -106,6 +118,9 @@ Every option is optional and has a safe default. Booleans accept `1/0`, `true/fa
 | Variable | Default | Description |
 | --- | --- | --- |
 | `TEMPER_CONFIG_URL` | *(empty)* | Default config file URL/path sourced at startup (overridden by `--config`). |
+| `TEMPER_STATE_FILE` | `/etc/temper/config.conf` | Saved config file (mode `0600`) loaded on the next run. |
+| `TEMPER_LAST_MODULES` | *(empty)* | Modules selected on the last run, used to pre-fill the checklist. |
+| `TEMPER_LAST_RUN` | *(empty)* | UTC timestamp of the last saved run. |
 | `TEMPER_LOG_FILE` | `/var/log/temper.log` | Full verbose log path (dry-run defaults to a temp file). |
 | `TEMPER_BACKUP_DIR` | `/var/backups` | Parent directory for `temper-<timestamp>/` backups. |
 | `TEMPER_MODULES` | `all` | Modules for unattended mode (`all` or comma list: `proxy,system,packages,memory,tuned,systemd,ssh,security,containers`). |
@@ -118,6 +133,7 @@ Every option is optional and has a safe default. Booleans accept `1/0`, `true/fa
 | Variable | Default | Description |
 | --- | --- | --- |
 | `TEMPER_PROXY_URL` | *(empty)* | `http://`, `https://`, `socks5://` or `socks5h://` URL with optional `user:pass@`. Empty skips the module. |
+| `TEMPER_PROXY_ENABLED` | `0` | Saved proxy on/off switch (`1` after `--proxy-on`, `0` after `--proxy-off`). |
 | `TEMPER_NO_PROXY` | `localhost,127.0.0.1,::1,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16` | `no_proxy` / `NO_PROXY` value. |
 | `TEMPER_PROXY_SCOPE` | `persistent` | `persistent` writes config files; `session` exports proxy env only for this run. |
 | `TEMPER_PROXY_REMOVE` | `0` | `1` removes all temper-managed proxy configuration and exits the module. |
