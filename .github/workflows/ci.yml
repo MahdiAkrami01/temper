@@ -9,9 +9,36 @@ on:
 permissions:
   contents: read
 
+env:
+  CARGO_TERM_COLOR: always
+
 jobs:
-  lint-build:
-    name: ShellCheck & build verification
+  test:
+    name: Format, Clippy & Tests
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@v2
+
+      - name: Format check
+        run: cargo fmt --all -- --check
+
+      - name: Clippy
+        run: cargo clippy --all-targets -- -D warnings
+
+      - name: Tests
+        run: cargo test --locked
+
+  shellcheck:
+    name: ShellCheck launcher
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
@@ -25,39 +52,71 @@ jobs:
           sudo install -m 0755 /tmp/shellcheck-v0.10.0/shellcheck /usr/local/bin/shellcheck
           shellcheck --version
 
-      - name: ShellCheck all source files
-        run: |
-          find src scripts -name '*.sh' -print0 | xargs -0 shellcheck -x
+      - name: ShellCheck scripts/run.sh
+        run: shellcheck -s sh scripts/run.sh
 
-      - name: Build single-file bundle
-        run: bash scripts/build.sh 0.0.0-ci
+  build:
+    name: Static musl ${{ matrix.target }}
+    needs: [test, shellcheck]
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64-unknown-linux-musl
+            asset: temper-linux-amd64
+          - target: aarch64-unknown-linux-musl
+            asset: temper-linux-arm64
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
 
-      - name: Verify bundle
+      - name: Install Rust target
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.target }}
+
+      - name: Build static binary
+        uses: houseabsolute/actions-rust-cross@v1
+        with:
+          command: build
+          target: ${{ matrix.target }}
+          args: --release --locked
+          strip: true
+
+      - name: Verify static binary
         run: |
           set -euo pipefail
-          test -x dist/temper.sh
-          bash -n dist/temper.sh
-          shellcheck dist/temper.sh
-          head -n 1 dist/temper.sh | grep -qx '#!/usr/bin/env bash'
-          test "$(grep -c '^#!/usr/bin/env bash' dist/temper.sh)" -eq 1
-          grep -q 'SPDX-License-Identifier: AGPL-3.0-or-later' dist/temper.sh
-          grep -q 'TEMPER_VERSION="0.0.0-ci"' dist/temper.sh
-          dist/temper.sh --version | grep -q '0.0.0-ci'
-          dist/temper.sh --help >/dev/null
-          dist/temper.sh --dry-run --unattended >/tmp/dry-run.log 2>&1
-          grep -q 'Dry-run complete' /tmp/dry-run.log
+          mkdir -p dist
+          cp "target/${{ matrix.target }}/release/temper" "dist/${{ matrix.asset }}"
+          file "dist/${{ matrix.asset }}"
+          if [ "${{ matrix.target }}" = "x86_64-unknown-linux-musl" ]; then
+            out="$(ldd "dist/${{ matrix.asset }}" 2>&1 || true)"
+            printf '%s\n' "$out"
+            printf '%s\n' "$out" | grep -Eq 'not a dynamic executable|statically linked'
+            chmod 0755 "dist/${{ matrix.asset }}"
+            "dist/${{ matrix.asset }}" --version
+          fi
+          if readelf -l "dist/${{ matrix.asset }}" | grep -q 'Requesting program interpreter'; then
+            echo "binary is dynamically linked" >&2
+            exit 1
+          fi
 
-      - name: Upload bundle artifact
+      - name: Upload binary artifact
         uses: actions/upload-artifact@v4
         with:
-          name: temper.sh
-          path: dist/temper.sh
+          name: ${{ matrix.asset }}
+          path: dist/${{ matrix.asset }}
           if-no-files-found: error
-          retention-days: 7
 
-  smoke:
-    name: Container smoke test (${{ matrix.image }})
-    needs: lint-build
+  containers:
+    name: Smoke ${{ matrix.image }}
+    needs: build
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
@@ -69,21 +128,19 @@ jobs:
           - rockylinux:9
           - fedora:latest
     steps:
-      - name: Download bundle
+      - name: Download amd64 binary
         uses: actions/download-artifact@v4
         with:
-          name: temper.sh
+          name: temper-linux-amd64
           path: dist
 
-      - name: Smoke test in ${{ matrix.image }}
+      - name: Run container smoke tests
         run: |
-          chmod +x dist/temper.sh
-          docker run --rm -v "$PWD/dist:/dist:ro" "${{ matrix.image }}" bash -c '
-            set -euo pipefail
-            bash /dist/temper.sh --version
-            bash /dist/temper.sh --help >/dev/null
-            bash /dist/temper.sh --dry-run --unattended >/tmp/dry.log 2>&1
-            grep -q "Dry-run complete" /tmp/dry.log
-            bash /dist/temper.sh --dry-run --unattended >/tmp/dry2.log 2>&1 || true
-            echo "Smoke test OK on $(. /etc/os-release && printf "%s" "${PRETTY_NAME:-unknown}")"
+          set -euo pipefail
+          chmod 0755 dist/temper-linux-amd64
+          docker run --rm -v "$PWD/dist:/dist:ro" "${{ matrix.image }}" sh -eu -c '
+            /dist/temper-linux-amd64 --version
+            /dist/temper-linux-amd64 --help >/dev/null
+            /dist/temper-linux-amd64 --dry-run --unattended --no-state >/dev/null
+            /dist/temper-linux-amd64 --health >/dev/null
           '

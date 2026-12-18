@@ -6,86 +6,119 @@ on:
       - 'v*.*.*'
   workflow_dispatch:
     inputs:
-      version:
-        description: 'Release tag/version to publish (e.g. v1.0.0)'
+      tag:
+        description: Release tag (for example v2.0.0)
         required: true
-        type: string
+        default: v2.0.0
 
 permissions:
   contents: write
 
+env:
+  CARGO_TERM_COLOR: always
+
 jobs:
-  release:
-    name: Build & publish temper.sh
+  build:
+    name: Build ${{ matrix.asset }}
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64-unknown-linux-musl
+            asset: temper-linux-amd64
+          - target: aarch64-unknown-linux-musl
+            asset: temper-linux-arm64
     steps:
       - name: Checkout
         uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
 
-      - name: Determine version
-        id: version
+      - name: Install Rust target
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: release-${{ matrix.target }}
+
+      - name: Build static binary
+        uses: houseabsolute/actions-rust-cross@v1
+        with:
+          command: build
+          target: ${{ matrix.target }}
+          args: --release --locked
+          strip: true
+
+      - name: Verify static binary
         run: |
           set -euo pipefail
-          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
-            v="${{ inputs.version }}"
-          else
-            v="${GITHUB_REF_NAME}"
+          mkdir -p dist
+          cp "target/${{ matrix.target }}/release/temper" "dist/${{ matrix.asset }}"
+          file "dist/${{ matrix.asset }}"
+          if [ "${{ matrix.target }}" = "x86_64-unknown-linux-musl" ]; then
+            out="$(ldd "dist/${{ matrix.asset }}" 2>&1 || true)"
+            printf '%s\n' "$out"
+            printf '%s\n' "$out" | grep -Eq 'not a dynamic executable|statically linked'
+            chmod 0755 "dist/${{ matrix.asset }}"
+            "dist/${{ matrix.asset }}" --version
           fi
-          if [[ ! "$v" =~ ^v[0-9]+\.[0-9]+\.[0-9]+([A-Za-z0-9.+-]*)$ ]]; then
-            echo "::error::Invalid release version '${v}' (expected e.g. v1.2.3 or v1.2.3-rc1)"
+          if readelf -l "dist/${{ matrix.asset }}" | grep -q 'Requesting program interpreter'; then
+            echo "binary is dynamically linked" >&2
             exit 1
           fi
-          echo "version=${v}" >> "$GITHUB_OUTPUT"
-          echo "Releasing temper ${v}"
 
-      - name: Install ShellCheck 0.10.0
-        run: |
-          curl -fsSL -o /tmp/shellcheck.tar.xz \
-            https://github.com/koalaman/shellcheck/releases/download/v0.10.0/shellcheck-v0.10.0.linux.x86_64.tar.xz
-          tar -xJf /tmp/shellcheck.tar.xz -C /tmp
-          sudo install -m 0755 /tmp/shellcheck-v0.10.0/shellcheck /usr/local/bin/shellcheck
-          shellcheck --version
+      - name: Upload binary artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.asset }}
+          path: dist/${{ matrix.asset }}
+          if-no-files-found: error
 
-      - name: Lint sources
-        run: |
-          find src scripts -name '*.sh' -print0 | xargs -0 shellcheck -x
+  release:
+    name: Publish GitHub release
+    needs: build
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      RELEASE_TAG: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
 
-      - name: Build dist/temper.sh
-        run: bash scripts/build.sh "${{ steps.version.outputs.version }}"
+      - name: Download amd64 binary
+        uses: actions/download-artifact@v4
+        with:
+          name: temper-linux-amd64
+          path: dist
 
-      - name: Verify bundle
-        run: |
-          set -euo pipefail
-          bash -n dist/temper.sh
-          shellcheck dist/temper.sh
-          test "$(head -n 1 dist/temper.sh)" = '#!/usr/bin/env bash'
-          grep -q 'SPDX-License-Identifier: AGPL-3.0-or-later' dist/temper.sh
-          dist/temper.sh --version | grep -Fq "${{ steps.version.outputs.version }}"
-          dist/temper.sh --dry-run --unattended >/tmp/dry-run.log 2>&1
-          grep -q 'Dry-run complete' /tmp/dry-run.log
+      - name: Download arm64 binary
+        uses: actions/download-artifact@v4
+        with:
+          name: temper-linux-arm64
+          path: dist
 
-      - name: Generate checksums
-        working-directory: dist
-        run: |
-          set -euo pipefail
-          sha256sum temper.sh > temper.sh.sha256
-          cp temper.sh.sha256 SHA256SUMS
-          chmod 0644 temper.sh temper.sh.sha256 SHA256SUMS
-          cat temper.sh.sha256
-
-      - name: Publish GitHub Release
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          TAG: ${{ steps.version.outputs.version }}
+      - name: Prepare assets and checksums
         run: |
           set -euo pipefail
-          if gh release view "$TAG" >/dev/null 2>&1; then
-            gh release upload "$TAG" \
-              dist/temper.sh dist/temper.sh.sha256 dist/SHA256SUMS --clobber
+          install -m 0755 scripts/run.sh dist/run.sh
+          chmod 0755 dist/temper-linux-amd64 dist/temper-linux-arm64
+          (
+            cd dist
+            sha256sum temper-linux-amd64 temper-linux-arm64 run.sh > SHA256SUMS
+            cat SHA256SUMS
+          )
+
+      - name: Publish release
+        run: |
+          set -euo pipefail
+          tag="$RELEASE_TAG"
+          assets=(dist/temper-linux-amd64 dist/temper-linux-arm64 dist/run.sh dist/SHA256SUMS)
+          if gh release view "$tag" >/dev/null 2>&1; then
+            gh release upload "$tag" "${assets[@]}" --clobber
+          elif git ls-remote --exit-code --tags origin "$tag" >/dev/null 2>&1; then
+            gh release create "$tag" "${assets[@]}" --title "temper $tag" --generate-notes
           else
-            gh release create "$TAG" \
-              dist/temper.sh dist/temper.sh.sha256 dist/SHA256SUMS \
-              --title "temper ${TAG}" --generate-notes
+            gh release create "$tag" "${assets[@]}" --target "$GITHUB_SHA" --title "temper $tag" --generate-notes
           fi
