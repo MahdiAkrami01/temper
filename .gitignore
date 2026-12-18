@@ -1,0 +1,7 @@
+# Build artifacts
+dist/
+
+# Logs / temporary files
+*.log
+*.tmp
+.DS_Store
