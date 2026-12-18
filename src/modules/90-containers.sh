@@ -35,6 +35,17 @@ docker_repo_distro_id() {
 }
 
 docker_install_packages() {
+  case "${TEMPER_DOCKER_REPO,,}" in
+    official) docker_install_official ;;
+    distro) docker_install_distro ;;
+    *)
+      log_error "Invalid TEMPER_DOCKER_REPO '${TEMPER_DOCKER_REPO}' (official | distro)"
+      return 1
+      ;;
+  esac
+}
+
+docker_install_official() {
   if have docker && pkg_is_installed docker-ce && docker compose version >/dev/null 2>&1; then
     log_ok "Docker CE and the Compose plugin are already installed"
     return 0
@@ -109,6 +120,40 @@ EOF
     log_warn "Docker CLI installed, but 'docker compose' plugin is not responding"
   fi
   log_ok "Docker CE installed"
+  return 0
+}
+
+docker_install_distro() {
+  if [ "$OS_FAMILY" = "debian" ]; then
+    if have docker && have docker-compose; then
+      log_ok "Distro Docker packages are already installed"
+      return 0
+    fi
+    pm_refresh_once || return 1
+    pm_install docker.io || return 1
+    pkg_install_optional docker-compose-v2
+    if ! docker compose version >/dev/null 2>&1 && have docker-compose; then
+      compose_ensure_cli_plugin "$(command -v docker-compose)"
+    fi
+  else
+    if have docker; then
+      log_ok "Distro Docker packages are already installed"
+      return 0
+    fi
+    pm_refresh_once || return 1
+    if ! pm_install docker; then
+      log_error "Native Docker is not available in the configured RedHat repositories; use TEMPER_DOCKER_REPO=official"
+      return 1
+    fi
+  fi
+  if ! have docker; then
+    log_error "Distro Docker installation did not produce a docker binary"
+    return 1
+  fi
+  if docker --version 2>/dev/null | grep -qi podman; then
+    log_warn "The native 'docker' on this distro is the Podman Docker shim (podman-docker), not Docker Engine"
+  fi
+  log_ok "Docker installed from distro packages"
   return 0
 }
 
@@ -290,19 +335,51 @@ toml_top_set() {
   return 0
 }
 
+# First *-backports suite configured in APT sources (classic or deb822), if any.
+podman_backports_suite() {
+  local suite=""
+  suite=$(grep -hsE '^[[:space:]]*deb(-src)?[[:space:]]' /etc/apt/sources.list /etc/apt/sources.list.d/*.list 2>/dev/null |
+    awk '{ for (i = 1; i <= NF; i++) if ($i ~ /-backports\/?$/) { sub(/\/$/, "", $i); print $i; exit } }' || true)
+  if [ -z "$suite" ]; then
+    suite=$(grep -hisE '^[[:space:]]*suites:' /etc/apt/sources.list.d/*.sources 2>/dev/null |
+      sed 's/^[Ss]uites:[[:space:]]*//' | tr ' ' '\n' | grep -m1 -- '-backports$' || true)
+  fi
+  printf '%s' "$suite"
+}
+
 podman_install_packages() {
+  local repo_mode="${TEMPER_PODMAN_REPO,,}"
+  if [ "$repo_mode" != "distro" ] && [ "$repo_mode" != "backports" ]; then
+    log_error "Invalid TEMPER_PODMAN_REPO '${TEMPER_PODMAN_REPO}' (distro | backports)"
+    return 1
+  fi
   if is_dry_run; then
-    log_info "[dry-run] would install podman, slirp4netns, fuse-overlayfs and optional passt (never podman-compose)"
+    log_info "[dry-run] would install podman, slirp4netns, fuse-overlayfs and optional passt (never podman-compose), repo=${repo_mode}"
     return 0
   fi
   if have podman && have slirp4netns; then
     log_debug "Podman and slirp4netns already installed"
   else
     pm_refresh_once || return 1
+    local -a podman_pkgs=(podman slirp4netns fuse-overlayfs)
     if [ "$OS_FAMILY" = "debian" ]; then
-      pm_install podman slirp4netns fuse-overlayfs uidmap || return 1
+      podman_pkgs+=(uidmap)
+    fi
+    local suite=""
+    if [ "$repo_mode" = "backports" ]; then
+      if [ "$OS_FAMILY" = "debian" ]; then
+        suite=$(podman_backports_suite)
+        if [ -z "$suite" ]; then
+          log_warn "No *-backports APT repository found; installing Podman from the normal repositories"
+        fi
+      else
+        log_warn "Podman backports only exist for Debian; using the distro packages"
+      fi
+    fi
+    if [ -n "$suite" ]; then
+      run_cmd "Install Podman from ${suite}" env DEBIAN_FRONTEND=noninteractive apt-get install -y -t "$suite" "${podman_pkgs[@]}" || return 1
     else
-      pm_install podman slirp4netns fuse-overlayfs || return 1
+      pm_install "${podman_pkgs[@]}" || return 1
     fi
     pkg_install_optional passt
   fi
@@ -375,18 +452,31 @@ compose_install_binary() {
     return 0
   fi
 
-  # Fedora ships the official Go-based Docker Compose; try it before downloading.
-  if [ "$OS_ID" = "fedora" ] && ! have docker-compose; then
-    pkg_install_optional docker-compose
-  fi
-  if compose_detect_effective && compose_binary_is_official "$COMPOSE_BIN_EFFECTIVE"; then
-    log_ok "Using native official Docker Compose (${COMPOSE_BIN_EFFECTIVE}): $("$COMPOSE_BIN_EFFECTIVE" version 2>/dev/null | head -n 1 || true)"
-    compose_ensure_cli_plugin "$COMPOSE_BIN_EFFECTIVE"
-    return 0
-  fi
-  if have docker-compose; then
-    log_info "Native docker-compose is legacy or not official ($(docker-compose version 2>/dev/null | head -n 1 || true)); installing the official Docker Compose binary"
-  fi
+  case "${TEMPER_COMPOSE_SOURCE,,}" in
+    github)
+      if have docker-compose; then
+        log_info "TEMPER_COMPOSE_SOURCE=github: installing the latest official Docker Compose binary (native: $(docker-compose version 2>/dev/null | head -n 1 || true))"
+      fi
+      ;;
+    distro)
+      if [ "$OS_ID" = "fedora" ] && ! have docker-compose; then
+        pkg_install_optional docker-compose
+      fi
+      if [ "$OS_FAMILY" = "debian" ] && ! have docker-compose; then
+        pkg_install_optional docker-compose-v2
+      fi
+      if compose_detect_effective && compose_binary_is_official "$COMPOSE_BIN_EFFECTIVE"; then
+        log_ok "Using distro official Docker Compose (${COMPOSE_BIN_EFFECTIVE}): $("$COMPOSE_BIN_EFFECTIVE" version 2>/dev/null | head -n 1 || true)"
+        compose_ensure_cli_plugin "$COMPOSE_BIN_EFFECTIVE"
+        return 0
+      fi
+      log_warn "No official Docker Compose found in the distro repositories; using the verified GitHub release instead"
+      ;;
+    *)
+      log_error "Invalid TEMPER_COMPOSE_SOURCE '${TEMPER_COMPOSE_SOURCE}' (github | distro)"
+      return 1
+      ;;
+  esac
   ensure_download_tools || return 1
 
   local arch_name=""
@@ -639,6 +729,15 @@ module_containers_configure() {
 
   case "$TEMPER_CONTAINER_RUNTIME" in
     docker)
+      if ! val=$(tui_menu "Docker package source" "Where should Docker come from?
+
+- official: Docker's own repository (latest Docker CE + Compose plugin) - recommended
+- distro:   your distro packages (docker.io + compose on Debian, native docker on RedHat)" \
+        "official" "official: download.docker.com (latest, recommended)" \
+        "distro" "distro: native distribution packages"); then
+        return 1
+      fi
+      TEMPER_DOCKER_REPO="$val"
       if ! tui_ask_bool TEMPER_DOCKER_GROUP "Docker group" \
         "Add the admin user (${TEMPER_ADMIN_USER:-<none>}) to the docker group?
 
@@ -648,6 +747,32 @@ Note: docker group membership is effectively root-equivalent on the host." \
       fi
       ;;
     podman)
+      local backports_suite=""
+      backports_suite=$(podman_backports_suite)
+      if [ -n "$backports_suite" ]; then
+        if ! val=$(tui_menu "Podman package source" "Podman comes from the distribution repositories. There is no official third-party Podman repository for Debian (Kubic is deprecated); Debian 13, Ubuntu 24.04+, RHEL 9+ and Fedora ship it natively.
+
+A backports repository was found on this system: ${backports_suite}" \
+          "distro" "distro: native repositories (recommended)" \
+          "backports" "backports: newer Podman from ${backports_suite}"); then
+          return 1
+        fi
+        TEMPER_PODMAN_REPO="$val"
+      else
+        TEMPER_PODMAN_REPO="distro"
+        tui_msgbox "Podman package source" "Podman installs from the distribution repositories.
+
+There is no official third-party Podman repository for Debian (Kubic is deprecated). Debian 13, Ubuntu 24.04+, RHEL 9+ and Fedora ship Podman natively. No *-backports repository was found here, so backports are not offered."
+      fi
+      if ! val=$(tui_menu "Docker Compose source" "Which official Docker Compose should Podman use?
+
+- github: latest official binary from github.com/docker/compose, SHA-256 verified - recommended
+- distro: the package from your distro (may be older)" \
+        "github" "github: latest official binary, checksum verified (recommended)" \
+        "distro" "distro: distribution package (may be older)"); then
+        return 1
+      fi
+      TEMPER_COMPOSE_SOURCE="$val"
       if ! tui_ask_bool TEMPER_PODMAN_LINGER "Rootless podman.socket" \
         "Enable linger and the user-level podman.socket for the admin user (${TEMPER_ADMIN_USER:-<none>})?" \
         "$(tui_def_bool "$TEMPER_PODMAN_LINGER")"; then
@@ -672,13 +797,14 @@ module_containers_summary() {
   printf '  Runtime: %s\n' "$rt"
   case "$rt" in
     docker)
-      printf '  Docker CE: official repo, log rotation json-file max-size=%s max-file=%s\n' \
-        "$TEMPER_DOCKER_LOG_MAX_SIZE" "$TEMPER_DOCKER_LOG_MAX_FILE"
+      printf '  Docker source: %s | log rotation json-file max-size=%s max-file=%s\n' \
+        "$TEMPER_DOCKER_REPO" "$TEMPER_DOCKER_LOG_MAX_SIZE" "$TEMPER_DOCKER_LOG_MAX_FILE"
       printf '  live-restore=%s userland-proxy=%s add admin to docker group=%s\n' \
         "$TEMPER_DOCKER_LIVE_RESTORE" "$TEMPER_DOCKER_USERLAND_PROXY" "$(tui_state "$TEMPER_DOCKER_GROUP")"
       ;;
     podman)
       printf '  Podman + official Docker Compose (%s), never podman-compose\n' "$TEMPER_COMPOSE_VERSION"
+      printf '  podman source: %s | compose source: %s\n' "$TEMPER_PODMAN_REPO" "$TEMPER_COMPOSE_SOURCE"
       printf '  compose provider: %s | unqualified registries: docker.io\n' "${COMPOSE_BIN_EFFECTIVE:-$DOCKER_COMPOSE_BIN}"
       printf '  rootless linger: %s | docker.sock compatibility: %s\n' \
         "$(tui_state "$TEMPER_PODMAN_LINGER")" "$(tui_state "$TEMPER_PODMAN_DOCKER_SOCKET")"

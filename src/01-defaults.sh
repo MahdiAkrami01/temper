@@ -134,6 +134,9 @@ TEMPER_EPEL_ON_RHEL="${TEMPER_EPEL_ON_RHEL:-1}"
 
 # --- Container runtime (module 90) ------------------------------------------
 TEMPER_CONTAINER_RUNTIME="${TEMPER_CONTAINER_RUNTIME:-none}"     # none | docker | podman
+TEMPER_DOCKER_REPO="${TEMPER_DOCKER_REPO:-official}"              # official | distro
+TEMPER_PODMAN_REPO="${TEMPER_PODMAN_REPO:-distro}"                # distro | backports
+TEMPER_COMPOSE_SOURCE="${TEMPER_COMPOSE_SOURCE:-github}"          # github | distro
 TEMPER_DOCKER_GROUP="${TEMPER_DOCKER_GROUP:-1}"
 TEMPER_DOCKER_LOG_MAX_SIZE="${TEMPER_DOCKER_LOG_MAX_SIZE:-10m}"
 TEMPER_DOCKER_LOG_MAX_FILE="${TEMPER_DOCKER_LOG_MAX_FILE:-3}"
