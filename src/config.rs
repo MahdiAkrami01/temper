@@ -79,6 +79,7 @@ macro_rules! define_settings {
 define_settings! {
     config_url => "TEMPER_CONFIG_URL": "",
     state_file => "TEMPER_STATE_FILE": "/etc/temper/config.toml",
+    preset_name => "TEMPER_PRESET_NAME": "",
     last_modules => "TEMPER_LAST_MODULES": "",
     last_run => "TEMPER_LAST_RUN": "",
     log_file => "TEMPER_LOG_FILE": "",
@@ -597,6 +598,7 @@ mod tests {
     const ALL_ENV: &[&str] = &[
         "TEMPER_CONFIG_URL",
         "TEMPER_STATE_FILE",
+        "TEMPER_PRESET_NAME",
         "TEMPER_LAST_MODULES",
         "TEMPER_LAST_RUN",
         "TEMPER_LOG_FILE",
@@ -868,5 +870,22 @@ mod tests {
         .unwrap();
         assert!(n >= 1);
         assert_eq!(s.proxy_url, "http://1.2.3.4:8080");
+    }
+
+    #[test]
+    fn preset_name_roundtrips_state_and_env_key() {
+        let mut s = Settings::default();
+        assert_eq!(s.preset_name, "");
+        assert!(s.set_by_key("preset_name", "Fresh VPS Recommended".into()));
+        assert_eq!(s.preset_name, "Fresh VPS Recommended");
+        assert!(s.set_by_key("TEMPER_PRESET_NAME", "Docker Host".into()));
+        assert_eq!(s.preset_name, "Docker Host");
+        assert_eq!(s.get_by_key("TEMPER_PRESET_NAME"), Some("Docker Host"));
+        let text = s.to_state_toml();
+        assert!(text.contains("preset_name"));
+        let mut loaded = Settings::default();
+        let n = loaded.load_toml(&text).unwrap();
+        assert!(n > 0);
+        assert_eq!(loaded.preset_name, "Docker Host");
     }
 }

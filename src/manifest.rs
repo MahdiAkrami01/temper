@@ -41,6 +41,8 @@ pub struct Manifest {
     #[serde(default)]
     pub updated_at: String,
     #[serde(default)]
+    pub preset_name: String,
+    #[serde(default)]
     pub modules: BTreeMap<String, ModuleManifest>,
 }
 
@@ -74,6 +76,9 @@ impl Manifest {
     /// Merge another manifest into this one. Existing backup paths are kept
     /// when they are older/equal so the earliest backup is preserved.
     pub fn merge(&mut self, other: &Manifest) {
+        if !other.preset_name.is_empty() {
+            self.preset_name = other.preset_name.clone();
+        }
         for (name, incoming) in &other.modules {
             let entry = self.modules.entry(name.clone()).or_default();
             if !incoming.applied_at.is_empty()
@@ -206,6 +211,32 @@ mod tests {
         );
         loaded.remove_module("packages");
         assert!(loaded.entry("packages").is_none());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn manifest_persists_and_merges_preset_name() {
+        let dir =
+            std::env::temp_dir().join(format!("temper-manifest-preset-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("manifest.toml");
+
+        let mut m = Manifest::default();
+        m.preset_name = "Docker Host".into();
+        m.save_to(&path).unwrap();
+        let loaded = Manifest::load_from(&path);
+        assert_eq!(loaded.preset_name, "Docker Host");
+
+        let mut kept = loaded.clone();
+        let empty = Manifest::default();
+        kept.merge(&empty);
+        assert_eq!(kept.preset_name, "Docker Host");
+
+        let mut incoming = Manifest::default();
+        incoming.preset_name = "Fresh VPS Recommended".into();
+        kept.merge(&incoming);
+        assert_eq!(kept.preset_name, "Fresh VPS Recommended");
         let _ = fs::remove_dir_all(&dir);
     }
 }

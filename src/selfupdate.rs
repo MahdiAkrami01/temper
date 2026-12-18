@@ -13,33 +13,100 @@ use std::path::Path;
 
 pub const REPO: &str = "MahdiAkrami01/temper";
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SemVer {
     pub major: u64,
     pub minor: u64,
     pub patch: u64,
+    /// Dot-separated pre-release identifiers; empty for a final release.
+    pub pre: Vec<String>,
 }
 
 impl SemVer {
-    /// Parse `2.2.0`, `v2.2.0`, or `2.2.0-rc1` (pre-release suffix ignored).
+    /// Parse `0.1.0`, `v0.1.0`, `0.1.0-pre.1`, or `0.1.0+build` (build
+    /// metadata ignored). Pre-release identifiers are kept for ordering.
     pub fn parse(text: &str) -> Option<Self> {
         let t = text.trim().trim_start_matches(['v', 'V']);
-        let core = t.split(['-', '+']).next()?;
+        let t = t.split('+').next()?;
+        let (core, pre_raw) = match t.split_once('-') {
+            Some((c, p)) => (c, Some(p)),
+            None => (t, None),
+        };
         let mut parts = core.split('.');
         let major = parts.next()?.parse().ok()?;
         let minor = parts.next()?.parse().ok()?;
         let patch = parts.next().unwrap_or("0").parse().ok()?;
+        let pre = pre_raw
+            .filter(|p| !p.is_empty())
+            .map(|p| p.split('.').map(str::to_string).collect())
+            .unwrap_or_default();
         Some(SemVer {
             major,
             minor,
             patch,
+            pre,
         })
     }
 
-    #[allow(dead_code)]
-    pub fn label(self) -> String {
-        format!("{}.{}.{}", self.major, self.minor, self.patch)
+    pub fn label(&self) -> String {
+        let core = format!("{}.{}.{}", self.major, self.minor, self.patch);
+        if self.pre.is_empty() {
+            core
+        } else {
+            format!("{}-{}", core, self.pre.join("."))
+        }
     }
+}
+
+fn cmp_pre(a: &[String], b: &[String]) -> Ordering {
+    match (a.is_empty(), b.is_empty()) {
+        (true, true) => Ordering::Equal,
+        // A final release outranks any pre-release of the same core version.
+        (true, false) => Ordering::Greater,
+        (false, true) => Ordering::Less,
+        (false, false) => {
+            for (x, y) in a.iter().zip(b.iter()) {
+                let ord = match (x.parse::<u64>(), y.parse::<u64>()) {
+                    (Ok(nx), Ok(ny)) => nx.cmp(&ny),
+                    // Numeric identifiers always have lower precedence.
+                    (Ok(_), Err(_)) => Ordering::Less,
+                    (Err(_), Ok(_)) => Ordering::Greater,
+                    (Err(_), Err(_)) => x.cmp(y),
+                };
+                if ord != Ordering::Equal {
+                    return ord;
+                }
+            }
+            a.len().cmp(&b.len())
+        }
+    }
+}
+
+impl Ord for SemVer {
+    fn cmp(&self, other: &Self) -> Ordering {
+        self.major
+            .cmp(&other.major)
+            .then(self.minor.cmp(&other.minor))
+            .then(self.patch.cmp(&other.patch))
+            .then_with(|| cmp_pre(&self.pre, &other.pre))
+    }
+}
+
+impl PartialOrd for SemVer {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+/// True when `version` is a `0.x` series or carries a pre-release suffix, so
+/// release lookups must consider pre-releases (GitHub's `/releases/latest`
+/// ignores them).
+pub fn uses_prerelease_channel(version: &str) -> bool {
+    let t = version.trim().trim_start_matches(['v', 'V']);
+    if t.contains('-') {
+        return true;
+    }
+    SemVer::parse(t).map(|v| v.major == 0).unwrap_or(false)
 }
 
 pub fn compare(a: &str, b: &str) -> Option<Ordering> {
@@ -47,7 +114,7 @@ pub fn compare(a: &str, b: &str) -> Option<Ordering> {
 }
 
 /// True when `latest` is strictly greater than `current` (numeric, not
-/// lexicographic: 2.10.0 > 2.2.0).
+/// lexicographic: 0.10.0 > 0.2.0; final > pre-release).
 pub fn is_newer(latest: &str, current: &str) -> bool {
     matches!(compare(latest, current), Some(Ordering::Greater))
 }
@@ -92,9 +159,11 @@ pub fn sha256_hex(bytes: &[u8]) -> String {
 }
 
 /// Check GitHub for a newer release. Returns the new version tag (without the
-/// leading `v`) when one exists.
+/// leading `v`) when one exists. On the pre-1.0 / pre-release channel it also
+/// considers pre-releases, because `/releases/latest` skips them.
 pub fn check_latest(current: &str, proxy: Option<&str>) -> Result<Option<String>> {
-    let tag = http::resolve_latest_tag(REPO, proxy)?;
+    let include_prerelease = uses_prerelease_channel(current);
+    let tag = http::resolve_latest_tag_with(REPO, proxy, include_prerelease)?;
     let version = tag.trim().trim_start_matches(['v', 'V']).to_string();
     if is_newer(&version, current) {
         Ok(Some(version))
@@ -182,9 +251,43 @@ mod tests {
             Some(SemVer {
                 major: 2,
                 minor: 2,
-                patch: 0
+                patch: 0,
+                pre: vec!["beta".into(), "1".into()]
             })
         );
+    }
+
+    #[test]
+    fn prerelease_ordering_follows_semver() {
+        // A final release outranks its own pre-releases.
+        assert!(is_newer("0.1.0", "0.1.0-pre.1"));
+        assert!(!is_newer("0.1.0-pre.1", "0.1.0"));
+        // Core ordering dominates the pre-release suffix.
+        assert!(is_newer("0.2.0", "0.1.0"));
+        assert!(is_newer("0.10.0", "0.2.0"));
+        assert!(is_newer("0.1.0-pre.2", "0.1.0-pre.1"));
+        assert!(is_newer("0.1.0-pre.10", "0.1.0-pre.2"));
+        assert!(is_newer("0.1.0-rc.1", "0.1.0-pre.9"));
+        assert!(!is_newer("0.1.0-pre.1", "0.1.0-pre.1"));
+        // Numeric identifiers sort below alphanumeric ones.
+        assert!(is_newer("0.1.0-pre.alpha", "0.1.0-pre.1"));
+        // Longer identifier lists win when the shared prefix is equal.
+        assert!(is_newer("0.1.0-pre.1.2", "0.1.0-pre.1"));
+        assert_eq!(
+            SemVer::parse("v0.1.0-pre.1").unwrap().label(),
+            "0.1.0-pre.1"
+        );
+        assert_eq!(SemVer::parse("0.1.0+build.7").unwrap().label(), "0.1.0");
+    }
+
+    #[test]
+    fn prerelease_channel_detection() {
+        assert!(uses_prerelease_channel("0.1.0-pre.1"));
+        assert!(uses_prerelease_channel("0.2.0"));
+        assert!(uses_prerelease_channel("v0.9.9"));
+        assert!(uses_prerelease_channel("1.0.0-rc.1"));
+        assert!(!uses_prerelease_channel("1.0.0"));
+        assert!(!uses_prerelease_channel("2.2.0"));
     }
 
     #[test]

@@ -642,6 +642,16 @@ pub const METAS: &[SettingMeta] = &[
         "Default: /etc/temper/config.toml",
     ),
     m(
+        "preset_name",
+        "TEMPER_PRESET_NAME",
+        "runtime",
+        "runtime_main",
+        "Preset",
+        "Name of the preset last applied in the TUI (shown in the header and --health).",
+        TEXT,
+        "Example: Fresh VPS Recommended",
+    ),
+    m(
         "last_modules",
         "TEMPER_LAST_MODULES",
         "runtime",
@@ -2345,6 +2355,7 @@ pub fn apply_preset(settings: &mut Settings, selected: &mut [bool; 9], preset: &
     for (key, value) in preset.overrides {
         settings.set(key, *value);
     }
+    settings.preset_name = preset.name.to_string();
 }
 
 #[cfg(test)]

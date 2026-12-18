@@ -81,18 +81,20 @@ pub fn download_to(url: &str, dest: &Path, proxy_url: Option<&str>) -> Result<()
     Ok(())
 }
 
-pub fn resolve_latest_tag(repo: &str, proxy_url: Option<&str>) -> Result<String> {
-    let api_url = format!("https://api.github.com/repos/{}/releases/latest", repo);
+fn github_get_json(url: &str, repo: &str, proxy_url: Option<&str>) -> Result<serde_json::Value> {
     let agent = build_agent(proxy_url)?;
     let mut resp = agent
-        .get(&api_url)
+        .get(url)
         .header("Accept", "application/vnd.github+json")
         .header("User-Agent", "temper")
         .call()
         .with_context(|| format!("Failed to resolve latest release tag for {}", repo))?;
     let body = resp.body_mut().read_to_string()?;
-    let value: serde_json::Value = serde_json::from_str(&body)
-        .map_err(|e| anyhow!("Invalid GitHub API response for {}: {}", repo, e))?;
+    serde_json::from_str(&body)
+        .map_err(|e| anyhow!("Invalid GitHub API response for {}: {}", repo, e))
+}
+
+fn extract_tag(value: &serde_json::Value, repo: &str) -> Result<String> {
     let tag = value
         .get("tag_name")
         .and_then(|v| v.as_str())
@@ -100,6 +102,46 @@ pub fn resolve_latest_tag(repo: &str, proxy_url: Option<&str>) -> Result<String>
         .filter(|s| !s.is_empty())
         .ok_or_else(|| anyhow!("No tag_name in latest release response for {}", repo))?;
     Ok(tag.to_string())
+}
+
+/// Resolve the tag of the newest published release via `/releases?per_page=1`.
+/// Unlike `/releases/latest`, this includes pre-releases.
+pub fn resolve_newest_release_tag(repo: &str, proxy_url: Option<&str>) -> Result<String> {
+    let api_url = format!("https://api.github.com/repos/{}/releases?per_page=1", repo);
+    let value = github_get_json(&api_url, repo, proxy_url)?;
+    let first = value
+        .as_array()
+        .and_then(|arr| arr.first())
+        .ok_or_else(|| anyhow!("No releases returned for {}", repo))?;
+    extract_tag(first, repo)
+}
+
+fn resolve_latest_tag_stable(repo: &str, proxy_url: Option<&str>) -> Result<String> {
+    let api_url = format!("https://api.github.com/repos/{}/releases/latest", repo);
+    let value = github_get_json(&api_url, repo, proxy_url)?;
+    extract_tag(&value, repo)
+}
+
+/// Resolve the newest release tag. When `include_prerelease` is set the
+/// `/releases?per_page=1` endpoint is used directly; otherwise
+/// `/releases/latest` is tried first and the list endpoint is used as a
+/// fallback (for example when only pre-releases exist and GitHub answers 404).
+pub fn resolve_latest_tag_with(
+    repo: &str,
+    proxy_url: Option<&str>,
+    include_prerelease: bool,
+) -> Result<String> {
+    if include_prerelease {
+        return resolve_newest_release_tag(repo, proxy_url);
+    }
+    match resolve_latest_tag_stable(repo, proxy_url) {
+        Ok(tag) => Ok(tag),
+        Err(_) => resolve_newest_release_tag(repo, proxy_url),
+    }
+}
+
+pub fn resolve_latest_tag(repo: &str, proxy_url: Option<&str>) -> Result<String> {
+    resolve_latest_tag_with(repo, proxy_url, false)
 }
 
 #[cfg(test)]
@@ -111,5 +153,18 @@ mod tests {
         let agent = build_agent(None).expect("agent building should succeed without a proxy");
         let _ = agent;
         assert!(build_agent(Some("http://127.0.0.1:3128")).is_ok());
+    }
+
+    #[test]
+    fn release_json_tag_extraction_handles_single_and_list() {
+        let single: serde_json::Value =
+            serde_json::from_str(r#"{"tag_name":" v0.1.0-pre.1 "}"#).unwrap();
+        assert_eq!(extract_tag(&single, "o/r").unwrap(), "v0.1.0-pre.1");
+        let list: serde_json::Value =
+            serde_json::from_str(r#"[{"tag_name":"v0.1.0-pre.2"},{"tag_name":"v0.1.0-pre.1"}]"#)
+                .unwrap();
+        let first = list.as_array().and_then(|a| a.first()).unwrap();
+        assert_eq!(extract_tag(first, "o/r").unwrap(), "v0.1.0-pre.2");
+        assert!(extract_tag(&serde_json::json!({}), "o/r").is_err());
     }
 }

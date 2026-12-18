@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: Release tag (for example v2.0.0)
+        description: Release tag (for example v0.1.0-pre.1)
         required: true
-        default: v2.0.0
+        default: v0.1.0-pre.1
 
 permissions:
   contents: write
@@ -136,10 +136,17 @@ jobs:
           set -euo pipefail
           tag="$RELEASE_TAG"
           assets=(dist/temper-linux-amd64 dist/temper-linux-arm64 dist/run.sh dist/SHA256SUMS)
+          prerelease=()
+          case "$tag" in
+            v0.* | *-*) prerelease=(--prerelease) ;;
+          esac
           if gh release view "$tag" >/dev/null 2>&1; then
             gh release upload "$tag" "${assets[@]}" --clobber
+            if [ "${#prerelease[@]}" -gt 0 ]; then
+              gh release edit "$tag" --prerelease
+            fi
           elif git ls-remote --exit-code --tags origin "$tag" >/dev/null 2>&1; then
-            gh release create "$tag" "${assets[@]}" --title "temper $tag" --generate-notes
+            gh release create "$tag" "${assets[@]}" --title "temper $tag" --generate-notes "${prerelease[@]}"
           else
-            gh release create "$tag" "${assets[@]}" --target "$GITHUB_SHA" --title "temper $tag" --generate-notes
+            gh release create "$tag" "${assets[@]}" --target "$GITHUB_SHA" --title "temper $tag" --generate-notes "${prerelease[@]}"
           fi

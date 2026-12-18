@@ -4,7 +4,6 @@
 set -eu
 repo="${TEMPER_REPO:-MahdiAkrami01/temper}"
 tag="${TEMPER_RELEASE_TAG:-latest}"
-case "$tag" in latest) base="https://github.com/$repo/releases/latest/download" ;; *) base="https://github.com/$repo/releases/download/$tag" ;; esac
 case "$(uname -s):$(uname -m)" in
   Linux:x86_64 | Linux:amd64) asset="temper-linux-amd64" ;;
   Linux:aarch64 | Linux:arm64) asset="temper-linux-arm64" ;;
@@ -21,6 +20,37 @@ fetch() {
     printf 'temper: curl or wget is required\n' >&2; exit 1
   fi
 }
+fetch_stdout() {
+  if command -v curl >/dev/null 2>&1; then
+    curl -fsSL --retry 3 --connect-timeout 15 "$1"
+  elif command -v wget >/dev/null 2>&1; then
+    wget -q --tries=3 --timeout=15 -O - "$1"
+  else
+    printf 'temper: curl or wget is required\n' >&2; exit 1
+  fi
+}
+if [ "$tag" = "latest" ]; then
+  probe=""
+  if command -v curl >/dev/null 2>&1; then
+    probe="$(curl -sSL -o /dev/null -w '%{url_effective}' --retry 3 --connect-timeout 15 "https://github.com/$repo/releases/latest" 2>/dev/null || true)"
+    probe="${probe##*/}"
+  elif command -v wget >/dev/null 2>&1; then
+    probe="$(wget -q -S --spider "https://github.com/$repo/releases/latest" 2>&1 | sed -n 's/.*Location: *//p' | tail -n 1 | tr -d '\r' | sed 's#.*/##' || true)"
+  fi
+  case "$probe" in
+    "" | latest | releases | download) probe="" ;;
+  esac
+  if [ -z "$probe" ]; then
+    body="$(fetch_stdout "https://api.github.com/repos/$repo/releases?per_page=1" || true)"
+    probe="$(printf '%s\n' "$body" | sed -n 's/.*"tag_name"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' | head -n 1)"
+  fi
+  if [ -z "$probe" ]; then
+    printf 'temper: could not resolve the latest release tag for %s\n' "$repo" >&2
+    exit 1
+  fi
+  tag="$probe"
+fi
+case "$tag" in latest) base="https://github.com/$repo/releases/latest/download" ;; *) base="https://github.com/$repo/releases/download/$tag" ;; esac
 fetch "$base/$asset" "$tmpdir/$asset"
 fetch "$base/SHA256SUMS" "$tmpdir/SHA256SUMS"
 expected="$(awk -v a="$asset" '$2 == a { print $1; exit }' "$tmpdir/SHA256SUMS")"

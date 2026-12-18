@@ -632,8 +632,12 @@ impl Ctx {
         if self.dry_run {
             return Ok(());
         }
+        self.manifest.preset_name = self.settings.preset_name.trim().to_string();
         let path = crate::manifest::manifest_path();
-        if self.manifest.modules.is_empty() && !path.exists() {
+        if self.manifest.modules.is_empty()
+            && self.manifest.preset_name.is_empty()
+            && !path.exists()
+        {
             return Ok(());
         }
         // Merge with the manifest on disk so concurrent/earlier runs are kept.

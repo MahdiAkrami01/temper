@@ -120,6 +120,7 @@ impl SystemInfo {
 #[derive(Debug, Clone)]
 pub struct HealthReport {
     pub info: SystemInfo,
+    pub preset_name: String,
     pub rows: Vec<HealthRow>,
 }
 
@@ -810,7 +811,11 @@ fn collect_rows(settings: &Settings, info: &SystemInfo) -> Vec<HealthRow> {
 pub fn collect(settings: &Settings) -> HealthReport {
     let info = SystemInfo::collect();
     let rows = collect_rows(settings, &info);
-    HealthReport { info, rows }
+    HealthReport {
+        info,
+        preset_name: settings.preset_name.trim().to_string(),
+        rows,
+    }
 }
 
 pub fn render_report_rows(report: &HealthReport, color: bool) -> String {
@@ -849,6 +854,9 @@ pub fn render_text(report: &HealthReport, color: bool) -> String {
     for line in report.info.lines() {
         out.push_str(&line);
         out.push('\n');
+    }
+    if !report.preset_name.is_empty() {
+        out.push_str(&format!("Preset: {}\n", report.preset_name));
     }
     out.push_str("\nVerification & health report\n");
     out.push_str(&render_report_rows(report, color));
