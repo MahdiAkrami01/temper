@@ -1,0 +1,36 @@
+[package]
+name = "temper"
+version = "2.0.0"
+edition = "2021"
+rust-version = "1.85"
+license = "AGPL-3.0-or-later"
+description = "Set up, harden, and tune a fresh Linux VPS (Debian & RedHat)"
+repository = "https://github.com/MahdiAkrami01/temper"
+readme = "README.md"
+
+[[bin]]
+name = "temper"
+path = "src/main.rs"
+
+[dependencies]
+anyhow = "1"
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+clap = { version = "4", features = ["derive"] }
+crossterm = "0.29"
+flate2 = "1"
+libc = "0.2"
+ratatui = "0.30"
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+tar = "0.4"
+toml = "0.9"
+ureq = { version = "3", default-features = false, features = ["rustls-no-provider", "rustls-webpki-roots", "socks-proxy", "gzip"] }
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+strip = true
+panic = "unwind"

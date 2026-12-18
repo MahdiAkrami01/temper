@@ -5,3 +5,6 @@ dist/
 *.log
 *.tmp
 .DS_Store
+
+# Cargo build artifacts
+/target/

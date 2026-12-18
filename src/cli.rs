@@ -1,0 +1,70 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+use clap::Parser;
+use std::path::PathBuf;
+
+#[derive(Parser, Debug, Clone)]
+#[command(
+    name = "temper",
+    version,
+    about = "Set up, harden, and tune a fresh Linux VPS (Debian & RedHat)",
+    long_about = "temper - set up, secure and tune a fresh Linux server.\n\nWorks on Debian 12/13, Ubuntu 22.04/24.04+, RHEL 9+, AlmaLinux 9+,\nRocky Linux 9+ and Fedora."
+)]
+pub struct Cli {
+    /// Run without the interactive UI (uses saved config, env and flags)
+    #[arg(
+        short = 'y',
+        long = "unattended",
+        visible_alias = "yes",
+        alias = "non-interactive"
+    )]
+    pub unattended: bool,
+
+    /// Show what would be changed without modifying the system
+    #[arg(long)]
+    pub dry_run: bool,
+
+    /// Load settings from a shell/TOML file or an http(s) URL
+    #[arg(long, value_name = "FILE_OR_URL")]
+    pub config: Option<String>,
+
+    /// Turn the proxy on now, optionally with a URL
+    #[arg(long = "proxy-on", value_name = "URL", num_args = 0..=1, default_missing_value = "")]
+    pub proxy_on: Option<String>,
+
+    /// Turn the proxy off (keeps the saved URL, removes managed proxy config)
+    #[arg(long = "proxy-off")]
+    pub proxy_off: bool,
+
+    /// Print the system health/verification report and exit
+    #[arg(long)]
+    pub health: bool,
+
+    /// Ignore and do not write the saved configuration
+    #[arg(long)]
+    pub no_state: bool,
+
+    /// Delete the saved configuration and start from defaults
+    #[arg(long)]
+    pub reset_state: bool,
+
+    /// Install this binary to /usr/local/bin/temper
+    #[arg(long)]
+    pub install: bool,
+
+    /// Verbose output
+    #[arg(short = 'v', long)]
+    pub verbose: bool,
+}
+
+impl Cli {
+    pub fn config_source(&self) -> Option<String> {
+        self.config.clone().map(|s| {
+            if s.starts_with("http://") || s.starts_with("https://") || s.starts_with("file://") {
+                s
+            } else {
+                PathBuf::from(s).to_string_lossy().to_string()
+            }
+        })
+    }
+}

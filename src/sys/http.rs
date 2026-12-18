@@ -1,0 +1,79 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+use anyhow::{anyhow, Context, Result};
+use std::path::Path;
+use std::sync::Once;
+use std::time::Duration;
+
+static TLS_INIT: Once = Once::new();
+
+fn init_tls() {
+    #[allow(deprecated)]
+    TLS_INIT.call_once(|| {
+        let _ = rustls::crypto::ring::default_provider().install_default();
+    });
+}
+
+pub fn build_agent(proxy_url: Option<&str>) -> Result<ureq::Agent> {
+    init_tls();
+    let mut builder =
+        ureq::config::Config::builder().timeout_global(Some(Duration::from_secs(600)));
+    if let Some(p) = proxy_url.map(str::trim).filter(|p| !p.is_empty()) {
+        if let Ok(proxy) = ureq::Proxy::new(p) {
+            builder = builder.proxy(Some(proxy));
+        }
+    }
+    Ok(builder.build().new_agent())
+}
+
+pub fn get_text(url: &str, proxy_url: Option<&str>) -> Result<String> {
+    let agent = build_agent(proxy_url)?;
+    let mut resp = agent
+        .get(url)
+        .call()
+        .with_context(|| format!("Request to {} failed", url))?;
+    resp.body_mut()
+        .read_to_string()
+        .with_context(|| format!("Failed to read response from {}", url))
+}
+
+pub fn download_bytes(url: &str, proxy_url: Option<&str>) -> Result<Vec<u8>> {
+    let agent = build_agent(proxy_url)?;
+    let mut resp = agent
+        .get(url)
+        .call()
+        .with_context(|| format!("Request to {} failed", url))?;
+    resp.body_mut()
+        .read_to_vec()
+        .with_context(|| format!("Failed to read response from {}", url))
+}
+
+pub fn download_to(url: &str, dest: &Path, proxy_url: Option<&str>) -> Result<()> {
+    let bytes = download_bytes(url, proxy_url)?;
+    if let Some(parent) = dest.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    std::fs::write(dest, bytes).with_context(|| format!("Failed to write {}", dest.display()))?;
+    Ok(())
+}
+
+pub fn resolve_latest_tag(repo: &str, proxy_url: Option<&str>) -> Result<String> {
+    let api_url = format!("https://api.github.com/repos/{}/releases/latest", repo);
+    let agent = build_agent(proxy_url)?;
+    let mut resp = agent
+        .get(&api_url)
+        .header("Accept", "application/vnd.github+json")
+        .header("User-Agent", "temper")
+        .call()
+        .with_context(|| format!("Failed to resolve latest release tag for {}", repo))?;
+    let body = resp.body_mut().read_to_string()?;
+    let value: serde_json::Value = serde_json::from_str(&body)
+        .map_err(|e| anyhow!("Invalid GitHub API response for {}: {}", repo, e))?;
+    let tag = value
+        .get("tag_name")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| anyhow!("No tag_name in latest release response for {}", repo))?;
+    Ok(tag.to_string())
+}
