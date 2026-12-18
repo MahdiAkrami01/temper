@@ -8,7 +8,7 @@ use anyhow::{anyhow, Result};
 use std::fs;
 use std::io::Write;
 use std::net::IpAddr;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -187,30 +187,83 @@ pub fn set_hostname(ctx: &mut Ctx, name: &str) -> Result<()> {
     result
 }
 
+/// Where a DNS change should be written.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DnsTarget {
+    /// systemd-resolved owns resolution: write a drop-in and restart it.
+    ResolvedDropIn,
+    /// Plain `/etc/resolv.conf` (possibly a symlink we must write through).
+    ResolvConf,
+}
+
+/// Decide the DNS write target. A resolv.conf symlink pointing into
+/// systemd/resolve means resolved owns the file; resolved running is enough
+/// even when the symlink is absent. Any other setup edits resolv.conf itself.
+pub fn dns_target(resolv_symlink: Option<&str>, resolved_running: bool) -> DnsTarget {
+    let symlink_is_resolved = resolv_symlink
+        .map(|t| t.contains("systemd/resolve") || t.contains("systemd-resolved"))
+        .unwrap_or(false);
+    if symlink_is_resolved || resolved_running {
+        DnsTarget::ResolvedDropIn
+    } else {
+        DnsTarget::ResolvConf
+    }
+}
+
+/// Rewrite only the `nameserver` lines, keeping `search`, `domain`, `options`
+/// and any other administrator directives intact.
+pub fn render_resolv_conf(existing: &str, servers: &[String]) -> String {
+    let mut out = String::from("# Managed by temper\n");
+    for server in servers {
+        out.push_str(&format!("nameserver {}\n", server));
+    }
+    for line in existing.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty()
+            || trimmed.starts_with("nameserver")
+            || trimmed == "# Managed by temper"
+        {
+            continue;
+        }
+        out.push_str(line);
+        out.push('\n');
+    }
+    out
+}
+
 pub fn set_dns(ctx: &mut Ctx, servers: &[String]) -> Result<()> {
     if servers.is_empty() {
         return Err(anyhow!("no DNS servers supplied"));
     }
     let result: Result<()> = {
-        if Path::new("/run/systemd/resolve").exists() || have("resolvectl") {
-            let mut content = String::from("# Managed by temper\n[Resolve]\n");
-            content.push_str(&format!("DNS={}\n", servers.join(" ")));
-            ctx.write_config_file(
-                "/etc/systemd/resolved.conf.d/99-temper-dns.conf",
-                0o644,
-                &content,
-            );
-            let _ = ctx.run_cmd(
-                "Restart systemd-resolved",
-                &["systemctl", "restart", "systemd-resolved"],
-            );
-        } else {
-            let mut content = String::from("# Managed by temper\n");
-            for server in servers {
-                content.push_str(&format!("nameserver {}\n", server));
+        let link = fs::read_link("/etc/resolv.conf")
+            .ok()
+            .map(|p| p.to_string_lossy().to_string());
+        let resolved_running = Path::new("/run/systemd/resolve").exists();
+        match dns_target(link.as_deref(), resolved_running) {
+            DnsTarget::ResolvedDropIn => {
+                let mut content = String::from("# Managed by temper\n[Resolve]\n");
+                content.push_str(&format!("DNS={}\n", servers.join(" ")));
+                ctx.write_config_file(
+                    "/etc/systemd/resolved.conf.d/99-temper-dns.conf",
+                    0o644,
+                    &content,
+                );
+                let _ = ctx.run_cmd(
+                    "Restart systemd-resolved",
+                    &["systemctl", "restart", "systemd-resolved"],
+                );
             }
-            ctx.write_config_file("/etc/resolv.conf", 0o644, &content);
-        }
+            DnsTarget::ResolvConf => {
+                // Never rename over a symlink: write through it to the real
+                // file so a NetworkManager/resolved-managed link survives.
+                let real = fs::canonicalize("/etc/resolv.conf")
+                    .unwrap_or_else(|_| PathBuf::from("/etc/resolv.conf"));
+                let existing = fs::read_to_string(&real).unwrap_or_default();
+                let content = render_resolv_conf(&existing, servers);
+                ctx.write_config_file(real.to_string_lossy().as_ref(), 0o644, &content);
+            }
+        };
         Ok(())
     };
     audit_action("set-dns", &servers.join(","), &result);
@@ -306,14 +359,28 @@ pub fn sync_now(ctx: &mut Ctx) -> Result<()> {
     result
 }
 
-pub fn change_password(ctx: &mut Ctx, user: &str, password: &str) -> Result<()> {
+pub fn validate_password_input(user: &str, password: &str) -> Result<()> {
     let user = user.trim();
-    if user.is_empty() || user.contains(':') {
+    if user.is_empty()
+        || user.contains(':')
+        || user.chars().any(|c| c.is_control() || c.is_whitespace())
+    {
         return Err(anyhow!("invalid user name"));
     }
     if password.len() < 6 {
         return Err(anyhow!("password must be at least 6 characters"));
     }
+    // chpasswd reads one `user:password` record per line: a newline in either
+    // field would inject a second record (e.g. for root).
+    if password.chars().any(|c| c.is_control()) {
+        return Err(anyhow!("password must not contain control characters"));
+    }
+    Ok(())
+}
+
+pub fn change_password(ctx: &mut Ctx, user: &str, password: &str) -> Result<()> {
+    validate_password_input(user, password)?;
+    let user = user.trim();
     let result = (|| -> Result<()> {
         if ctx.dry_run {
             ctx.log.info(&format!(
@@ -377,5 +444,44 @@ mod tests {
         assert!(validate_dns_servers("1.1.1.999").is_err());
         assert!(validate_dns_servers("not-an-ip").is_err());
         assert!(validate_dns_servers("   ").is_err());
+    }
+
+    #[test]
+    fn dns_target_follows_resolved_only_when_it_owns_resolv_conf() {
+        assert_eq!(
+            dns_target(Some("../run/systemd/resolve/stub-resolv.conf"), false),
+            DnsTarget::ResolvedDropIn
+        );
+        assert_eq!(dns_target(None, true), DnsTarget::ResolvedDropIn);
+        // A symlink owned by NetworkManager must be edited via resolv.conf.
+        assert_eq!(
+            dns_target(Some("/run/NetworkManager/resolv.conf"), false),
+            DnsTarget::ResolvConf
+        );
+        assert_eq!(dns_target(None, false), DnsTarget::ResolvConf);
+    }
+
+    #[test]
+    fn resolv_conf_rewrite_keeps_search_and_options() {
+        let existing =
+            "# old header\nnameserver 9.9.9.9\nsearch example.com\noptions edns0 rotate\n";
+        let out = render_resolv_conf(existing, &["1.1.1.1".to_string(), "::1".to_string()]);
+        assert!(out.contains("nameserver 1.1.1.1"));
+        assert!(out.contains("nameserver ::1"));
+        assert!(!out.contains("9.9.9.9"));
+        assert!(out.contains("search example.com"));
+        assert!(out.contains("options edns0 rotate"));
+        assert_eq!(out.matches("nameserver").count(), 2);
+    }
+
+    #[test]
+    fn password_input_cannot_inject_extra_chpasswd_records() {
+        assert!(validate_password_input("root", "goodpassword").is_ok());
+        assert!(validate_password_input("root", "short").is_err());
+        assert!(validate_password_input("root", "abc\ndef\nroot:evilpass").is_err());
+        assert!(validate_password_input("root", "abc\rdef").is_err());
+        assert!(validate_password_input("ro:ot", "goodpassword").is_err());
+        assert!(validate_password_input("ro ot", "goodpassword").is_err());
+        assert!(validate_password_input("", "goodpassword").is_err());
     }
 }
