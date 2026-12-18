@@ -713,6 +713,10 @@ state_load() {
     log_debug "Ignoring saved config (--no-state)"
     return 0
   fi
+  if [ "$RESET_STATE" -eq 1 ]; then
+    log_debug "Ignoring saved config (--reset-state)"
+    return 0
+  fi
   if [ ! -r "$file" ]; then
     return 0
   fi
@@ -740,6 +744,9 @@ apply_explicit_env_overrides() {
   for k in "${!TEMPER_ENV_EXPLICIT[@]}"; do
     printf -v "$k" '%s' "${TEMPER_ENV_EXPLICIT[$k]}"
   done
+  if [ -n "${TEMPER_ENV_EXPLICIT[TEMPER_PROXY_URL]:-}" ] && [ -n "${TEMPER_PROXY_URL:-}" ]; then
+    TEMPER_PROXY_ENABLED=1
+  fi
   return 0
 }
 

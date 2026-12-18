@@ -361,7 +361,7 @@ tui_checklist() {
       height="$TUI_HEIGHT"
     fi
     local result=""
-    if result=$(whiptail --separate-output --title "$title" --checklist "${wrapped_prompt}"$'\n' "$height" "$TUI_WIDTH" "$list_height" "${args[@]}" 3>&1 1>&2 2>&3); then
+    if result=$(whiptail --separate-output --backtitle "$TUI_BACKTITLE" --title "$title" --checklist "${wrapped_prompt}"$'\n' "$height" "$TUI_WIDTH" "$list_height" "${args[@]}" 3>&1 1>&2 2>&3); then
       printf '%s\n' "$result"
       return 0
     fi

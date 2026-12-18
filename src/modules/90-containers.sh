@@ -124,6 +124,10 @@ EOF
 }
 
 docker_install_distro() {
+  if is_dry_run; then
+    log_info "[dry-run] would install distro Docker packages (docker.io + compose) from ${PKG_MGR}"
+    return 0
+  fi
   if [ "$OS_FAMILY" = "debian" ]; then
     if have docker && have docker-compose; then
       log_ok "Distro Docker packages are already installed"

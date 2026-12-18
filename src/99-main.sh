@@ -5,6 +5,7 @@
 # ---------------------------------------------------------------------------
 
 CONFIG_SOURCE=""
+CONFIG_SET_PROXY_URL=0
 SHOW_HELP=0
 SHOW_VERSION=0
 CLI_UNATTENDED=0
@@ -99,10 +100,7 @@ parse_args() {
       --proxy-on=*) PROXY_ACTION="on" ; PROXY_URL_ARG="${1#*=}" ;;
       --proxy-off) PROXY_ACTION="off" ;;
       --no-state) NO_STATE=1 ;;
-      --reset-state)
-        RESET_STATE=1
-        NO_STATE=1
-        ;;
+      --reset-state) RESET_STATE=1 ;;
       -v | --verbose) CLI_VERBOSE=1 ;;
       -h | --help) SHOW_HELP=1 ;;
       -V | --version) SHOW_VERSION=1 ;;
@@ -151,12 +149,17 @@ load_config_source() {
       fi
       ;;
   esac
+  local _proxy_url_before="${TEMPER_PROXY_URL:-}"
   # shellcheck source=/dev/null
   if ! source "$cfg_file"; then
     if [ "$fetched" -eq 1 ]; then rm -f "$cfg_file"; fi
     die "Failed to load config from ${src}"
   fi
   if [ "$fetched" -eq 1 ]; then rm -f "$cfg_file"; fi
+  if [ "${TEMPER_PROXY_URL:-}" != "$_proxy_url_before" ] && [ -n "${TEMPER_PROXY_URL:-}" ]; then
+    CONFIG_SET_PROXY_URL=1
+    TEMPER_PROXY_ENABLED=1
+  fi
   log_info "Loaded configuration from ${src}"
   return 0
 }
@@ -444,32 +447,32 @@ quick_setup() {
   fi
   TEMPER_ADMIN_USER="$val"
 
-  if [ -n "$TEMPER_ADMIN_USER" ]; then
-    if ! method=$(tui_menu "Quick setup (1/3) - SSH key" "How should the SSH public key be provided?" \
-      "paste" "Paste it now (recommended)" \
-      "import" "Import from /root/.ssh/authorized_keys" \
-      "skip" "Skip (password login stays on)"); then
-      return 1
-    fi
-    case "$method" in
-      paste)
-        if ! val=$(tui_inputbox "SSH public key" "Paste one OpenSSH public key (ssh-ed25519 / ssh-rsa / ecdsa-sha2-...):" "$TEMPER_SSH_PUBKEY"); then
-          return 1
-        fi
-        TEMPER_SSH_PUBKEY="$val"
-        TEMPER_SSH_IMPORT_ROOT_KEYS=0
-        ;;
-      import)
-        TEMPER_SSH_IMPORT_ROOT_KEYS=1
-        TEMPER_SSH_PUBKEY=""
-        ;;
-      skip)
-        TEMPER_SSH_PUBKEY=""
-        export TEMPER_SSH_IMPORT_ROOT_KEYS=0
-        export TEMPER_SSH_PASSWORD_AUTH="yes"
-        ;;
-    esac
+  if ! method=$(tui_menu "Quick setup (1/3) - SSH key" "How should the SSH public key be provided?
+
+Leave the admin user empty above to install the key for root." \
+    "paste" "Paste it now (recommended)" \
+    "import" "Import from /root/.ssh/authorized_keys" \
+    "skip" "Skip (password login stays on)"); then
+    return 1
   fi
+  case "$method" in
+    paste)
+      if ! val=$(tui_inputbox "SSH public key" "Paste one OpenSSH public key (ssh-ed25519 / ssh-rsa / ecdsa-sha2-...):" "$TEMPER_SSH_PUBKEY"); then
+        return 1
+      fi
+      TEMPER_SSH_PUBKEY="$val"
+      TEMPER_SSH_IMPORT_ROOT_KEYS=0
+      ;;
+    import)
+      TEMPER_SSH_IMPORT_ROOT_KEYS=1
+      TEMPER_SSH_PUBKEY=""
+      ;;
+    skip)
+      TEMPER_SSH_PUBKEY=""
+      export TEMPER_SSH_IMPORT_ROOT_KEYS=0
+      export TEMPER_SSH_PASSWORD_AUTH="yes"
+      ;;
+  esac
 
   while true; do
     if ! val=$(tui_inputbox "Quick setup (2/3) - SSH port" "SSH listening port (remember to allow it in your provider firewall too):" "$TEMPER_SSH_PORT"); then
@@ -494,7 +497,7 @@ quick_setup() {
   if [ "$runtime" != "none" ]; then
     modules+=",containers"
   fi
-  if proxy_is_active || [ -n "${TEMPER_PROXY_URL:-}" ]; then
+  if proxy_is_active || proxy_enabled_for_run; then
     modules="proxy,${modules}"
   fi
   select_modules_from_list "$modules"
@@ -598,7 +601,11 @@ run_interactive() {
         if custom_setup; then return 0; fi
         ;;
       proxy) proxy_switch_menu live || true ;;
-      health) health_check ;;
+      health)
+        health_check
+        printf '\nPress Enter to return to the main menu... '
+        IFS= read -r _ || true
+        ;;
       saved) saved_config_menu || true ;;
       exit) return 1 ;;
     esac
@@ -894,7 +901,7 @@ verification_report() {
     report_row "OK" "Reboot required" "no"
   fi
 
-  printf '%s\n' "--------------------------------------------------------------------------------"
+  printf '  %s%s\n' "$rule" "$C_RESET"
 }
 
 # --- Immediate proxy actions (--proxy-on / --proxy-off) ---------------------
@@ -960,6 +967,9 @@ main() {
   fi
 
   # Precedence: CLI flags > explicit env > --config > saved state > defaults.
+  if [ "$RESET_STATE" -eq 1 ]; then
+    state_reset
+  fi
   state_load
   load_config_source
   apply_explicit_env_overrides
@@ -967,8 +977,8 @@ main() {
   if [ "$NO_STATE" -eq 1 ]; then
     log_debug "Saved config disabled for this run"
   fi
-  if [ "$RESET_STATE" -eq 1 ]; then
-    state_reset
+  if [ "$CONFIG_SET_PROXY_URL" -eq 1 ]; then
+    log_debug "Proxy URL supplied by --config; treating proxy as enabled for this run"
   fi
 
   if [ "$IS_UNATTENDED" -eq 0 ] && [ -z "$PROXY_ACTION" ] && [ ! -t 0 ]; then
@@ -1015,7 +1025,7 @@ main() {
 
   local rc=0
   run_selected_modules || rc=1
-  if [ "$IS_UNATTENDED" -eq 1 ] && ! is_dry_run && [ "$rc" -eq 0 ]; then
+  if ! is_dry_run && [ "$rc" -eq 0 ]; then
     state_save || true
   fi
 

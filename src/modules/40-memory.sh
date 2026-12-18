@@ -149,7 +149,9 @@ zram_setup_generator() {
   if [ "$changed" -eq 1 ] && { is_zram_active || zram_device_exists; }; then
     log_info "Reconfiguring zram0 live: stopping the old swap first"
     run_cmd "Stop zram0 swap units" systemctl stop dev-zram0.swap "systemd-zram-setup@zram0.service" || true
-    run_cmd "Turn off zram0 swap" swapoff /dev/zram0 || true
+    if is_zram_active; then
+      run_cmd "Turn off zram0 swap" swapoff /dev/zram0 || true
+    fi
     if [ -e /sys/block/zram0/reset ]; then
       if ! printf '1\n' >/sys/block/zram0/reset 2>/dev/null; then
         log_warn "Could not reset /sys/block/zram0; the new configuration applies on next reboot"
@@ -321,7 +323,7 @@ setup_zram() {
         return 1
       fi
       zram_setup_generator || return 1
-      log_ok "ZRAM configured with zram-generator (${TEMPER_ZRAM_SIZE}, ${TEMPER_ZRAM_ALGO})"
+      log_ok "ZRAM configured with zram-generator (${TEMPER_ZRAM_SIZE}, ${ZRAM_ALGO_EFFECTIVE:-$TEMPER_ZRAM_ALGO})"
       ;;
     zram-tools)
       if ! zram_install_zram_tools; then
@@ -329,7 +331,7 @@ setup_zram() {
         return 1
       fi
       zram_setup_zram_tools || return 1
-      log_ok "ZRAM configured with zram-tools (${TEMPER_ZRAM_ALGO})"
+      log_ok "ZRAM configured with zram-tools (${ZRAM_ALGO_EFFECTIVE:-$TEMPER_ZRAM_ALGO})"
       ;;
     unit)
       zram_setup_native_unit || return 1
@@ -338,11 +340,11 @@ setup_zram() {
     auto)
       if zram_install_generator; then
         zram_setup_generator || return 1
-        log_ok "ZRAM configured with zram-generator (${TEMPER_ZRAM_SIZE}, ${TEMPER_ZRAM_ALGO})"
+        log_ok "ZRAM configured with zram-generator (${TEMPER_ZRAM_SIZE}, ${ZRAM_ALGO_EFFECTIVE:-$TEMPER_ZRAM_ALGO})"
       elif zram_install_zram_tools; then
         log_warn "zram-generator unavailable; using zram-tools fallback"
         zram_setup_zram_tools || return 1
-        log_ok "ZRAM configured with zram-tools (${TEMPER_ZRAM_ALGO})"
+        log_ok "ZRAM configured with zram-tools (${ZRAM_ALGO_EFFECTIVE:-$TEMPER_ZRAM_ALGO})"
       else
         log_warn "zram-generator and zram-tools unavailable; using native systemd zram unit"
         zram_setup_native_unit || return 1

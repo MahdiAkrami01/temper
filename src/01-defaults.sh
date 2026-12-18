@@ -12,12 +12,11 @@
 # environment before defaults are applied. This is what makes the precedence
 # "CLI flags > explicit env > --config > saved state > defaults" work.
 declare -gA TEMPER_ENV_EXPLICIT=()
-while IFS='=' read -r _temper_env_name _temper_env_value; do
-  case "${_temper_env_name:-}" in
-    TEMPER_*) TEMPER_ENV_EXPLICIT["$_temper_env_name"]="$_temper_env_value" ;;
-  esac
-done < <(env)
-unset _temper_env_name _temper_env_value
+while IFS= read -r _temper_env_name; do
+  [ -n "$_temper_env_name" ] || continue
+  TEMPER_ENV_EXPLICIT["$_temper_env_name"]="${!_temper_env_name}"
+done < <(compgen -e TEMPER_ || true)
+unset _temper_env_name
 
 # --- Runtime / general ------------------------------------------------------
 TEMPER_CONFIG_URL="${TEMPER_CONFIG_URL:-}"

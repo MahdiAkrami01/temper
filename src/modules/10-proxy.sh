@@ -16,6 +16,25 @@ _proxy_configured() {
   [ -n "${TEMPER_PROXY_URL:-}" ]
 }
 
+# Whether the proxy should run for this invocation. An explicitly supplied
+# TEMPER_PROXY_URL (environment or --config) means "enable it", even when a
+# saved config file remembered TEMPER_PROXY_ENABLED=0 from --proxy-off.
+proxy_enabled_for_run() {
+  if is_true "${TEMPER_PROXY_ENABLED:-0}"; then
+    return 0
+  fi
+  if [ "${PROXY_DISABLED_FOR_RUN:-0}" -eq 1 ]; then
+    return 1
+  fi
+  if [ -n "${TEMPER_ENV_EXPLICIT[TEMPER_PROXY_URL]:-}" ] && [ -n "${TEMPER_PROXY_URL:-}" ]; then
+    return 0
+  fi
+  if [ "${CONFIG_SET_PROXY_URL:-0}" -eq 1 ] && [ -n "${TEMPER_PROXY_URL:-}" ]; then
+    return 0
+  fi
+  return 1
+}
+
 _proxy_escape_dq() {
   local s="$1"
   s="${s//\\/\\\\}"
@@ -368,6 +387,7 @@ Saved URL: ${TEMPER_PROXY_URL:-none}" "${items[@]}"); then
         return 1
       fi
       TEMPER_PROXY_SCOPE="session"
+      TEMPER_PROXY_ENABLED=1
       PROXY_DISABLED_FOR_RUN=0
       proxy_export_session
       ;;
@@ -470,6 +490,10 @@ module_proxy_summary() {
     printf '  No proxy URL set - module will be skipped\n'
     return 0
   fi
+  if [ "${PROXY_DISABLED_FOR_RUN:-0}" -eq 1 ] || ! proxy_enabled_for_run; then
+    printf '  Proxy is OFF (URL kept saved)\n'
+    return 0
+  fi
   if ! valid_proxy_url "$TEMPER_PROXY_URL" || ! parse_proxy_url "$TEMPER_PROXY_URL"; then
     printf '  INVALID proxy URL: %s\n' "$TEMPER_PROXY_URL"
     return 0
@@ -497,6 +521,10 @@ module_proxy_run() {
   fi
   if ! _proxy_configured; then
     log_info "No proxy configured (TEMPER_PROXY_URL is empty) - skipping proxy module"
+    return 0
+  fi
+  if ! proxy_enabled_for_run; then
+    log_info "Proxy is currently OFF (TEMPER_PROXY_ENABLED=0); skipping"
     return 0
   fi
   if ! valid_proxy_url "$TEMPER_PROXY_URL"; then
