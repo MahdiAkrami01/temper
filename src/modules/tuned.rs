@@ -569,10 +569,18 @@ pub fn uninstall(ctx: &mut Ctx, _purge_packages: bool) -> Result<()> {
         names.push("temper".to_string());
     }
     for name in names {
-        ctx.purge_dir(&format!("/etc/tuned/profiles/{}", name));
-        ctx.purge_dir(&format!("/etc/tuned/{}", name));
+        for dir in [
+            format!("/etc/tuned/profiles/{}", name),
+            format!("/etc/tuned/{}", name),
+        ] {
+            let conf = format!("{}/tuned.conf", dir);
+            if crate::uninstall::manifest_handled(ctx, "tuned", &conf) {
+                continue;
+            }
+            ctx.purge_dir(&dir);
+        }
     }
-    ctx.purge_file("/etc/modules-load.d/temper-bbr.conf");
+    crate::uninstall::purge_unmanifested(ctx, "tuned", "/etc/modules-load.d/temper-bbr.conf");
     if have("tuned-adm") {
         if ctx.dry_run {
             ctx.log

@@ -824,9 +824,13 @@ pub fn uninstall(ctx: &mut Ctx, _purge_packages: bool) -> Result<()> {
         .map(|v| is_truthy(&v))
         .unwrap_or(false);
     crate::uninstall::apply_manifest_revert(ctx, "security");
-    ctx.purge_file("/etc/fail2ban/jail.d/99-temper.local");
-    ctx.purge_file("/usr/local/sbin/temper-docker-firewall.sh");
-    ctx.purge_file("/etc/systemd/system/temper-docker-firewall.service");
+    for path in [
+        "/etc/fail2ban/jail.d/99-temper.local",
+        "/usr/local/sbin/temper-docker-firewall.sh",
+        "/etc/systemd/system/temper-docker-firewall.service",
+    ] {
+        crate::uninstall::purge_unmanifested(ctx, "security", path);
+    }
     if ctx.is_systemd() {
         if systemd_unit_listed("temper-docker-firewall.service") {
             let _ = ctx.run_cmd(
@@ -844,7 +848,11 @@ pub fn uninstall(ctx: &mut Ctx, _purge_packages: bool) -> Result<()> {
             &["systemctl", "daemon-reload"],
         );
     }
-    ctx.purge_file("/etc/apt/apt.conf.d/52-temper-unattended-upgrades");
+    crate::uninstall::purge_unmanifested(
+        ctx,
+        "security",
+        "/etc/apt/apt.conf.d/52-temper-unattended-upgrades",
+    );
     if !crate::uninstall::manifest_handled(ctx, "security", "/etc/apt/apt.conf.d/20auto-upgrades") {
         ctx.purge_file("/etc/apt/apt.conf.d/20auto-upgrades");
     }

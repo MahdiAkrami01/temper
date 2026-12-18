@@ -1382,10 +1382,14 @@ pub fn uninstall(ctx: &mut Ctx, purge_packages: bool) -> Result<()> {
         "containers",
         &["/usr/local/bin/docker-compose"],
     );
-    ctx.purge_file("/etc/containers/nodocker");
-    ctx.purge_file("/etc/tmpfiles.d/temper-podman-docker.conf");
-    ctx.purge_file("/etc/profile.d/99-temper-podman-docker.sh");
-    ctx.purge_file("/usr/libexec/docker/cli-plugins/docker-compose");
+    for path in [
+        "/etc/containers/nodocker",
+        "/etc/tmpfiles.d/temper-podman-docker.conf",
+        "/etc/profile.d/99-temper-podman-docker.sh",
+        "/usr/libexec/docker/cli-plugins/docker-compose",
+    ] {
+        crate::uninstall::purge_unmanifested(ctx, "containers", path);
+    }
     if purge_packages {
         ctx.purge_file("/usr/local/bin/docker-compose");
         if ctx.is_systemd() {

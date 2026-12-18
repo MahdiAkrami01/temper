@@ -144,10 +144,54 @@ fn pm_install_with(ctx: &mut Ctx, packages: &[String], no_recommends: bool) -> R
     result
 }
 
+/// Packages temper must never remove, even if a manifest recorded them as
+/// newly installed: losing any of these can brick or lock out a server.
+pub const PROTECTED_PACKAGES: &[&str] = &[
+    "openssh-server",
+    "openssh-clients",
+    "openssh",
+    "sudo",
+    "curl",
+    "wget",
+    "ca-certificates",
+    "systemd",
+    "bash",
+    "coreutils",
+    "glibc",
+    "libc6",
+    "dnf",
+    "rpm",
+    "apt",
+    "dpkg",
+    "python3",
+];
+
+pub fn package_removal_allowed(name: &str) -> bool {
+    let base = name.split(['=', '<', '>']).next().unwrap_or(name).trim();
+    !PROTECTED_PACKAGES
+        .iter()
+        .any(|p| p.eq_ignore_ascii_case(base))
+}
+
 pub fn pm_remove(ctx: &mut Ctx, packages: &[String]) -> Result<()> {
     if packages.is_empty() {
         return Ok(());
     }
+    let removable: Vec<String> = packages
+        .iter()
+        .filter(|p| package_removal_allowed(p))
+        .cloned()
+        .collect();
+    for p in packages.iter().filter(|p| !package_removal_allowed(p)) {
+        ctx.log.warn(&format!(
+            "Refusing to remove protected package '{}' (required for a working system)",
+            p
+        ));
+    }
+    if removable.is_empty() {
+        return Ok(());
+    }
+    let packages = &removable;
     let joined = packages.join(" ");
     match ctx.env.pkg_mgr.as_str() {
         "apt" => ctx.run_cmd_env(
@@ -233,4 +277,27 @@ pub fn pkg_install_optional(ctx: &mut Ctx, packages: &[String]) -> Result<()> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn purge_never_removes_critical_packages() {
+        for pkg in [
+            "openssh-server",
+            "sudo",
+            "curl",
+            "ca-certificates",
+            "systemd",
+            "glibc",
+        ] {
+            assert!(!package_removal_allowed(pkg), "{} must be protected", pkg);
+        }
+        assert!(!package_removal_allowed("openssh-server=1:9.6"));
+        assert!(package_removal_allowed("lsd"));
+        assert!(package_removal_allowed("docker-ce"));
+        assert!(package_removal_allowed("podman"));
+    }
 }

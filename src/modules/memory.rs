@@ -484,6 +484,14 @@ fn setup_zram(ctx: &mut Ctx) -> Result<()> {
     Ok(())
 }
 
+pub fn fstab_swap_entry_managed(existing: &str, path: &str, prio: &str) -> bool {
+    let needle = format!("pri={}", prio);
+    existing.lines().any(|line| {
+        let fields: Vec<&str> = line.split_whitespace().collect();
+        fields.len() >= 4 && fields[0] == path && fields[3].split(',').any(|opt| opt == needle)
+    })
+}
+
 fn size_to_mb(s: &str) -> Option<u64> {
     let s = s.trim();
     if let Some(n) = s.strip_suffix('G') {
@@ -729,10 +737,12 @@ pub fn uninstall(ctx: &mut Ctx, purge_packages: bool) -> Result<()> {
         .as_ref()
         .map(|m| m.created.iter().any(|p| p == &swap_path))
         .unwrap_or(false);
+    let fstab = fs::read_to_string("/etc/fstab").unwrap_or_default();
     let fallback_swap = manifest.is_none()
         && !swap_path.is_empty()
         && swap_path != "/"
-        && is_truthy(&ctx.settings.swapfile);
+        && is_truthy(&ctx.settings.swapfile)
+        && fstab_swap_entry_managed(&fstab, &swap_path, &ctx.settings.swapfile_priority);
 
     if crate::sys::is_zram_active() || crate::sys::zram_device_exists() {
         if ctx.is_systemd() {
@@ -752,7 +762,11 @@ pub fn uninstall(ctx: &mut Ctx, purge_packages: bool) -> Result<()> {
         }
     }
 
-    if !swap_path.is_empty() && swap_path != "/" && swap_device_active(&swap_path) {
+    if (swap_created_by_temper || fallback_swap)
+        && !swap_path.is_empty()
+        && swap_path != "/"
+        && swap_device_active(&swap_path)
+    {
         let _ = ctx.run_cmd(
             &format!("Turn off swapfile {}", swap_path),
             &["swapoff", &swap_path],
@@ -767,7 +781,7 @@ pub fn uninstall(ctx: &mut Ctx, purge_packages: bool) -> Result<()> {
         "/usr/local/sbin/temper-zram-setup",
         "/etc/systemd/system/temper-zram.service",
     ] {
-        ctx.purge_file(path);
+        crate::uninstall::purge_unmanifested(ctx, "memory", path);
     }
     if ctx.is_systemd() {
         if systemd_unit_present("zramswap.service") {
@@ -798,6 +812,15 @@ pub fn uninstall(ctx: &mut Ctx, purge_packages: bool) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fstab_swap_entry_requires_temper_priority() {
+        let fstab = "# comment\nuuid=abc / ext4 defaults 0 1\n/swapfile none swap sw,pri=10 0 0\n";
+        assert!(fstab_swap_entry_managed(fstab, "/swapfile", "10"));
+        assert!(!fstab_swap_entry_managed(fstab, "/swapfile", "5"));
+        assert!(!fstab_swap_entry_managed(fstab, "/other", "10"));
+        assert!(!fstab_swap_entry_managed("", "/swapfile", "10"));
+    }
 
     #[test]
     fn swapon_arguments_are_separate_tokens() {

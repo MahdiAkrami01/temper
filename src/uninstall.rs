@@ -16,6 +16,16 @@ pub fn manifest_handled(ctx: &Ctx, module: &str, path: &str) -> bool {
         .unwrap_or(false)
 }
 
+/// Remove a known temper-managed path only when the manifest did not already
+/// restore or delete it. Without this, a pre-existing file that the manifest
+/// restored would be purged again by the no-manifest fallback.
+pub fn purge_unmanifested(ctx: &mut Ctx, module: &str, path: &str) {
+    if manifest_handled(ctx, module, path) {
+        return;
+    }
+    ctx.purge_file(path);
+}
+
 pub fn apply_manifest_revert(ctx: &mut Ctx, module: &str) -> usize {
     apply_manifest_revert_with(ctx, module, &[])
 }

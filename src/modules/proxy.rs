@@ -637,7 +637,7 @@ pub fn uninstall(ctx: &mut Ctx, _purge_packages: bool) -> Result<()> {
         "/etc/systemd/system/docker.service.d/http-proxy.conf",
         "/etc/containers/containers.conf.d/99-temper-proxy.conf",
     ] {
-        ctx.purge_file(path);
+        crate::uninstall::purge_unmanifested(ctx, "proxy", path);
     }
     if !crate::uninstall::manifest_handled(ctx, "proxy", "/etc/dnf/dnf.conf") {
         if let Ok(existing) = fs::read_to_string("/etc/dnf/dnf.conf") {
@@ -655,7 +655,7 @@ pub fn uninstall(ctx: &mut Ctx, _purge_packages: bool) -> Result<()> {
                 .map(|l| l.trim_start().starts_with("# Managed by temper"))
                 .unwrap_or(false)
             {
-                ctx.purge_file(pc);
+                crate::uninstall::purge_unmanifested(ctx, "proxy", pc);
             }
         }
     }

@@ -547,8 +547,8 @@ pub fn uninstall(ctx: &mut Ctx, purge_packages: bool) -> Result<()> {
             a.to_string()
         }
     };
-    ctx.purge_file(&aliases);
-    ctx.purge_file("/etc/profile.d/aliases.sh");
+    crate::uninstall::purge_unmanifested(ctx, "packages", &aliases);
+    crate::uninstall::purge_unmanifested(ctx, "packages", "/etc/profile.d/aliases.sh");
     for rc in ["/etc/zsh/zshrc", "/etc/zshrc"] {
         if let Ok(existing) = fs::read_to_string(rc) {
             if existing.contains("# >>> temper aliases >>>") {
@@ -559,12 +559,12 @@ pub fn uninstall(ctx: &mut Ctx, purge_packages: bool) -> Result<()> {
             }
         }
     }
-    ctx.purge_file(LSD_CONFIG_CANONICAL);
-    ctx.purge_file("/etc/xdg/lsd/config.yaml");
+    crate::uninstall::purge_unmanifested(ctx, "packages", LSD_CONFIG_CANONICAL);
+    crate::uninstall::purge_unmanifested(ctx, "packages", "/etc/xdg/lsd/config.yaml");
     let custom = ctx.settings.lsd_config_path.trim().to_string();
     if !custom.is_empty() && custom != LSD_CONFIG_CANONICAL && custom != "/etc/xdg/lsd/config.yaml"
     {
-        ctx.purge_file(&custom);
+        crate::uninstall::purge_unmanifested(ctx, "packages", &custom);
     }
     remove_lsd_symlink(ctx, "/root/.config/lsd/config.yaml");
     remove_lsd_symlink(ctx, "/etc/skel/.config/lsd/config.yaml");

@@ -178,7 +178,7 @@ pub fn uninstall(ctx: &mut Ctx, _purge_packages: bool) -> Result<()> {
         "/etc/systemd/user.conf.d/99-temper.conf",
         "/etc/security/limits.d/99-temper.conf",
     ] {
-        ctx.purge_file(path);
+        crate::uninstall::purge_unmanifested(ctx, "systemd", path);
     }
     if ctx.is_systemd() {
         if ctx.service_active("systemd-journald") {
