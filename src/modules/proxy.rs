@@ -36,10 +36,179 @@ pub fn proxy_is_active() -> bool {
     false
 }
 
+fn unquote_shell(value: &str) -> String {
+    let v = value.trim();
+    if v.len() >= 2
+        && ((v.starts_with('\'') && v.ends_with('\'')) || (v.starts_with('"') && v.ends_with('"')))
+    {
+        v[1..v.len() - 1].to_string()
+    } else {
+        v.to_string()
+    }
+}
+
+fn parse_apt_proxy(text: &str) -> Option<String> {
+    for line in text.lines() {
+        let t = line.trim();
+        if t.starts_with("Acquire::http::Proxy")
+            || t.starts_with("Acquire::https::Proxy")
+            || t.starts_with("Acquire::socks::Proxy")
+        {
+            if let Some(start) = t.find('"') {
+                if let Some(rel_end) = t[start + 1..].find('"') {
+                    let value = &t[start + 1..start + 1 + rel_end];
+                    let value = value.replace("\\\"", "\"");
+                    if !value.trim().is_empty() {
+                        return Some(value);
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+fn parse_shell_proxy(text: &str) -> Option<String> {
+    for line in text.lines() {
+        let t = line.trim();
+        let t = t.strip_prefix("export ").unwrap_or(t).trim_start();
+        let Some((key, value)) = t.split_once('=') else {
+            continue;
+        };
+        if matches!(key.trim(), "http_proxy" | "https_proxy" | "all_proxy") {
+            let v = unquote_shell(value);
+            if !v.trim().is_empty() {
+                return Some(v);
+            }
+        }
+    }
+    None
+}
+
+fn parse_env_assignments(text: &str) -> Option<String> {
+    for key in [
+        "HTTPS_PROXY=",
+        "https_proxy=",
+        "HTTP_PROXY=",
+        "http_proxy=",
+        "ALL_PROXY=",
+        "all_proxy=",
+    ] {
+        if let Some(pos) = text.find(key) {
+            let rest = &text[pos + key.len()..];
+            let value = rest
+                .split(['"', '\'', ' ', '\n', '\t'])
+                .next()
+                .unwrap_or("")
+                .trim();
+            if !value.is_empty() {
+                return Some(value.to_string());
+            }
+        }
+    }
+    None
+}
+
+fn parse_dnf_proxy(text: &str) -> Option<String> {
+    let mut in_main = false;
+    for line in text.lines() {
+        let t = line.trim();
+        if t.starts_with('[') && t.ends_with(']') {
+            in_main = t == "[main]";
+            continue;
+        }
+        if !in_main || t.starts_with('#') {
+            continue;
+        }
+        if let Some((key, value)) = t.split_once('=') {
+            if key.trim() == "proxy" {
+                let v = value.trim();
+                if !v.is_empty() {
+                    return Some(v.to_string());
+                }
+            }
+        }
+    }
+    None
+}
+
+fn parse_proxychains_proxy(text: &str) -> Option<String> {
+    if !text.contains("Managed by temper") {
+        return None;
+    }
+    let mut in_list = false;
+    for line in text.lines() {
+        let t = line.trim();
+        if t.eq_ignore_ascii_case("[ProxyList]") {
+            in_list = true;
+            continue;
+        }
+        if !in_list || t.is_empty() || t.starts_with('#') {
+            continue;
+        }
+        let parts: Vec<&str> = t.split_whitespace().collect();
+        if parts.len() >= 3 {
+            let scheme = if parts[0].starts_with("socks") {
+                "socks5"
+            } else {
+                "http"
+            };
+            return Some(format!("{}://{}:{}", scheme, parts[1], parts[2]));
+        }
+    }
+    None
+}
+
+pub fn detect_active_proxy_url() -> Option<String> {
+    if let Ok(text) = fs::read_to_string("/etc/apt/apt.conf.d/99proxy") {
+        if let Some(url) = parse_apt_proxy(&text) {
+            return Some(url);
+        }
+    }
+    if let Ok(text) = fs::read_to_string("/etc/profile.d/99-temper-proxy.sh") {
+        if let Some(url) = parse_shell_proxy(&text) {
+            return Some(url);
+        }
+    }
+    if let Ok(text) = fs::read_to_string("/etc/systemd/system/docker.service.d/http-proxy.conf") {
+        if let Some(url) = parse_env_assignments(&text) {
+            return Some(url);
+        }
+    }
+    if let Ok(text) = fs::read_to_string("/etc/containers/containers.conf.d/99-temper-proxy.conf") {
+        if let Some(url) = parse_env_assignments(&text) {
+            return Some(url);
+        }
+    }
+    if let Ok(text) = fs::read_to_string("/etc/dnf/dnf.conf") {
+        if let Some(url) = parse_dnf_proxy(&text) {
+            return Some(url);
+        }
+    }
+    for path in ["/etc/proxychains4.conf", "/etc/proxychains.conf"] {
+        if let Ok(text) = fs::read_to_string(path) {
+            if let Some(url) = parse_proxychains_proxy(&text) {
+                return Some(url);
+            }
+        }
+    }
+    None
+}
+
+pub fn effective_proxy_url(settings: &Settings) -> String {
+    let saved = settings.proxy_url.trim();
+    if !saved.is_empty() {
+        saved.to_string()
+    } else {
+        detect_active_proxy_url().unwrap_or_default()
+    }
+}
+
 pub fn proxy_badge_text(settings: &Settings) -> String {
     let state = if proxy_is_active() { "ON" } else { "OFF" };
-    if !settings.proxy_url.is_empty() {
-        match parse_proxy_url(&settings.proxy_url) {
+    let url = effective_proxy_url(settings);
+    if !url.is_empty() {
+        match parse_proxy_url(&url) {
             Ok(p) => format!("{} ({}://{}:{})", state, p.scheme, p.host, p.port),
             Err(_) => format!("{} (saved URL is invalid)", state),
         }
@@ -339,6 +508,12 @@ pub fn summary(settings: &Settings, proxy_disabled_for_run: bool) -> String {
         return "  Remove all temper-managed proxy configuration\n".into();
     }
     if settings.proxy_url.is_empty() {
+        if let Some(url) = detect_active_proxy_url() {
+            let hidden = parse_proxy_url(&url)
+                .map(|p| format!("{}://{}:{}", p.scheme, p.host, p.port))
+                .unwrap_or_else(|_| "(invalid URL)".to_string());
+            return format!("  Proxy is ON (detected on disk): {}\n  No URL saved - module will be skipped on next run\n", hidden);
+        }
         return "  No proxy URL set - module will be skipped\n".into();
     }
     let enabled = is_truthy(&settings.proxy_enabled)
@@ -501,5 +676,33 @@ mod tests {
 
         let (fresh, _) = dnf_conf_content(None, "socks5://127.0.0.1:1080", "", "");
         assert_eq!(fresh, "[main]\nproxy=socks5://127.0.0.1:1080\n");
+    }
+
+    #[test]
+    fn parses_active_proxy_sources() {
+        assert_eq!(
+            parse_apt_proxy("Acquire::http::Proxy \"http://proxy.local:3128\";\n").as_deref(),
+            Some("http://proxy.local:3128")
+        );
+        assert_eq!(
+            parse_shell_proxy("export http_proxy='socks5://user:pass@host:1080'\n").as_deref(),
+            Some("socks5://user:pass@host:1080")
+        );
+        assert_eq!(
+            parse_dnf_proxy("[main]\nproxy=http://dnf-proxy:8080\n").as_deref(),
+            Some("http://dnf-proxy:8080")
+        );
+        assert_eq!(
+            parse_env_assignments("Environment=\"HTTP_PROXY=http://docker-proxy:8080\"\n")
+                .as_deref(),
+            Some("http://docker-proxy:8080")
+        );
+        assert_eq!(
+            parse_proxychains_proxy(
+                "# Managed by temper\n[ProxyList]\nsocks5 10.0.0.1 1080 user pass\n"
+            )
+            .as_deref(),
+            Some("socks5://10.0.0.1:1080")
+        );
     }
 }

@@ -288,41 +288,19 @@ fn install_lsd(ctx: &mut Ctx) -> Result<()> {
     install_lsd_from_github(ctx, &version)
 }
 
-fn user_group(user: &str) -> String {
-    Command::new("id")
-        .args(["-gn", user])
-        .output()
-        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
-        .ok()
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| user.to_string())
-}
-
-fn lchown(path: &Path, user: &str, group: &str) {
+fn lchown(path: &Path, user: &str) {
     let Ok(cuser) = std::ffi::CString::new(user) else {
         return;
     };
-    let Ok(cgroup) = std::ffi::CString::new(group) else {
+    let pwd = unsafe { libc::getpwnam(cuser.as_ptr()) };
+    if pwd.is_null() {
         return;
-    };
-    let uid = unsafe { libc::getpwnam(cuser.as_ptr()) };
-    let uid_val = if uid.is_null() {
-        return;
-    } else {
-        unsafe { (*uid).pw_uid }
-    };
-    let gid_val = unsafe { libc::getgrnam(cgroup.as_ptr()) };
-    let gid = if gid_val.is_null() {
-        if let Ok(c) = std::ffi::CString::new("") {
-            let _ = c;
-        }
-        unsafe { libc::getgid() }
-    } else {
-        unsafe { (*gid_val).gr_gid }
-    };
+    }
+    let uid = unsafe { (*pwd).pw_uid };
+    let gid = unsafe { (*pwd).pw_gid };
     if let Ok(cpath) = std::ffi::CString::new(path.to_string_lossy().as_bytes()) {
         unsafe {
-            libc::lchown(cpath.as_ptr(), uid_val, gid);
+            libc::lchown(cpath.as_ptr(), uid, gid);
         }
     }
 }
@@ -336,8 +314,7 @@ fn lsd_ensure_user_symlink(ctx: &mut Ctx, user: &str, home: &str) {
     if let Ok(target) = fs::read_link(link_path) {
         if target == Path::new(canonical) {
             if !ctx.dry_run {
-                let group = user_group(user);
-                lchown(link_path, user, &group);
+                lchown(link_path, user);
             }
             return;
         }
@@ -349,20 +326,17 @@ fn lsd_ensure_user_symlink(ctx: &mut Ctx, user: &str, home: &str) {
         ));
         return;
     }
-    let group = user_group(user);
     if Path::new(&link).exists() || fs::symlink_metadata(&link).is_ok() {
         ctx.backup_file(&link);
         let _ = fs::remove_file(&link);
     }
     let _ = fs::create_dir_all(&dir);
-    lchown(Path::new(&cfgdir), user, &group);
-    lchown(Path::new(&dir), user, &group);
+    lchown(Path::new(&cfgdir), user);
+    lchown(Path::new(&dir), user);
     let _ = crate::sys::files::symlink_force(Path::new(canonical), Path::new(&link));
-    lchown(Path::new(&link), user, &group);
-    ctx.log.debug(&format!(
-        "Linked {} -> {} ({}:{})",
-        link, canonical, user, group
-    ));
+    lchown(Path::new(&link), user);
+    ctx.log
+        .debug(&format!("Linked {} -> {} ({})", link, canonical, user));
 }
 
 fn deploy_lsd_config(ctx: &mut Ctx) {

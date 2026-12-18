@@ -254,6 +254,90 @@ fn ssh_port_effective(settings: &Settings) -> String {
     }
 }
 
+fn docker_health_row() -> HealthRow {
+    if !have("docker") {
+        return HealthRow {
+            status: Status::Fail,
+            check: "Docker CE".into(),
+            detail: "docker binary not found".into(),
+        };
+    }
+    let dver = capture("docker", &["--version"]).unwrap_or_default();
+    let dcver = capture("docker", &["compose", "version"]).unwrap_or_default();
+    let dstate = if service_active("docker") {
+        "active"
+    } else {
+        "inactive"
+    };
+    if !dcver.is_empty() {
+        HealthRow {
+            status: Status::Ok,
+            check: "Docker CE".into(),
+            detail: format!("{} | {} | service: {}", dver, dcver, dstate),
+        }
+    } else {
+        HealthRow {
+            status: Status::Warn,
+            check: "Docker CE".into(),
+            detail: format!(
+                "{} | docker compose plugin unavailable | service: {}",
+                dver, dstate
+            ),
+        }
+    }
+}
+
+fn podman_health_row() -> HealthRow {
+    if !have("podman") {
+        return HealthRow {
+            status: Status::Fail,
+            check: "Podman + Compose".into(),
+            detail: "podman binary not found".into(),
+        };
+    }
+    let pver = capture("podman", &["--version"]).unwrap_or_default();
+    let compose_out = timed_run("podman", &["compose", "-v"], 20);
+    let compose_line = compose_out
+        .lines()
+        .find(|l| l.contains("Docker Compose version"))
+        .unwrap_or("")
+        .to_string();
+    let mut compose_extra = String::new();
+    if have("docker") {
+        let docker_out = timed_run("docker", &["compose", "-v"], 20);
+        if let Some(line) = docker_out
+            .lines()
+            .find(|l| l.contains("Docker Compose version"))
+        {
+            compose_extra = format!(" | docker compose -v: {}", line);
+        }
+    }
+    let psock = if service_active("podman.socket") {
+        "active"
+    } else {
+        "inactive"
+    };
+    if !compose_line.is_empty() {
+        HealthRow {
+            status: Status::Ok,
+            check: "Podman + Compose".into(),
+            detail: format!(
+                "{} | podman compose -v: {}{} | podman.socket: {}",
+                pver, compose_line, compose_extra, psock
+            ),
+        }
+    } else {
+        HealthRow {
+            status: Status::Warn,
+            check: "Podman + Compose".into(),
+            detail: format!(
+                "{} | podman compose needs Podman 4.7+; use /usr/local/bin/docker-compose directly (DOCKER_HOST=unix:///run/podman/podman.sock) | podman.socket: {}",
+                pver, psock
+            ),
+        }
+    }
+}
+
 fn collect_rows(settings: &Settings, info: &SystemInfo) -> Vec<HealthRow> {
     let mut rows = Vec::new();
     let hostname = capture("hostname", &[]).unwrap_or_else(|| "unknown".into());
@@ -515,21 +599,32 @@ fn collect_rows(settings: &Settings, info: &SystemInfo) -> Vec<HealthRow> {
 
     // Firewall
     if have("ufw") {
-        let line = capture("ufw", &["status"])
-            .and_then(|o| o.lines().next().map(|s| s.trim().to_string()))
+        let full = capture("ufw", &["status"]).unwrap_or_default();
+        let line = full
+            .lines()
+            .next()
+            .map(|s| s.trim().to_string())
             .unwrap_or_default();
         if line == "Status: active" {
+            let rules: Vec<String> = full
+                .lines()
+                .skip(1)
+                .map(str::trim)
+                .filter(|l| !l.is_empty() && l.contains("ALLOW"))
+                .map(|l| l.split_whitespace().collect::<Vec<_>>().join(" "))
+                .collect();
+            let detail = if rules.is_empty() {
+                "active | no allow rules reported".to_string()
+            } else {
+                format!(
+                    "active | {}",
+                    rules.iter().take(8).cloned().collect::<Vec<_>>().join("; ")
+                )
+            };
             rows.push(HealthRow {
                 status: Status::Ok,
                 check: "Firewall (ufw)".into(),
-                detail: format!(
-                    "active | SSH {}/tcp allowed",
-                    if settings.ssh_port.is_empty() {
-                        "22"
-                    } else {
-                        &settings.ssh_port
-                    }
-                ),
+                detail,
             });
         } else {
             rows.push(HealthRow {
@@ -616,95 +711,25 @@ fn collect_rows(settings: &Settings, info: &SystemInfo) -> Vec<HealthRow> {
 
     // Containers
     match settings.container_runtime.to_ascii_lowercase().as_str() {
-        "docker" => {
-            if have("docker") {
-                let dver = capture("docker", &["--version"]).unwrap_or_default();
-                let dcver = capture("docker", &["compose", "version"]).unwrap_or_default();
-                let dstate = if service_active("docker") {
-                    "active"
-                } else {
-                    "inactive"
-                };
-                if !dcver.is_empty() {
-                    rows.push(HealthRow {
-                        status: Status::Ok,
-                        check: "Docker CE".into(),
-                        detail: format!("{} | {} | service: {}", dver, dcver, dstate),
-                    });
-                } else {
-                    rows.push(HealthRow {
-                        status: Status::Warn,
-                        check: "Docker CE".into(),
-                        detail: format!(
-                            "{} | docker compose plugin unavailable | service: {}",
-                            dver, dstate
-                        ),
-                    });
-                }
-            } else {
+        "docker" => rows.push(docker_health_row()),
+        "podman" => rows.push(podman_health_row()),
+        _ => {
+            let docker_installed = have("docker");
+            let podman_installed = have("podman");
+            if docker_installed {
+                rows.push(docker_health_row());
+            }
+            if podman_installed {
+                rows.push(podman_health_row());
+            }
+            if !docker_installed && !podman_installed {
                 rows.push(HealthRow {
-                    status: Status::Fail,
-                    check: "Docker CE".into(),
-                    detail: "docker binary not found".into(),
+                    status: Status::Skip,
+                    check: "Containers".into(),
+                    detail: "runtime = none (no Docker or Podman installed)".into(),
                 });
             }
         }
-        "podman" => {
-            if have("podman") {
-                let pver = capture("podman", &["--version"]).unwrap_or_default();
-                let compose_out = timed_run("podman", &["compose", "-v"], 20);
-                let compose_line = compose_out
-                    .lines()
-                    .find(|l| l.contains("Docker Compose version"))
-                    .unwrap_or("")
-                    .to_string();
-                let mut compose_extra = String::new();
-                if have("docker") {
-                    let docker_out = timed_run("docker", &["compose", "-v"], 20);
-                    if let Some(line) = docker_out
-                        .lines()
-                        .find(|l| l.contains("Docker Compose version"))
-                    {
-                        compose_extra = format!(" | docker compose -v: {}", line);
-                    }
-                }
-                let psock = if service_active("podman.socket") {
-                    "active"
-                } else {
-                    "inactive"
-                };
-                if !compose_line.is_empty() {
-                    rows.push(HealthRow {
-                        status: Status::Ok,
-                        check: "Podman + Compose".into(),
-                        detail: format!(
-                            "{} | podman compose -v: {}{} | podman.socket: {}",
-                            pver, compose_line, compose_extra, psock
-                        ),
-                    });
-                } else {
-                    rows.push(HealthRow {
-                        status: Status::Warn,
-                        check: "Podman + Compose".into(),
-                        detail: format!(
-                            "{} | podman compose needs Podman 4.7+; use /usr/local/bin/docker-compose directly (DOCKER_HOST=unix:///run/podman/podman.sock) | podman.socket: {}",
-                            pver, psock
-                        ),
-                    });
-                }
-            } else {
-                rows.push(HealthRow {
-                    status: Status::Fail,
-                    check: "Podman + Compose".into(),
-                    detail: "podman binary not found".into(),
-                });
-            }
-        }
-        _ => rows.push(HealthRow {
-            status: Status::Skip,
-            check: "Containers".into(),
-            detail: "runtime = none".into(),
-        }),
     }
 
     // lsd & aliases

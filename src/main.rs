@@ -203,6 +203,7 @@ fn final_summary(
 }
 
 fn real_main() -> i32 {
+    sys::http::init_tls();
     let cli = Cli::parse();
     let explicit_env = config::explicit_env_snapshot();
     let early_dry = cli.dry_run

@@ -625,10 +625,9 @@ fn setup_swapfile(ctx: &mut Ctx) -> Result<()> {
         }
         let _ = crate::sys::files::set_mode(Path::new(&path), 0o600);
         ctx.run_cmd(&format!("Format swapfile {}", path), &["mkswap", &path])?;
-        let p_arg = format!("-p {}", prio);
         ctx.run_cmd(
             &format!("Activate swapfile {} (priority {})", path, prio),
-            &["swapon", &p_arg, &path],
+            &["swapon", "-p", prio.as_str(), path.as_str()],
         )?;
         ctx.log
             .ok(&format!("Swapfile {} activated (priority {})", path, prio));
