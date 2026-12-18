@@ -151,7 +151,9 @@ are never deleted automatically.
   `/etc/temper/`, `/var/log/temper.log` and `/usr/local/bin/temper`.
 - `--uninstall ... --purge-packages` additionally removes packages installed by
   temper (for example `lsd` from `/usr/local/bin/lsd` and Docker/Podman
-  packages recorded by the manifest). System packages are never downgraded.
+  packages recorded by the manifest). Critical packages such as
+  `openssh-server`, `sudo`, `curl`, `ca-certificates`, `systemd` and `glibc`
+  are never removed, and system packages are never downgraded.
 
 ## Environment variables
 
