@@ -97,13 +97,7 @@ pub fn parse_numbered(text: &str) -> Vec<Rule> {
 }
 
 fn normalise_ip(text: &str) -> String {
-    text.trim()
-        .trim_start_matches('[')
-        .trim_end_matches(']')
-        .split('/')
-        .next()
-        .unwrap_or("")
-        .to_string()
+    crate::sys::normalize_ip(text)
 }
 
 pub fn is_loopback(ip: &str) -> bool {
@@ -190,6 +184,42 @@ fn run(args: &[&str]) -> Result<String> {
     Ok(String::from_utf8_lossy(&out.stdout).to_string())
 }
 
+/// ufw accepts a single port, a comma list, or an inclusive range, with an
+/// optional tcp/udp protocol.
+pub fn valid_rule_target(port: &str, proto: &str) -> bool {
+    if !matches!(proto, "tcp" | "udp") {
+        return false;
+    }
+    !port.trim().is_empty()
+        && port.split(',').all(|part| {
+            let part = part.trim();
+            match part.split_once(':') {
+                Some((start, end)) => {
+                    crate::sys::valid_port(start)
+                        && crate::sys::valid_port(end)
+                        && start.parse::<u32>().unwrap_or(u32::MAX)
+                            <= end.parse::<u32>().unwrap_or(0)
+                }
+                None => crate::sys::valid_port(part),
+            }
+        })
+}
+
+/// Locate the exact rule again in a fresh `ufw status numbered` listing.
+/// Rule numbers shift whenever a rule above them changes, so a stale number
+/// must never be deleted blindly.
+pub fn find_same_rule(fresh: &[Rule], stale: &Rule) -> Option<Rule> {
+    fresh
+        .iter()
+        .find(|r| {
+            r.num == stale.num
+                && r.to == stale.to
+                && r.action == stale.action
+                && r.from == stale.from
+        })
+        .cloned()
+}
+
 pub fn available() -> bool {
     have("ufw")
 }
@@ -210,6 +240,13 @@ pub fn is_active() -> bool {
 
 pub fn add_rule(ctx: &mut Ctx, port: &str, proto: &str, from: Option<&str>) -> Result<()> {
     let proto = if proto.is_empty() { "tcp" } else { proto };
+    if !valid_rule_target(port, proto) {
+        return Err(anyhow!(
+            "invalid firewall port '{}' or protocol '{}' (use e.g. 80/tcp or 9000:9010/udp)",
+            port,
+            proto
+        ));
+    }
     let mut args: Vec<String> = vec!["allow".into()];
     if let Some(from) = from.map(str::trim).filter(|f| !f.is_empty()) {
         if !valid_ip(from) {
@@ -247,20 +284,36 @@ pub fn add_rule(ctx: &mut Ctx, port: &str, proto: &str, from: Option<&str>) -> R
 }
 
 pub fn delete_rule(ctx: &mut Ctx, rule: &Rule) -> Result<()> {
-    guard_delete(
-        rule,
-        &ctx.ssh_port_effective.clone(),
-        crate::sys::current_ssh_client_ip().as_deref(),
-    )?;
-    let num = rule.num.to_string();
+    let ssh_port = ctx.ssh_port_effective.clone();
+    let client = crate::sys::current_ssh_client_ip();
+    guard_delete(rule, &ssh_port, client.as_deref())?;
+    // Re-read the live table: if anything was added or removed since the UI
+    // snapshot, rule #N may now be a different (possibly SSH) rule.
+    let fresh = match run(&["status", "numbered"]) {
+        Ok(text) => parse_numbered(&text),
+        Err(e) => {
+            return Err(anyhow!(
+                "cannot re-read firewall rules before deleting ({}); nothing was deleted",
+                e
+            ))
+        }
+    };
+    let Some(confirmed) = find_same_rule(&fresh, rule) else {
+        return Err(anyhow!(
+            "firewall rule #{} changed since the list was loaded; refresh and retry",
+            rule.num
+        ));
+    };
+    guard_delete(&confirmed, &ssh_port, client.as_deref())?;
+    let num = confirmed.num.to_string();
     let result = ctx.run_cmd(
-        &format!("Delete firewall rule #{}", rule.num),
+        &format!("Delete firewall rule #{}", confirmed.num),
         &["ufw", "--force", "delete", &num],
     );
     audit::append(
         "firewall",
         "delete-rule",
-        format!("#{} {}", rule.num, rule.to),
+        format!("#{} {}", confirmed.num, confirmed.to),
         result.is_ok(),
         result
             .as_ref()
@@ -321,6 +374,34 @@ Status: active
     }
 
     #[test]
+    fn rule_targets_are_validated() {
+        assert!(valid_rule_target("22", "tcp"));
+        assert!(valid_rule_target("80,443", "tcp"));
+        assert!(valid_rule_target("9000:9010", "udp"));
+        assert!(!valid_rule_target("0", "tcp"));
+        assert!(!valid_rule_target("70000", "tcp"));
+        assert!(!valid_rule_target("9010:9000", "tcp"));
+        assert!(!valid_rule_target("22", "icmp"));
+        assert!(!valid_rule_target("22 -j ACCEPT", "tcp"));
+        assert!(!valid_rule_target("", "tcp"));
+    }
+
+    #[test]
+    fn stale_rule_numbers_are_detected() {
+        let stale = parse_numbered(STATUS).remove(0);
+        // Same listing: the rule is found.
+        assert!(find_same_rule(&parse_numbered(STATUS), &stale).is_some());
+        // A rule inserted above shifts every number: #1 is now something else.
+        let shifted = parse_numbered(
+            "[ 1] 8080/tcp                   ALLOW IN    Anywhere\n[ 2] 22/tcp                     ALLOW IN    Anywhere\n",
+        );
+        assert!(find_same_rule(&shifted, &stale).is_none());
+        // Same number but the content changed.
+        let changed = parse_numbered("[ 1] 22/tcp                     ALLOW IN    10.0.0.0/8\n");
+        assert!(find_same_rule(&changed, &stale).is_none());
+    }
+
+    #[test]
     fn ssh_rule_delete_is_refused() {
         let rows = parse_numbered(STATUS);
         let err = guard_delete(&rows[0], "22", None).unwrap_err().to_string();
@@ -362,5 +443,21 @@ Status: active
         assert!(guard_ban("192.0.2.10", Some("192.0.2.10")).is_err());
         assert!(guard_ban("not-an-ip", None).is_err());
         assert!(guard_ban("198.51.100.7", Some("192.0.2.10")).is_ok());
+    }
+
+    #[test]
+    fn mapped_ipv6_forms_still_hit_the_guards() {
+        // `ss` can report the SSH client as ::ffff:192.0.2.10 while
+        // $SSH_CLIENT says 192.0.2.10; both must be recognised as the same.
+        assert!(guard_ban("::ffff:192.0.2.10", Some("192.0.2.10")).is_err());
+        assert!(guard_ban("192.0.2.10", Some("::ffff:192.0.2.10")).is_err());
+        assert!(guard_ban("::ffff:127.0.0.1", None).is_err());
+        let rule = Rule {
+            num: 12,
+            to: "9000/tcp".into(),
+            action: "ALLOW IN".into(),
+            from: "::ffff:192.0.2.10".into(),
+        };
+        assert!(guard_delete(&rule, "22", Some("192.0.2.10")).is_err());
     }
 }

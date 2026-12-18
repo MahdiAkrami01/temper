@@ -134,12 +134,12 @@ fn split_socket(addr: &str) -> (String, u16) {
     if let Some(rest) = addr.strip_prefix('[') {
         if let Some((host, tail)) = rest.split_once(']') {
             let port = tail.trim_start_matches(':').parse().unwrap_or(0);
-            return (host.to_string(), port);
+            return (crate::sys::normalize_ip(host), port);
         }
     }
     match addr.rsplit_once(':') {
         Some((host, port)) => (
-            host.trim_matches(|c| c == '[' || c == ']').to_string(),
+            crate::sys::normalize_ip(host.trim_matches(|c| c == '[' || c == ']')),
             port.parse().unwrap_or(0),
         ),
         None => (addr.to_string(), 0),
@@ -340,6 +340,22 @@ udp   UNCONN 0      0      [::]:68            [::]:*       users:((\"dhclient\",
         assert_eq!(flood_level(160, 0), FloodLevel::Flood);
         assert_eq!(flood_level(1, 31), FloodLevel::Flood);
         assert_eq!(flood_level(1, 1), FloodLevel::Normal);
+    }
+
+    #[test]
+    fn ipv4_mapped_ipv6_peers_are_not_double_counted() {
+        let text = "\
+Netid State  Recv-Q Send-Q Local Peer
+ tcp  ESTAB  0      0      10.0.0.1:22  1.2.3.4:5000
+ tcp  ESTAB  0      0      10.0.0.1:22  [::ffff:1.2.3.4]:5001
+ tcp  SYN-RECV 0    0      10.0.0.1:443 [::ffff:5.6.7.8]:6000
+";
+        let rows = aggregate_connections(text);
+        let v4 = rows.iter().find(|r| r.ip == "1.2.3.4").expect("merged row");
+        assert_eq!(v4.total, 2);
+        assert!(rows.iter().all(|r| r.ip != "::ffff:1.2.3.4"));
+        let mapped = rows.iter().find(|r| r.ip == "5.6.7.8").unwrap();
+        assert_eq!(mapped.syn_recv, 1);
     }
 
     #[test]
