@@ -54,7 +54,10 @@ pub fn parse_proc_stat(text: &str) -> Option<CpuTimes> {
     if values.len() < 4 {
         return None;
     }
-    let total: u64 = values.iter().sum();
+    // Fields: user nice system idle iowait irq softirq steal guest guest_nice.
+    // guest/guest_nice are already counted in user/nice, so summing all fields
+    // would double-count them and skew the CPU percentage on VMs.
+    let total: u64 = values.iter().take(8).sum();
     let idle = values[3] + values.get(4).copied().unwrap_or(0);
     let steal = values.get(7).copied().unwrap_or(0);
     Some(CpuTimes { total, idle, steal })
@@ -357,6 +360,35 @@ mod tests {
         // delta total 120, delta idle 100 => busy 16.67%, steal 20/120 = 16.67%
         assert!((cpu - 16.67).abs() < 0.2, "cpu={cpu}");
         assert!((steal - 16.67).abs() < 0.2, "steal={steal}");
+    }
+
+    #[test]
+    fn guest_time_is_not_double_counted() {
+        // guest/guest_nice are already part of user/nice; they must not be
+        // added to the total again or the CPU percentage would shrink on VMs.
+        let a = parse_proc_stat("cpu  100 0 100 800 0 0 0 0 0 0\n").unwrap();
+        let b = parse_proc_stat("cpu  150 0 100 850 0 0 0 0 50 0\n").unwrap();
+        assert_eq!(b.total, 1100, "guest time double-counted");
+        let (cpu, _) = cpu_delta(a, b);
+        assert!((cpu - 50.0).abs() < 0.2, "cpu={cpu}");
+    }
+
+    #[test]
+    fn zero_delta_never_divides_by_zero() {
+        let a = parse_proc_stat("cpu  1 2 3 4 5 6 7 8 9 10\n").unwrap();
+        assert_eq!(cpu_delta(a, a), (0.0, 0.0));
+        assert!(cpu_delta(a, a).0.is_finite());
+        // Counters that appear to move backwards (should not happen, but
+        // kernels and readers can race) are saturated, never negative/NaN.
+        let (cpu, steal) = cpu_delta(
+            a,
+            CpuTimes {
+                total: 0,
+                idle: 0,
+                steal: 0,
+            },
+        );
+        assert_eq!((cpu, steal), (0.0, 0.0));
     }
 
     #[test]

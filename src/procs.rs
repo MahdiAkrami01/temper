@@ -210,6 +210,12 @@ pub fn send_signal(pid: u32, sig: i32) -> std::io::Result<()> {
             "refusing to signal pid 1",
         ));
     }
+    if pid == std::process::id() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "refusing to signal temper's own process",
+        ));
+    }
     let rc = unsafe { libc::kill(pid as libc::pid_t, sig) };
     if rc == 0 {
         Ok(())
@@ -246,5 +252,14 @@ mod tests {
         assert_eq!(format_rss(512), "512K");
         assert_eq!(format_rss(2048), "2M");
         assert_eq!(format_rss(2 * 1024 * 1024), "2.0G");
+    }
+
+    #[test]
+    fn signal_guard_refuses_pid_one_and_self() {
+        assert!(send_signal(0, 0).is_err());
+        assert!(send_signal(1, 0).is_err());
+        // Signal 0 only checks for existence; our own pid is still refused
+        // before any syscall so temper can never kill itself from its UI.
+        assert!(send_signal(std::process::id(), 0).is_err());
     }
 }

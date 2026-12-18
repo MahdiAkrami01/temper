@@ -629,6 +629,21 @@ fn systemd_unit_listed(unit: &str) -> bool {
         .unwrap_or(false)
 }
 
+/// Validate a `HH:MM` unattended-reboot time without byte slicing.
+pub fn valid_reboot_time(value: &str) -> bool {
+    value
+        .split_once(':')
+        .map(|(h, m)| {
+            h.len() == 2
+                && m.len() == 2
+                && h.chars().all(|c| c.is_ascii_digit())
+                && m.chars().all(|c| c.is_ascii_digit())
+                && h.parse::<u8>().map(|n| n <= 23).unwrap_or(false)
+                && m.parse::<u8>().map(|n| n <= 59).unwrap_or(false)
+        })
+        .unwrap_or(false)
+}
+
 fn unattended_upgrades_configure(ctx: &mut Ctx) -> Result<()> {
     if !is_truthy(&ctx.settings.unattended_upgrades) {
         ctx.log
@@ -641,14 +656,8 @@ fn unattended_upgrades_configure(ctx: &mut Ctx) -> Result<()> {
         "false"
     };
     let rt = ctx.settings.unattended_reboot_time.clone();
-    let time_ok = rt.len() == 5
-        && &rt[2..3] == ":"
-        && rt.as_bytes()[0].is_ascii_digit()
-        && rt.as_bytes()[1].is_ascii_digit()
-        && (rt.as_bytes()[0] as char) <= '2'
-        && rt.as_bytes()[3].is_ascii_digit()
-        && rt.as_bytes()[4].is_ascii_digit()
-        && (rt.as_bytes()[3] as char) <= '5';
+    // Validate by characters: byte slicing would panic on a multibyte value.
+    let time_ok = valid_reboot_time(&rt);
     if !time_ok {
         ctx.log.error(&format!(
             "Invalid TEMPER_UNATTENDED_REBOOT_TIME '{}' (expected HH:MM)",
@@ -914,6 +923,20 @@ mod tests {
         };
         let out2 = fail2ban_build_ignoreip(&s2, Some("203.0.113.9"));
         assert!(!out2.contains("203.0.113.9"));
+    }
+
+    #[test]
+    fn reboot_time_validation_is_char_safe() {
+        assert!(valid_reboot_time("02:00"));
+        assert!(valid_reboot_time("23:59"));
+        assert!(valid_reboot_time("00:00"));
+        assert!(!valid_reboot_time("24:00"));
+        assert!(!valid_reboot_time("02:60"));
+        assert!(!valid_reboot_time("2:00"));
+        assert!(!valid_reboot_time(""));
+        // A multibyte value of byte length 5 used to panic on slicing.
+        assert!(!valid_reboot_time("12é0"));
+        assert!(!valid_reboot_time("é:30"));
     }
 
     #[test]

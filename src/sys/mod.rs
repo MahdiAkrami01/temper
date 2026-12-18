@@ -999,11 +999,24 @@ pub fn valid_port(p: &str) -> bool {
 }
 
 pub fn valid_ip(ip: &str) -> bool {
-    !ip.is_empty()
-        && ip
-            .chars()
-            .all(|c| c.is_ascii_hexdigit() || c == '.' || c == ':')
-        && (ip.contains('.') || ip.contains(':'))
+    // Strict parse: the old character whitelist accepted garbage such as
+    // "...." or "dead.beef" which then reached ufw as-is.
+    ip.parse::<std::net::IpAddr>().is_ok()
+}
+
+/// Strip brackets and a CIDR suffix, and unwrap IPv4-mapped IPv6 addresses
+/// (`::ffff:1.2.3.4` -> `1.2.3.4`) so the same peer compares equal whichever
+/// form the kernel or `ss` reports. Non-IP text is returned trimmed.
+pub fn normalize_ip(text: &str) -> String {
+    let bare = text.trim().trim_start_matches('[').trim_end_matches(']');
+    let base = bare.split('/').next().unwrap_or("");
+    match base.parse::<std::net::IpAddr>() {
+        Ok(std::net::IpAddr::V6(v6)) => v6
+            .to_ipv4_mapped()
+            .map(|v4| v4.to_string())
+            .unwrap_or_else(|| base.to_string()),
+        _ => base.to_string(),
+    }
 }
 
 pub fn valid_hostname(h: &str) -> bool {
@@ -1347,6 +1360,16 @@ mod tests {
         assert!(!valid_firewall_port("8080:8090/icmp"));
         assert!(valid_ip("10.0.0.1"));
         assert!(valid_ip("::1"));
+        assert!(valid_ip("::ffff:10.0.0.1"));
         assert!(!valid_ip("localhost"));
+        assert!(!valid_ip("...."));
+        assert!(!valid_ip("dead.beef"));
+        assert!(!valid_ip(""));
+        assert_eq!(normalize_ip("[::ffff:1.2.3.4]"), "1.2.3.4");
+        assert_eq!(normalize_ip("::ffff:127.0.0.1"), "127.0.0.1");
+        assert_eq!(normalize_ip(" 10.0.0.0/8 "), "10.0.0.0");
+        assert_eq!(normalize_ip("[2001:db8::1]"), "2001:db8::1");
+        assert_eq!(normalize_ip("::1"), "::1");
+        assert_eq!(normalize_ip("not-an-ip"), "not-an-ip");
     }
 }
