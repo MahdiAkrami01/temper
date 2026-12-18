@@ -73,12 +73,39 @@ zram_validate_settings() {
   return "$ok"
 }
 
+ZRAM_ALGO_EFFECTIVE=""
+
+# Pick a compression algorithm the running kernel really supports. Some cloud
+# kernels (for example Debian cloud-amd64) build zram without zstd.
+zram_resolve_algorithm() {
+  local wanted_algo="${TEMPER_ZRAM_ALGO,,}"
+  local supported_algos="" candidate=""
+  ZRAM_ALGO_EFFECTIVE="$wanted_algo"
+  if ! is_dry_run; then
+    modprobe zram >/dev/null 2>&1 || true
+  fi
+  if [ -r /sys/block/zram0/comp_algorithm ]; then
+    supported_algos=$(tr ' ' '\n' </sys/block/zram0/comp_algorithm | tr -d '[]' | grep -v '^$' | tr '\n' ' ')
+    if ! printf '%s' " ${supported_algos} " | grep -qw -- "$wanted_algo"; then
+      for candidate in lz4 lzo-rle lzo; do
+        if printf '%s' " ${supported_algos} " | grep -qw -- "$candidate"; then
+          log_warn "Kernel zram does not support '${wanted_algo}' compression (available: ${supported_algos% }); falling back to '${candidate}'"
+          ZRAM_ALGO_EFFECTIVE="$candidate"
+          return 0
+        fi
+      done
+      log_warn "Kernel zram supports none of ${wanted_algo}/lz4/lzo-rle/lzo (available: ${supported_algos% }); keeping '${wanted_algo}'"
+    fi
+  fi
+  return 0
+}
+
 zram_write_generator_config() {
   write_config_file "/etc/systemd/zram-generator.conf" 0644 <<EOF
 # Managed by temper - zram-generator configuration
 [zram0]
 zram-size = ${TEMPER_ZRAM_SIZE}
-compression-algorithm = ${TEMPER_ZRAM_ALGO}
+compression-algorithm = ${ZRAM_ALGO_EFFECTIVE:-$TEMPER_ZRAM_ALGO}
 swap-priority = ${TEMPER_ZRAM_PRIORITY}
 EOF
 }
@@ -98,6 +125,18 @@ zram_install_generator() {
   return 1
 }
 
+zram_show_failure_reason() {
+  if ! have journalctl; then
+    return 0
+  fi
+  local line
+  log_error "Last journal lines for systemd-zram-setup@zram0.service:"
+  while IFS= read -r line; do
+    [ -n "$line" ] || continue
+    log_error "  $line"
+  done < <(journalctl -u "systemd-zram-setup@zram0.service" -n 5 --no-pager 2>/dev/null || true)
+}
+
 zram_setup_generator() {
   zram_write_generator_config
   local changed="$WRITE_CHANGED"
@@ -106,21 +145,30 @@ zram_setup_generator() {
     return 0
   fi
   run_cmd "Reload systemd manager configuration" systemctl daemon-reload || return 1
-  if is_dry_run; then
-    log_info "[dry-run] would start systemd-zram-setup@zram0.service"
+
+  if [ "$changed" -eq 1 ] && { is_zram_active || zram_device_exists; }; then
+    log_info "Reconfiguring zram0 live: stopping the old swap first"
+    run_cmd "Stop zram0 swap units" systemctl stop dev-zram0.swap "systemd-zram-setup@zram0.service" || true
+    run_cmd "Turn off zram0 swap" swapoff /dev/zram0 || true
+    if [ -e /sys/block/zram0/reset ]; then
+      if ! printf '1\n' >/sys/block/zram0/reset 2>/dev/null; then
+        log_warn "Could not reset /sys/block/zram0; the new configuration applies on next reboot"
+      fi
+    fi
+  fi
+
+  if [ "$changed" -eq 0 ] && is_zram_active; then
+    log_debug "zram0 is already active with the configured settings"
     return 0
   fi
-  if service_active "systemd-zram-setup@zram0.service" || is_zram_active; then
-    if [ "$changed" -eq 1 ]; then
-      if ! run_cmd "Restart systemd-zram-setup@zram0.service to apply new configuration" \
-        systemctl restart "systemd-zram-setup@zram0.service"; then
-        log_warn "Existing zram0 could not be reconfigured live; new settings apply on next reboot"
-      fi
-    else
-      log_debug "zram0 is already active with the configured settings"
-    fi
-  else
-    run_cmd "Start systemd-zram-setup@zram0.service" systemctl start "systemd-zram-setup@zram0.service" || return 1
+
+  # dev-zram0.swap is the generated swap unit. Starting it pulls in
+  # systemd-zram-setup@zram0.service (which formats zram0) and runs swapon.
+  # Starting systemd-zram-setup@ on its own never activates swap.
+  if ! run_cmd "Start dev-zram0.swap (format zram0 and enable swap)" systemctl start dev-zram0.swap; then
+    log_error "dev-zram0.swap failed to start"
+    zram_show_failure_reason
+    return 1
   fi
   return 0
 }
@@ -147,7 +195,7 @@ zram_setup_zram_tools() {
   fi
   write_config_file "/etc/default/zramswap" 0644 <<EOF
 # Managed by temper - zram-tools configuration
-ALGO=${TEMPER_ZRAM_ALGO}
+ALGO=${ZRAM_ALGO_EFFECTIVE:-$TEMPER_ZRAM_ALGO}
 ${size_content}
 PRIORITY=${TEMPER_ZRAM_PRIORITY}
 EOF
@@ -178,7 +226,7 @@ zram_setup_native_unit() {
   ram_mb=$(ram_total_mb)
   size_mb=$(zram_size_mb "$ram_mb")
   size_bytes=$((size_mb * 1024 * 1024))
-  algo="$TEMPER_ZRAM_ALGO"
+  algo="${ZRAM_ALGO_EFFECTIVE:-$TEMPER_ZRAM_ALGO}"
   prio="$TEMPER_ZRAM_PRIORITY"
 
   write_config_file "/etc/modules-load.d/temper-zram.conf" 0644 <<'EOF'
@@ -245,6 +293,7 @@ setup_zram() {
     return 0
   fi
   zram_validate_settings || return 1
+  zram_resolve_algorithm
 
   local method="${TEMPER_ZRAM_METHOD,,}"
   if [ -z "$method" ]; then
