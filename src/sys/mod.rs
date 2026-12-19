@@ -245,6 +245,34 @@ impl EnvInfo {
         }
         s.trim().to_string()
     }
+
+    /// Compact OS label for the TUI header, e.g. `Debian 13` or `Ubuntu 24.04`.
+    pub fn os_short_label(&self) -> String {
+        let brand = match self.os_id.as_str() {
+            "debian" => "Debian".to_string(),
+            "ubuntu" => "Ubuntu".to_string(),
+            "rhel" => "RHEL".to_string(),
+            "almalinux" => "AlmaLinux".to_string(),
+            "rocky" | "rockylinux" => "Rocky Linux".to_string(),
+            "centos" => "CentOS".to_string(),
+            "fedora" => "Fedora".to_string(),
+            "kali" => "Kali".to_string(),
+            "raspbian" => "Raspbian".to_string(),
+            _ => {
+                let name = if self.os_name.is_empty() {
+                    &self.os_id
+                } else {
+                    &self.os_name
+                };
+                name.split_whitespace().next().unwrap_or(name).to_string()
+            }
+        };
+        if self.os_version_id.is_empty() {
+            brand
+        } else {
+            format!("{} {}", brand, self.os_version_id)
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

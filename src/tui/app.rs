@@ -5,13 +5,14 @@ use crate::health::{self, HealthReport};
 use crate::modules::{self, ModuleOutcome};
 use crate::sys::{valid_proxy_url, Ctx, EnvInfo, LogLevel, MODULE_ORDER};
 use crate::tui::glyphs::Glyphs;
+use crate::tui::hitmap::{HitAction, HitMap, ScrollArea};
 use crate::tui::meta::{self, build_tree, SettingKind, SettingMeta, TreeRow, PRESETS};
 use crate::tui::views::system::SystemDashboard;
+use crate::tui::widgets::input::TextInput;
 use crate::tui::TuiOptions;
 use crate::uninstall;
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
-use ratatui::layout::Rect;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::PathBuf;
 use std::sync::mpsc::{channel, Receiver, TryRecvError};
@@ -57,9 +58,239 @@ impl Tab {
             .copied()
             .unwrap_or(Tab::System)
     }
+}
+
+/// Sidebar sections — 15 destinations grouped under six headings. Every
+/// section maps onto one of the preserved backend views and its subviews.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Section {
+    Dashboard,
+    Health,
+    Processes,
+    Setup,
+    Services,
+    Network,
+    Firewall,
+    Logs,
+    Ssh,
+    Revert,
+    Tools,
+    Cleanup,
+    Vps,
+    Config,
+    About,
+}
+
+pub const SIDEBAR_GROUPS: &[(&str, &[Section])] = &[
+    (
+        "MONITOR",
+        &[Section::Dashboard, Section::Health, Section::Processes],
+    ),
+    ("SYSTEM", &[Section::Setup, Section::Services]),
+    (
+        "OPERATIONS",
+        &[Section::Network, Section::Firewall, Section::Logs],
+    ),
+    ("SECURITY", &[Section::Ssh, Section::Revert]),
+    (
+        "DIAGNOSTICS",
+        &[
+            Section::Tools,
+            Section::Cleanup,
+            Section::Vps,
+            Section::Config,
+        ],
+    ),
+    ("TEMPER", &[Section::About]),
+];
+
+impl Section {
+    pub const ALL: [Section; 15] = [
+        Section::Dashboard,
+        Section::Health,
+        Section::Processes,
+        Section::Setup,
+        Section::Services,
+        Section::Network,
+        Section::Firewall,
+        Section::Logs,
+        Section::Ssh,
+        Section::Revert,
+        Section::Tools,
+        Section::Cleanup,
+        Section::Vps,
+        Section::Config,
+        Section::About,
+    ];
 
     pub fn title(self) -> &'static str {
-        meta::TABS.get(self.index()).copied().unwrap_or("System")
+        match self {
+            Section::Dashboard => "Dashboard",
+            Section::Health => "Health",
+            Section::Processes => "Processes",
+            Section::Setup => "Setup",
+            Section::Services => "Services",
+            Section::Network => "Network",
+            Section::Firewall => "Firewall",
+            Section::Logs => "Logs",
+            Section::Ssh => "SSH Access",
+            Section::Revert => "Revert / Uninstall",
+            Section::Tools => "Tools",
+            Section::Cleanup => "Disk Cleanup",
+            Section::Vps => "VPS Diagnostics",
+            Section::Config => "Configuration",
+            Section::About => "About",
+        }
+    }
+
+    pub fn group(self) -> &'static str {
+        for (title, sections) in SIDEBAR_GROUPS {
+            if sections.contains(&self) {
+                return title;
+            }
+        }
+        "MONITOR"
+    }
+
+    pub fn tab(self) -> Tab {
+        match self {
+            Section::Dashboard | Section::Health | Section::Processes => Tab::System,
+            Section::Setup => Tab::Setup,
+            Section::Services => Tab::Services,
+            Section::Network | Section::Firewall | Section::Ssh => Tab::Network,
+            Section::Logs => Tab::Logs,
+            Section::Revert
+            | Section::Tools
+            | Section::Cleanup
+            | Section::Vps
+            | Section::Config => Tab::Tools,
+            Section::About => Tab::About,
+        }
+    }
+
+    pub fn icon(self, utf8: bool) -> &'static str {
+        if !utf8 {
+            return "";
+        }
+        match self {
+            Section::Dashboard => "▦",
+            Section::Health => "♥",
+            Section::Processes => "⚙",
+            Section::Setup => "✦",
+            Section::Services => "▶",
+            Section::Network => "⇄",
+            Section::Firewall => "▣",
+            Section::Logs => "≡",
+            Section::Ssh => "🔐",
+            Section::Revert => "↺",
+            Section::Tools => "🛠",
+            Section::Cleanup => "🧹",
+            Section::Vps => "🖥",
+            Section::Config => "⚙",
+            Section::About => "ℹ",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct FirewallPreset {
+    pub name: &'static str,
+    pub desc: &'static str,
+    pub ports: &'static [&'static str],
+}
+
+pub const FIREWALL_PRESETS: &[FirewallPreset] = &[
+    FirewallPreset {
+        name: "Web",
+        desc: "HTTP and HTTPS web traffic",
+        ports: &["80/tcp", "443/tcp"],
+    },
+    FirewallPreset {
+        name: "SSH",
+        desc: "Remote shell access",
+        ports: &["22/tcp"],
+    },
+    FirewallPreset {
+        name: "Mail",
+        desc: "SMTP, submission and mailbox access",
+        ports: &["25/tcp", "587/tcp", "465/tcp", "993/tcp", "110/tcp"],
+    },
+    FirewallPreset {
+        name: "DNS",
+        desc: "Domain name resolution (TCP and UDP)",
+        ports: &["53/tcp", "53/udp"],
+    },
+    FirewallPreset {
+        name: "Docker API",
+        desc: "Docker daemon management ports",
+        ports: &["2375/tcp", "2376/tcp"],
+    },
+];
+
+pub fn firewall_preset_enabled(settings: &Settings, preset: &FirewallPreset) -> bool {
+    let tokens = firewall_ports_tokens(&settings.firewall_ports);
+    preset.ports.iter().all(|p| tokens.iter().any(|t| t == p))
+}
+
+pub fn firewall_ports_tokens(raw: &str) -> Vec<String> {
+    raw.split(|c: char| c == ',' || c.is_whitespace())
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .collect()
+}
+
+pub fn toggle_firewall_preset(settings: &mut Settings, preset: &FirewallPreset) {
+    let mut tokens = firewall_ports_tokens(&settings.firewall_ports);
+    let enabled = preset.ports.iter().all(|p| tokens.iter().any(|t| t == p));
+    if enabled {
+        tokens.retain(|t| !preset.ports.contains(&t.as_str()));
+    } else {
+        for port in preset.ports {
+            if !tokens.iter().any(|t| t == port) {
+                tokens.push((*port).to_string());
+            }
+        }
+    }
+    settings.firewall_ports = tokens.join(",");
+}
+
+/// Proxy target settings exposed through the checkbox checklist modal.
+pub const PROXY_TARGET_KEYS: &[(&str, &str, &str)] = &[
+    (
+        "proxy_apt",
+        "APT",
+        "Write /etc/apt/apt.conf.d/99proxy on Debian family systems.",
+    ),
+    (
+        "proxy_dnf",
+        "DNF / YUM",
+        "Write /etc/dnf/dnf.conf proxy settings on RedHat family systems.",
+    ),
+    (
+        "proxy_env",
+        "Shell environment",
+        "Export proxy variables in the managed profile for future sessions.",
+    ),
+    (
+        "proxy_containers",
+        "Containers",
+        "Configure Docker/Podman daemon proxy drop-in files.",
+    ),
+    (
+        "proxy_proxychains",
+        "proxychains4",
+        "Write a proxychains4 configuration for the proxy.",
+    ),
+];
+
+fn step_index(current: usize, len: usize, delta: isize) -> usize {
+    if len == 0 {
+        return current;
+    }
+    if delta >= 0 {
+        (current + delta as usize).min(len - 1)
+    } else {
+        current.saturating_sub(delta.unsigned_abs())
     }
 }
 
@@ -114,10 +345,19 @@ impl Default for SetupState {
 pub struct InputModal {
     pub title: String,
     pub prompt: String,
-    pub value: String,
+    pub input: TextInput,
     pub masked: bool,
     pub multiline: bool,
     pub key: String,
+    pub env: Option<String>,
+    pub default: Option<String>,
+    pub hint: Option<String>,
+}
+
+impl InputModal {
+    pub fn value(&self) -> &str {
+        self.input.value()
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -125,6 +365,7 @@ pub struct SelectModal {
     pub title: String,
     pub meta: &'static SettingMeta,
     pub selected: usize,
+    pub scroll: usize,
 }
 
 #[derive(Debug, Clone)]
@@ -142,14 +383,24 @@ pub struct HelpModal {
     pub scroll: usize,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PackageRow {
+    Group(usize),
+    Item(usize, usize),
+    AddCustom,
+    Custom(String),
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct PackagesModal {
     pub selected: BTreeSet<String>,
-    /// Names from TEMPER_PACKAGES that are not in the curated checklist. They
-    /// are never shown, so they are carried through untouched.
+    /// Names from TEMPER_PACKAGES that are not in the curated checklist.
+    /// They are shown under "Custom packages" and carried through untouched.
     pub custom: BTreeSet<String>,
     pub installed: BTreeSet<String>,
     pub cursor: usize,
+    pub adding_custom: bool,
+    pub new_custom: TextInput,
 }
 
 impl PackagesModal {
@@ -175,6 +426,8 @@ impl PackagesModal {
             custom,
             installed,
             cursor: 0,
+            adding_custom: false,
+            new_custom: TextInput::new(""),
         }
     }
 
@@ -182,13 +435,70 @@ impl PackagesModal {
         crate::pkglist::all_items().into_iter().copied().collect()
     }
 
-    pub fn toggle(&mut self) {
-        let items = Self::flat_items();
-        if let Some(item) = items.get(self.cursor) {
-            if !self.selected.remove(item.name) {
-                self.selected.insert(item.name.to_string());
+    /// Flattened checkbox tree rows: group header, items, add-custom row and
+    /// any custom entries.
+    pub fn rows(&self) -> Vec<PackageRow> {
+        let mut rows = Vec::new();
+        for (gi, group) in crate::pkglist::GROUPS.iter().enumerate() {
+            rows.push(PackageRow::Group(gi));
+            for ii in 0..group.items.len() {
+                rows.push(PackageRow::Item(gi, ii));
             }
         }
+        rows.push(PackageRow::AddCustom);
+        for name in &self.custom {
+            rows.push(PackageRow::Custom(name.clone()));
+        }
+        rows
+    }
+
+    pub fn toggle(&mut self) {
+        if let Some(row) = self.rows().get(self.cursor).cloned() {
+            self.activate_row(row);
+        }
+    }
+
+    pub fn activate_row(&mut self, row: PackageRow) {
+        match row {
+            PackageRow::Group(gi) => {
+                let Some(group) = crate::pkglist::GROUPS.get(gi) else {
+                    return;
+                };
+                let all_on = group.items.iter().all(|i| self.selected.contains(i.name));
+                for item in group.items {
+                    if all_on {
+                        self.selected.remove(item.name);
+                    } else {
+                        self.selected.insert(item.name.to_string());
+                    }
+                }
+            }
+            PackageRow::Item(gi, ii) => {
+                if let Some(item) = crate::pkglist::GROUPS.get(gi).and_then(|g| g.items.get(ii)) {
+                    if !self.selected.remove(item.name) {
+                        self.selected.insert(item.name.to_string());
+                    }
+                }
+            }
+            PackageRow::AddCustom => {
+                self.adding_custom = true;
+                self.new_custom = TextInput::new("");
+            }
+            PackageRow::Custom(_) => {}
+        }
+    }
+
+    pub fn commit_custom(&mut self) {
+        let name = self.new_custom.value().trim().to_string();
+        if !name.is_empty() {
+            if crate::pkglist::is_known(&name) {
+                self.selected.insert(name);
+            } else {
+                self.custom.insert(name);
+            }
+        }
+        self.new_custom.clear();
+        self.adding_custom = false;
     }
 
     /// The TEMPER_PACKAGES value this checklist saves: curated names in
@@ -204,6 +514,202 @@ impl PackagesModal {
             }
         }
         out
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ChecklistKind {
+    ProxyTargets,
+    FirewallPresets,
+}
+
+#[derive(Debug, Clone)]
+pub struct ChecklistEntry {
+    pub label: String,
+    pub desc: String,
+    pub checked: bool,
+    pub detail: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct ChecklistModal {
+    pub kind: ChecklistKind,
+    pub cursor: usize,
+}
+
+impl ChecklistModal {
+    pub fn title(&self) -> &'static str {
+        match self.kind {
+            ChecklistKind::ProxyTargets => "Proxy Targets — checkbox configuration",
+            ChecklistKind::FirewallPresets => "Firewall Presets — checkbox port groups",
+        }
+    }
+
+    pub fn entries(&self, settings: &Settings) -> Vec<ChecklistEntry> {
+        match self.kind {
+            ChecklistKind::ProxyTargets => PROXY_TARGET_KEYS
+                .iter()
+                .map(|(key, label, desc)| {
+                    let meta = meta::setting_meta_by_key(key);
+                    ChecklistEntry {
+                        label: (*label).to_string(),
+                        desc: (*desc).to_string(),
+                        checked: is_truthy(settings.get(key)),
+                        detail: meta
+                            .map(|m| format!("{}  •  default: {}", m.env, meta::default_value(m)))
+                            .unwrap_or_default(),
+                    }
+                })
+                .collect(),
+            ChecklistKind::FirewallPresets => FIREWALL_PRESETS
+                .iter()
+                .map(|preset| ChecklistEntry {
+                    label: preset.name.to_string(),
+                    desc: preset.desc.to_string(),
+                    checked: firewall_preset_enabled(settings, preset),
+                    detail: format!("ports: {}", preset.ports.join(", ")),
+                })
+                .collect(),
+        }
+    }
+
+    pub fn toggle(&self, settings: &mut Settings, idx: usize) {
+        match self.kind {
+            ChecklistKind::ProxyTargets => {
+                if let Some((key, _, _)) = PROXY_TARGET_KEYS.get(idx) {
+                    let next = if is_truthy(settings.get(key)) {
+                        "0"
+                    } else {
+                        "1"
+                    };
+                    settings.set(key, next);
+                }
+            }
+            ChecklistKind::FirewallPresets => {
+                if let Some(preset) = FIREWALL_PRESETS.get(idx) {
+                    toggle_firewall_preset(settings, preset);
+                }
+            }
+        }
+    }
+
+    pub fn len(&self, settings: &Settings) -> usize {
+        self.entries(settings).len()
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Command {
+    Section(Section),
+    Refresh,
+    Help,
+    Quit,
+    ToggleSidebar,
+    Packages,
+    Presets,
+    ProxyTargets,
+    FirewallPresets,
+}
+
+impl Command {
+    pub const ALL: &'static [Command] = &[
+        Command::Section(Section::Dashboard),
+        Command::Section(Section::Health),
+        Command::Section(Section::Processes),
+        Command::Section(Section::Setup),
+        Command::Section(Section::Services),
+        Command::Section(Section::Network),
+        Command::Section(Section::Firewall),
+        Command::Section(Section::Logs),
+        Command::Section(Section::Ssh),
+        Command::Section(Section::Revert),
+        Command::Section(Section::Tools),
+        Command::Section(Section::Cleanup),
+        Command::Section(Section::Vps),
+        Command::Section(Section::Config),
+        Command::Section(Section::About),
+        Command::Refresh,
+        Command::Help,
+        Command::Packages,
+        Command::Presets,
+        Command::ProxyTargets,
+        Command::FirewallPresets,
+        Command::ToggleSidebar,
+        Command::Quit,
+    ];
+
+    pub fn label(self) -> String {
+        match self {
+            Command::Section(section) => format!("Go to {}", section.title()),
+            Command::Refresh => "Refresh current view".into(),
+            Command::Help => "Open keybindings help".into(),
+            Command::Quit => "Quit temper".into(),
+            Command::ToggleSidebar => "Toggle sidebar".into(),
+            Command::Packages => "Edit packages checklist".into(),
+            Command::Presets => "Apply a preset".into(),
+            Command::ProxyTargets => "Edit proxy targets".into(),
+            Command::FirewallPresets => "Edit firewall presets".into(),
+        }
+    }
+
+    pub fn desc(self) -> &'static str {
+        match self {
+            Command::Section(section) => section.group(),
+            Command::Refresh => "Reload metrics, logs, services or the active view",
+            Command::Help => "Show every keybinding and mouse shortcut",
+            Command::Quit => "Exit the interface",
+            Command::ToggleSidebar => "Collapse or expand the navigation sidebar",
+            Command::Packages => "Choose curated packages and add custom entries",
+            Command::Presets => "Pick a quick starting point for selected modules",
+            Command::ProxyTargets => "Toggle proxy targets with checkboxes",
+            Command::FirewallPresets => "Toggle firewall port groups with checkboxes",
+        }
+    }
+
+    pub fn hint(self) -> &'static str {
+        match self {
+            Command::Section(_) => "section",
+            Command::Refresh => "r",
+            Command::Help => "?",
+            Command::Quit => "q",
+            Command::ToggleSidebar => "Ctrl+B",
+            Command::Packages => "k",
+            Command::Presets => "p",
+            Command::ProxyTargets => "t",
+            Command::FirewallPresets => "p",
+        }
+    }
+
+    pub fn matches(self, query: &str) -> bool {
+        let q = query.trim().to_ascii_lowercase();
+        if q.is_empty() {
+            return true;
+        }
+        self.label().to_ascii_lowercase().contains(&q)
+            || self.desc().to_ascii_lowercase().contains(&q)
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct CommandModal {
+    pub query: TextInput,
+    pub selected: usize,
+}
+
+impl CommandModal {
+    pub fn new() -> Self {
+        Self {
+            query: TextInput::new(""),
+            selected: 0,
+        }
+    }
+
+    pub fn filtered(&self) -> Vec<Command> {
+        Command::ALL
+            .iter()
+            .copied()
+            .filter(|cmd| cmd.matches(self.query.value()))
+            .collect()
     }
 }
 
@@ -254,6 +760,8 @@ pub enum Overlay {
     Confirm(ConfirmModal),
     SshGuard(SshGuardModal),
     Packages(PackagesModal),
+    Checklist(ChecklistModal),
+    Commands(CommandModal),
 }
 
 #[derive(Debug, Clone, Default)]
@@ -643,7 +1151,13 @@ pub struct App {
     pending_ctx: Option<Ctx>,
     pub should_quit: bool,
     pub aborted: bool,
-    pub tab_rects: Vec<Rect>,
+    pub hitmap: HitMap,
+    pub scroll_max: BTreeMap<ScrollArea, usize>,
+    pub section: Section,
+    pub sidebar_collapsed: bool,
+    pub sidebar_scroll: usize,
+    pub sidebar_max_scroll: usize,
+    pub sidebar_groups_collapsed: BTreeSet<&'static str>,
     /// Unit and verb awaiting confirmation before a dangerous service action.
     pending_service: Option<(String, String)>,
 }
@@ -758,7 +1272,13 @@ impl App {
             pending_ctx: Some(ctx),
             should_quit: false,
             aborted: false,
-            tab_rects: Vec::new(),
+            hitmap: HitMap::new(),
+            scroll_max: BTreeMap::new(),
+            section: Section::Dashboard,
+            sidebar_collapsed: false,
+            sidebar_scroll: 0,
+            sidebar_max_scroll: 0,
+            sidebar_groups_collapsed: BTreeSet::new(),
             pending_service: None,
         };
         crate::sys::metrics::start();
@@ -1203,41 +1723,91 @@ impl App {
         }
     }
 
-    fn switch_tab(&mut self, tab: Tab) {
-        self.active_tab = tab;
+    pub fn switch_section(&mut self, section: Section) {
+        self.section = section;
+        self.active_tab = section.tab();
         self.status = None;
-        match tab {
-            Tab::System => {
+        match section {
+            Section::Dashboard => {
+                self.system_state.subview = 0;
+                self.system_state.scroll = 0;
                 if self.system_state.dashboard.is_none() {
                     self.refresh_dashboard();
                 }
-                if self.system_state.subview == 1 || self.health.report.is_none() {
+            }
+            Section::Health => {
+                self.system_state.subview = 1;
+                self.health.scroll = 0;
+                if self.health.report.is_none() || self.health_rx.is_none() {
                     self.refresh_health();
                 }
-                if self.system_state.subview == 2 {
-                    self.refresh_processes();
-                }
             }
-            Tab::Services => {
+            Section::Processes => {
+                self.system_state.subview = 2;
+                self.system_state.scroll = 0;
+                self.refresh_processes();
+            }
+            Section::Setup => {}
+            Section::Services => {
                 if self.services.rows.is_empty() && self.services.rx.is_none() {
                     self.refresh_services();
                 }
             }
-            Tab::Network => {
-                if self.network.snapshot.is_none() && self.network.rx.is_none() {
-                    self.refresh_network();
-                }
+            Section::Network => {
+                self.network.subview = 0;
+                self.network.selected = 0;
+                self.network.scroll = 0;
+                self.ensure_network();
             }
-            Tab::Logs => {
+            Section::Firewall => {
+                self.network.subview = 3;
+                self.network.selected = 0;
+                self.network.scroll = 0;
+                self.ensure_network();
+            }
+            Section::Ssh => {
+                self.network.subview = 4;
+                self.network.selected = 0;
+                self.network.scroll = 0;
+                self.ensure_network();
+            }
+            Section::Logs => {
                 if self.logs.lines.is_empty() && self.logs.rx.is_none() {
                     self.refresh_logs();
                 }
             }
-            Tab::Tools => {
+            Section::Revert => {
+                self.tools.active = Some(ToolKind::Revert);
+            }
+            Section::Tools => {
+                self.tools.active = None;
                 self.tools.audit.records = crate::audit::read(500);
             }
-            _ => {}
+            Section::Cleanup => {
+                self.open_tool(ToolKind::Cleanup);
+            }
+            Section::Vps => {
+                self.open_tool(ToolKind::Vps);
+            }
+            Section::Config => {
+                self.tools.active = Some(ToolKind::Config);
+                self.config_view.scroll = 0;
+            }
+            Section::About => {}
         }
+    }
+
+    fn switch_tab(&mut self, tab: Tab) {
+        let section = match tab {
+            Tab::System => Section::Dashboard,
+            Tab::Setup => Section::Setup,
+            Tab::Services => Section::Services,
+            Tab::Network => Section::Network,
+            Tab::Logs => Section::Logs,
+            Tab::Tools => Section::Tools,
+            Tab::About => Section::About,
+        };
+        self.switch_section(section);
     }
 
     fn open_help(&mut self) {
@@ -1246,6 +1816,20 @@ impl App {
 
     fn open_presets(&mut self) {
         self.overlay = Some(Overlay::Presets(PresetModal { selected: 0 }));
+    }
+
+    fn open_packages(&mut self) {
+        self.overlay = Some(Overlay::Packages(PackagesModal::open(
+            &self.settings.packages,
+        )));
+    }
+
+    fn open_checklist(&mut self, kind: ChecklistKind) {
+        self.overlay = Some(Overlay::Checklist(ChecklistModal { kind, cursor: 0 }));
+    }
+
+    fn open_commands(&mut self) {
+        self.overlay = Some(Overlay::Commands(CommandModal::new()));
     }
 
     fn open_plan(&mut self) {
@@ -1260,10 +1844,17 @@ impl App {
         self.overlay = Some(Overlay::Input(InputModal {
             title: format!("{} — {}", meta.module, meta.label),
             prompt: meta.desc.to_string(),
-            value: self.settings.get(meta.key).to_string(),
+            input: if matches!(meta.kind, SettingKind::MultilineText) {
+                TextInput::multiline(self.settings.get(meta.key))
+            } else {
+                TextInput::new(self.settings.get(meta.key))
+            },
             masked: matches!(meta.kind, SettingKind::Password),
             multiline: matches!(meta.kind, SettingKind::MultilineText),
             key: meta.key.to_string(),
+            env: Some(meta.env.to_string()),
+            default: Some(meta::default_value(meta)),
+            hint: Some(meta.hint.to_string()),
         }));
     }
 
@@ -1280,6 +1871,7 @@ impl App {
             title: format!("{} — {}", meta.module, meta.label),
             meta,
             selected,
+            scroll: 0,
         }));
     }
 
@@ -1483,14 +2075,13 @@ impl App {
     }
 
     pub fn handle_paste(&mut self, text: &str) {
-        if let Some(Overlay::Input(modal)) = self.overlay.as_mut() {
-            let mut cleaned = text.to_string();
-            if !modal.multiline {
-                cleaned = cleaned.replace(['\r', '\n'], " ");
-            } else {
-                cleaned = cleaned.trim_end_matches(['\r', '\n']).to_string();
+        match self.overlay.as_mut() {
+            Some(Overlay::Input(modal)) => modal.input.handle_paste(text),
+            Some(Overlay::Commands(modal)) => modal.query.handle_paste(text),
+            Some(Overlay::Packages(modal)) if modal.adding_custom => {
+                modal.new_custom.handle_paste(text)
             }
-            modal.value.push_str(&cleaned);
+            _ => {}
         }
     }
 
@@ -1521,6 +2112,15 @@ impl App {
             self.key_runner(key);
             return;
         }
+        let is_ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        if is_ctrl && matches!(key.code, KeyCode::Char('k') | KeyCode::Char('K')) {
+            self.open_commands();
+            return;
+        }
+        if is_ctrl && matches!(key.code, KeyCode::Char('b') | KeyCode::Char('B')) {
+            self.sidebar_collapsed = !self.sidebar_collapsed;
+            return;
+        }
         // While editing the Setup filter every printable key belongs to the
         // filter: `1`-`7`, `[`, `]` and `?` must not switch tabs or open help.
         let editing_filter = self.active_tab == Tab::Setup && self.setup.filter_editing;
@@ -1529,7 +2129,6 @@ impl App {
                 self.open_help();
                 return;
             }
-            let is_ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
             match key.code {
                 KeyCode::Char(c @ '1'..='7') if !is_ctrl => {
                     let idx = (c as u8 - b'1') as usize;
@@ -1561,22 +2160,567 @@ impl App {
     }
 
     pub fn handle_mouse(&mut self, event: MouseEvent) {
-        if matches!(event.kind, MouseEventKind::Moved)
-            || !matches!(event.kind, MouseEventKind::Down(MouseButton::Left))
-            || self.overlay.is_some()
-            || self.runner.is_some()
-        {
+        if matches!(event.kind, MouseEventKind::Moved) {
             return;
         }
-        for (idx, rect) in self.tab_rects.iter().enumerate() {
-            if event.column >= rect.x
-                && event.column < rect.x + rect.width
-                && event.row >= rect.y
-                && event.row < rect.y + rect.height
-            {
-                self.switch_tab(Tab::from_index(idx));
-                return;
+        match event.kind {
+            MouseEventKind::Down(MouseButton::Left) => {
+                let Some(action) = self.hitmap.hit(event.column, event.row).cloned() else {
+                    return;
+                };
+                if self.runner.is_some() {
+                    return;
+                }
+                self.handle_hit(action);
             }
+            MouseEventKind::ScrollUp | MouseEventKind::ScrollDown => {
+                let down = matches!(event.kind, MouseEventKind::ScrollDown);
+                let Some((area, delta)) = self.hitmap.route_wheel(event.column, event.row, down)
+                else {
+                    return;
+                };
+                self.apply_scroll(area, delta);
+            }
+            _ => {}
+        }
+    }
+
+    fn scroll_clamped(&self, value: usize, delta: isize, area: ScrollArea) -> usize {
+        let max = self.scroll_max.get(&area).copied();
+        match max {
+            Some(m) => HitMap::scroll_delta(value, delta, m),
+            None => HitMap::scroll_delta(value, delta, usize::MAX / 4),
+        }
+    }
+
+    fn apply_scroll(&mut self, area: ScrollArea, delta: isize) {
+        match area {
+            ScrollArea::Sidebar => {
+                let m = self.sidebar_max_scroll;
+                self.sidebar_scroll = HitMap::scroll_delta(self.sidebar_scroll, delta, m);
+            }
+            ScrollArea::System | ScrollArea::Processes => {
+                let next = self.scroll_clamped(self.system_state.scroll, delta, area);
+                self.system_state.scroll = next;
+            }
+            ScrollArea::Health => {
+                let next = self.scroll_clamped(self.health.scroll, delta, area);
+                self.health.scroll = next;
+            }
+            ScrollArea::SetupTree => {
+                let next = self.scroll_clamped(self.setup.tree_scroll, delta, area);
+                self.setup.tree_scroll = next;
+            }
+            ScrollArea::SetupModules => {
+                let visible = self.visible_modules();
+                if !visible.is_empty() {
+                    let pos = visible
+                        .iter()
+                        .position(|i| *i == self.setup.module_idx)
+                        .unwrap_or(0);
+                    let next = if delta >= 0 {
+                        (pos + delta as usize).min(visible.len() - 1)
+                    } else {
+                        pos.saturating_sub(delta.unsigned_abs())
+                    };
+                    self.setup.module_idx = visible[next];
+                    self.setup.selected_row = 0;
+                    self.setup.tree_scroll = 0;
+                }
+            }
+            ScrollArea::Services => {
+                let len = self.services.rows.len();
+                if len > 0 {
+                    let next = if delta >= 0 {
+                        (self.services.selected + delta as usize).min(len - 1)
+                    } else {
+                        self.services.selected.saturating_sub(delta.unsigned_abs())
+                    };
+                    self.services.selected = next;
+                    self.services.scroll = next.saturating_sub(2);
+                }
+            }
+            ScrollArea::Network => {
+                let next = self.scroll_clamped(self.network.scroll, delta, area);
+                self.network.scroll = next;
+            }
+            ScrollArea::Logs => {
+                let next = self.scroll_clamped(self.logs.scroll, delta, area);
+                self.logs.scroll = next;
+            }
+            ScrollArea::ToolsMenu => {
+                let len = TOOL_ITEMS.len();
+                if len > 0 {
+                    let next = if delta >= 0 {
+                        (self.tools.selected + delta as usize).min(len - 1)
+                    } else {
+                        self.tools.selected.saturating_sub(delta.unsigned_abs())
+                    };
+                    self.tools.selected = next;
+                }
+            }
+            ScrollArea::ToolsBody => match self.tools.active {
+                Some(ToolKind::Vps) => {
+                    let next = self.scroll_clamped(self.tools.vps.scroll, delta, area);
+                    self.tools.vps.scroll = next;
+                }
+                Some(ToolKind::Config) => {
+                    let next = self.scroll_clamped(self.config_view.scroll, delta, area);
+                    self.config_view.scroll = next;
+                }
+                Some(ToolKind::Cleanup) => {
+                    let len = self
+                        .tools
+                        .cleanup
+                        .plan
+                        .as_ref()
+                        .map(|p| p.candidates.len())
+                        .unwrap_or(0);
+                    if len > 0 {
+                        let next = if delta >= 0 {
+                            (self.tools.cleanup.cursor + delta as usize).min(len - 1)
+                        } else {
+                            self.tools
+                                .cleanup
+                                .cursor
+                                .saturating_sub(delta.unsigned_abs())
+                        };
+                        self.tools.cleanup.cursor = next;
+                    }
+                }
+                Some(ToolKind::Cron) => {
+                    let len = self.tools.cron.entries.len();
+                    if len > 0 {
+                        let next = if delta >= 0 {
+                            (self.tools.cron.selected + delta as usize).min(len - 1)
+                        } else {
+                            self.tools
+                                .cron
+                                .selected
+                                .saturating_sub(delta.unsigned_abs())
+                        };
+                        self.tools.cron.selected = next;
+                    }
+                }
+                Some(ToolKind::Audit) => {
+                    let len = self.tools.audit.records.len();
+                    if len > 0 {
+                        let next = if delta >= 0 {
+                            (self.tools.audit.selected + delta as usize).min(len - 1)
+                        } else {
+                            self.tools
+                                .audit
+                                .selected
+                                .saturating_sub(delta.unsigned_abs())
+                        };
+                        self.tools.audit.selected = next;
+                    }
+                }
+                Some(ToolKind::Revert) => {
+                    let len = MODULE_ORDER.len() + 1;
+                    let next = if delta >= 0 {
+                        (self.revert.index + delta as usize).min(len - 1)
+                    } else {
+                        self.revert.index.saturating_sub(delta.unsigned_abs())
+                    };
+                    self.revert.index = next;
+                }
+                Some(ToolKind::Quick) => {
+                    let len = QUICK_FIELDS.len() + 1;
+                    let next = if delta >= 0 {
+                        (self.tools.quick.selected + delta as usize).min(len - 1)
+                    } else {
+                        self.tools
+                            .quick
+                            .selected
+                            .saturating_sub(delta.unsigned_abs())
+                    };
+                    self.tools.quick.selected = next;
+                }
+                _ => {}
+            },
+            ScrollArea::Modal => {
+                let checklist_len = match &self.overlay {
+                    Some(Overlay::Checklist(m)) => m.len(&self.settings),
+                    _ => 0,
+                };
+                let modal_max = self
+                    .scroll_max
+                    .get(&ScrollArea::Modal)
+                    .copied()
+                    .unwrap_or(0);
+                let Some(overlay) = self.overlay.as_mut() else {
+                    return;
+                };
+                match overlay {
+                    Overlay::Plan(modal) => {
+                        modal.scroll = HitMap::scroll_delta(modal.scroll, delta, modal_max);
+                    }
+                    Overlay::Help(modal) => {
+                        modal.scroll = HitMap::scroll_delta(modal.scroll, delta, modal_max);
+                    }
+                    Overlay::Confirm(modal) => {
+                        modal.scroll = HitMap::scroll_delta(modal.scroll, delta, modal_max);
+                    }
+                    Overlay::Select(modal) => {
+                        let len = match modal.meta.kind {
+                            SettingKind::Enum(options) => options.len(),
+                            _ => 0,
+                        };
+                        modal.selected = step_index(modal.selected, len, delta);
+                    }
+                    Overlay::Presets(modal) => {
+                        modal.selected = step_index(modal.selected, PRESETS.len(), delta);
+                    }
+                    Overlay::Checklist(modal) => {
+                        modal.cursor = step_index(modal.cursor, checklist_len, delta);
+                    }
+                    Overlay::Packages(modal) => {
+                        let len = modal.rows().len();
+                        modal.cursor = step_index(modal.cursor, len, delta);
+                    }
+                    Overlay::Commands(modal) => {
+                        let len = modal.filtered().len();
+                        modal.selected = step_index(modal.selected, len, delta);
+                    }
+                    _ => {}
+                }
+            }
+            ScrollArea::Runner => {
+                if let Some(r) = self.runner.as_mut() {
+                    let max = self
+                        .scroll_max
+                        .get(&ScrollArea::Runner)
+                        .copied()
+                        .unwrap_or(0);
+                    r.auto_scroll = false;
+                    r.log_scroll = HitMap::scroll_delta(r.log_scroll, delta, max);
+                }
+            }
+            ScrollArea::PackageList => {
+                if let Some(Overlay::Packages(modal)) = self.overlay.as_mut() {
+                    let len = modal.rows().len();
+                    modal.cursor = step_index(modal.cursor, len, delta);
+                }
+            }
+            ScrollArea::ChecklistList => {
+                let len = match &self.overlay {
+                    Some(Overlay::Checklist(m)) => m.len(&self.settings),
+                    _ => 0,
+                };
+                if let Some(Overlay::Checklist(modal)) = self.overlay.as_mut() {
+                    modal.cursor = step_index(modal.cursor, len, delta);
+                }
+            }
+            ScrollArea::CommandList => {
+                if let Some(Overlay::Commands(modal)) = self.overlay.as_mut() {
+                    let len = modal.filtered().len();
+                    modal.selected = step_index(modal.selected, len, delta);
+                }
+            }
+            ScrollArea::SelectList => {
+                if let Some(Overlay::Select(modal)) = self.overlay.as_mut() {
+                    let len = match modal.meta.kind {
+                        SettingKind::Enum(options) => options.len(),
+                        _ => 0,
+                    };
+                    modal.selected = step_index(modal.selected, len, delta);
+                }
+            }
+            ScrollArea::PresetsList => {
+                if let Some(Overlay::Presets(modal)) = self.overlay.as_mut() {
+                    modal.selected = step_index(modal.selected, PRESETS.len(), delta);
+                }
+            }
+        }
+    }
+
+    pub fn handle_hit(&mut self, action: HitAction) {
+        match action {
+            HitAction::Noop => {}
+            HitAction::Section(section) => self.switch_section(section),
+            HitAction::SidebarGroup(title) => {
+                if !self.sidebar_groups_collapsed.remove(title) {
+                    self.sidebar_groups_collapsed.insert(title);
+                }
+            }
+            HitAction::SidebarCollapse => {
+                self.sidebar_collapsed = !self.sidebar_collapsed;
+            }
+            HitAction::SystemSubview(idx) => {
+                let section = match idx {
+                    0 => Section::Dashboard,
+                    1 => Section::Health,
+                    _ => Section::Processes,
+                };
+                self.switch_section(section);
+            }
+            HitAction::NetworkSubview(idx) => {
+                let section = match idx {
+                    0 => Section::Network,
+                    1 | 2 => Section::Network,
+                    3 => Section::Firewall,
+                    _ => Section::Ssh,
+                };
+                self.section = section;
+                self.active_tab = Tab::Network;
+                self.network.subview = idx;
+                self.network.selected = 0;
+                self.network.scroll = 0;
+                self.ensure_network();
+            }
+            HitAction::LogsSource(idx) => {
+                if idx < self.logs.sources.len() {
+                    self.logs.source_idx = idx;
+                    self.logs.scroll = 0;
+                    self.logs.rx = None;
+                    self.refresh_logs();
+                }
+            }
+            HitAction::ToolSubtabKind(kind) => match kind {
+                None => {
+                    self.section = Section::Tools;
+                    self.tools.active = None;
+                }
+                Some(k) => {
+                    self.open_tool(k);
+                    self.section = match k {
+                        ToolKind::Cleanup => Section::Cleanup,
+                        ToolKind::Vps => Section::Vps,
+                        ToolKind::Revert => Section::Revert,
+                        ToolKind::Config => Section::Config,
+                        _ => Section::Tools,
+                    };
+                }
+            },
+            HitAction::SetupSubtab(idx) => {
+                self.setup.focus = if idx == 0 {
+                    Focus::Modules
+                } else {
+                    Focus::Tree
+                };
+            }
+            HitAction::FooterKey(key) => self.activate_footer_key(&key),
+            HitAction::SelectOption(_) | HitAction::PresetOption(_) => {
+                self.handle_modal_click(action);
+            }
+            HitAction::PackageRow(idx) => {
+                if let Some(Overlay::Packages(modal)) = self.overlay.as_mut() {
+                    let rows = modal.rows();
+                    if let Some(row) = rows.get(idx).cloned() {
+                        modal.cursor = idx;
+                        modal.activate_row(row);
+                    }
+                }
+            }
+            HitAction::PackageAddCustom => {
+                if let Some(Overlay::Packages(modal)) = self.overlay.as_mut() {
+                    modal.activate_row(PackageRow::AddCustom);
+                }
+            }
+            HitAction::ChecklistRow(idx) => {
+                if let Some(Overlay::Checklist(modal)) = self.overlay.as_mut() {
+                    modal.cursor = idx;
+                }
+                if let Some(Overlay::Checklist(modal)) = self.overlay.as_mut() {
+                    modal.toggle(&mut self.settings, idx);
+                }
+            }
+            HitAction::CleanupRow(idx) => {
+                self.tools.cleanup.cursor = idx;
+                if let Some(plan) = self.tools.cleanup.plan.as_mut() {
+                    if let Some(c) = plan.candidates.get_mut(idx) {
+                        c.selected = !c.selected;
+                    }
+                }
+            }
+            HitAction::RevertRow(idx) => {
+                if idx < MODULE_ORDER.len() {
+                    self.revert.index = idx;
+                    self.revert.selected[idx] = !self.revert.selected[idx];
+                } else if idx == MODULE_ORDER.len() {
+                    self.revert.index = idx;
+                    self.revert.purge_packages = !self.revert.purge_packages;
+                }
+            }
+            HitAction::CommandRow(idx) => {
+                let command = match &self.overlay {
+                    Some(Overlay::Commands(modal)) => modal.filtered().get(idx).copied(),
+                    _ => None,
+                };
+                if let Some(cmd) = command {
+                    self.overlay = None;
+                    self.execute_command(cmd);
+                }
+            }
+            HitAction::OpenFirewallPresets => self.open_checklist(ChecklistKind::FirewallPresets),
+            HitAction::OpenProxyTargets => self.open_checklist(ChecklistKind::ProxyTargets),
+            HitAction::OpenPackages => self.open_packages(),
+            HitAction::OpenPresets => self.open_presets(),
+            HitAction::OpenHelp => self.open_help(),
+            HitAction::SetupModule(idx) => {
+                let visible = self.visible_modules();
+                if let Some(m) = visible.get(idx) {
+                    self.setup.module_idx = *m;
+                    self.setup.selected_row = 0;
+                    self.setup.tree_scroll = 0;
+                }
+            }
+            HitAction::SetupModuleToggle(idx) => {
+                let visible = self.visible_modules();
+                if let Some(m) = visible.get(idx).copied() {
+                    self.setup.module_idx = m;
+                    self.selected[m] = !self.selected[m];
+                }
+            }
+            HitAction::SetupRow(idx) => {
+                if idx < self.current_tree_rows().len() {
+                    self.setup.selected_row = idx;
+                }
+            }
+            HitAction::ServiceRow(idx) => {
+                if idx < self.services.rows.len() {
+                    self.services.selected = idx;
+                }
+            }
+            HitAction::NetworkRow(idx) => {
+                if idx < self.network_len() {
+                    self.network.selected = idx;
+                }
+            }
+            HitAction::QuickRow(idx) => {
+                let total = QUICK_FIELDS.len() + 1;
+                if idx < total {
+                    self.tools.quick.selected = idx;
+                    self.quick_activate_selected();
+                }
+            }
+            HitAction::CronRow(idx) => {
+                if idx < self.tools.cron.entries.len() {
+                    self.tools.cron.selected = idx;
+                }
+            }
+            HitAction::AuditRow(idx) => {
+                let len =
+                    crate::audit::filter(&self.tools.audit.records, "", self.tools.audit.filter)
+                        .len();
+                if idx < len {
+                    self.tools.audit.selected = idx;
+                }
+            }
+            HitAction::ToolsItem(idx) => {
+                if let Some((kind, _, _)) = TOOL_ITEMS.get(idx) {
+                    self.open_tool(*kind);
+                    self.section = match kind {
+                        ToolKind::Cleanup => Section::Cleanup,
+                        ToolKind::Vps => Section::Vps,
+                        ToolKind::Revert => Section::Revert,
+                        ToolKind::Config => Section::Config,
+                        _ => Section::Tools,
+                    };
+                }
+            }
+        }
+    }
+
+    fn activate_footer_key(&mut self, key: &str) {
+        let event = match key {
+            "Ctrl+K" => KeyEvent::new(KeyCode::Char('k'), KeyModifiers::CONTROL),
+            "Ctrl+B" => KeyEvent::new(KeyCode::Char('b'), KeyModifiers::CONTROL),
+            "Ctrl+C" => KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL),
+            "Space" => KeyEvent::new(KeyCode::Char(' '), KeyModifiers::NONE),
+            "Enter" => KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+            "Tab" => KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE),
+            "Esc" => KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE),
+            "PgUp" => KeyEvent::new(KeyCode::PageUp, KeyModifiers::NONE),
+            "PgDn" => KeyEvent::new(KeyCode::PageDown, KeyModifiers::NONE),
+            "↑" => KeyEvent::new(KeyCode::Up, KeyModifiers::NONE),
+            "↓" => KeyEvent::new(KeyCode::Down, KeyModifiers::NONE),
+            "←" => KeyEvent::new(KeyCode::Left, KeyModifiers::NONE),
+            "→" => KeyEvent::new(KeyCode::Right, KeyModifiers::NONE),
+            other if other.chars().count() == 1 => {
+                let c = other.chars().next().unwrap();
+                KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE)
+            }
+            _ => return,
+        };
+        self.handle_key(event);
+    }
+
+    fn handle_modal_click(&mut self, action: HitAction) {
+        match action {
+            HitAction::SelectOption(idx) => {
+                if let Some(Overlay::Select(modal)) = self.overlay.as_mut() {
+                    if let SettingKind::Enum(options) = modal.meta.kind {
+                        if let Some(opt) = options.get(idx) {
+                            let value = opt.value;
+                            let key = modal.meta.key;
+                            self.settings.set(key, value);
+                            self.overlay = None;
+                        }
+                    }
+                }
+            }
+            HitAction::PresetOption(idx) => {
+                if let Some(preset) = PRESETS.get(idx) {
+                    meta::apply_preset(&mut self.settings, &mut self.selected, preset);
+                    self.set_status(format!("Preset applied: {}", preset.name), StatusKind::Ok);
+                    self.ensure_visible_module();
+                    self.clamp_tree_selection();
+                    self.overlay = None;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn execute_command(&mut self, cmd: Command) {
+        match cmd {
+            Command::Section(section) => self.switch_section(section),
+            Command::Refresh => match self.active_tab {
+                Tab::System => self.refresh_system_force(),
+                Tab::Services => {
+                    self.services.rx = None;
+                    self.refresh_services();
+                }
+                Tab::Network => {
+                    self.network.rx = None;
+                    self.refresh_network();
+                }
+                Tab::Logs => {
+                    self.logs.rx = None;
+                    self.refresh_logs();
+                }
+                Tab::Tools => {
+                    if let Some(ToolKind::Cleanup) = self.tools.active {
+                        self.tools.cleanup.rx = None;
+                        self.refresh_cleanup();
+                    } else if let Some(ToolKind::Vps) = self.tools.active {
+                        self.tools.vps.rx = None;
+                        self.refresh_vps();
+                    } else if let Some(ToolKind::Cron) = self.tools.active {
+                        self.tools.cron.rx = None;
+                        self.tools.cron.loaded = false;
+                        self.refresh_cron();
+                    } else {
+                        self.tools.audit.records = crate::audit::read(500);
+                    }
+                }
+                Tab::About => self.refresh_update_check(),
+                Tab::Setup => {}
+            },
+            Command::Help => self.open_help(),
+            Command::Quit => {
+                self.should_quit = true;
+                self.aborted = self.last_run.is_none();
+            }
+            Command::ToggleSidebar => {
+                self.sidebar_collapsed = !self.sidebar_collapsed;
+            }
+            Command::Packages => self.open_packages(),
+            Command::Presets => self.open_presets(),
+            Command::ProxyTargets => self.open_checklist(ChecklistKind::ProxyTargets),
+            Command::FirewallPresets => self.open_checklist(ChecklistKind::FirewallPresets),
         }
     }
 
@@ -1600,47 +2744,42 @@ impl App {
                     self.overlay = Some(Overlay::Help(modal));
                 }
             }
-            Overlay::Input(mut modal) => {
-                let is_ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
-                match key.code {
-                    KeyCode::Esc => {}
-                    KeyCode::Enter => {
-                        if let Some(field) = modal.key.strip_prefix("quick:").map(str::to_string) {
-                            self.apply_quick_input(&field, &modal.value);
-                        } else {
-                            let value = modal.value.trim().to_string();
-                            self.settings.set(&modal.key, value);
-                        }
+            Overlay::Input(mut modal) => match key.code {
+                KeyCode::Esc => {}
+                KeyCode::Enter => {
+                    let raw = if modal.multiline {
+                        modal.value().trim_end().to_string()
+                    } else {
+                        modal.value().trim().to_string()
+                    };
+                    if let Some(field) = modal.key.strip_prefix("quick:").map(str::to_string) {
+                        self.apply_quick_input(&field, &raw);
+                    } else {
+                        self.settings.set(&modal.key, raw);
                     }
-                    KeyCode::Backspace => {
-                        modal.value.pop();
-                        self.overlay = Some(Overlay::Input(modal));
-                    }
-                    KeyCode::Char('u') | KeyCode::Char('U') if is_ctrl => {
-                        modal.value.clear();
-                        self.overlay = Some(Overlay::Input(modal));
-                    }
-                    KeyCode::Char(c) if !is_ctrl => {
-                        modal.value.push(c);
-                        self.overlay = Some(Overlay::Input(modal));
-                    }
-                    _ => self.overlay = Some(Overlay::Input(modal)),
                 }
-            }
+                _ => {
+                    let _ = modal.input.handle_key(key);
+                    self.overlay = Some(Overlay::Input(modal));
+                }
+            },
             Overlay::Select(mut modal) => {
                 let SettingKind::Enum(options) = modal.meta.kind else {
                     return;
                 };
+                let len = options.len();
                 match key.code {
                     KeyCode::Esc => {}
-                    KeyCode::Up | KeyCode::Left => {
+                    KeyCode::Up | KeyCode::Left | KeyCode::Char('k') => {
                         if modal.selected > 0 {
                             modal.selected -= 1;
+                        } else {
+                            modal.selected = len.saturating_sub(1);
                         }
                         self.overlay = Some(Overlay::Select(modal));
                     }
-                    KeyCode::Down | KeyCode::Right | KeyCode::Tab => {
-                        if modal.selected + 1 < options.len() {
+                    KeyCode::Down | KeyCode::Right | KeyCode::Tab | KeyCode::Char('j') => {
+                        if modal.selected + 1 < len {
                             modal.selected += 1;
                         } else {
                             modal.selected = 0;
@@ -1782,7 +2921,21 @@ impl App {
                 }
             }
             Overlay::Packages(mut modal) => {
-                let count = PackagesModal::flat_items().len();
+                let row_count = modal.rows().len();
+                if modal.adding_custom {
+                    match key.code {
+                        KeyCode::Esc => {
+                            modal.adding_custom = false;
+                            modal.new_custom.clear();
+                        }
+                        KeyCode::Enter => modal.commit_custom(),
+                        _ => {
+                            let _ = modal.new_custom.handle_key(key);
+                        }
+                    }
+                    self.overlay = Some(Overlay::Packages(modal));
+                    return;
+                }
                 match key.code {
                     KeyCode::Esc => {}
                     KeyCode::Up | KeyCode::Char('k') => {
@@ -1790,7 +2943,7 @@ impl App {
                         self.overlay = Some(Overlay::Packages(modal));
                     }
                     KeyCode::Down | KeyCode::Char('j') => {
-                        if modal.cursor + 1 < count {
+                        if modal.cursor + 1 < row_count {
                             modal.cursor += 1;
                         }
                         self.overlay = Some(Overlay::Packages(modal));
@@ -1810,6 +2963,14 @@ impl App {
                         modal.selected.clear();
                         self.overlay = Some(Overlay::Packages(modal));
                     }
+                    KeyCode::Char('d') => {
+                        let rows = modal.rows();
+                        if let Some(PackageRow::Custom(name)) = rows.get(modal.cursor).cloned() {
+                            modal.custom.remove(&name);
+                            modal.cursor = modal.cursor.min(modal.rows().len().saturating_sub(1));
+                        }
+                        self.overlay = Some(Overlay::Packages(modal));
+                    }
                     KeyCode::Enter => {
                         self.settings.packages = modal.to_csv();
                         self.set_status(
@@ -1827,6 +2988,56 @@ impl App {
                     _ => self.overlay = Some(Overlay::Packages(modal)),
                 }
             }
+            Overlay::Checklist(mut modal) => {
+                let len = modal.len(&self.settings);
+                match key.code {
+                    KeyCode::Esc | KeyCode::Char('q') => {}
+                    KeyCode::Up | KeyCode::Char('k') => {
+                        modal.cursor = modal.cursor.saturating_sub(1);
+                        self.overlay = Some(Overlay::Checklist(modal));
+                    }
+                    KeyCode::Down | KeyCode::Char('j') => {
+                        if modal.cursor + 1 < len {
+                            modal.cursor += 1;
+                        }
+                        self.overlay = Some(Overlay::Checklist(modal));
+                    }
+                    KeyCode::Char(' ') | KeyCode::Enter => {
+                        let cursor = modal.cursor;
+                        modal.toggle(&mut self.settings, cursor);
+                        self.overlay = Some(Overlay::Checklist(modal));
+                    }
+                    _ => self.overlay = Some(Overlay::Checklist(modal)),
+                }
+            }
+            Overlay::Commands(mut modal) => match key.code {
+                KeyCode::Esc => {}
+                KeyCode::Up => {
+                    modal.selected = modal.selected.saturating_sub(1);
+                    self.overlay = Some(Overlay::Commands(modal));
+                }
+                KeyCode::Down => {
+                    let len = modal.filtered().len();
+                    if modal.selected + 1 < len {
+                        modal.selected += 1;
+                    }
+                    self.overlay = Some(Overlay::Commands(modal));
+                }
+                KeyCode::Enter => {
+                    let selected = modal.selected;
+                    if let Some(cmd) = modal.filtered().get(selected).copied() {
+                        self.execute_command(cmd);
+                    }
+                }
+                _ => {
+                    let before = modal.query.value().to_string();
+                    let _ = modal.query.handle_key(key);
+                    if modal.query.value() != before {
+                        modal.selected = 0;
+                    }
+                    self.overlay = Some(Overlay::Commands(modal));
+                }
+            },
         }
     }
 
@@ -1965,6 +3176,9 @@ impl App {
             KeyCode::Char('R') => self.open_reset_module_confirm(),
             KeyCode::Char('o') => self.proxy_quick_action(true),
             KeyCode::Char('f') => self.proxy_quick_action(false),
+            KeyCode::Char('t') if self.current_module() == "proxy" => {
+                self.open_checklist(ChecklistKind::ProxyTargets);
+            }
             KeyCode::Up => match self.setup.focus {
                 Focus::Modules => self.move_module_selection(false),
                 Focus::Tree => {
@@ -2273,6 +3487,9 @@ impl App {
             KeyCode::Home => self.network.selected = 0,
             KeyCode::Char('d') => self.network_delete_selected(),
             KeyCode::Char('b') => self.network_ban_selected(),
+            KeyCode::Char('p') if self.network.subview == 3 => {
+                self.open_checklist(ChecklistKind::FirewallPresets);
+            }
             KeyCode::Char('r') => {
                 self.network.rx = None;
                 self.refresh_network();
@@ -2556,20 +3773,7 @@ impl App {
                 }
             }
             KeyCode::Enter => {
-                self.quick_prefill_selected();
-                if let Some((field, label, desc)) = QUICK_FIELDS.get(self.tools.quick.selected) {
-                    let value = self.quick_current_value(field);
-                    self.overlay = Some(Overlay::Input(InputModal {
-                        title: format!("Quick Host Settings — {}", label),
-                        prompt: desc.to_string(),
-                        value,
-                        masked: *field == "password",
-                        multiline: false,
-                        key: format!("quick:{}", field),
-                    }));
-                } else {
-                    self.quick_sync_now();
-                }
+                self.quick_activate_selected();
             }
             KeyCode::Char(' ') => self.quick_sync_now(),
             KeyCode::Char('s') => self.quick_sync_now(),
@@ -2581,6 +3785,26 @@ impl App {
     }
 
     fn quick_prefill_selected(&mut self) {}
+
+    fn quick_activate_selected(&mut self) {
+        self.quick_prefill_selected();
+        if let Some((field, label, desc)) = QUICK_FIELDS.get(self.tools.quick.selected) {
+            let value = self.quick_current_value(field);
+            self.overlay = Some(Overlay::Input(InputModal {
+                title: format!("Quick Host Settings — {}", label),
+                prompt: desc.to_string(),
+                input: TextInput::new(value),
+                masked: *field == "password",
+                multiline: false,
+                key: format!("quick:{}", field),
+                env: None,
+                default: None,
+                hint: None,
+            }));
+        } else {
+            self.quick_sync_now();
+        }
+    }
 
     fn quick_current_value(&self, field: &str) -> String {
         match field {
@@ -2630,7 +3854,6 @@ impl App {
         let result = match field {
             "hostname" => crate::quick::set_hostname(&mut ctx, value),
             "hosts" => {
-                let hostname = value.split_whitespace().nth(1).unwrap_or("").to_string();
                 let entry_line = crate::quick::parse_hosts(value);
                 let entry = entry_line.into_iter().find_map(|l| match l {
                     crate::quick::HostsLine::Entry(e) => Some(e),
@@ -2655,7 +3878,6 @@ impl App {
                         if !replaced {
                             lines.push(crate::quick::HostsLine::Entry(entry));
                         }
-                        let _ = hostname;
                         crate::quick::set_hosts(&mut ctx, &lines)
                     }
                     _ => Err(anyhow::anyhow!(
@@ -3359,6 +4581,7 @@ impl App {
         self.last_run = Some(finished.clone());
         self.runner = None;
         self.active_tab = Tab::System;
+        self.section = Section::Health;
         self.system_state.subview = 1;
         self.system_state.scroll = 0;
         if ssh_guard_armed && !self.dry_run && modules::ssh::guard_active() {
@@ -3393,7 +4616,6 @@ impl App {
         } else {
             self.set_status("Finished with errors", StatusKind::Error);
         }
-        let _ = full_uninstall;
     }
 
     pub fn poll_overlays(&mut self) {
@@ -3515,9 +4737,13 @@ mod tests {
         assert!(!modal.selected.contains("tmux"));
         // Custom entries live outside the curated checklist but are kept.
         assert!(modal.custom.contains("custom-tool"));
-        let tmux_idx = PackagesModal::flat_items()
+        let tmux_idx = modal
+            .rows()
             .iter()
-            .position(|item| item.name == "tmux")
+            .position(|row| match row {
+                PackageRow::Item(gi, ii) => crate::pkglist::GROUPS[*gi].items[*ii].name == "tmux",
+                _ => false,
+            })
             .unwrap();
         modal.cursor = tmux_idx;
         modal.toggle();
@@ -3536,5 +4762,58 @@ mod tests {
         assert!(modal.to_csv().contains("custom-tool"));
         modal.selected.clear();
         assert_eq!(modal.to_csv(), "custom-tool");
+    }
+
+    #[test]
+    fn command_palette_filters_by_label_and_description() {
+        let mut modal = CommandModal::new();
+        assert_eq!(modal.filtered().len(), Command::ALL.len());
+        modal.query.handle_paste("proxy");
+        assert!(modal.filtered().contains(&Command::ProxyTargets));
+        assert!(!modal.filtered().contains(&Command::Quit));
+        modal.query.clear();
+        modal.query.handle_paste("sidebar");
+        assert!(modal.filtered().contains(&Command::ToggleSidebar));
+        modal.query.clear();
+        modal.query.handle_paste("firewall");
+        let hits = modal.filtered();
+        assert!(hits.contains(&Command::Section(Section::Firewall)));
+        assert!(hits.contains(&Command::FirewallPresets));
+        modal.query.clear();
+        modal.query.handle_paste("no-such-command-zzz");
+        assert!(modal.filtered().is_empty());
+    }
+
+    #[test]
+    fn checklist_modal_toggles_proxy_targets_and_firewall_presets() {
+        let mut settings = Settings::default();
+        let proxy = ChecklistModal {
+            kind: ChecklistKind::ProxyTargets,
+            cursor: 0,
+        };
+        assert!(proxy.entries(&settings)[0].checked);
+        proxy.toggle(&mut settings, 0);
+        assert!(!crate::config::is_truthy(&settings.proxy_apt));
+        assert!(!proxy.entries(&settings)[0].checked);
+        proxy.toggle(&mut settings, 0);
+        assert!(crate::config::is_truthy(&settings.proxy_apt));
+
+        let firewall = ChecklistModal {
+            kind: ChecklistKind::FirewallPresets,
+            cursor: 0,
+        };
+        let web_idx = FIREWALL_PRESETS
+            .iter()
+            .position(|p| p.name == "Web")
+            .unwrap();
+        assert!(!firewall.entries(&settings)[web_idx].checked);
+        firewall.toggle(&mut settings, web_idx);
+        let entry = &firewall.entries(&settings)[web_idx];
+        assert!(entry.checked);
+        assert_eq!(entry.detail, "ports: 80/tcp, 443/tcp");
+        assert!(settings.firewall_ports.contains("443/tcp"));
+        firewall.toggle(&mut settings, web_idx);
+        assert!(!firewall.entries(&settings)[web_idx].checked);
+        assert!(!settings.firewall_ports.contains("443/tcp"));
     }
 }

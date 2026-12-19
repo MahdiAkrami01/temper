@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
-use crate::config;
 use crate::tui::app::{App, ConfigFile};
+use crate::tui::hitmap::ScrollArea;
 use crate::tui::theme;
 use crate::tui::widgets::wrap_text;
 use ratatui::layout::Rect;
@@ -65,6 +65,8 @@ pub fn render(frame: &mut Frame, area: Rect, app: &mut App) {
     }
     let inner_h = inner.height as usize;
     let max_scroll = lines.len().saturating_sub(inner_h);
+    app.scroll_max.insert(ScrollArea::ToolsBody, max_scroll);
+    app.hitmap.add_scroll(inner, ScrollArea::ToolsBody);
     if app.config_view.scroll > max_scroll {
         app.config_view.scroll = max_scroll;
     }
@@ -72,5 +74,4 @@ pub fn render(frame: &mut Frame, area: Rect, app: &mut App) {
         .style(theme::base())
         .scroll((app.config_view.scroll.min(u16::MAX as usize) as u16, 0));
     frame.render_widget(paragraph, inner);
-    let _ = config::default_state_path();
 }

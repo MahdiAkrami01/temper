@@ -11,7 +11,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 #[derive(Debug, Clone, Default)]
 #[allow(dead_code)]
-pub struct MetricsSnapshot {
+pub struct SystemMetrics {
     pub cpu_pct: f32,
     pub steal_pct: f32,
     pub ram_pct: f32,
@@ -29,6 +29,53 @@ pub struct MetricsSnapshot {
     pub rx_bps: f64,
     pub tx_bps: f64,
     pub updated_ms: u64,
+}
+
+/// Format a gauge heading as `Title  used / total  (XX%)`.
+pub fn gauge_title(label: &str, used: &str, total: &str, pct: f32) -> String {
+    format!(
+        "{}  {} / {}  ({:.0}%)",
+        label,
+        used,
+        total,
+        pct.clamp(0.0, 100.0)
+    )
+}
+
+impl SystemMetrics {
+    pub fn swap_configured(&self) -> bool {
+        self.swap_total_mb > 0
+    }
+
+    pub fn ram_title(&self) -> String {
+        gauge_title(
+            "RAM",
+            &crate::sys::format_mb(self.ram_used_mb),
+            &crate::sys::format_mb(self.ram_total_mb),
+            self.ram_pct,
+        )
+    }
+
+    pub fn swap_title(&self) -> String {
+        if !self.swap_configured() {
+            return "Swap / ZRAM — Not configured".to_string();
+        }
+        gauge_title(
+            "Swap / ZRAM",
+            &crate::sys::format_mb(self.swap_used_mb),
+            &crate::sys::format_mb(self.swap_total_mb),
+            self.swap_pct,
+        )
+    }
+
+    pub fn disk_title(&self) -> String {
+        gauge_title(
+            "Disk /",
+            &format!("{:.1} GiB", self.disk_used_gb),
+            &format!("{:.1} GiB", self.disk_total_gb),
+            self.disk_pct,
+        )
+    }
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -231,7 +278,7 @@ fn read_disk() -> (f32, f64, f64) {
     )
 }
 
-fn sample(prev_cpu: &mut Option<CpuTimes>, prev_net: &mut Option<(u64, u64)>) -> MetricsSnapshot {
+fn sample(prev_cpu: &mut Option<CpuTimes>, prev_net: &mut Option<(u64, u64)>) -> SystemMetrics {
     let cur_cpu = read_cpu();
     let (cpu_pct, steal_pct) = match (prev_cpu.as_ref(), cur_cpu.as_ref()) {
         (Some(p), Some(c)) => cpu_delta(*p, *c),
@@ -273,7 +320,7 @@ fn sample(prev_cpu: &mut Option<CpuTimes>, prev_net: &mut Option<(u64, u64)>) ->
     };
     *prev_net = Some((rx, tx));
 
-    MetricsSnapshot {
+    SystemMetrics {
         cpu_pct: cpu_pct.clamp(0.0, 100.0),
         steal_pct: steal_pct.clamp(0.0, 100.0),
         ram_pct: ram_pct.clamp(0.0, 100.0),
@@ -294,7 +341,7 @@ fn sample(prev_cpu: &mut Option<CpuTimes>, prev_net: &mut Option<(u64, u64)>) ->
     }
 }
 
-static SNAPSHOT: OnceLock<Mutex<MetricsSnapshot>> = OnceLock::new();
+static SNAPSHOT: OnceLock<Mutex<SystemMetrics>> = OnceLock::new();
 static STARTED: Once = Once::new();
 
 /// Start the background sampler. Safe to call repeatedly; only the first call
@@ -327,7 +374,7 @@ pub fn start() {
 }
 
 /// Read the latest snapshot. Starts the sampler on first use.
-pub fn snapshot() -> MetricsSnapshot {
+pub fn snapshot() -> SystemMetrics {
     start();
     SNAPSHOT
         .get()
@@ -428,5 +475,39 @@ Inter-|   Receive                                                |  Transmit
         assert_eq!(level(10.0), 0);
         assert_eq!(level(70.0), 1);
         assert_eq!(level(95.0), 2);
+    }
+
+    #[test]
+    fn unified_snapshot_formats_gauges_consistently() {
+        let snap = SystemMetrics {
+            ram_used_mb: 2048,
+            ram_total_mb: 4096,
+            ram_pct: 50.0,
+            swap_total_mb: 0,
+            disk_used_gb: 12.5,
+            disk_total_gb: 50.0,
+            disk_pct: 25.0,
+            ..SystemMetrics::default()
+        };
+        assert!(snap.ram_title().contains("2.0 GiB / 4.0 GiB"));
+        assert!(snap.ram_title().contains("(50%)"));
+        assert!(!snap.swap_configured());
+        assert_eq!(snap.swap_title(), "Swap / ZRAM — Not configured");
+        assert!(snap.disk_title().contains("12.5 GiB / 50.0 GiB"));
+        assert!(snap.disk_title().contains("(25%)"));
+
+        let configured = SystemMetrics {
+            swap_used_mb: 512,
+            swap_total_mb: 2048,
+            swap_pct: 25.0,
+            ..snap.clone()
+        };
+        assert!(configured.swap_configured());
+        assert!(configured.swap_title().contains("512 MiB / 2.0 GiB"));
+        assert!(configured.swap_title().contains("(25%)"));
+        assert_eq!(
+            gauge_title("Disk /", "12.5 GiB", "50.0 GiB", 25.0),
+            configured.disk_title()
+        );
     }
 }

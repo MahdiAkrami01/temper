@@ -108,10 +108,6 @@ pub const MODULE_INFOS: &[ModuleInfo] = &[
     },
 ];
 
-pub const TABS: &[&str] = &[
-    "System", "Setup", "Services", "Network", "Logs", "Tools", "About",
-];
-
 pub fn module_info(key: &str) -> Option<&'static ModuleInfo> {
     MODULE_INFOS.iter().find(|m| m.key == key)
 }

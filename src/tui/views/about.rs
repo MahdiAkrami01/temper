@@ -2,13 +2,14 @@
 
 use crate::config;
 use crate::tui::app::App;
+use crate::tui::hitmap::ScrollArea;
 use crate::tui::theme;
 use ratatui::layout::Rect;
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Paragraph, Wrap};
 use ratatui::Frame;
 
-pub fn render(frame: &mut Frame, area: Rect, app: &App) {
+pub fn render(frame: &mut Frame, area: Rect, app: &mut App) {
     let block = Block::default()
         .borders(Borders::ALL)
         .border_style(theme::border_focus())
@@ -16,6 +17,8 @@ pub fn render(frame: &mut Frame, area: Rect, app: &App) {
         .title(Span::styled(" About temper ", theme::accent()));
     let inner = block.inner(area);
     frame.render_widget(block, area);
+    app.hitmap.add_scroll(inner, ScrollArea::ToolsBody);
+    app.scroll_max.insert(ScrollArea::ToolsBody, 0);
     let version = env!("CARGO_PKG_VERSION");
     let update_text = {
         let st = &app.tools.update;

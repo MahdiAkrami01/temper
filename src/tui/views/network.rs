@@ -1,9 +1,10 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
 use crate::tui::app::App;
+use crate::tui::hitmap::{HitAction, ScrollArea};
 use crate::tui::theme;
-use ratatui::layout::{Constraint, Layout, Rect};
-use ratatui::style::{Modifier, Style};
+use ratatui::layout::Rect;
+use ratatui::style::Style;
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Paragraph};
 use ratatui::Frame;
@@ -34,34 +35,6 @@ fn subview_label(idx: usize) -> &'static str {
     }
 }
 
-fn render_subview_bar(frame: &mut Frame, area: Rect, app: &App) {
-    let g = app.glyphs;
-    let sep = if g.utf8 { " │ " } else { " | " };
-    let mut spans: Vec<Span> = vec![Span::styled(" ", theme::base())];
-    for idx in 0..5 {
-        if idx > 0 {
-            spans.push(Span::styled(sep, theme::dim()));
-        }
-        let style = if idx == app.network.subview {
-            Style::default()
-                .fg(theme::ACCENT)
-                .add_modifier(Modifier::BOLD)
-        } else {
-            theme::muted()
-        };
-        spans.push(Span::styled(subview_label(idx), style));
-    }
-    let used: usize = (0..5).map(|i| subview_label(i).len()).sum::<usize>() + 4 * 3 + 1;
-    let hint = "  ←/→ section • d delete rule • b ban IP • r refresh";
-    if used + hint.chars().count() <= area.width as usize {
-        spans.push(Span::styled(hint, theme::dim()));
-    }
-    frame.render_widget(
-        Paragraph::new(Line::from(spans)).style(theme::base()),
-        Rect::new(area.x, area.y, area.width, 1),
-    );
-}
-
 struct TableShell {
     header: String,
     lines: Vec<(String, Style)>,
@@ -81,9 +54,7 @@ fn selected_offset(selected: usize, len: usize, view_rows: usize, scroll: usize)
     }
 }
 
-pub fn render(frame: &mut Frame, area: Rect, app: &App) {
-    let chunks = Layout::vertical([Constraint::Length(1), Constraint::Min(0)]).split(area);
-    render_subview_bar(frame, chunks[0], app);
+pub fn render(frame: &mut Frame, area: Rect, app: &mut App) {
     let subview = app.network.subview;
     let block = Block::default()
         .borders(Borders::ALL)
@@ -93,8 +64,8 @@ pub fn render(frame: &mut Frame, area: Rect, app: &App) {
             format!(" Network — {} ", subview_label(subview)),
             theme::accent(),
         ));
-    let inner = block.inner(chunks[1]);
-    frame.render_widget(block, chunks[1]);
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
     let Some(snap) = &app.network.snapshot else {
         frame.render_widget(
             Paragraph::new(Line::from(Span::styled(
@@ -107,7 +78,6 @@ pub fn render(frame: &mut Frame, area: Rect, app: &App) {
         return;
     };
     let width = inner.width.saturating_sub(1).max(1) as usize;
-    let height = inner.height as usize;
     let selected = app.network.selected;
     let scroll = app.network.scroll;
     let mut lines: Vec<Line> = Vec::new();
@@ -280,19 +250,56 @@ pub fn render(frame: &mut Frame, area: Rect, app: &App) {
         }
     };
 
+    let inner_h = inner.height as usize;
     let header_lines: Vec<&str> = table.header.lines().collect();
     for h in &header_lines {
         lines.push(Line::from(Span::styled(h.to_string(), theme::bold())));
     }
-    let view_rows = height.saturating_sub(header_lines.len()).max(1);
+    let presets_row = subview == 3 && inner_h > header_lines.len() + 2;
+    let reserved = header_lines.len() + usize::from(presets_row);
+    let view_rows = inner_h.saturating_sub(reserved).max(1);
     let body_len = table.lines.len();
     let offset = selected_offset(selected, body_len, view_rows, scroll);
+    let max_scroll = body_len.saturating_sub(view_rows);
+    app.scroll_max.insert(ScrollArea::Network, max_scroll);
+    app.hitmap.add_scroll(inner, ScrollArea::Network);
     if body_len == 0 {
         lines.push(Line::from(Span::styled("  (no entries)", theme::muted())));
     } else {
-        for (text, style) in table.lines.into_iter().skip(offset).take(view_rows) {
+        let mut rel = 0u16;
+        for (idx, (text, style)) in table
+            .lines
+            .into_iter()
+            .enumerate()
+            .skip(offset)
+            .take(view_rows)
+        {
             lines.push(Line::from(Span::styled(text, style)));
+            if idx < body_len {
+                app.hitmap.add(
+                    Rect::new(
+                        inner.x,
+                        inner.y + header_lines.len() as u16 + rel,
+                        inner.width,
+                        1,
+                    ),
+                    HitAction::NetworkRow(idx),
+                );
+            }
+            rel = rel.saturating_add(1);
         }
+    }
+    if presets_row {
+        let y = inner.y + inner.height.saturating_sub(1);
+        let label = " [p] Firewall Presets — click to toggle port groups ";
+        frame.render_widget(
+            Paragraph::new(Line::from(Span::styled(label, theme::accent()))).style(theme::base()),
+            Rect::new(inner.x, y, inner.width, 1),
+        );
+        app.hitmap.add(
+            Rect::new(inner.x, y, inner.width, 1),
+            HitAction::OpenFirewallPresets,
+        );
     }
     frame.render_widget(Paragraph::new(lines).style(theme::base()), inner);
 }

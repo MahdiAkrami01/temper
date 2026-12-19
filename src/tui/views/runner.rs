@@ -2,6 +2,7 @@
 
 use crate::sys::LogLevel;
 use crate::tui::app::{App, RunStatus};
+use crate::tui::hitmap::ScrollArea;
 use crate::tui::theme;
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::text::{Line, Span};
@@ -141,6 +142,8 @@ pub fn render(frame: &mut Frame, area: Rect, app: &mut App) {
         return;
     }
     let max_start = r.logs.len().saturating_sub(view_h);
+    app.scroll_max.insert(ScrollArea::Runner, max_start);
+    app.hitmap.add_scroll(log_inner, ScrollArea::Runner);
     let start = if r.auto_scroll {
         max_start
     } else {

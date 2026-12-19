@@ -2,6 +2,7 @@
 
 use crate::health::Status;
 use crate::tui::app::App;
+use crate::tui::hitmap::ScrollArea;
 use crate::tui::theme;
 use crate::tui::widgets::wrap_text;
 use ratatui::layout::Rect;
@@ -97,6 +98,8 @@ pub fn render(frame: &mut Frame, area: Rect, app: &mut App) {
 
     let inner_h = inner.height as usize;
     let max_scroll = lines.len().saturating_sub(inner_h);
+    app.scroll_max.insert(ScrollArea::Health, max_scroll);
+    app.hitmap.add_scroll(inner, ScrollArea::Health);
     if app.health.scroll > max_scroll {
         app.health.scroll = max_scroll;
     }

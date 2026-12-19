@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
 use crate::tui::app::{App, ToolKind, QUICK_FIELDS, TOOL_ITEMS};
+use crate::tui::hitmap::{HitAction, ScrollArea};
 use crate::tui::theme;
 use ratatui::layout::Rect;
 use ratatui::text::{Line, Span};
@@ -33,7 +34,7 @@ fn frame_block(title: &str) -> Block<'static> {
         ))
 }
 
-fn render_menu(frame: &mut Frame, area: Rect, app: &App) {
+fn render_menu(frame: &mut Frame, area: Rect, app: &mut App) {
     let block = frame_block("Tools — server utilities");
     let inner = block.inner(area);
     frame.render_widget(block, area);
@@ -43,7 +44,9 @@ fn render_menu(frame: &mut Frame, area: Rect, app: &App) {
         theme::muted(),
     ))];
     lines.push(Line::from(""));
-    for (idx, (kind, name, desc)) in TOOL_ITEMS.iter().enumerate() {
+    app.scroll_max.insert(ScrollArea::ToolsMenu, 0);
+    app.hitmap.add_scroll(inner, ScrollArea::ToolsMenu);
+    for (idx, (_, name, desc)) in TOOL_ITEMS.iter().enumerate() {
         let selected = idx == app.tools.selected;
         let marker = if selected { "›" } else { " " };
         let style = if selected {
@@ -51,7 +54,13 @@ fn render_menu(frame: &mut Frame, area: Rect, app: &App) {
         } else {
             theme::base()
         };
-        let _ = kind;
+        let line_idx = lines.len();
+        if (line_idx as u16) < inner.height {
+            app.hitmap.add(
+                Rect::new(inner.x, inner.y + line_idx as u16, inner.width, 1),
+                HitAction::ToolsItem(idx),
+            );
+        }
         lines.push(Line::from(Span::styled(
             format!(
                 " {} {:<26} {}",
@@ -65,10 +74,12 @@ fn render_menu(frame: &mut Frame, area: Rect, app: &App) {
     frame.render_widget(Paragraph::new(lines).style(theme::base()), inner);
 }
 
-fn render_quick(frame: &mut Frame, area: Rect, app: &App) {
+fn render_quick(frame: &mut Frame, area: Rect, app: &mut App) {
     let block = frame_block("Quick Host Settings — safe, backed up and audited");
     let inner = block.inner(area);
     frame.render_widget(block, area);
+    app.scroll_max.insert(ScrollArea::ToolsBody, 0);
+    app.hitmap.add_scroll(inner, ScrollArea::ToolsBody);
     let width = inner.width.saturating_sub(1).max(1) as usize;
     let mut lines: Vec<Line> = vec![Line::from(Span::styled(
         " Each change backs up the file and records an audit entry. Enter edits the highlighted field.",
@@ -107,6 +118,13 @@ fn render_quick(frame: &mut Frame, area: Rect, app: &App) {
             theme::base()
         };
         let val = current(field);
+        let line_idx = lines.len();
+        if (line_idx as u16) < inner.height {
+            app.hitmap.add(
+                Rect::new(inner.x, inner.y + line_idx as u16, inner.width, 1),
+                HitAction::QuickRow(idx),
+            );
+        }
         lines.push(Line::from(Span::styled(
             format!(
                 " {} {:<18} {}   [{}]",
@@ -119,6 +137,13 @@ fn render_quick(frame: &mut Frame, area: Rect, app: &App) {
         )));
     }
     let sync_selected = app.tools.quick.selected == QUICK_FIELDS.len();
+    let line_idx = lines.len();
+    if (line_idx as u16) < inner.height {
+        app.hitmap.add(
+            Rect::new(inner.x, inner.y + line_idx as u16, inner.width, 1),
+            HitAction::QuickRow(QUICK_FIELDS.len()),
+        );
+    }
     lines.push(Line::from(Span::styled(
         format!(
             " {} {:<18} Trigger immediate clock synchronisation",
@@ -134,7 +159,7 @@ fn render_quick(frame: &mut Frame, area: Rect, app: &App) {
     frame.render_widget(Paragraph::new(lines).style(theme::base()), inner);
 }
 
-fn render_cron(frame: &mut Frame, area: Rect, app: &App) {
+fn render_cron(frame: &mut Frame, area: Rect, app: &mut App) {
     let entries = &app.tools.cron.entries;
     let block = frame_block(&format!(
         "Cron Jobs — {} schedule(s), read-only",
@@ -142,6 +167,7 @@ fn render_cron(frame: &mut Frame, area: Rect, app: &App) {
     ));
     let inner = block.inner(area);
     frame.render_widget(block, area);
+    app.hitmap.add_scroll(inner, ScrollArea::ToolsBody);
     let width = inner.width.saturating_sub(1).max(1) as usize;
     let height = inner.height as usize;
     let mut lines: Vec<Line> = Vec::new();
@@ -151,6 +177,7 @@ fn render_cron(frame: &mut Frame, area: Rect, app: &App) {
     )));
     lines.push(Line::from(""));
     if !app.tools.cron.loaded && app.tools.cron.rx.is_some() {
+        app.scroll_max.insert(ScrollArea::ToolsBody, 0);
         frame.render_widget(Paragraph::new(lines).style(theme::base()), inner);
         return;
     }
@@ -159,16 +186,21 @@ fn render_cron(frame: &mut Frame, area: Rect, app: &App) {
             " No cron jobs found.",
             theme::muted(),
         )));
+        app.scroll_max.insert(ScrollArea::ToolsBody, 0);
         frame.render_widget(Paragraph::new(lines).style(theme::base()), inner);
         return;
     }
     let view_rows = height.saturating_sub(3).max(1);
     let selected = app.tools.cron.selected.min(entries.len() - 1);
-    let offset = if selected >= view_rows {
+    let offset = if selected >= app.tools.cron.scroll + view_rows {
         selected + 1 - view_rows
     } else {
-        0
+        app.tools.cron.scroll.min(selected)
     };
+    app.scroll_max.insert(
+        ScrollArea::ToolsBody,
+        entries.len().saturating_sub(view_rows),
+    );
     let cmd_w = width.saturating_sub(12 + 1 + 30 + 1 + 24 + 1).max(6);
     for (idx, entry) in entries.iter().enumerate().skip(offset).take(view_rows) {
         let style = if idx == selected {
@@ -178,6 +210,10 @@ fn render_cron(frame: &mut Frame, area: Rect, app: &App) {
         } else {
             theme::muted()
         };
+        app.hitmap.add(
+            Rect::new(inner.x, inner.y + (lines.len() as u16), inner.width, 1),
+            HitAction::CronRow(idx),
+        );
         let status = if entry.enabled {
             "enabled "
         } else {
@@ -203,7 +239,7 @@ fn render_cron(frame: &mut Frame, area: Rect, app: &App) {
     frame.render_widget(Paragraph::new(lines).style(theme::base()), inner);
 }
 
-fn render_cleanup(frame: &mut Frame, area: Rect, app: &App) {
+fn render_cleanup(frame: &mut Frame, area: Rect, app: &mut App) {
     let title = if app.dry_run {
         "Disk Cleanup — [DRY-RUN] scan preview"
     } else {
@@ -212,6 +248,8 @@ fn render_cleanup(frame: &mut Frame, area: Rect, app: &App) {
     let block = frame_block(title);
     let inner = block.inner(area);
     frame.render_widget(block, area);
+    app.hitmap.add_scroll(inner, ScrollArea::ToolsBody);
+    app.scroll_max.insert(ScrollArea::ToolsBody, 0);
     let width = inner.width.saturating_sub(1).max(1) as usize;
     let height = inner.height as usize;
     let Some(plan) = &app.tools.cleanup.plan else {
@@ -289,6 +327,13 @@ fn render_cleanup(frame: &mut Frame, area: Rect, app: &App) {
                 trunc(&cand.target, 44),
                 trunc(&cand.detail, width.saturating_sub(82)),
             );
+            let line_y = inner.y + lines.len() as u16;
+            if lines.len() < height {
+                app.hitmap.add(
+                    Rect::new(inner.x, line_y, inner.width, 1),
+                    HitAction::CleanupRow(idx),
+                );
+            }
             lines.push(Line::from(Span::styled(text, style)));
         }
     }
@@ -301,13 +346,15 @@ fn render_cleanup(frame: &mut Frame, area: Rect, app: &App) {
     frame.render_widget(Paragraph::new(lines).style(theme::base()), inner);
 }
 
-fn render_vps(frame: &mut Frame, area: Rect, app: &App) {
+fn render_vps(frame: &mut Frame, area: Rect, app: &mut App) {
     let block = frame_block("VPS Diagnostics — read-only host details");
     let inner = block.inner(area);
     frame.render_widget(block, area);
+    app.hitmap.add_scroll(inner, ScrollArea::ToolsBody);
     let width = inner.width.saturating_sub(1).max(1) as usize;
     let height = inner.height as usize;
     let Some(info) = &app.tools.vps.info else {
+        app.scroll_max.insert(ScrollArea::ToolsBody, 0);
         frame.render_widget(
             Paragraph::new(Line::from(Span::styled(
                 " Collecting hardware, virtualization, disk and kernel diagnostics…",
@@ -371,6 +418,7 @@ fn render_vps(frame: &mut Frame, area: Rect, app: &App) {
         ]));
     }
     let max_scroll = lines.len().saturating_sub(height);
+    app.scroll_max.insert(ScrollArea::ToolsBody, max_scroll);
     let scroll = app.tools.vps.scroll.min(max_scroll);
     frame.render_widget(
         Paragraph::new(lines)
@@ -380,7 +428,7 @@ fn render_vps(frame: &mut Frame, area: Rect, app: &App) {
     );
 }
 
-fn render_audit(frame: &mut Frame, area: Rect, app: &App) {
+fn render_audit(frame: &mut Frame, area: Rect, app: &mut App) {
     let filter = app.tools.audit.filter;
     let records = crate::audit::filter(&app.tools.audit.records, "", filter);
     let block = frame_block(&format!(
@@ -390,6 +438,7 @@ fn render_audit(frame: &mut Frame, area: Rect, app: &App) {
     ));
     let inner = block.inner(area);
     frame.render_widget(block, area);
+    app.hitmap.add_scroll(inner, ScrollArea::ToolsBody);
     let width = inner.width.saturating_sub(1).max(1) as usize;
     let height = inner.height as usize;
     let mut lines: Vec<Line> = Vec::new();
@@ -401,12 +450,17 @@ fn render_audit(frame: &mut Frame, area: Rect, app: &App) {
         theme::bold(),
     )));
     if records.is_empty() {
+        app.scroll_max.insert(ScrollArea::ToolsBody, 0);
         lines.push(Line::from(Span::styled(
             "  No audit records yet. Changes made by temper are appended here.",
             theme::muted(),
         )));
     } else {
         let view_rows = height.saturating_sub(1).max(1);
+        app.scroll_max.insert(
+            ScrollArea::ToolsBody,
+            records.len().saturating_sub(view_rows),
+        );
         let selected = app.tools.audit.selected.min(records.len() - 1);
         let offset = app.tools.audit.scroll.min(selected);
         let start = if selected >= offset + view_rows {
@@ -434,16 +488,24 @@ fn render_audit(frame: &mut Frame, area: Rect, app: &App) {
                 trunc(&rec.status, 8),
                 trunc(&rec.detail, detail_w),
             );
+            if lines.len() < height {
+                app.hitmap.add(
+                    Rect::new(inner.x, inner.y + lines.len() as u16, inner.width, 1),
+                    HitAction::AuditRow(idx),
+                );
+            }
             lines.push(Line::from(Span::styled(text, style)));
         }
     }
     frame.render_widget(Paragraph::new(lines).style(theme::base()), inner);
 }
 
-fn render_update(frame: &mut Frame, area: Rect, app: &App) {
+fn render_update(frame: &mut Frame, area: Rect, app: &mut App) {
     let block = frame_block("Self-Update — signed GitHub release assets");
     let inner = block.inner(area);
     frame.render_widget(block, area);
+    app.hitmap.add_scroll(inner, ScrollArea::ToolsBody);
+    app.scroll_max.insert(ScrollArea::ToolsBody, 0);
     let width = inner.width.saturating_sub(1).max(1) as usize;
     let st = &app.tools.update;
     let mut lines: Vec<Line> = vec![

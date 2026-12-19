@@ -2,6 +2,7 @@
 
 use crate::sys::MODULE_ORDER;
 use crate::tui::app::App;
+use crate::tui::hitmap::{HitAction, ScrollArea};
 use crate::tui::meta;
 use crate::tui::theme;
 use crate::uninstall;
@@ -19,6 +20,8 @@ pub fn render(frame: &mut Frame, area: Rect, app: &mut App) {
         .title(Span::styled(" Revert / Uninstall ", theme::accent()));
     let inner = block.inner(chunks[0]);
     frame.render_widget(block, chunks[0]);
+    app.hitmap.add_scroll(inner, ScrollArea::ToolsBody);
+    app.scroll_max.insert(ScrollArea::ToolsBody, 0);
     let mut lines: Vec<Line> = Vec::new();
     lines.push(Line::from(Span::styled(
         " Toggle modules to revert, then press r to review. Press u for a full uninstall.",
@@ -58,18 +61,35 @@ pub fn render(frame: &mut Frame, area: Rect, app: &mut App) {
         } else {
             theme::muted()
         };
+        if lines.len() < inner.height as usize {
+            app.hitmap.add(
+                Rect::new(inner.x, inner.y + lines.len() as u16, inner.width, 1),
+                HitAction::RevertRow(idx),
+            );
+        }
         lines.push(Line::from(Span::styled(text, style)));
     }
     let purge_focused = app.revert.index == MODULE_ORDER.len();
+    let purge_mark = if app.revert.purge_packages {
+        g.box_checked()
+    } else {
+        g.box_unchecked()
+    };
     let purge_text = format!(
-        " [{}] Also remove packages installed by temper [{}]",
-        if app.revert.purge_packages { "x" } else { " " },
+        " {} Also remove packages installed by temper  [{}]",
+        purge_mark,
         if app.revert.purge_packages {
             "ON"
         } else {
             "OFF"
         }
     );
+    if lines.len() < inner.height as usize {
+        app.hitmap.add(
+            Rect::new(inner.x, inner.y + lines.len() as u16, inner.width, 1),
+            HitAction::RevertRow(MODULE_ORDER.len()),
+        );
+    }
     lines.push(Line::from(Span::styled(
         purge_text,
         if purge_focused {
@@ -94,6 +114,15 @@ pub fn render(frame: &mut Frame, area: Rect, app: &mut App) {
         .title(Span::styled(" Actions ", theme::bold()));
     let action_inner = action_block.inner(chunks[1]);
     frame.render_widget(action_block, chunks[1]);
+    for (line_idx, key) in [(0u16, "Space"), (1, "r"), (2, "u"), (3, "p")] {
+        let y = action_inner.y + line_idx;
+        if y < action_inner.y + action_inner.height {
+            app.hitmap.add(
+                Rect::new(action_inner.x, y, 9.min(action_inner.width), 1),
+                HitAction::FooterKey(key.to_string()),
+            );
+        }
+    }
     let selected_count = app.revert.selected.iter().filter(|b| **b).count();
     let actions = vec![
         Line::from(vec![

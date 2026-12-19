@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
 use crate::tui::app::App;
+use crate::tui::hitmap::{HitAction, ScrollArea};
 use crate::tui::theme;
 use ratatui::layout::Rect;
 use ratatui::text::{Line, Span};
@@ -22,7 +23,7 @@ fn trunc(text: &str, max: usize) -> String {
     }
 }
 
-pub fn render(frame: &mut Frame, area: Rect, app: &App) {
+pub fn render(frame: &mut Frame, area: Rect, app: &mut App) {
     let block = Block::default()
         .borders(Borders::ALL)
         .border_style(theme::border_focus())
@@ -59,6 +60,15 @@ pub fn render(frame: &mut Frame, area: Rect, app: &App) {
     let offset = selected
         .saturating_sub(view_rows.saturating_sub(1))
         .max(app.services.scroll.min(selected));
+    let max_scroll = app.services.rows.len().saturating_sub(view_rows);
+    app.scroll_max.insert(ScrollArea::Services, max_scroll);
+    app.hitmap.add_scroll(inner, ScrollArea::Services);
+    let visible_rows = app
+        .services
+        .rows
+        .len()
+        .saturating_sub(offset)
+        .min(view_rows);
     let enabled_w = 9usize;
     let unit_w = 30usize;
     let desc_w = width
@@ -91,6 +101,12 @@ pub fn render(frame: &mut Frame, area: Rect, app: &App) {
             theme::muted()
         };
         lines.push(Line::from(Span::styled(text, style)));
+    }
+    for rel in 0..visible_rows {
+        app.hitmap.add(
+            Rect::new(inner.x, inner.y + 1 + rel as u16, inner.width, 1),
+            HitAction::ServiceRow(offset + rel),
+        );
     }
     frame.render_widget(Paragraph::new(lines).style(theme::base()), inner);
 }

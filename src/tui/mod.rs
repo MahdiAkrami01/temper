@@ -2,6 +2,7 @@
 
 pub mod app;
 pub mod glyphs;
+pub mod hitmap;
 pub mod meta;
 pub mod theme;
 pub mod views;
@@ -79,31 +80,48 @@ impl Drop for TerminalGuard {
 
 fn draw(frame: &mut ratatui::Frame, app: &mut App) {
     let area = frame.area();
+    app.hitmap.clear();
     let chunks = Layout::vertical([
-        Constraint::Length(1),
-        Constraint::Length(2),
+        Constraint::Length(3),
         Constraint::Min(0),
-        Constraint::Length(1),
-        Constraint::Length(1),
+        Constraint::Length(4),
     ])
     .split(area);
     widgets::render_header(frame, chunks[0], app);
-    widgets::render_tab_bar(frame, chunks[1], app);
+    let sidebar_width = if app.sidebar_collapsed {
+        5
+    } else if area.width < 72 {
+        0
+    } else {
+        24
+    };
+    let body = if sidebar_width == 0 {
+        Layout::horizontal([Constraint::Min(0)]).split(chunks[1])
+    } else {
+        Layout::horizontal([Constraint::Length(sidebar_width), Constraint::Min(0)]).split(chunks[1])
+    };
+    let content_area = if sidebar_width == 0 {
+        body[0]
+    } else {
+        widgets::render_sidebar(frame, body[0], app);
+        body[1]
+    };
+    let main = Layout::vertical([Constraint::Length(3), Constraint::Min(0)]).split(content_area);
+    widgets::render_subtabs(frame, main[0], app);
     if app.runner.is_some() {
-        views::runner::render(frame, chunks[2], app);
+        views::runner::render(frame, main[1], app);
     } else {
         match app.active_tab {
-            app::Tab::System => views::system::render(frame, chunks[2], app),
-            app::Tab::Setup => views::setup::render(frame, chunks[2], app),
-            app::Tab::Services => views::services::render(frame, chunks[2], app),
-            app::Tab::Network => views::network::render(frame, chunks[2], app),
-            app::Tab::Logs => views::logs::render(frame, chunks[2], app),
-            app::Tab::Tools => views::tools::render(frame, chunks[2], app),
-            app::Tab::About => views::about::render(frame, chunks[2], app),
+            app::Tab::System => views::system::render(frame, main[1], app),
+            app::Tab::Setup => views::setup::render(frame, main[1], app),
+            app::Tab::Services => views::services::render(frame, main[1], app),
+            app::Tab::Network => views::network::render(frame, main[1], app),
+            app::Tab::Logs => views::logs::render(frame, main[1], app),
+            app::Tab::Tools => views::tools::render(frame, main[1], app),
+            app::Tab::About => views::about::render(frame, main[1], app),
         }
     }
-    widgets::render_telemetry(frame, chunks[3], app);
-    widgets::render_footer(frame, chunks[4], app);
+    widgets::render_bottom(frame, chunks[2], app);
     if app.overlay.is_some() {
         widgets::render_overlay(frame, area, app);
     }

@@ -1,8 +1,10 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
 use crate::procs::format_rss;
-use crate::sys::{cmd::have, current_ssh_client_ip, format_mb, ram_available_mb, ram_total_mb};
+use crate::sys::metrics;
+use crate::sys::{cmd::have, current_ssh_client_ip, format_mb};
 use crate::tui::app::App;
+use crate::tui::hitmap::ScrollArea;
 use crate::tui::theme;
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::Style;
@@ -28,14 +30,7 @@ pub struct SystemDashboard {
     pub load: String,
     pub timezone: String,
     pub ntp: String,
-    pub mem_total_mb: u64,
-    pub mem_used_mb: u64,
-    pub swap_total_mb: u64,
-    pub swap_used_mb: u64,
     pub swap_detail: String,
-    pub disk_used: String,
-    pub disk_total: String,
-    pub disk_percent: u16,
     pub interfaces: Vec<String>,
     pub ssh_client_ip: String,
     pub ssh_port: String,
@@ -110,36 +105,12 @@ fn collect_interfaces() -> Vec<String> {
         .collect()
 }
 
-fn collect_disk() -> (String, String, u16) {
-    if let Some(out) = capture("df", &["-Pk", "/"]) {
-        let lines: Vec<&str> = out.lines().collect();
-        if lines.len() >= 2 {
-            let cols: Vec<&str> = lines[1].split_whitespace().collect();
-            if cols.len() >= 5 {
-                let total_kb: u64 = cols[1].parse().unwrap_or(0);
-                let used_kb: u64 = cols[2].parse().unwrap_or(0);
-                let pct: u16 = cols[4].trim_end_matches('%').parse().unwrap_or(0);
-                return (
-                    format_mb(used_kb / 1024),
-                    format_mb(total_kb / 1024),
-                    pct.min(100),
-                );
-            }
-        }
-    }
-    ("unknown".into(), "unknown".into(), 0)
-}
-
-fn collect_swap() -> (u64, u64, String) {
-    let mut total = 0u64;
-    let mut used = 0u64;
+fn collect_swap() -> String {
     let mut names = Vec::new();
     if let Ok(text) = fs::read_to_string("/proc/swaps") {
         for line in text.lines().skip(1) {
             let cols: Vec<&str> = line.split_whitespace().collect();
             if cols.len() >= 4 {
-                total += cols[2].parse::<u64>().unwrap_or(0);
-                used += cols[3].parse::<u64>().unwrap_or(0);
                 names.push(cols[0].to_string());
             }
         }
@@ -157,7 +128,7 @@ fn collect_swap() -> (u64, u64, String) {
             }
         }
     }
-    (total / 1024, used / 1024, detail)
+    detail
 }
 
 fn ssh_port() -> String {
@@ -269,11 +240,7 @@ impl SystemDashboard {
                 .unwrap_or_else(|| "unknown".into());
             (tz, "unavailable".into())
         };
-        let mem_total_mb = ram_total_mb();
-        let mem_avail_mb = ram_available_mb();
-        let mem_used_mb = mem_total_mb.saturating_sub(mem_avail_mb);
-        let (swap_total_mb, swap_used_mb, swap_detail) = collect_swap();
-        let (disk_used, disk_total, disk_percent) = collect_disk();
+        let swap_detail = collect_swap();
         let interfaces = collect_interfaces();
         let ssh_client_ip = current_ssh_client_ip().unwrap_or_else(|| "not an SSH session".into());
         Self {
@@ -290,14 +257,7 @@ impl SystemDashboard {
             load,
             timezone,
             ntp,
-            mem_total_mb,
-            mem_used_mb,
-            swap_total_mb,
-            swap_used_mb,
             swap_detail,
-            disk_used,
-            disk_total,
-            disk_percent,
             interfaces,
             ssh_client_ip,
             ssh_port: ssh_port(),
@@ -330,41 +290,13 @@ fn status_style(color: ratatui::style::Color) -> Style {
     Style::default().fg(color).bg(theme::BG)
 }
 
-fn render_subview_bar(frame: &mut Frame, area: Rect, app: &App) {
-    let labels = ["Overview", "Health", "Processes"];
-    let g = app.glyphs;
-    let sep = if g.utf8 { " │ " } else { " | " };
-    let mut spans: Vec<Span> = vec![Span::styled(" ", theme::base())];
-    for (idx, label) in labels.iter().enumerate() {
-        if idx > 0 {
-            spans.push(Span::styled(sep, theme::dim()));
-        }
-        let style = if idx == app.system_state.subview {
-            Style::default()
-                .fg(theme::ACCENT)
-                .add_modifier(ratatui::style::Modifier::BOLD)
-        } else {
-            theme::muted()
-        };
-        spans.push(Span::styled(*label, style));
-    }
-    let used: usize =
-        labels.iter().map(|l| l.chars().count()).sum::<usize>() + (labels.len() - 1) * 3 + 1;
-    let hint = "  ←/→ switch • r refresh";
-    if used + hint.chars().count() <= area.width as usize {
-        spans.push(Span::styled(hint, theme::dim()));
-    }
-    frame.render_widget(
-        Paragraph::new(Line::from(spans)).style(theme::base()),
-        Rect::new(area.x, area.y, area.width, 1),
-    );
-}
-
 fn render_overview(frame: &mut Frame, area: Rect, app: &mut App) {
     let Some(data) = app.system_state.dashboard.clone() else {
         let block = card_block("System Overview", theme::accent());
         let inner = block.inner(area);
         frame.render_widget(block, area);
+        app.scroll_max.insert(ScrollArea::System, 0);
+        app.hitmap.add_scroll(inner, ScrollArea::System);
         frame.render_widget(
             Paragraph::new(Line::from(Span::styled(
                 " Collecting system information…",
@@ -377,6 +309,7 @@ fn render_overview(frame: &mut Frame, area: Rect, app: &mut App) {
         return;
     };
     let width = area.width as usize;
+    let live = metrics::snapshot();
     if width < 80 || area.height < 12 {
         let block = card_block("System Info", theme::accent());
         let inner = block.inner(area);
@@ -394,25 +327,31 @@ fn render_overview(frame: &mut Frame, area: Rect, app: &mut App) {
             (
                 "RAM",
                 format!(
-                    "{} / {}",
-                    format_mb(data.mem_used_mb),
-                    format_mb(data.mem_total_mb)
+                    "{} / {} ({:.0}%)",
+                    format_mb(live.ram_used_mb),
+                    format_mb(live.ram_total_mb),
+                    live.ram_pct
                 ),
             ),
             (
                 "Swap",
-                format!(
-                    "{} / {} ({})",
-                    format_mb(data.swap_used_mb),
-                    format_mb(data.swap_total_mb),
-                    data.swap_detail
-                ),
+                if live.swap_configured() {
+                    format!(
+                        "{} / {} ({:.0}%) {}",
+                        format_mb(live.swap_used_mb),
+                        format_mb(live.swap_total_mb),
+                        live.swap_pct,
+                        data.swap_detail
+                    )
+                } else {
+                    "Not configured".to_string()
+                },
             ),
             (
                 "Disk /",
                 format!(
-                    "{} / {} ({}%)",
-                    data.disk_used, data.disk_total, data.disk_percent
+                    "{:.1} GiB / {:.1} GiB ({:.0}%)",
+                    live.disk_used_gb, live.disk_total_gb, live.disk_pct
                 ),
             ),
             (
@@ -428,14 +367,20 @@ fn render_overview(frame: &mut Frame, area: Rect, app: &mut App) {
                 Span::styled(trunc(&value, max), theme::base()),
             ]));
         }
+        let max_scroll = lines.len().saturating_sub(inner.height as usize);
+        app.scroll_max.insert(ScrollArea::System, max_scroll);
+        app.hitmap.add_scroll(inner, ScrollArea::System);
+        let scroll = app.system_state.scroll.min(max_scroll) as u16;
         frame.render_widget(
             Paragraph::new(lines)
                 .style(theme::base())
-                .scroll((app.system_state.scroll.min(u16::MAX as usize) as u16, 0)),
+                .scroll((scroll, 0)),
             inner,
         );
         return;
     }
+    app.scroll_max.insert(ScrollArea::System, 0);
+    app.hitmap.add_scroll(area, ScrollArea::System);
     let outer = Layout::vertical([Constraint::Min(0), Constraint::Length(9)]).split(area);
     let top = Layout::horizontal([Constraint::Percentage(50), Constraint::Percentage(50)])
         .spacing(1)
@@ -474,26 +419,16 @@ fn render_overview(frame: &mut Frame, area: Rect, app: &mut App) {
     }
     frame.render_widget(Paragraph::new(hw_lines).style(theme::base()), hw_inner);
 
-    // Resources card with gauges
+    // Resources card with gauges — the same snapshot that feeds the telemetry
+    // bar so both always show identical numbers.
     let res_block = card_block("Resources", theme::ok());
     let res_inner = res_block.inner(top[1]);
     frame.render_widget(res_block, top[1]);
     let res_w = res_inner.width.saturating_sub(1) as usize;
-    let mem_pct = data
-        .mem_used_mb
-        .saturating_mul(100)
-        .checked_div(data.mem_total_mb)
-        .unwrap_or(0)
-        .min(100) as u16;
-    let swap_pct = data
-        .swap_used_mb
-        .saturating_mul(100)
-        .checked_div(data.swap_total_mb)
-        .unwrap_or(0)
-        .min(100) as u16;
+    let mem_pct = live.ram_pct.round().clamp(0.0, 100.0) as u16;
+    let swap_pct = live.swap_pct.round().clamp(0.0, 100.0) as u16;
+    let disk_pct = live.disk_pct.round().clamp(0.0, 100.0) as u16;
     let rows = Layout::vertical([
-        Constraint::Length(1),
-        Constraint::Length(1),
         Constraint::Length(1),
         Constraint::Length(1),
         Constraint::Length(1),
@@ -503,15 +438,7 @@ fn render_overview(frame: &mut Frame, area: Rect, app: &mut App) {
         Constraint::Min(0),
     ])
     .split(res_inner);
-    let ram_title = trunc(
-        &format!(
-            " RAM  {} / {}  ({}%)",
-            format_mb(data.mem_used_mb),
-            format_mb(data.mem_total_mb),
-            mem_pct
-        ),
-        res_w,
-    );
+    let ram_title = trunc(&format!(" {}", live.ram_title()), res_w);
     frame.render_widget(
         Paragraph::new(Line::from(Span::styled(ram_title, theme::bold()))).style(theme::base()),
         rows[0],
@@ -519,7 +446,6 @@ fn render_overview(frame: &mut Frame, area: Rect, app: &mut App) {
     frame.render_widget(
         Gauge::default()
             .percent(mem_pct)
-            .label(Span::styled(format!("{}%", mem_pct), theme::base()))
             .gauge_style(status_style(if mem_pct >= 85 {
                 theme::ERR
             } else {
@@ -528,51 +454,41 @@ fn render_overview(frame: &mut Frame, area: Rect, app: &mut App) {
             .style(theme::panel()),
         rows[1],
     );
-    let swap_title = trunc(
-        &format!(
-            " Swap / ZRAM  {} / {}  ({}%)  {}",
-            format_mb(data.swap_used_mb),
-            format_mb(data.swap_total_mb),
-            swap_pct,
-            data.swap_detail
-        ),
-        res_w,
-    );
+    let swap_title = trunc(&format!(" {}", live.swap_title()), res_w);
     frame.render_widget(
-        Paragraph::new(Line::from(Span::styled(swap_title, theme::bold()))).style(theme::base()),
+        Paragraph::new(Line::from(Span::styled(
+            swap_title,
+            if live.swap_configured() {
+                theme::bold()
+            } else {
+                theme::muted()
+            },
+        )))
+        .style(theme::base()),
         rows[2],
     );
-    frame.render_widget(
-        Gauge::default()
-            .percent(swap_pct)
-            .label(Span::styled(format!("{}%", swap_pct), theme::base()))
-            .gauge_style(status_style(if swap_pct >= 85 {
-                theme::WARN
-            } else {
-                theme::OK
-            }))
-            .style(theme::panel()),
-        rows[3],
-    );
-    let disk_title = trunc(
-        &format!(
-            " Disk /  {} / {}  ({}%)",
-            data.disk_used, data.disk_total, data.disk_percent
-        ),
-        res_w,
-    );
+    if live.swap_configured() {
+        frame.render_widget(
+            Gauge::default()
+                .percent(swap_pct)
+                .gauge_style(status_style(if swap_pct >= 85 {
+                    theme::WARN
+                } else {
+                    theme::OK
+                }))
+                .style(theme::panel()),
+            rows[3],
+        );
+    }
+    let disk_title = trunc(&format!(" {}", live.disk_title()), res_w);
     frame.render_widget(
         Paragraph::new(Line::from(Span::styled(disk_title, theme::bold()))).style(theme::base()),
         rows[4],
     );
     frame.render_widget(
         Gauge::default()
-            .percent(data.disk_percent)
-            .label(Span::styled(
-                format!("{}%", data.disk_percent),
-                theme::base(),
-            ))
-            .gauge_style(status_style(if data.disk_percent >= 85 {
+            .percent(disk_pct)
+            .gauge_style(status_style(if disk_pct >= 85 {
                 theme::ERR
             } else {
                 theme::ACCENT
@@ -613,7 +529,7 @@ fn render_overview(frame: &mut Frame, area: Rect, app: &mut App) {
     frame.render_widget(Paragraph::new(lines).style(theme::base()), net_inner);
 }
 
-fn render_processes(frame: &mut Frame, area: Rect, app: &App) {
+fn render_processes(frame: &mut Frame, area: Rect, app: &mut App) {
     let block = Block::default()
         .borders(Borders::ALL)
         .border_style(theme::border_focus())
@@ -640,6 +556,8 @@ fn render_processes(frame: &mut Frame, area: Rect, app: &App) {
         .processes
         .len()
         .saturating_sub(height.saturating_sub(1));
+    app.scroll_max.insert(ScrollArea::Processes, max_scroll);
+    app.hitmap.add_scroll(inner, ScrollArea::Processes);
     let scroll = app.system_state.scroll.min(max_scroll);
     for proc in app
         .system_state
@@ -671,11 +589,9 @@ fn render_processes(frame: &mut Frame, area: Rect, app: &App) {
 }
 
 pub fn render(frame: &mut Frame, area: Rect, app: &mut App) {
-    let chunks = Layout::vertical([Constraint::Length(1), Constraint::Min(0)]).split(area);
-    render_subview_bar(frame, chunks[0], app);
     match app.system_state.subview {
-        0 => render_overview(frame, chunks[1], app),
-        1 => super::health::render(frame, chunks[1], app),
-        _ => render_processes(frame, chunks[1], app),
+        0 => render_overview(frame, area, app),
+        1 => super::health::render(frame, area, app),
+        _ => render_processes(frame, area, app),
     }
 }

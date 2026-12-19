@@ -48,6 +48,7 @@ impl SemVer {
         })
     }
 
+    #[cfg(test)]
     pub fn label(&self) -> String {
         let core = format!("{}.{}.{}", self.major, self.minor, self.patch);
         if self.pre.is_empty() {

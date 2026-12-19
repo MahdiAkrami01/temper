@@ -222,8 +222,10 @@ mod tests {
         fs::create_dir_all(&dir).unwrap();
         let path = dir.join("manifest.toml");
 
-        let mut m = Manifest::default();
-        m.preset_name = "Docker Host".into();
+        let mut m = Manifest {
+            preset_name: "Docker Host".into(),
+            ..Default::default()
+        };
         m.save_to(&path).unwrap();
         let loaded = Manifest::load_from(&path);
         assert_eq!(loaded.preset_name, "Docker Host");
@@ -233,8 +235,10 @@ mod tests {
         kept.merge(&empty);
         assert_eq!(kept.preset_name, "Docker Host");
 
-        let mut incoming = Manifest::default();
-        incoming.preset_name = "Fresh VPS Recommended".into();
+        let incoming = Manifest {
+            preset_name: "Fresh VPS Recommended".into(),
+            ..Default::default()
+        };
         kept.merge(&incoming);
         assert_eq!(kept.preset_name, "Fresh VPS Recommended");
         let _ = fs::remove_dir_all(&dir);

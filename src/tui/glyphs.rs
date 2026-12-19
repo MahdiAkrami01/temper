@@ -96,22 +96,6 @@ impl Glyphs {
         }
     }
 
-    pub fn tab_emoji(self, idx: usize) -> &'static str {
-        if !self.utf8 {
-            return "";
-        }
-        match idx {
-            0 => "📊",
-            1 => "🛠️",
-            2 => "⚙️",
-            3 => "🌐",
-            4 => "📜",
-            5 => "🧰",
-            6 => "ℹ️",
-            _ => "",
-        }
-    }
-
     pub fn module_emoji(self, module: &str) -> &'static str {
         if !self.utf8 {
             return "";

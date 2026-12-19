@@ -1,13 +1,14 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
 use crate::tui::app::App;
+use crate::tui::hitmap::ScrollArea;
 use crate::tui::theme;
 use ratatui::layout::Rect;
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Paragraph};
 use ratatui::Frame;
 
-pub fn render(frame: &mut Frame, area: Rect, app: &App) {
+pub fn render(frame: &mut Frame, area: Rect, app: &mut App) {
     let source = app
         .logs
         .sources
@@ -44,6 +45,8 @@ pub fn render(frame: &mut Frame, area: Rect, app: &App) {
     }
 
     let max_scroll = app.logs.lines.len().saturating_sub(height);
+    app.scroll_max.insert(ScrollArea::Logs, max_scroll);
+    app.hitmap.add_scroll(inner, ScrollArea::Logs);
     let scroll = app.logs.scroll.min(max_scroll);
     let mut lines: Vec<Line> = Vec::new();
     for raw in app.logs.lines.iter().skip(scroll).take(height) {
