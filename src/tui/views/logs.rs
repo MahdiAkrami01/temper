@@ -23,7 +23,7 @@ pub fn render(frame: &mut Frame, area: Rect, app: &mut App) {
     );
     let block = Block::default()
         .borders(Borders::ALL)
-        .border_style(theme::border_focus())
+        .border_style(app.content_border())
         .style(theme::base())
         .title(Span::styled(title, theme::accent()));
     let inner = block.inner(area);

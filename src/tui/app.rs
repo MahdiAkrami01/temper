@@ -68,16 +68,19 @@ pub enum Section {
     Health,
     Processes,
     Setup,
+    HostTime,
     Services,
+    CronJobs,
     Network,
     Firewall,
-    Logs,
     Ssh,
-    Revert,
-    Tools,
+    Logs,
     Cleanup,
     Vps,
+    Revert,
     Config,
+    Audit,
+    Tools,
     About,
 }
 
@@ -86,40 +89,57 @@ pub const SIDEBAR_GROUPS: &[(&str, &[Section])] = &[
         "MONITOR",
         &[Section::Dashboard, Section::Health, Section::Processes],
     ),
-    ("SYSTEM", &[Section::Setup, Section::Services]),
     (
-        "OPERATIONS",
-        &[Section::Network, Section::Firewall, Section::Logs],
-    ),
-    ("SECURITY", &[Section::Ssh, Section::Revert]),
-    (
-        "DIAGNOSTICS",
+        "SYSTEM",
         &[
-            Section::Tools,
-            Section::Cleanup,
-            Section::Vps,
-            Section::Config,
+            Section::Setup,
+            Section::HostTime,
+            Section::Services,
+            Section::CronJobs,
         ],
     ),
-    ("TEMPER", &[Section::About]),
+    (
+        "NETWORK",
+        &[Section::Network, Section::Firewall, Section::Ssh],
+    ),
+    (
+        "OPERATIONS",
+        &[Section::Logs, Section::Cleanup, Section::Vps],
+    ),
+    (
+        "CONFIG",
+        &[Section::Revert, Section::Config, Section::Audit],
+    ),
 ];
 
+/// Every section reachable from the sidebar, in display order.
+pub fn sidebar_sections() -> Vec<Section> {
+    SIDEBAR_GROUPS
+        .iter()
+        .flat_map(|(_, sections)| sections.iter().copied())
+        .collect()
+}
+
 impl Section {
-    pub const ALL: [Section; 15] = [
+    #[allow(dead_code)]
+    pub const ALL: [Section; 18] = [
         Section::Dashboard,
         Section::Health,
         Section::Processes,
         Section::Setup,
+        Section::HostTime,
         Section::Services,
+        Section::CronJobs,
         Section::Network,
         Section::Firewall,
-        Section::Logs,
         Section::Ssh,
-        Section::Revert,
-        Section::Tools,
+        Section::Logs,
         Section::Cleanup,
         Section::Vps,
+        Section::Revert,
         Section::Config,
+        Section::Audit,
+        Section::Tools,
         Section::About,
     ];
 
@@ -129,16 +149,19 @@ impl Section {
             Section::Health => "Health",
             Section::Processes => "Processes",
             Section::Setup => "Setup",
+            Section::HostTime => "Host & Time",
             Section::Services => "Services",
+            Section::CronJobs => "Cron Jobs",
             Section::Network => "Network",
             Section::Firewall => "Firewall",
             Section::Logs => "Logs",
             Section::Ssh => "SSH Access",
             Section::Revert => "Revert / Uninstall",
-            Section::Tools => "Tools",
             Section::Cleanup => "Disk Cleanup",
             Section::Vps => "VPS Diagnostics",
-            Section::Config => "Configuration",
+            Section::Config => "Config & Manifest",
+            Section::Audit => "Audit Trail",
+            Section::Tools => "Tools",
             Section::About => "About",
         }
     }
@@ -149,7 +172,13 @@ impl Section {
                 return title;
             }
         }
-        "MONITOR"
+        if self == Section::Tools {
+            "TOOLS"
+        } else if self == Section::About {
+            "ABOUT"
+        } else {
+            "MONITOR"
+        }
     }
 
     pub fn tab(self) -> Tab {
@@ -159,15 +188,21 @@ impl Section {
             Section::Services => Tab::Services,
             Section::Network | Section::Firewall | Section::Ssh => Tab::Network,
             Section::Logs => Tab::Logs,
-            Section::Revert
+            Section::HostTime
+            | Section::CronJobs
+            | Section::Revert
             | Section::Tools
             | Section::Cleanup
             | Section::Vps
-            | Section::Config => Tab::Tools,
+            | Section::Config
+            | Section::Audit => Tab::Tools,
             Section::About => Tab::About,
         }
     }
 
+    /// Uniform single-cell glyph. Wide color emoji are deliberately avoided:
+    /// they render at different widths across terminal fonts and break
+    /// alignment in the sidebar and lists.
     pub fn icon(self, utf8: bool) -> &'static str {
         if !utf8 {
             return "";
@@ -175,18 +210,21 @@ impl Section {
         match self {
             Section::Dashboard => "▦",
             Section::Health => "♥",
-            Section::Processes => "⚙",
+            Section::Processes => "▥",
             Section::Setup => "✦",
+            Section::HostTime => "◷",
             Section::Services => "▶",
+            Section::CronJobs => "↻",
             Section::Network => "⇄",
             Section::Firewall => "▣",
+            Section::Ssh => "⌁",
             Section::Logs => "≡",
-            Section::Ssh => "🔐",
+            Section::Cleanup => "⌫",
+            Section::Vps => "▤",
             Section::Revert => "↺",
-            Section::Tools => "🛠",
-            Section::Cleanup => "🧹",
-            Section::Vps => "🖥",
             Section::Config => "⚙",
+            Section::Audit => "≣",
+            Section::Tools => "⌘",
             Section::About => "ℹ",
         }
     }
@@ -312,6 +350,13 @@ pub struct StatusMsg {
 pub enum Focus {
     Modules,
     Tree,
+}
+
+/// Which pane owns keyboard focus. Mouse works everywhere regardless.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NavFocus {
+    Sidebar,
+    Content,
 }
 
 #[derive(Debug, Clone)]
@@ -624,16 +669,18 @@ impl Command {
         Command::Section(Section::Health),
         Command::Section(Section::Processes),
         Command::Section(Section::Setup),
+        Command::Section(Section::HostTime),
         Command::Section(Section::Services),
+        Command::Section(Section::CronJobs),
         Command::Section(Section::Network),
         Command::Section(Section::Firewall),
-        Command::Section(Section::Logs),
         Command::Section(Section::Ssh),
-        Command::Section(Section::Revert),
-        Command::Section(Section::Tools),
+        Command::Section(Section::Logs),
         Command::Section(Section::Cleanup),
         Command::Section(Section::Vps),
+        Command::Section(Section::Revert),
         Command::Section(Section::Config),
+        Command::Section(Section::Audit),
         Command::Section(Section::About),
         Command::Refresh,
         Command::Help,
@@ -899,13 +946,12 @@ pub enum ToolKind {
     Revert,
     Config,
     Audit,
-    Update,
 }
 
 pub const TOOL_ITEMS: &[(ToolKind, &str, &str)] = &[
     (
         ToolKind::Quick,
-        "Quick Host Settings",
+        "Host & Time",
         "Hostname, DNS, /etc/hosts, timezone, NTP and admin password",
     ),
     (
@@ -930,18 +976,13 @@ pub const TOOL_ITEMS: &[(ToolKind, &str, &str)] = &[
     ),
     (
         ToolKind::Config,
-        "Configuration Viewer",
+        "Config & Manifest",
         "Inspect config.toml and manifest.toml; reset saved config",
     ),
     (
         ToolKind::Audit,
         "Audit Trail",
         "Timestamped record of every change temper performed",
-    ),
-    (
-        ToolKind::Update,
-        "Self-Update",
-        "Check GitHub releases and install a newer signed asset",
     ),
 ];
 
@@ -1176,7 +1217,10 @@ pub struct App {
     pub sidebar_collapsed: bool,
     pub sidebar_scroll: usize,
     pub sidebar_max_scroll: usize,
+    pub sidebar_view_height: usize,
     pub sidebar_groups_collapsed: BTreeSet<&'static str>,
+    pub nav_focus: NavFocus,
+    pub sidebar_cursor: usize,
     /// Unit and verb awaiting confirmation before a dangerous service action.
     pending_service: Option<(String, String)>,
 }
@@ -1297,7 +1341,10 @@ impl App {
             sidebar_collapsed: false,
             sidebar_scroll: 0,
             sidebar_max_scroll: 0,
+            sidebar_view_height: 0,
             sidebar_groups_collapsed: BTreeSet::new(),
+            nav_focus: NavFocus::Content,
+            sidebar_cursor: 0,
             pending_service: None,
         };
         crate::sys::metrics::start();
@@ -1341,6 +1388,167 @@ impl App {
             .filter(|(_, m)| meta::module_matches_filter(&self.settings, m, &self.setup.filter))
             .map(|(i, _)| i)
             .collect()
+    }
+
+    /// Flattened sidebar rows: `(is_group, label, section)`, honouring which
+    /// groups the user collapsed.
+    pub fn sidebar_rows(&self) -> Vec<(bool, &'static str, Option<Section>)> {
+        let mut rows = Vec::new();
+        for (title, sections) in SIDEBAR_GROUPS {
+            rows.push((true, *title, None));
+            if !self.sidebar_groups_collapsed.contains(title) {
+                for section in *sections {
+                    rows.push((false, section.title(), Some(*section)));
+                }
+            }
+        }
+        rows
+    }
+
+    fn sidebar_nav_rows(&self) -> Vec<(bool, &'static str, Option<Section>)> {
+        if self.sidebar_collapsed {
+            sidebar_sections()
+                .into_iter()
+                .map(|s| (false, s.title(), Some(s)))
+                .collect()
+        } else {
+            self.sidebar_rows()
+        }
+    }
+
+    pub fn content_focused(&self) -> bool {
+        self.nav_focus == NavFocus::Content
+    }
+
+    /// Border style for content panes: bright while content owns the keys,
+    /// dim while the sidebar does.
+    pub fn content_border(&self) -> ratatui::style::Style {
+        if self.content_focused() {
+            crate::tui::theme::border_focus()
+        } else {
+            crate::tui::theme::border()
+        }
+    }
+
+    pub fn focus_sidebar(&mut self) {
+        self.nav_focus = NavFocus::Sidebar;
+        let rows = self.sidebar_nav_rows();
+        self.sidebar_cursor = rows
+            .iter()
+            .position(|(is_group, _, section)| !*is_group && *section == Some(self.section))
+            .unwrap_or(0);
+        self.ensure_sidebar_cursor_visible();
+    }
+
+    fn ensure_sidebar_cursor_visible(&mut self) {
+        let h = self.sidebar_view_height.max(1);
+        if self.sidebar_cursor < self.sidebar_scroll {
+            self.sidebar_scroll = self.sidebar_cursor;
+        } else if self.sidebar_cursor >= self.sidebar_scroll + h {
+            self.sidebar_scroll = self.sidebar_cursor + 1 - h;
+        }
+        self.sidebar_scroll = self.sidebar_scroll.min(self.sidebar_max_scroll);
+    }
+
+    fn collapse_sidebar_group(&mut self, label: &'static str) {
+        self.sidebar_groups_collapsed.insert(label);
+        let rows = self.sidebar_nav_rows();
+        self.sidebar_cursor = self.sidebar_cursor.min(rows.len().saturating_sub(1));
+        self.ensure_sidebar_cursor_visible();
+    }
+
+    fn expand_sidebar_group(&mut self, label: &'static str) {
+        self.sidebar_groups_collapsed.remove(label);
+        self.ensure_sidebar_cursor_visible();
+    }
+
+    fn sidebar_parent_group(
+        rows: &[(bool, &'static str, Option<Section>)],
+        cursor: usize,
+    ) -> Option<&'static str> {
+        rows.iter()
+            .take(cursor + 1)
+            .rev()
+            .find(|(is_group, _, _)| *is_group)
+            .map(|(_, label, _)| *label)
+    }
+
+    fn key_sidebar(&mut self, key: KeyEvent) {
+        let rows = self.sidebar_nav_rows();
+        if rows.is_empty() {
+            return;
+        }
+        self.sidebar_cursor = self.sidebar_cursor.min(rows.len() - 1);
+        let current_is_group = rows[self.sidebar_cursor].0;
+        match key.code {
+            KeyCode::Up => self.sidebar_cursor = self.sidebar_cursor.saturating_sub(1),
+            KeyCode::Down => {
+                if self.sidebar_cursor + 1 < rows.len() {
+                    self.sidebar_cursor += 1;
+                }
+            }
+            KeyCode::Home => self.sidebar_cursor = 0,
+            KeyCode::End => self.sidebar_cursor = rows.len() - 1,
+            KeyCode::PageUp => self.sidebar_cursor = self.sidebar_cursor.saturating_sub(10),
+            KeyCode::PageDown => {
+                self.sidebar_cursor = (self.sidebar_cursor + 10).min(rows.len() - 1)
+            }
+            KeyCode::Enter => match rows[self.sidebar_cursor] {
+                (true, label, _) => {
+                    if self.sidebar_groups_collapsed.contains(label) {
+                        self.expand_sidebar_group(label);
+                    } else {
+                        self.collapse_sidebar_group(label);
+                    }
+                }
+                (false, _, Some(section)) => {
+                    self.switch_section(section);
+                    self.nav_focus = NavFocus::Content;
+                }
+                _ => {}
+            },
+            KeyCode::Char(' ') => {
+                let label = if current_is_group {
+                    rows[self.sidebar_cursor].1
+                } else {
+                    Self::sidebar_parent_group(&rows, self.sidebar_cursor).unwrap_or("")
+                };
+                if !label.is_empty() {
+                    if self.sidebar_groups_collapsed.contains(label) {
+                        self.expand_sidebar_group(label);
+                    } else {
+                        self.collapse_sidebar_group(label);
+                    }
+                }
+            }
+            KeyCode::Left => {
+                if current_is_group {
+                    self.collapse_sidebar_group(rows[self.sidebar_cursor].1);
+                } else if let Some(label) = Self::sidebar_parent_group(&rows, self.sidebar_cursor) {
+                    self.collapse_sidebar_group(label);
+                    let after = self.sidebar_nav_rows();
+                    if let Some(pos) = after.iter().position(|(g, l, _)| *g && *l == label) {
+                        self.sidebar_cursor = pos;
+                    }
+                }
+                self.ensure_sidebar_cursor_visible();
+            }
+            KeyCode::Right => {
+                if current_is_group {
+                    self.expand_sidebar_group(rows[self.sidebar_cursor].1);
+                } else if let (false, _, Some(section)) = rows[self.sidebar_cursor] {
+                    self.switch_section(section);
+                    self.nav_focus = NavFocus::Content;
+                }
+            }
+            KeyCode::Tab | KeyCode::Esc => self.nav_focus = NavFocus::Content,
+            KeyCode::Char('q') => {
+                self.should_quit = true;
+                self.aborted = self.last_run.is_none();
+            }
+            _ => {}
+        }
+        self.ensure_sidebar_cursor_visible();
     }
 
     pub(crate) fn ensure_visible_module(&mut self) {
@@ -1768,6 +1976,7 @@ impl App {
     pub fn switch_section(&mut self, section: Section) {
         self.section = section;
         self.active_tab = section.tab();
+        self.nav_focus = NavFocus::Content;
         self.status = None;
         match section {
             Section::Dashboard => {
@@ -1790,11 +1999,13 @@ impl App {
                 self.refresh_processes();
             }
             Section::Setup => {}
+            Section::HostTime => self.open_tool(ToolKind::Quick),
             Section::Services => {
                 if self.services.rows.is_empty() && self.services.rx.is_none() {
                     self.refresh_services();
                 }
             }
+            Section::CronJobs => self.open_tool(ToolKind::Cron),
             Section::Network => {
                 self.network.subview = 0;
                 self.network.selected = 0;
@@ -1818,24 +2029,26 @@ impl App {
                     self.refresh_logs();
                 }
             }
+            Section::Cleanup => self.open_tool(ToolKind::Cleanup),
+            Section::Vps => self.open_tool(ToolKind::Vps),
             Section::Revert => {
                 self.tools.active = Some(ToolKind::Revert);
                 self.refresh_revert_state();
-            }
-            Section::Tools => {
-                self.tools.active = None;
-                self.tools.audit.records = crate::audit::read(500);
-            }
-            Section::Cleanup => {
-                self.open_tool(ToolKind::Cleanup);
-            }
-            Section::Vps => {
-                self.open_tool(ToolKind::Vps);
             }
             Section::Config => {
                 self.tools.active = Some(ToolKind::Config);
                 self.config_view.scroll = 0;
                 self.refresh_config_view();
+            }
+            Section::Audit => {
+                self.tools.active = Some(ToolKind::Audit);
+                self.tools.audit.records = crate::audit::read(500);
+                self.tools.audit.selected = 0;
+                self.tools.audit.scroll = 0;
+            }
+            Section::Tools => {
+                self.tools.active = None;
+                self.tools.audit.records = crate::audit::read(500);
             }
             Section::About => {}
         }
@@ -1954,13 +2167,20 @@ impl App {
                 }
                 self.clamp_tree_selection();
             }
-            TreeRow::Setting { meta, .. } => match meta.kind {
-                SettingKind::Bool => self.toggle_bool_key(meta.key),
-                SettingKind::Enum(_) => self.open_enum_picker(meta),
-                SettingKind::Text | SettingKind::Password | SettingKind::MultilineText => {
-                    self.open_setting_input(meta)
+            TreeRow::Setting { meta, .. } => {
+                if meta.key == "packages" {
+                    // The CSV text field is backed by the checkbox tree.
+                    self.open_packages();
+                    return;
                 }
-            },
+                match meta.kind {
+                    SettingKind::Bool => self.toggle_bool_key(meta.key),
+                    SettingKind::Enum(_) => self.open_enum_picker(meta),
+                    SettingKind::Text | SettingKind::Password | SettingKind::MultilineText => {
+                        self.open_setting_input(meta)
+                    }
+                }
+            }
         }
     }
 
@@ -1993,15 +2213,21 @@ impl App {
                 }
                 self.clamp_tree_selection();
             }
-            TreeRow::Setting { meta, .. } => match meta.kind {
-                SettingKind::Bool => self.toggle_bool_key(meta.key),
-                SettingKind::Enum(_) => {
-                    meta::cycle_enum(&mut self.settings, meta, true);
+            TreeRow::Setting { meta, .. } => {
+                if meta.key == "packages" {
+                    self.open_packages();
+                    return;
                 }
-                SettingKind::Text | SettingKind::Password | SettingKind::MultilineText => {
-                    self.open_setting_input(meta)
+                match meta.kind {
+                    SettingKind::Bool => self.toggle_bool_key(meta.key),
+                    SettingKind::Enum(_) => {
+                        meta::cycle_enum(&mut self.settings, meta, true);
+                    }
+                    SettingKind::Text | SettingKind::Password | SettingKind::MultilineText => {
+                        self.open_setting_input(meta)
+                    }
                 }
-            },
+            }
         }
     }
 
@@ -2165,18 +2391,26 @@ impl App {
             return;
         }
         let is_ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        let is_alt = key.modifiers.contains(KeyModifiers::ALT);
         if is_ctrl && matches!(key.code, KeyCode::Char('k') | KeyCode::Char('K')) {
             self.open_commands();
             return;
         }
         if is_ctrl && matches!(key.code, KeyCode::Char('b') | KeyCode::Char('B')) {
             self.sidebar_collapsed = !self.sidebar_collapsed;
+            let rows = self.sidebar_nav_rows();
+            self.sidebar_cursor = self.sidebar_cursor.min(rows.len().saturating_sub(1));
             return;
         }
         // While editing the Setup filter every printable key belongs to the
         // filter: `1`-`7`, `[`, `]` and `?` must not switch tabs or open help.
         let editing_filter = self.active_tab == Tab::Setup && self.setup.filter_editing;
         if !editing_filter {
+            if key.code == KeyCode::F(1) || (key.code == KeyCode::Char('i') && !is_ctrl && !is_alt)
+            {
+                self.switch_section(Section::About);
+                return;
+            }
             if matches!(key.code, KeyCode::Char('?')) {
                 self.open_help();
                 return;
@@ -2199,6 +2433,23 @@ impl App {
                 }
                 _ => {}
             }
+        }
+        // Keyboard-only pane switching: Sidebar <-> Content.
+        if key.code == KeyCode::F(2)
+            || key.code == KeyCode::BackTab
+            || (key.code == KeyCode::Tab && key.modifiers.contains(KeyModifiers::SHIFT))
+            || (is_ctrl && key.code == KeyCode::Left)
+        {
+            if self.nav_focus == NavFocus::Sidebar {
+                self.nav_focus = NavFocus::Content;
+            } else {
+                self.focus_sidebar();
+            }
+            return;
+        }
+        if self.nav_focus == NavFocus::Sidebar {
+            self.key_sidebar(key);
+            return;
         }
         match self.active_tab {
             Tab::System => self.key_system(key),
@@ -2482,12 +2733,55 @@ impl App {
     }
 
     pub fn handle_hit(&mut self, action: HitAction) {
+        // Any click on content or a footer key hands keyboard focus back to
+        // the content pane; sidebar destinations keep their own routing.
+        if matches!(
+            &action,
+            HitAction::SystemSubview(_)
+                | HitAction::NetworkSubview(_)
+                | HitAction::LogsSource(_)
+                | HitAction::SetupSubtab(_)
+                | HitAction::SetupModule(_)
+                | HitAction::SetupModuleToggle(_)
+                | HitAction::SetupRow(_)
+                | HitAction::ServiceRow(_)
+                | HitAction::NetworkRow(_)
+                | HitAction::QuickRow(_)
+                | HitAction::CronRow(_)
+                | HitAction::AuditRow(_)
+                | HitAction::ToolsItem(_)
+                | HitAction::CleanupRow(_)
+                | HitAction::RevertRow(_)
+                | HitAction::PackageRow(_)
+                | HitAction::PackageAddCustom
+                | HitAction::ChecklistRow(_)
+                | HitAction::CommandRow(_)
+                | HitAction::SelectOption(_)
+                | HitAction::PresetOption(_)
+                | HitAction::OpenFirewallPresets
+                | HitAction::OpenProxyTargets
+                | HitAction::OpenPackages
+                | HitAction::OpenPresets
+                | HitAction::OpenHelp
+                | HitAction::FooterKey(_)
+        ) {
+            self.nav_focus = NavFocus::Content;
+        }
         match action {
             HitAction::Noop => {}
             HitAction::Section(section) => self.switch_section(section),
             HitAction::SidebarGroup(title) => {
-                if !self.sidebar_groups_collapsed.remove(title) {
-                    self.sidebar_groups_collapsed.insert(title);
+                if let Some(pos) = self
+                    .sidebar_rows()
+                    .iter()
+                    .position(|(is_group, label, _)| *is_group && *label == title)
+                {
+                    self.sidebar_cursor = pos;
+                }
+                if self.sidebar_groups_collapsed.contains(title) {
+                    self.expand_sidebar_group(title);
+                } else {
+                    self.collapse_sidebar_group(title);
                 }
             }
             HitAction::SidebarCollapse => {
@@ -2523,22 +2817,6 @@ impl App {
                     self.refresh_logs();
                 }
             }
-            HitAction::ToolSubtabKind(kind) => match kind {
-                None => {
-                    self.section = Section::Tools;
-                    self.tools.active = None;
-                }
-                Some(k) => {
-                    self.open_tool(k);
-                    self.section = match k {
-                        ToolKind::Cleanup => Section::Cleanup,
-                        ToolKind::Vps => Section::Vps,
-                        ToolKind::Revert => Section::Revert,
-                        ToolKind::Config => Section::Config,
-                        _ => Section::Tools,
-                    };
-                }
-            },
             HitAction::SetupSubtab(idx) => {
                 self.setup.focus = if idx == 0 {
                     Focus::Modules
@@ -2622,8 +2900,20 @@ impl App {
             }
             HitAction::SetupRow(idx) => {
                 if idx < self.current_tree_rows().len() {
+                    let was_selected = self.setup.selected_row == idx;
                     self.setup.selected_row = idx;
                     self.setup.focus = Focus::Tree;
+                    if let Some(row) = self.current_tree_rows().get(idx).cloned() {
+                        let activate = match &row {
+                            TreeRow::Group { .. } => true,
+                            TreeRow::Setting { meta, .. } => {
+                                matches!(meta.kind, SettingKind::Bool) || was_selected
+                            }
+                        };
+                        if activate {
+                            self.activate_tree_row();
+                        }
+                    }
                 }
             }
             HitAction::ServiceRow(idx) => {
@@ -2660,11 +2950,13 @@ impl App {
                 if let Some((kind, _, _)) = TOOL_ITEMS.get(idx) {
                     self.open_tool(*kind);
                     self.section = match kind {
+                        ToolKind::Quick => Section::HostTime,
+                        ToolKind::Cron => Section::CronJobs,
                         ToolKind::Cleanup => Section::Cleanup,
                         ToolKind::Vps => Section::Vps,
                         ToolKind::Revert => Section::Revert,
                         ToolKind::Config => Section::Config,
-                        _ => Section::Tools,
+                        ToolKind::Audit => Section::Audit,
                     };
                 }
             }
@@ -2739,21 +3031,28 @@ impl App {
                     self.logs.rx = None;
                     self.refresh_logs();
                 }
-                Tab::Tools => {
-                    if let Some(ToolKind::Cleanup) = self.tools.active {
+                Tab::Tools => match self.tools.active {
+                    Some(ToolKind::Cleanup) => {
                         self.tools.cleanup.rx = None;
                         self.refresh_cleanup();
-                    } else if let Some(ToolKind::Vps) = self.tools.active {
+                    }
+                    Some(ToolKind::Vps) => {
                         self.tools.vps.rx = None;
                         self.refresh_vps();
-                    } else if let Some(ToolKind::Cron) = self.tools.active {
+                    }
+                    Some(ToolKind::Cron) => {
                         self.tools.cron.rx = None;
                         self.tools.cron.loaded = false;
                         self.refresh_cron();
-                    } else {
+                    }
+                    Some(ToolKind::Quick) => self.refresh_quick_values(),
+                    Some(ToolKind::Revert) => self.refresh_revert_state(),
+                    Some(ToolKind::Config) => self.refresh_config_view(),
+                    Some(ToolKind::Audit) => {
                         self.tools.audit.records = crate::audit::read(500);
                     }
-                }
+                    _ => {}
+                },
                 Tab::About => self.refresh_update_check(),
                 Tab::Setup => {}
             },
@@ -3521,12 +3820,14 @@ impl App {
                 self.network.subview = (self.network.subview + 4) % 5;
                 self.network.selected = 0;
                 self.network.scroll = 0;
+                self.sync_network_section();
                 self.ensure_network();
             }
             KeyCode::Right | KeyCode::Tab => {
                 self.network.subview = (self.network.subview + 1) % 5;
                 self.network.selected = 0;
                 self.network.scroll = 0;
+                self.sync_network_section();
                 self.ensure_network();
             }
             KeyCode::Up => self.network.selected = self.network.selected.saturating_sub(1),
@@ -3556,6 +3857,18 @@ impl App {
         if self.network.snapshot.is_none() && self.network.rx.is_none() {
             self.refresh_network();
         }
+    }
+
+    /// Keep the sidebar's active section in step with the Network sub-view
+    /// (Firewall and SSH Access are separate sidebar destinations).
+    fn sync_network_section(&mut self) {
+        self.section = match self.network.subview {
+            3 => Section::Firewall,
+            4 => Section::Ssh,
+            _ => Section::Network,
+        };
+        self.active_tab = Tab::Network;
+        self.nav_focus = NavFocus::Content;
     }
 
     fn network_len(&self) -> usize {
@@ -3731,6 +4044,7 @@ impl App {
         if key.code == KeyCode::Esc {
             if self.tools.active.is_some() {
                 self.tools.active = None;
+                self.section = Section::Tools;
                 self.status = None;
             } else {
                 self.should_quit = true;
@@ -3763,7 +4077,6 @@ impl App {
             ToolKind::Revert => self.key_revert(key),
             ToolKind::Config => self.key_config(key),
             ToolKind::Audit => self.key_audit(key),
-            ToolKind::Update => self.key_update(key),
         }
     }
 
@@ -3801,14 +4114,6 @@ impl App {
             }
             ToolKind::Revert => self.refresh_revert_state(),
             ToolKind::Config => self.refresh_config_view(),
-            ToolKind::Update => {
-                self.tools.update.checking = false;
-                self.tools.update.installing = false;
-                self.tools.update.message = format!(
-                    "Current version: v{}. Press u to check GitHub releases.",
-                    env!("CARGO_PKG_VERSION")
-                );
-            }
         }
     }
 
@@ -3829,7 +4134,8 @@ impl App {
             KeyCode::Char(' ') => self.quick_sync_now(),
             KeyCode::Char('s') => self.quick_sync_now(),
             KeyCode::Char('r') => {
-                self.set_status("Quick host settings refreshed", StatusKind::Info);
+                self.refresh_quick_values();
+                self.set_status("Host & time values refreshed", StatusKind::Info);
             }
             _ => {}
         }
@@ -4151,24 +4457,6 @@ impl App {
                 self.tools.audit.scroll = 0;
                 self.set_status("Audit trail refreshed", StatusKind::Ok);
             }
-            _ => {}
-        }
-    }
-
-    fn key_update(&mut self, key: KeyEvent) {
-        match key.code {
-            KeyCode::Char('u') => self.refresh_update_check(),
-            KeyCode::Char('U') => {
-                if let Some(version) = self.tools.update.latest.clone() {
-                    self.install_update(version);
-                } else {
-                    self.set_status(
-                        "No update available — press u to check first",
-                        StatusKind::Info,
-                    );
-                }
-            }
-            KeyCode::Char('r') => self.refresh_update_check(),
             _ => {}
         }
     }

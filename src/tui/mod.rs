@@ -84,7 +84,7 @@ fn draw(frame: &mut ratatui::Frame, app: &mut App) {
     let chunks = Layout::vertical([
         Constraint::Length(3),
         Constraint::Min(0),
-        Constraint::Length(4),
+        Constraint::Length(5),
     ])
     .split(area);
     widgets::render_header(frame, chunks[0], app);
@@ -93,7 +93,7 @@ fn draw(frame: &mut ratatui::Frame, app: &mut App) {
     } else if area.width < 72 {
         0
     } else {
-        24
+        28
     };
     let body = if sidebar_width == 0 {
         Layout::horizontal([Constraint::Min(0)]).split(chunks[1])
@@ -106,7 +106,11 @@ fn draw(frame: &mut ratatui::Frame, app: &mut App) {
         widgets::render_sidebar(frame, body[0], app);
         body[1]
     };
-    let main = Layout::vertical([Constraint::Length(3), Constraint::Min(0)]).split(content_area);
+    let main = Layout::vertical([
+        Constraint::Length(widgets::subtabs_height(app)),
+        Constraint::Min(0),
+    ])
+    .split(content_area);
     widgets::render_subtabs(frame, main[0], app);
     if app.runner.is_some() {
         views::runner::render(frame, main[1], app);

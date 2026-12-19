@@ -15,29 +15,13 @@ pub fn render(frame: &mut Frame, area: Rect, app: &mut App) {
     let title = format!(" {} — {} ", file.label(), path.display());
     let block = Block::default()
         .borders(Borders::ALL)
-        .border_style(theme::border_focus())
+        .border_style(app.content_border())
         .style(theme::base())
         .title(Span::styled(title, theme::accent()));
     let inner = block.inner(area);
     frame.render_widget(block, area);
     let width = inner.width.saturating_sub(1).max(1) as usize;
     let mut lines: Vec<Line> = Vec::new();
-    lines.push(Line::from(Span::styled(
-        match file {
-            ConfigFile::Config => {
-                if app.state_loaded {
-                    " Saved config (loaded on this run) — Tab switches to manifest.toml, d resets config"
-                } else {
-                    " Saved config (defaults; no saved config loaded) — Tab switches to manifest.toml, d resets config"
-                }
-            }
-            ConfigFile::Manifest => {
-                " Manifest tracking applied modules, created/modified files and installed packages — Tab switches to config.toml"
-            }
-        },
-        theme::muted(),
-    )));
-    lines.push(Line::from(""));
     let content = if app.config_view.content.trim().is_empty() {
         match file {
             ConfigFile::Config => format!(

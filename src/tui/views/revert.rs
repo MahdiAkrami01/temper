@@ -14,7 +14,7 @@ pub fn render(frame: &mut Frame, area: Rect, app: &mut App) {
     let chunks = Layout::vertical([Constraint::Min(0), Constraint::Length(7)]).split(area);
     let block = Block::default()
         .borders(Borders::ALL)
-        .border_style(theme::border_focus())
+        .border_style(app.content_border())
         .style(theme::base())
         .title(Span::styled(" Revert / Uninstall ", theme::accent()));
     let inner = block.inner(chunks[0]);
@@ -22,12 +22,11 @@ pub fn render(frame: &mut Frame, area: Rect, app: &mut App) {
     app.hitmap.add_scroll(inner, ScrollArea::ToolsBody);
     app.scroll_max.insert(ScrollArea::ToolsBody, 0);
     let mut lines: Vec<Line> = Vec::new();
-    lines.push(Line::from(Span::styled(
-        " Toggle modules to revert, then press r to review. Press u for a full uninstall.",
-        theme::muted(),
-    )));
-    lines.push(Line::from(""));
     let g = app.glyphs;
+    let highlight = |base: Line<'static>| -> Line<'static> {
+        let text: String = base.spans.iter().map(|s| s.content.as_ref()).collect();
+        Line::from(Span::styled(text, theme::selected()))
+    };
     for (idx, module) in MODULE_ORDER.iter().enumerate() {
         let selected = app.revert.selected[idx];
         let has_state = app.revert.module_states[idx];
@@ -43,30 +42,21 @@ pub fn render(frame: &mut Frame, area: Rect, app: &mut App) {
         } else {
             "no managed files detected".to_string()
         };
-        let text = format!(
-            " {} {}{:<11} {:<46} {}",
+        let label = format!(
+            "{} {}{}",
             mark,
             g.module_emoji(module),
-            info.map(|i| i.short).unwrap_or(module),
-            info.map(|i| i.name).unwrap_or(module),
-            state
+            info.map(|i| i.short).unwrap_or(module)
         );
-        let style = if focused {
-            theme::selected()
-        } else if selected {
-            theme::warn()
-        } else if has_state {
-            theme::base()
-        } else {
-            theme::muted()
-        };
+        let base = crate::tui::widgets::value_line(&label, &state, inner.width as usize);
+        let line = if focused { highlight(base) } else { base };
         if lines.len() < inner.height as usize {
             app.hitmap.add(
                 Rect::new(inner.x, inner.y + lines.len() as u16, inner.width, 1),
                 HitAction::RevertRow(idx),
             );
         }
-        lines.push(Line::from(Span::styled(text, style)));
+        lines.push(line);
     }
     let purge_focused = app.revert.index == MODULE_ORDER.len();
     let purge_mark = if app.revert.purge_packages {
@@ -74,31 +64,25 @@ pub fn render(frame: &mut Frame, area: Rect, app: &mut App) {
     } else {
         g.box_unchecked()
     };
-    let purge_text = format!(
-        " {} Also remove packages installed by temper  [{}]",
-        purge_mark,
-        if app.revert.purge_packages {
-            "ON"
-        } else {
-            "OFF"
-        }
-    );
+    let purge_label = format!("{} Also remove packages installed by temper", purge_mark);
+    let purge_value = if app.revert.purge_packages {
+        "ON"
+    } else {
+        "OFF"
+    };
+    let purge_base =
+        crate::tui::widgets::value_line(&purge_label, purge_value, inner.width as usize);
     if lines.len() < inner.height as usize {
         app.hitmap.add(
             Rect::new(inner.x, inner.y + lines.len() as u16, inner.width, 1),
             HitAction::RevertRow(MODULE_ORDER.len()),
         );
     }
-    lines.push(Line::from(Span::styled(
-        purge_text,
-        if purge_focused {
-            theme::selected()
-        } else if app.revert.purge_packages {
-            theme::warn()
-        } else {
-            theme::muted()
-        },
-    )));
+    lines.push(if purge_focused {
+        highlight(purge_base)
+    } else {
+        purge_base
+    });
     lines.push(Line::from(""));
     lines.push(Line::from(Span::styled(
         " ⚠ User accounts and home directories are never deleted automatically.",

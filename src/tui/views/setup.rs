@@ -5,7 +5,7 @@ use crate::tui::app::{App, Focus};
 use crate::tui::hitmap::{HitAction, ScrollArea};
 use crate::tui::meta::{self, SettingKind, SettingMeta, TreeRow};
 use crate::tui::theme;
-use crate::tui::widgets::{display_width, wrap_text};
+use crate::tui::widgets::display_width;
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::Style;
 use ratatui::text::{Line, Span};
@@ -81,7 +81,7 @@ fn module_row_spans(app: &App, module: &'static str) -> Vec<Span<'static>> {
 }
 
 fn render_modules(frame: &mut Frame, area: Rect, app: &mut App) {
-    let focused = app.setup.focus == Focus::Modules;
+    let focused = app.setup.focus == Focus::Modules && app.content_focused();
     let title = format!(" Modules ({}/9) ", app.selection_count());
     let block = Block::default()
         .borders(Borders::ALL)
@@ -165,7 +165,7 @@ fn render_modules(frame: &mut Frame, area: Rect, app: &mut App) {
                 HitAction::SetupModule(idx),
             );
             app.hitmap.add(
-                Rect::new(list_area.x, y, 4.min(main_w), 1),
+                Rect::new(list_area.x, y, 5.min(main_w), 1),
                 HitAction::SetupModuleToggle(idx),
             );
         }
@@ -366,7 +366,7 @@ fn tree_row_line(app: &App, row: &TreeRow, width: usize) -> (Vec<Span<'static>>,
 }
 
 fn render_tree(frame: &mut Frame, area: Rect, app: &mut App) {
-    let focused = app.setup.focus == Focus::Tree;
+    let focused = app.setup.focus == Focus::Tree && app.content_focused();
     let module = app.current_module();
     let info = meta::module_info(module);
     let emoji = app.glyphs.module_emoji(module);
@@ -389,29 +389,7 @@ fn render_tree(frame: &mut Frame, area: Rect, app: &mut App) {
     if inner.height == 0 || inner.width == 0 {
         return;
     }
-    let inner_w = inner.width.saturating_sub(1).max(1) as usize;
-    let desc = info.map(|i| i.desc).unwrap_or("");
-    let desc_lines = wrap_text(desc, inner_w);
-    let desc_count = desc_lines.len().min(2) as u16;
-    let desc_area = Rect::new(inner.x, inner.y, inner.width, desc_count.min(inner.height));
-    let mut desc_rendered: Vec<Line> = Vec::new();
-    for line in desc_lines.into_iter().take(2) {
-        desc_rendered.push(Line::from(Span::styled(line, theme::muted())));
-    }
-    frame.render_widget(
-        Paragraph::new(desc_rendered).style(theme::base()),
-        desc_area,
-    );
-    let rows_area_y = inner.y + desc_count;
-    if rows_area_y >= inner.y + inner.height {
-        return;
-    }
-    let rows_area = Rect::new(
-        inner.x,
-        rows_area_y,
-        inner.width,
-        inner.height.saturating_sub(desc_count),
-    );
+    let rows_area = inner;
     let rows = app.current_tree_rows();
     let row_h = rows_area.height as usize;
     let max_scroll = rows.len().saturating_sub(row_h);

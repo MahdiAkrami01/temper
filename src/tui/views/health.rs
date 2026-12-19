@@ -20,12 +20,9 @@ fn push_wrapped(lines: &mut Vec<Line<'static>>, text: &str, style: Style, width:
 pub fn render(frame: &mut Frame, area: Rect, app: &mut App) {
     let block = Block::default()
         .borders(Borders::ALL)
-        .border_style(theme::border_focus())
+        .border_style(app.content_border())
         .style(theme::base())
-        .title(Span::styled(
-            " Health Check — live status (read-only) ",
-            theme::accent(),
-        ));
+        .title(Span::styled(" Health ", theme::accent()));
     let inner = block.inner(area);
     frame.render_widget(block, area);
     let width = inner.width.saturating_sub(1).max(1) as usize;

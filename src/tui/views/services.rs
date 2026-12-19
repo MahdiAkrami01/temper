@@ -26,15 +26,14 @@ fn trunc(text: &str, max: usize) -> String {
 pub fn render(frame: &mut Frame, area: Rect, app: &mut App) {
     let block = Block::default()
         .borders(Borders::ALL)
-        .border_style(theme::border_focus())
+        .border_style(app.content_border())
         .style(theme::base())
         .title(Span::styled(
-            format!(" Services — systemd units ({}) ", app.services.rows.len()),
+            format!(" Services ({}) ", app.services.rows.len()),
             theme::accent(),
         ));
     let inner = block.inner(area);
     frame.render_widget(block, area);
-    let width = inner.width.saturating_sub(1).max(1) as usize;
     let height = inner.height as usize;
     let mut lines: Vec<Line> = Vec::new();
     if app.services.rows.is_empty() {
@@ -50,8 +49,8 @@ pub fn render(frame: &mut Frame, area: Rect, app: &mut App) {
     }
     lines.push(Line::from(Span::styled(
         format!(
-            " {:<30} {:<9} {:<11} {:<9} {:<9} {}",
-            "UNIT", "LOAD", "ACTIVE", "SUB", "ENABLED", "DESCRIPTION"
+            " {:<30} {:<11} {:<9} {:<9}",
+            "UNIT", "ACTIVE", "SUB", "ENABLED"
         ),
         theme::bold(),
     )));
@@ -71,9 +70,6 @@ pub fn render(frame: &mut Frame, area: Rect, app: &mut App) {
         .min(view_rows);
     let enabled_w = 9usize;
     let unit_w = 30usize;
-    let desc_w = width
-        .saturating_sub(1 + unit_w + 1 + 9 + 1 + 11 + 1 + 9 + 1 + enabled_w + 1)
-        .max(4);
     for (idx, row) in app
         .services
         .rows
@@ -83,13 +79,11 @@ pub fn render(frame: &mut Frame, area: Rect, app: &mut App) {
         .take(view_rows)
     {
         let text = format!(
-            " {:<unit_w$} {:<9} {:<11} {:<9} {:<enabled_w$} {}",
+            " {:<unit_w$} {:<11} {:<9} {:<enabled_w$}",
             trunc(&row.unit, unit_w),
-            trunc(&row.load, 9),
             trunc(&row.active, 11),
             trunc(&row.sub, 9),
             trunc(&row.enabled, enabled_w),
-            trunc(&row.description, desc_w),
         );
         let style = if idx == selected {
             theme::selected()

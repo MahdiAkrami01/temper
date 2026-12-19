@@ -4,8 +4,7 @@ pub mod input;
 
 use crate::sys::{hostname, metrics};
 use crate::tui::app::{
-    App, Overlay, PackageRow, Section, SshGuardStatus, StatusKind, Tab, ToolKind, SIDEBAR_GROUPS,
-    TOOL_ITEMS,
+    App, Overlay, PackageRow, Section, SshGuardStatus, StatusKind, Tab, ToolKind,
 };
 use crate::tui::hitmap::{HitAction, ScrollArea};
 use crate::tui::meta::{self, SettingKind};
@@ -71,12 +70,28 @@ fn truncate_width(text: &str, max: usize) -> String {
     out
 }
 
-fn frame_block(title: &str, border_style: Style) -> Block<'static> {
-    Block::default()
-        .borders(Borders::ALL)
-        .border_style(border_style)
-        .style(theme::base())
-        .title(Span::styled(format!(" {} ", title), theme::accent()))
+/// One scannable `Label ──────── Value` row. Descriptions never belong here:
+/// they live in the edit / picker / inspector popup instead.
+pub fn value_line(label: &str, value: &str, width: usize) -> Line<'static> {
+    let width = width.max(1);
+    if width < 4 {
+        return Line::from(Span::styled(
+            truncate_width(&format!("{} {}", label, value), width),
+            theme::base(),
+        ));
+    }
+    let label = truncate_width(label, width.saturating_sub(3));
+    let label_w = display_width(&label);
+    let room = width.saturating_sub(label_w + 3);
+    let value = truncate_width(value, room);
+    let value_w = display_width(&value);
+    let fill = width.saturating_sub(label_w + value_w + 2).max(1);
+    Line::from(vec![
+        Span::styled(label, theme::muted()),
+        Span::styled(" ", theme::border()),
+        Span::styled("─".repeat(fill), theme::border()),
+        Span::styled(format!(" {}", value), theme::base()),
+    ])
 }
 
 pub fn render_header(frame: &mut Frame, area: Rect, app: &mut App) {
@@ -104,20 +119,24 @@ pub fn render_header(frame: &mut Frame, area: Rect, app: &mut App) {
     } else {
         format!(" [{}] ", preset)
     };
+    // Never let a long preset name crowd out the OS/host and About actions.
+    let preset_pill = truncate_width(&preset_pill, (width / 3).max(8));
     let os = app.env.os_short_label();
     let host = hostname();
     let sep = format!(" {} ", g.bullet());
     let mut right = format!("{}{}{}", os, sep, host);
+    let about = " [i] About";
+    let about_w = display_width(about);
     let dry = if app.dry_run { " [DRY-RUN]" } else { "" };
     let fixed_left = display_width(&left) + display_width(dry) + display_width(&crumb) + 2;
     let fixed_pill = display_width(&preset_pill);
     let pill_sep = usize::from(!preset_pill.is_empty());
-    let max_right = width.saturating_sub(fixed_left + fixed_pill + pill_sep + 1);
+    let max_right = width.saturating_sub(fixed_left + fixed_pill + pill_sep + about_w + 1);
     if display_width(&right) > max_right {
         right = truncate_width(&right, max_right);
     }
     let right_len = display_width(&right);
-    let used = fixed_left + fixed_pill + pill_sep + right_len;
+    let used = fixed_left + fixed_pill + pill_sep + right_len + about_w;
     let gap = width.saturating_sub(used).max(1);
     let left_style = Style::default()
         .fg(theme::ACCENT)
@@ -151,35 +170,51 @@ pub fn render_header(frame: &mut Frame, area: Rect, app: &mut App) {
     if !right.is_empty() {
         spans.push(Span::styled(right, theme::muted()));
     }
+    spans.push(Span::styled(about, theme::accent()));
+    let about_x = inner.x + inner.width.saturating_sub(about_w as u16);
+    app.hitmap.add(
+        Rect::new(about_x, inner.y, about_w as u16, 1),
+        HitAction::Section(Section::About),
+    );
     frame.render_widget(
         Paragraph::new(Line::from(spans)).style(theme::base()),
         Rect::new(inner.x, inner.y, inner.width, 1),
     );
 }
 
-fn sidebar_rows(app: &App) -> Vec<(bool, &'static str, Option<Section>)> {
-    let mut rows = Vec::new();
-    for (title, sections) in SIDEBAR_GROUPS {
-        rows.push((true, *title, None));
-        if !app.sidebar_groups_collapsed.contains(title) {
-            for section in *sections {
-                rows.push((false, section.title(), Some(*section)));
-            }
-        }
+fn sidebar_child_text(g: crate::tui::glyphs::Glyphs, section: Section, last: bool) -> String {
+    let connector = if last {
+        g.branch_last()
+    } else {
+        g.branch_mid()
+    };
+    let icon = section.icon(g.utf8);
+    if icon.is_empty() {
+        format!("   {} {}", connector, section.title())
+    } else {
+        format!("   {} {} {}", connector, icon, section.title())
     }
-    rows
 }
 
 pub fn render_sidebar(frame: &mut Frame, area: Rect, app: &mut App) {
     if area.width == 0 || area.height == 0 {
         return;
     }
+    let focused = app.nav_focus == crate::tui::app::NavFocus::Sidebar;
     let title = if app.sidebar_collapsed {
-        " ‹ "
+        " › "
     } else {
-        " Navigation "
+        " ‹ "
     };
-    let block = frame_block(title, theme::border_focus());
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_style(if focused {
+            theme::border_focus()
+        } else {
+            theme::border()
+        })
+        .style(theme::base())
+        .title(Span::styled(title, theme::accent()));
     let inner = block.inner(area);
     frame.render_widget(block, area);
     app.hitmap.add(
@@ -189,75 +224,93 @@ pub fn render_sidebar(frame: &mut Frame, area: Rect, app: &mut App) {
     if inner.width == 0 || inner.height == 0 {
         return;
     }
+    let g = app.glyphs;
+    let height = inner.height as usize;
+    app.sidebar_view_height = height;
     if app.sidebar_collapsed {
+        let sections = crate::tui::app::sidebar_sections();
+        let max_scroll = sections.len().saturating_sub(height);
+        app.sidebar_max_scroll = max_scroll;
+        app.sidebar_scroll = app.sidebar_scroll.min(max_scroll);
+        app.hitmap.add_scroll(inner, ScrollArea::Sidebar);
+        let start = app.sidebar_scroll;
         let mut lines = Vec::new();
-        lines.push(Line::from(Span::styled(" »", theme::accent())));
-        for section in Section::ALL {
-            let selected = section == app.section;
-            let style = if selected {
+        for (i, section) in sections.iter().enumerate().skip(start).take(height) {
+            let cursor =
+                app.nav_focus == crate::tui::app::NavFocus::Sidebar && i == app.sidebar_cursor;
+            let active = *section == app.section;
+            let style = if cursor {
                 theme::selected()
+            } else if active {
+                if app.content_focused() {
+                    theme::selected()
+                } else {
+                    theme::accent()
+                }
             } else {
                 theme::muted()
             };
-            let icon = section.icon(app.glyphs.utf8);
+            let icon = section.icon(g.utf8);
             let text = if icon.is_empty() {
                 section.title().chars().next().unwrap_or('?').to_string()
             } else {
                 icon.to_string()
             };
             lines.push(Line::from(Span::styled(format!(" {}", text), style)));
+            app.hitmap.add(
+                Rect::new(inner.x, inner.y + (i - start) as u16, inner.width, 1),
+                HitAction::Section(*section),
+            );
         }
         frame.render_widget(Paragraph::new(lines).style(theme::base()), inner);
-        app.hitmap.add(inner, HitAction::SidebarCollapse);
-        let rows = Section::ALL;
-        for (i, section) in rows.iter().enumerate() {
-            let y = inner.y + 1 + i as u16;
-            if y < inner.y + inner.height {
-                app.hitmap.add(
-                    Rect::new(inner.x, y, inner.width, 1),
-                    HitAction::Section(*section),
-                );
-            }
-        }
         return;
     }
-    let rows = sidebar_rows(app);
-    let height = inner.height as usize;
+    let rows = app.sidebar_rows();
     let max_scroll = rows.len().saturating_sub(height);
     app.sidebar_max_scroll = max_scroll;
-    if app.sidebar_scroll > max_scroll {
-        app.sidebar_scroll = max_scroll;
-    }
+    app.sidebar_scroll = app.sidebar_scroll.min(max_scroll);
     app.hitmap.add_scroll(inner, ScrollArea::Sidebar);
-    let start = app.sidebar_scroll.min(max_scroll);
+    let start = app.sidebar_scroll;
     let width = inner.width as usize;
     let mut lines: Vec<Line> = Vec::new();
     for (row_idx, (is_group, label, section)) in rows.iter().enumerate().skip(start).take(height) {
         let y = inner.y + (row_idx - start) as u16;
+        let cursor =
+            app.nav_focus == crate::tui::app::NavFocus::Sidebar && row_idx == app.sidebar_cursor;
         if *is_group {
             let collapsed = app.sidebar_groups_collapsed.contains(label);
             let arrow = if collapsed {
-                app.glyphs.tree_closed()
+                g.tree_closed()
             } else {
-                app.glyphs.tree_open()
+                g.tree_open()
             };
             let text = truncate_width(&format!(" {} {}", arrow, label), width);
-            lines.push(Line::from(Span::styled(text, theme::accent())));
+            let style = if cursor {
+                theme::selected()
+            } else {
+                theme::accent()
+            };
+            lines.push(Line::from(Span::styled(text, style)));
             app.hitmap.add(
                 Rect::new(inner.x, y, inner.width, 1),
                 HitAction::SidebarGroup(label),
             );
         } else if let Some(section) = section {
-            let selected = *section == app.section;
-            let icon = section.icon(app.glyphs.utf8);
-            let text = if icon.is_empty() {
-                format!("   {}", section.title())
-            } else {
-                format!(" {} {}", icon, section.title())
-            };
+            let last_child = rows
+                .get(row_idx + 1)
+                .map(|(is_group, _, _)| *is_group)
+                .unwrap_or(true);
+            let text = sidebar_child_text(g, *section, last_child);
             let text = truncate_width(&text, width);
-            let style = if selected {
+            let active = *section == app.section;
+            let style = if cursor {
                 theme::selected()
+            } else if active {
+                if app.content_focused() {
+                    theme::selected()
+                } else {
+                    theme::accent()
+                }
             } else {
                 theme::base()
             };
@@ -270,7 +323,7 @@ pub fn render_sidebar(frame: &mut Frame, area: Rect, app: &mut App) {
     }
     frame.render_widget(Paragraph::new(lines).style(theme::base()), inner);
     if rows.len() > height && inner.width > 1 {
-        let bar = app.glyphs.scrollbar(start, rows.len(), height);
+        let bar = g.scrollbar(start, rows.len(), height);
         frame.render_widget(
             Paragraph::new(bar).style(theme::border()),
             Rect::new(inner.x + inner.width - 1, inner.y, 1, inner.height),
@@ -317,21 +370,27 @@ fn subtab_specs(app: &App) -> Vec<SubTab> {
             active: true,
             action: HitAction::Section(Section::Services),
         }],
-        Tab::Network => [
-            "Interfaces",
-            "Ports",
-            "Connections",
-            "Firewall",
-            "SSH Logins",
-        ]
-        .iter()
-        .enumerate()
-        .map(|(i, label)| SubTab {
-            label: (*label).to_string(),
-            active: app.network.subview == i,
-            action: HitAction::NetworkSubview(i),
-        })
-        .collect(),
+        Tab::Network => match app.section {
+            Section::Firewall => vec![SubTab {
+                label: "Firewall".into(),
+                active: true,
+                action: HitAction::NetworkSubview(3),
+            }],
+            Section::Ssh => vec![SubTab {
+                label: "SSH Logins".into(),
+                active: true,
+                action: HitAction::NetworkSubview(4),
+            }],
+            _ => ["Interfaces", "Ports", "Connections"]
+                .iter()
+                .enumerate()
+                .map(|(i, label)| SubTab {
+                    label: (*label).to_string(),
+                    active: app.network.subview == i,
+                    action: HitAction::NetworkSubview(i),
+                })
+                .collect(),
+        },
         Tab::Logs => {
             if app.logs.sources.is_empty() {
                 vec![SubTab {
@@ -353,29 +412,21 @@ fn subtab_specs(app: &App) -> Vec<SubTab> {
             }
         }
         Tab::Tools => {
-            let mut tabs = vec![SubTab {
-                label: "Menu".into(),
-                active: app.tools.active.is_none(),
-                action: HitAction::ToolSubtabKind(None),
-            }];
-            let short = |kind: ToolKind| match kind {
-                ToolKind::Quick => "Quick",
-                ToolKind::Cron => "Cron",
-                ToolKind::Cleanup => "Cleanup",
-                ToolKind::Vps => "VPS",
-                ToolKind::Revert => "Revert",
-                ToolKind::Config => "Config",
-                ToolKind::Audit => "Audit",
-                ToolKind::Update => "Update",
+            let label = match app.tools.active {
+                None => "Menu",
+                Some(ToolKind::Quick) => "Host & Time",
+                Some(ToolKind::Cron) => "Cron Jobs",
+                Some(ToolKind::Cleanup) => "Disk Cleanup",
+                Some(ToolKind::Vps) => "VPS Diagnostics",
+                Some(ToolKind::Revert) => "Revert / Uninstall",
+                Some(ToolKind::Config) => "Config & Manifest",
+                Some(ToolKind::Audit) => "Audit Trail",
             };
-            for (kind, _, _) in TOOL_ITEMS {
-                tabs.push(SubTab {
-                    label: short(*kind).to_string(),
-                    active: app.tools.active == Some(*kind),
-                    action: HitAction::ToolSubtabKind(Some(*kind)),
-                });
-            }
-            tabs
+            vec![SubTab {
+                label: label.into(),
+                active: true,
+                action: HitAction::Noop,
+            }]
         }
         Tab::About => vec![SubTab {
             label: "About".into(),
@@ -385,11 +436,27 @@ fn subtab_specs(app: &App) -> Vec<SubTab> {
     }
 }
 
+/// Sub-tab bar height: a single view needs no bar at all.
+pub fn subtabs_height(app: &App) -> u16 {
+    if subtab_specs(app).len() > 1 {
+        3
+    } else {
+        0
+    }
+}
+
 pub fn render_subtabs(frame: &mut Frame, area: Rect, app: &mut App) {
     if area.width == 0 || area.height == 0 {
         return;
     }
-    let block = frame_block("View", theme::border());
+    let specs = subtab_specs(app);
+    if specs.len() <= 1 {
+        return;
+    }
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_style(app.content_border())
+        .style(theme::base());
     let inner = block.inner(area);
     frame.render_widget(block, area);
     if inner.width == 0 || inner.height == 0 {
@@ -398,7 +465,6 @@ pub fn render_subtabs(frame: &mut Frame, area: Rect, app: &mut App) {
     let g = app.glyphs;
     let sep = if g.utf8 { " │ " } else { " | " };
     let sep_w = display_width(sep);
-    let specs = subtab_specs(app);
     let mut spans: Vec<Span> = Vec::new();
     let mut col = 0usize;
     let max_cols = inner.width as usize;
@@ -553,16 +619,17 @@ fn footer_hints(app: &App) -> Vec<(&'static str, &'static str)> {
                 ("?", "Help"),
                 ("q", "Quit"),
             ],
-            Some(ToolKind::Update) => vec![
-                ("u", "Check updates"),
-                ("U", "Install update"),
+            Some(ToolKind::Quick) => vec![
+                ("↑↓", "Select"),
+                ("Enter", "Edit"),
+                ("r", "Refresh"),
                 ("Esc", "Back"),
                 ("?", "Help"),
                 ("q", "Quit"),
             ],
-            Some(ToolKind::Quick) => vec![
+            Some(ToolKind::Cron) => vec![
                 ("↑↓", "Select"),
-                ("Enter", "Edit"),
+                ("r", "Refresh"),
                 ("Esc", "Back"),
                 ("?", "Help"),
                 ("q", "Quit"),
@@ -649,6 +716,25 @@ pub fn render_footer(frame: &mut Frame, area: Rect, app: &mut App) {
         spans.push(Span::styled(label_text, theme::muted()));
         col += need;
     }
+    if app.runner.is_none() {
+        let key_text = "[i]";
+        let label_text = " About  ";
+        let need = display_width(key_text) + display_width(label_text);
+        if col + need <= width {
+            app.hitmap.add(
+                Rect::new(
+                    area.x + col as u16,
+                    area.y,
+                    display_width(key_text) as u16,
+                    1,
+                ),
+                HitAction::Section(Section::About),
+            );
+            spans.push(Span::styled(key_text, theme::accent()));
+            spans.push(Span::styled(label_text, theme::muted()));
+            col += need;
+        }
+    }
     if let Some(msg) = &app.status {
         let sep = " │ ";
         let sep_w = display_width(sep);
@@ -705,43 +791,32 @@ pub fn render_telemetry(frame: &mut Frame, area: Rect, app: &App) {
         true
     };
 
-    let icon = |u: &'static str, a: &'static str| if g.utf8 { u } else { a };
-    let cpu = format!(
-        "{} CPU {} {:.0}%",
-        icon("⚡", ""),
-        metrics::bar(snap.cpu_pct, 6),
-        snap.cpu_pct
-    );
+    let cpu = format!("CPU {} {:.0}%", metrics::bar(snap.cpu_pct, 6), snap.cpu_pct);
     let ram = if compact {
-        format!("{} RAM {:.0}%", icon("🧠", ""), snap.ram_pct)
+        format!("RAM {:.0}%", snap.ram_pct)
     } else if snap.ram_total_mb > 0 {
         format!(
-            "{} RAM {:.1}/{:.1}G {:.0}%",
-            icon("🧠", ""),
+            "RAM {:.1}/{:.1}G {:.0}%",
             snap.ram_used_mb as f64 / 1024.0,
             snap.ram_total_mb as f64 / 1024.0,
             snap.ram_pct
         )
     } else {
-        format!("{} RAM {:.0}%", icon("🧠", ""), snap.ram_pct)
+        format!("RAM {:.0}%", snap.ram_pct)
     };
     let disk = if compact {
-        format!("{} Disk {:.0}%", icon("💿", ""), snap.disk_pct)
+        format!("Disk {:.0}%", snap.disk_pct)
     } else if snap.disk_total_gb > 0.0 {
         format!(
-            "{} Disk {:.0}/{:.0}G {:.0}%",
-            icon("💿", ""),
-            snap.disk_used_gb,
-            snap.disk_total_gb,
-            snap.disk_pct
+            "Disk {:.0}/{:.0}G {:.0}%",
+            snap.disk_used_gb, snap.disk_total_gb, snap.disk_pct
         )
     } else {
-        format!("{} Disk {:.0}%", icon("💿", ""), snap.disk_pct)
+        format!("Disk {:.0}%", snap.disk_pct)
     };
-    let load = format!("{} Load {:.2}", icon("⚙", "ld"), snap.load1);
+    let load = format!("Load {:.2}", snap.load1);
     let net = format!(
-        "{} ↓{} ↑{}",
-        icon("⇄", "net"),
+        "Net ↓{} ↑{}",
         metrics::format_rate(snap.rx_bps),
         metrics::format_rate(snap.tx_bps)
     );
@@ -772,8 +847,9 @@ pub fn render_telemetry(frame: &mut Frame, area: Rect, app: &App) {
     if ok && !compact {
         push(&mut spans, &mut used, net, theme::muted());
     }
+    spans.insert(0, Span::styled(" ", theme::panel()));
     frame.render_widget(
-        Paragraph::new(Line::from(spans)).style(theme::base()),
+        Paragraph::new(Line::from(spans)).style(theme::panel()),
         Rect::new(area.x, area.y, area.width, 1),
     );
 }
@@ -794,7 +870,14 @@ pub fn render_bottom(frame: &mut Frame, area: Rect, app: &mut App) {
     let telemetry = Rect::new(inner.x, inner.y, inner.width, 1);
     render_telemetry(frame, telemetry, app);
     if inner.height > 1 {
-        let footer = Rect::new(inner.x, inner.y + 1, inner.width, 1);
+        // Leave the row between telemetry and hints empty: the telemetry strip
+        // sits on its own panel band, the key hints on the base row below.
+        let footer_y = if inner.height > 2 {
+            inner.y + inner.height - 1
+        } else {
+            inner.y + 1
+        };
+        let footer = Rect::new(inner.x, footer_y, inner.width, 1);
         render_footer(frame, footer, app);
     }
 }
@@ -1200,6 +1283,8 @@ fn render_help(frame: &mut Frame, area: Rect, app: &mut App, modal: &crate::tui:
         "GLOBAL",
         "  Ctrl+K          Open the command palette",
         "  Ctrl+B          Collapse / expand the sidebar",
+        "  F2 / Shift+Tab  Focus the sidebar (Enter / → / Tab returns to content)",
+        "  F1 / i          Open About (version, paths, update check)",
         "  1..7            Switch top-level views (System, Setup, Services, Network, Logs, Tools, About)",
         "  [ / ]           Previous / next top-level view",
         "  ?               Open this help overlay",
@@ -1246,10 +1331,14 @@ fn render_help(frame: &mut Frame, area: Rect, app: &mut App, modal: &crate::tui:
         "  Logs: ←/→ source, f severity filter, r refresh, ↑↓ scroll",
         "",
         "TOOLS / ABOUT",
-        "  Tools: Enter open item — quick host settings, cron jobs, cleanup, VPS",
-        "         diagnostics, revert/uninstall, config viewer, audit, self-update",
+        "  Sidebar: F2 focuses it; ↑↓ move, Space/←/→ collapse or expand, Enter opens",
+        "  Host & Time: ↑↓ select, Enter edit, r refresh values",
+        "  Cron Jobs: ↑↓ select, r refresh (read-only)",
+        "  Disk Cleanup: Space toggle, a/n all/none, Enter review, r rescan",
+        "  VPS Diagnostics: ↑↓ scroll, r refresh (read-only)",
         "  Revert: ↑↓ item, Space toggle, p purge packages, r review, u full uninstall",
-        "  Config: Tab switch config.toml / manifest.toml, d reset saved config",
+        "  Config & Manifest: Tab switch file, d reset saved config",
+        "  Audit Trail: ↑↓ select, f filter, r refresh",
         "  About: u check for updates, U install available update",
         "",
         "SSH VERIFICATION COUNTDOWN",
@@ -1552,7 +1641,8 @@ fn render_packages(
                 };
                 (
                     format!(
-                        " {} {}  ({}/{} selected, {} installed)",
+                        " {} {} {}  ({}/{} selected, {} installed)",
+                        g.tree_open(),
                         mark,
                         group.title,
                         selected_n,
@@ -1567,7 +1657,8 @@ fn render_packages(
                 )
             }
             PackageRow::Item(gi, ii) => {
-                let item = &crate::pkglist::GROUPS[*gi].items[*ii];
+                let group = &crate::pkglist::GROUPS[*gi];
+                let item = &group.items[*ii];
                 let on = modal.selected.contains(item.name);
                 let installed = modal.installed.contains(item.name);
                 let mark = if on {
@@ -1576,7 +1667,15 @@ fn render_packages(
                     g.box_unchecked()
                 };
                 let badge = if installed { "  [installed]" } else { "" };
-                let text = format!("   {} {:<16} {}{}", mark, item.name, item.label, badge);
+                let connector = if ii + 1 == group.items.len() {
+                    g.branch_last()
+                } else {
+                    g.branch_mid()
+                };
+                let text = format!(
+                    "   {} {} {:<16} {}{}",
+                    connector, mark, item.name, item.label, badge
+                );
                 let style = if focused {
                     theme::selected()
                 } else if on {
@@ -1602,7 +1701,21 @@ fn render_packages(
                 )
             }
             PackageRow::Custom(name) => {
-                let text = format!("   {} {}  [custom]  (d remove)", g.box_checked(), name);
+                let more = rows
+                    .get(idx + 1)
+                    .map(|r| matches!(r, PackageRow::Custom(_)))
+                    .unwrap_or(false);
+                let connector = if more {
+                    g.branch_mid()
+                } else {
+                    g.branch_last()
+                };
+                let text = format!(
+                    "   {} {} {}  [custom]  (d remove)",
+                    connector,
+                    g.box_checked(),
+                    name
+                );
                 (
                     text,
                     if focused {
@@ -1873,6 +1986,37 @@ fn render_commands(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::tui::app::{Command, NavFocus};
+    use crate::tui::glyphs::Glyphs;
+    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+
+    fn test_app() -> App {
+        let ctx = crate::sys::Ctx::new(crate::config::Settings::default(), false, true, false);
+        App::new(
+            ctx,
+            crate::tui::TuiOptions {
+                dry_run: true,
+                verbose: false,
+                no_state: true,
+                state_loaded: false,
+                config_set_proxy_url: false,
+            },
+        )
+    }
+
+    fn line_text(line: &Line) -> String {
+        line.spans
+            .iter()
+            .map(|s| s.content.as_ref())
+            .collect::<String>()
+    }
+
+    fn line_width(line: &Line) -> usize {
+        line.spans
+            .iter()
+            .map(|s| display_width(s.content.as_ref()))
+            .sum()
+    }
 
     #[test]
     fn display_width_handles_wide_glyphs() {
@@ -1882,23 +2026,145 @@ mod tests {
     }
 
     #[test]
+    fn value_rows_are_label_then_value_at_fixed_width() {
+        for width in [20usize, 40, 80] {
+            let line = value_line("Hostname", "web-01", width);
+            assert_eq!(line_width(&line), width);
+            let text = line_text(&line);
+            assert!(text.starts_with("Hostname"), "{text}");
+            assert!(text.ends_with("web-01"), "{text}");
+            assert!(text.contains('─'), "{text}");
+        }
+        // An over-long label/value pair truncates inside the row.
+        let long = "x".repeat(100);
+        let line = value_line("Very long label that does not fit", &long, 20);
+        assert_eq!(line_width(&line), 20);
+    }
+
+    #[test]
+    fn sidebar_tree_uses_indented_connectors() {
+        let g = Glyphs { utf8: true };
+        let mid = sidebar_child_text(g, Section::Setup, false);
+        assert!(mid.starts_with("   ├─ "), "{mid}");
+        let last = sidebar_child_text(g, Section::Processes, true);
+        assert!(last.starts_with("   └─ "), "{last}");
+    }
+
+    #[test]
+    fn keyboard_focuses_sidebar_and_opens_sections() {
+        let mut app = test_app();
+        assert_eq!(app.nav_focus, NavFocus::Content);
+        app.handle_key(KeyEvent::new(KeyCode::F(2), KeyModifiers::NONE));
+        assert_eq!(app.nav_focus, NavFocus::Sidebar);
+        app.sidebar_cursor = 0;
+        let before = app.sidebar_rows().len();
+        app.handle_key(KeyEvent::new(KeyCode::Char(' '), KeyModifiers::NONE));
+        assert!(app.sidebar_rows().len() < before);
+        app.handle_key(KeyEvent::new(KeyCode::Char(' '), KeyModifiers::NONE));
+        assert_eq!(app.sidebar_rows().len(), before);
+        let rows = app.sidebar_rows();
+        let setup = rows
+            .iter()
+            .position(|(is_group, _, section)| !*is_group && *section == Some(Section::Setup))
+            .unwrap_or_else(|| {
+                panic!(
+                    "setup row missing: {:?}",
+                    rows.iter()
+                        .map(|(g, l, s)| (*g, *l, *s))
+                        .collect::<Vec<_>>()
+                )
+            });
+        app.sidebar_cursor = setup;
+        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert_eq!(app.section, Section::Setup);
+        assert_eq!(app.nav_focus, NavFocus::Content);
+        app.handle_key(KeyEvent::new(KeyCode::BackTab, KeyModifiers::SHIFT));
+        assert_eq!(app.nav_focus, NavFocus::Sidebar);
+    }
+
+    #[test]
+    fn about_is_reachable_without_a_sidebar_group() {
+        let mut app = test_app();
+        app.handle_key(KeyEvent::new(KeyCode::F(1), KeyModifiers::NONE));
+        assert_eq!(app.section, Section::About);
+        app.switch_section(Section::Dashboard);
+        app.handle_key(KeyEvent::new(KeyCode::Char('i'), KeyModifiers::NONE));
+        assert_eq!(app.section, Section::About);
+        assert!(Command::ALL.contains(&Command::Section(Section::About)));
+    }
+
+    #[test]
+    fn single_view_sections_hide_the_subtab_bar() {
+        let mut app = test_app();
+        assert_eq!(subtabs_height(&app), 3, "System has three sub-views");
+        for section in [
+            Section::Services,
+            Section::About,
+            Section::HostTime,
+            Section::Revert,
+            Section::Config,
+            Section::Audit,
+        ] {
+            app.switch_section(section);
+            assert_eq!(subtabs_height(&app), 0, "{:?}", section);
+        }
+        app.switch_section(Section::Network);
+        assert_eq!(subtabs_height(&app), 3);
+        app.switch_section(Section::Firewall);
+        assert_eq!(subtabs_height(&app), 0);
+    }
+
+    #[test]
+    fn sidebar_renders_tree_and_header_shows_about() {
+        use ratatui::backend::TestBackend;
+        use ratatui::Terminal;
+
+        let mut app = test_app();
+        let backend = TestBackend::new(90, 24);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal
+            .draw(|f| {
+                render_header(f, Rect::new(0, 0, 90, 3), &mut app);
+            })
+            .unwrap();
+        let header: String = terminal
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|c| c.symbol())
+            .collect();
+        assert!(header.contains("[i] About"), "{header}");
+
+        terminal
+            .draw(|f| {
+                render_sidebar(f, f.area(), &mut app);
+            })
+            .unwrap();
+        let sidebar: String = terminal
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|c| c.symbol())
+            .collect();
+        assert!(sidebar.contains("MONITOR"), "{sidebar}");
+        assert!(sidebar.contains("├─"), "{sidebar}");
+        assert!(sidebar.contains("└─"), "{sidebar}");
+        assert!(!sidebar.contains("Navigation"), "{sidebar}");
+    }
+
+    #[test]
     fn sidebar_rows_include_all_sections_and_respect_collapse() {
-        let ctx = crate::sys::Ctx::new(crate::config::Settings::default(), false, true, false);
-        let app = App::new(
-            ctx,
-            crate::tui::TuiOptions {
-                dry_run: true,
-                verbose: false,
-                no_state: true,
-                state_loaded: false,
-                config_set_proxy_url: false,
-            },
-        );
-        let rows = sidebar_rows(&app);
+        let app = test_app();
+        let rows = app.sidebar_rows();
         assert_eq!(
             rows.iter().filter(|(g, _, _)| !*g).count(),
-            Section::ALL.len()
+            crate::tui::app::sidebar_sections().len()
         );
-        assert_eq!(SIDEBAR_GROUPS.len(), 6);
+        assert_eq!(crate::tui::app::SIDEBAR_GROUPS.len(), 5);
+        assert!(!crate::tui::app::SIDEBAR_GROUPS
+            .iter()
+            .any(|(_, sections)| sections.contains(&Section::About)));
     }
 }

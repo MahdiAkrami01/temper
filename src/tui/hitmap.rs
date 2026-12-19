@@ -3,7 +3,7 @@
 //! Universal hit map: every clickable region and scrollable pane registers here
 //! while drawing, and mouse events are routed back through the same table.
 
-use crate::tui::app::{Section, ToolKind};
+use crate::tui::app::Section;
 use ratatui::layout::Rect;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -61,7 +61,6 @@ pub enum HitAction {
     OpenPackages,
     OpenPresets,
     OpenHelp,
-    ToolSubtabKind(Option<ToolKind>),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

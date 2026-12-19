@@ -44,7 +44,7 @@ pub fn render(frame: &mut Frame, area: Rect, app: &mut App) {
     let subview = app.network.subview;
     let block = Block::default()
         .borders(Borders::ALL)
-        .border_style(theme::border_focus())
+        .border_style(app.content_border())
         .style(theme::base())
         .title(Span::styled(
             format!(" Network — {} ", subview_label(subview)),
