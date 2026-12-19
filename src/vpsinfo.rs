@@ -5,6 +5,7 @@
 
 use std::fs;
 use std::path::Path;
+use std::process::Command;
 
 #[derive(Debug, Clone, Default)]
 pub struct DiskInfo {
@@ -43,6 +44,40 @@ fn read_trim(path: &str) -> String {
 
 fn read_u64(path: &str) -> u64 {
     read_trim(path).parse().unwrap_or(0)
+}
+
+/// Extract the IANA zone from a `/etc/localtime` target such as
+/// `/usr/share/zoneinfo/Asia/Tehran`.
+pub fn parse_zoneinfo_target(link: &str) -> Option<String> {
+    let idx = link.find("zoneinfo/")?;
+    let zone = link[idx + "zoneinfo/".len()..].trim_matches('/');
+    if zone.is_empty() {
+        None
+    } else {
+        Some(zone.to_string())
+    }
+}
+
+fn detect_timezone() -> String {
+    let direct = read_trim("/etc/timezone");
+    if !direct.is_empty() {
+        return direct;
+    }
+    if let Ok(link) = fs::read_link("/etc/localtime") {
+        if let Some(zone) = parse_zoneinfo_target(&link.to_string_lossy()) {
+            return zone;
+        }
+    }
+    let out = Command::new("timedatectl")
+        .args(["show", "-p", "Timezone", "--value"])
+        .output();
+    if let Ok(out) = out {
+        let zone = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        if !zone.is_empty() {
+            return zone;
+        }
+    }
+    "unknown".to_string()
 }
 
 pub fn parse_cpuinfo(text: &str) -> (String, usize, Vec<String>) {
@@ -122,7 +157,7 @@ pub fn collect() -> VpsInfo {
         swap_total_mb: swap_total_kb / 1024,
         disks,
         kernel_cmdline: read_trim("/proc/cmdline"),
-        timezone: read_trim("/etc/timezone"),
+        timezone: detect_timezone(),
         init: if Path::new("/run/systemd/system").exists() {
             "systemd".into()
         } else {
@@ -135,6 +170,19 @@ pub fn collect() -> VpsInfo {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn zoneinfo_symlink_targets_parse() {
+        assert_eq!(
+            parse_zoneinfo_target("/usr/share/zoneinfo/Asia/Tehran"),
+            Some("Asia/Tehran".to_string())
+        );
+        assert_eq!(
+            parse_zoneinfo_target("../usr/share/zoneinfo/UTC"),
+            Some("UTC".to_string())
+        );
+        assert_eq!(parse_zoneinfo_target("/etc/localtime"), None);
+    }
 
     #[test]
     fn cpuinfo_parses_model_threads_and_flags() {

@@ -1156,7 +1156,6 @@ fn render_help(frame: &mut Frame, area: Rect, app: &mut App, modal: &crate::tui:
         "  Network: ←/→ cycle Interfaces / Ports / Connections only",
         "           d delete selected firewall rule, b ban selected remote IP",
         "           Firewall and SSH Access are separate sidebar items",
-        "  Logs: ←/→ source, f severity filter, r refresh, ↑↓ scroll",
         "",
         "SIDEBAR VIEWS / ABOUT",
         "  Sidebar: F2 focuses it; ↑↓ move, Space/←/→ collapse or expand, Enter opens",
@@ -1828,6 +1827,7 @@ fn render_picker(frame: &mut Frame, area: Rect, app: &mut App, modal: &PickerMod
     let max_scroll = all.len().saturating_sub(view);
     app.scroll_max.insert(ScrollArea::Modal, max_scroll);
     app.scroll_max.insert(ScrollArea::PickerList, max_scroll);
+    app.hitmap.add_scroll(inner, ScrollArea::PickerList);
     let (sel_start, sel_h) = spans_meta
         .iter()
         .find(|(idx, _, _)| *idx == modal.selected)

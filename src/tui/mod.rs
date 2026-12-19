@@ -445,6 +445,10 @@ mod tests {
         let text = frame_text(&mut app, 100, 20);
         assert!(text.contains("tail-marker"), "{text}");
         assert!(!text.contains('…'), "{text}");
+        assert_eq!(
+            app.hitmap.scroll_area_at(10, 7),
+            Some(crate::tui::hitmap::ScrollArea::PickerList)
+        );
         app.overlay = None;
         let _ = frame_text(&mut app, 100, 16);
         assert!(app.users.detail_scroll > 0, "action row auto-scrolled");

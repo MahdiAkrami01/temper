@@ -209,7 +209,6 @@ fn render_details(frame: &mut Frame, area: Rect, app: &mut App) {
     app.users.detail_scroll = app.users.detail_scroll.min(max_scroll);
     app.scroll_max.insert(ScrollArea::ToolsBody, max_scroll);
     app.hitmap.add_scroll(inner, ScrollArea::ToolsBody);
-    app.users.detail_scroll = app.users.detail_scroll.min(max_scroll);
     for (idx, row) in action_rows {
         if row >= app.users.detail_scroll && row < app.users.detail_scroll + inner.height as usize {
             app.hitmap.add(

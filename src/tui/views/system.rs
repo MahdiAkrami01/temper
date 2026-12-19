@@ -384,7 +384,7 @@ fn render_overview(frame: &mut Frame, area: Rect, app: &mut App) {
         ("Virtualization", data.virt.clone()),
         ("Hostname", data.hostname.clone()),
         ("Uptime", data.uptime.clone()),
-        ("Load average", format!("{}  (1m / 5m / 15m)", data.load)),
+        ("Load average", data.load.clone()),
         (
             "Timezone",
             format!("{}  |  NTP: {}", data.timezone, data.ntp),
@@ -392,13 +392,10 @@ fn render_overview(frame: &mut Frame, area: Rect, app: &mut App) {
     ];
     let mut hw_lines: Vec<Line> = Vec::new();
     for (label, value) in hw_rows {
-        hw_lines.extend(crate::tui::widgets::value_lines(
-            &format!("{:<15}", label),
-            &value,
-            hw_width,
-        ));
+        hw_lines.extend(crate::tui::widgets::value_lines(label, &value, hw_width));
     }
-    let hw_max = hw_lines.len().saturating_sub(hw_inner.height as usize);
+    let hw_total = hw_lines.len();
+    let hw_max = hw_total.saturating_sub(hw_inner.height as usize);
     app.scroll_max.insert(ScrollArea::DashboardHw, hw_max);
     app.hitmap.add_scroll(hw_inner, ScrollArea::DashboardHw);
     app.system_state.hw_scroll = app.system_state.hw_scroll.min(hw_max);
@@ -408,6 +405,22 @@ fn render_overview(frame: &mut Frame, area: Rect, app: &mut App) {
             .scroll((app.system_state.hw_scroll.min(u16::MAX as usize) as u16, 0)),
         hw_inner,
     );
+    if hw_max > 0 {
+        let bar = app.glyphs.scrollbar(
+            app.system_state.hw_scroll,
+            hw_total,
+            hw_inner.height as usize,
+        );
+        frame.render_widget(
+            Paragraph::new(bar).style(theme::border()),
+            Rect::new(
+                top[0].x + top[0].width.saturating_sub(2),
+                hw_inner.y,
+                1,
+                hw_inner.height,
+            ),
+        );
+    }
 
     // Resources card with gauges — the same snapshot that feeds the telemetry
     // bar so both always show identical numbers.
@@ -516,7 +529,8 @@ fn render_overview(frame: &mut Frame, area: Rect, app: &mut App) {
             nw,
         ));
     }
-    let net_max = lines.len().saturating_sub(net_inner.height as usize);
+    let net_total = lines.len();
+    let net_max = net_total.saturating_sub(net_inner.height as usize);
     app.scroll_max.insert(ScrollArea::DashboardNet, net_max);
     app.hitmap.add_scroll(net_inner, ScrollArea::DashboardNet);
     app.system_state.net_scroll = app.system_state.net_scroll.min(net_max);
@@ -526,6 +540,22 @@ fn render_overview(frame: &mut Frame, area: Rect, app: &mut App) {
             .scroll((app.system_state.net_scroll.min(u16::MAX as usize) as u16, 0)),
         net_inner,
     );
+    if net_max > 0 {
+        let bar = app.glyphs.scrollbar(
+            app.system_state.net_scroll,
+            net_total,
+            net_inner.height as usize,
+        );
+        frame.render_widget(
+            Paragraph::new(bar).style(theme::border()),
+            Rect::new(
+                outer[1].x + outer[1].width.saturating_sub(2),
+                net_inner.y,
+                1,
+                net_inner.height,
+            ),
+        );
+    }
 }
 
 fn render_processes(frame: &mut Frame, area: Rect, app: &mut App) {
