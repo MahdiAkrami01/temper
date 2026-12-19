@@ -1775,6 +1775,16 @@ fn harden(ctx: &mut Ctx) -> Result<()> {
             .warn("No verified SSH keys found for root or the admin user");
     }
 
+    // Validate the exemption list even in dry-run so typos fail fast.
+    if let Err(e) = resolve_penalty_exempt(
+        &s.ssh_penalty_exempt,
+        crate::sys::current_ssh_client_ip().as_deref(),
+    ) {
+        ctx.log
+            .error(&format!("Invalid TEMPER_SSH_PENALTY_EXEMPT: {}", e));
+        return Err(e);
+    }
+
     if ctx.dry_run {
         ctx.log.info(&format!(
             "[dry-run] would write /etc/ssh/sshd_config.d/99-temper-hardening.conf (Port {}, PermitRootLogin {}, PasswordAuthentication {})",

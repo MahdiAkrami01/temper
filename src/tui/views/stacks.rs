@@ -144,15 +144,6 @@ fn render_details(frame: &mut Frame, area: Rect, app: &mut App) {
             theme::muted(),
         )));
     }
-    if let Some(logs) = &app.stacks.logs {
-        lines.push(Line::from(""));
-        lines.push(Line::from(Span::styled("Logs", theme::accent())));
-        for raw in logs.lines() {
-            for part in crate::tui::widgets::wrap_text(raw, width) {
-                lines.push(Line::from(Span::styled(part, theme::muted())));
-            }
-        }
-    }
     lines.push(Line::from(""));
     lines.push(Line::from(Span::styled("Actions", theme::accent())));
     let mut action_rows: Vec<(usize, usize)> = Vec::new();
@@ -168,6 +159,15 @@ fn render_details(frame: &mut Frame, area: Rect, app: &mut App) {
             },
         )));
     }
+    if let Some(logs) = &app.stacks.logs {
+        lines.push(Line::from(""));
+        lines.push(Line::from(Span::styled("Logs", theme::accent())));
+        for raw in logs.lines() {
+            for part in crate::tui::widgets::wrap_text(raw, width) {
+                lines.push(Line::from(Span::styled(part, theme::muted())));
+            }
+        }
+    }
     if let Some(msg) = &app.stacks.message {
         lines.push(Line::from(""));
         for part in crate::tui::widgets::wrap_text(msg, width) {
@@ -175,6 +175,20 @@ fn render_details(frame: &mut Frame, area: Rect, app: &mut App) {
         }
     }
     let max_scroll = lines.len().saturating_sub(inner.height as usize);
+    if focused && app.stacks.last_action != app.stacks.action {
+        if let Some((_, row)) = action_rows
+            .iter()
+            .find(|(idx, _)| *idx == app.stacks.action)
+        {
+            let height = inner.height as usize;
+            if *row < app.stacks.detail_scroll {
+                app.stacks.detail_scroll = *row;
+            } else if row + 1 > app.stacks.detail_scroll + height {
+                app.stacks.detail_scroll = row + 1 - height;
+            }
+            app.stacks.last_action = app.stacks.action;
+        }
+    }
     app.scroll_max.insert(ScrollArea::ToolsBody, max_scroll);
     app.hitmap.add_scroll(inner, ScrollArea::ToolsBody);
     app.stacks.detail_scroll = app.stacks.detail_scroll.min(max_scroll);

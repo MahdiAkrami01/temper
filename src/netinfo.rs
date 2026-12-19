@@ -341,21 +341,49 @@ pub fn parse_published_ports(text: &str) -> BTreeMap<(u16, String), String> {
 }
 
 fn container_port_map() -> BTreeMap<(u16, String), String> {
+    let mut map = BTreeMap::new();
     for runtime in ["docker", "podman"] {
         if let Some(out) = run(runtime, &["ps", "--format", "{{.Names}}\t{{.Ports}}"]) {
-            let map = parse_published_ports(&out);
-            if !map.is_empty() {
-                return map;
-            }
+            map.extend(parse_published_ports(&out));
         }
     }
-    BTreeMap::new()
+    map
+}
+
+/// Well-known firewalld service names mapped to their listening ports.
+pub fn service_ports(service: &str) -> &'static [(u16, &'static str)] {
+    match service {
+        "ssh" => &[(22, "tcp")],
+        "http" => &[(80, "tcp")],
+        "https" => &[(443, "tcp")],
+        "dns" => &[(53, "tcp"), (53, "udp")],
+        "smtp" => &[(25, "tcp")],
+        "smtps" => &[(465, "tcp")],
+        "imaps" => &[(993, "tcp")],
+        "mysql" => &[(3306, "tcp")],
+        "postgresql" => &[(5432, "tcp")],
+        _ => &[],
+    }
 }
 
 /// Map `(port, proto)` to the strongest firewall verdict found.
 pub fn firewall_port_map(rules: &[crate::firewall::Rule]) -> BTreeMap<(u16, String), String> {
     let mut map: BTreeMap<(u16, String), String> = BTreeMap::new();
     for rule in rules {
+        if let Some(service) = rule.to.strip_suffix(" (service)") {
+            let upper = rule.action.to_ascii_uppercase();
+            let verdict =
+                if upper.contains("DENY") || upper.contains("DROP") || upper.contains("REJECT") {
+                    "DENY"
+                } else {
+                    "ALLOW"
+                };
+            for (port, proto) in service_ports(service) {
+                map.insert((*port, (*proto).to_string()), verdict.to_string());
+                map.insert((*port, "any".to_string()), verdict.to_string());
+            }
+            continue;
+        }
         let Some(port) = rule.port() else { continue };
         let upper = rule.action.to_ascii_uppercase();
         let verdict =
@@ -379,28 +407,33 @@ pub fn firewall_port_map(rules: &[crate::firewall::Rule]) -> BTreeMap<(u16, Stri
     map
 }
 
+fn usage_for_port(port: u16, proto: &str, ports: &[ListenPort]) -> Option<String> {
+    let listen = ports
+        .iter()
+        .find(|p| p.port == port && (proto == "any" || p.proto == proto || p.proto.is_empty()))?;
+    if !listen.container.is_empty() {
+        return Some(format!("ctr:{} ({})", listen.container, port));
+    }
+    if !listen.process.is_empty() {
+        let name = listen.process.split(" (").next().unwrap_or(&listen.process);
+        return Some(format!("{} ({})", name, port));
+    }
+    Some(format!("? ({})", port))
+}
+
 /// Human badge for a firewall rule: which process/container owns the port, if any.
 pub fn usage_for_rule(rule: &crate::firewall::Rule, ports: &[ListenPort]) -> String {
-    if rule.to.contains("(service)") {
-        return "service".to_string();
-    }
-    let Some(port) = rule.port() else {
+    if let Some(service) = rule.to.strip_suffix(" (service)") {
+        for (port, proto) in service_ports(service) {
+            if let Some(usage) = usage_for_port(*port, proto, ports) {
+                return usage;
+            }
+        }
         return "Unused".to_string();
-    };
-    let proto = rule.proto();
-    let found = ports
-        .iter()
-        .find(|p| p.port == port && (proto == "any" || p.proto == proto || p.proto.is_empty()));
-    match found {
-        Some(listen) if !listen.container.is_empty() => {
-            format!("ctr:{} ({})", listen.container, port)
-        }
-        Some(listen) if !listen.process.is_empty() => {
-            let name = listen.process.split(" (").next().unwrap_or(&listen.process);
-            format!("{} ({})", name, port)
-        }
-        _ => "Unused".to_string(),
     }
+    rule.port()
+        .and_then(|port| usage_for_port(port, rule.proto(), ports))
+        .unwrap_or_else(|| "Unused".to_string())
 }
 
 pub fn format_bytes(bytes: u64) -> String {
@@ -526,5 +559,33 @@ Netid State  Recv-Q Send-Q Local Peer
         }];
         assert_eq!(usage_for_rule(&rules[0], &plain), "nginx (8080)");
         assert_eq!(usage_for_rule(&rules[0], &[]), "Unused");
+    }
+    #[test]
+    fn firewalld_services_map_to_ports() {
+        let rule = crate::firewall::Rule {
+            num: 1,
+            to: "ssh (service)".into(),
+            action: "ALLOW (firewalld)".into(),
+            from: "anywhere".into(),
+            kind: crate::firewall::RuleKind::FirewalldService("ssh".into()),
+        };
+        let map = firewall_port_map(std::slice::from_ref(&rule));
+        assert_eq!(
+            map.get(&(22, "tcp".into())).map(String::as_str),
+            Some("ALLOW")
+        );
+        let ports = vec![ListenPort {
+            port: 22,
+            proto: "tcp".into(),
+            process: "sshd (812)".into(),
+            pid: 812,
+            ..Default::default()
+        }];
+        assert_eq!(usage_for_rule(&rule, &ports), "sshd (22)");
+        let unknown = crate::firewall::Rule {
+            to: "mystery (service)".into(),
+            ..rule
+        };
+        assert_eq!(usage_for_rule(&unknown, &ports), "Unused");
     }
 }

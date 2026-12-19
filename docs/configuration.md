@@ -83,7 +83,7 @@ Sidebar groups:
 - `MONITOR`: Dashboard, Health, Processes
 - `SYSTEM`: Setup, Host & Time, Users & Access, Services, Cron Jobs
 - `NETWORK`: Network, Firewall, SSH Access
-- `OPERATIONS`: Logs, Disk Cleanup, VPS Diagnostics
+- `OPERATIONS`: Logs, Compose Stacks, Disk Cleanup, VPS Diagnostics
 - `CONFIG`: Revert / Uninstall, Export / Import, Config & Manifest, Audit Trail
 
 Global keys:

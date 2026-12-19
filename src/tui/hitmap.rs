@@ -68,7 +68,6 @@ pub enum HitAction {
     QuickRow(usize),
     CronRow(usize),
     AuditRow(usize),
-    OpenFirewallPresets,
     OpenProxyTargets,
     OpenPackages,
     OpenPresets,

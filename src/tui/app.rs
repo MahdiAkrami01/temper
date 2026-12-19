@@ -822,6 +822,7 @@ pub enum ConfirmAction {
     PortKill,
     StackDown { idx: usize },
     TogglePing,
+    FirewallDeleteRule { idx: usize },
 }
 
 #[derive(Debug, Clone)]
@@ -1107,6 +1108,7 @@ pub struct StacksState {
     pub message: Option<String>,
     pub action_rx: Option<Receiver<Result<String, String>>>,
     pub pending_logs: bool,
+    pub last_action: usize,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -2292,6 +2294,38 @@ impl App {
         });
     }
 
+    fn select_stack(&mut self, idx: usize) {
+        if self.stacks.stacks.is_empty() {
+            return;
+        }
+        let idx = idx.min(self.stacks.stacks.len() - 1);
+        if idx != self.stacks.selected {
+            self.stacks.selected = idx;
+            self.stacks.logs = None;
+            self.stacks.detail_scroll = 0;
+        }
+        self.stacks.last_action = usize::MAX;
+    }
+
+    fn edit_stack_env(&mut self) {
+        let Some(stack) = self.stacks.stacks.get(self.stacks.selected) else {
+            return;
+        };
+        let idx = self.stacks.selected;
+        let env = crate::stacks::read_env(stack);
+        self.overlay = Some(Overlay::Input(InputModal {
+            title: format!("Edit .env for {}", stack.name),
+            prompt: "Saved atomically with mode 0600. Contents are never logged.".into(),
+            input: TextInput::multiline(&env),
+            masked: false,
+            multiline: true,
+            key: format!("stack-env:{}", idx),
+            env: None,
+            default: None,
+            hint: Some("Enter saves • Esc cancels".into()),
+        }));
+    }
+
     fn key_stacks(&mut self, key: KeyEvent) {
         if self.stacks.stacks.is_empty() {
             if key.code == KeyCode::Char('r') {
@@ -2303,23 +2337,28 @@ impl App {
         match self.stacks.focus {
             StacksFocus::List => match key.code {
                 KeyCode::Up | KeyCode::Char('k') => {
-                    self.stacks.selected = self.stacks.selected.saturating_sub(1)
+                    let next = self.stacks.selected.saturating_sub(1);
+                    self.select_stack(next);
                 }
                 KeyCode::Down | KeyCode::Char('j') => {
-                    if self.stacks.selected + 1 < self.stacks.stacks.len() {
-                        self.stacks.selected += 1;
-                    }
+                    let next = (self.stacks.selected + 1).min(self.stacks.stacks.len() - 1);
+                    self.select_stack(next);
                 }
-                KeyCode::PageUp => self.stacks.selected = self.stacks.selected.saturating_sub(10),
+                KeyCode::PageUp => {
+                    let next = self.stacks.selected.saturating_sub(10);
+                    self.select_stack(next);
+                }
                 KeyCode::PageDown => {
-                    self.stacks.selected =
-                        (self.stacks.selected + 10).min(self.stacks.stacks.len() - 1)
+                    let next = (self.stacks.selected + 10).min(self.stacks.stacks.len() - 1);
+                    self.select_stack(next);
                 }
-                KeyCode::Home => self.stacks.selected = 0,
-                KeyCode::End => self.stacks.selected = self.stacks.stacks.len() - 1,
+                KeyCode::Home => self.select_stack(0),
+                KeyCode::End => self.select_stack(self.stacks.stacks.len() - 1),
                 KeyCode::Enter | KeyCode::Right | KeyCode::Tab | KeyCode::Char('l') => {
                     self.stacks.focus = StacksFocus::Details;
+                    self.stacks.last_action = usize::MAX;
                 }
+                KeyCode::Char('e') => self.edit_stack_env(),
                 KeyCode::Char('r') => self.refresh_stacks(),
                 _ => {}
             },
@@ -2333,6 +2372,7 @@ impl App {
                     }
                 }
                 KeyCode::Enter | KeyCode::Char(' ') => self.activate_stack_action(),
+                KeyCode::Char('e') => self.edit_stack_env(),
                 KeyCode::Left | KeyCode::Tab | KeyCode::Char('h') => {
                     self.stacks.focus = StacksFocus::List
                 }
@@ -2361,23 +2401,7 @@ impl App {
                 }));
             }
             5 => self.spawn_stack_action(crate::stacks::StackAction::Logs, idx),
-            _ => {
-                let Some(stack) = self.stacks.stacks.get(idx) else {
-                    return;
-                };
-                let env = crate::stacks::read_env(stack);
-                self.overlay = Some(Overlay::Input(InputModal {
-                    title: format!("Edit .env for {}", stack.name),
-                    prompt: "Saved atomically with mode 0600. Contents are never logged.".into(),
-                    input: TextInput::multiline(&env),
-                    masked: false,
-                    multiline: true,
-                    key: format!("stack-env:{}", idx),
-                    env: None,
-                    default: None,
-                    hint: Some("Enter saves • Esc cancels".into()),
-                }));
-            }
+            _ => self.edit_stack_env(),
         }
     }
 
@@ -3676,6 +3700,10 @@ impl App {
                     let next = self.scroll_clamped(self.users.detail_scroll, delta, area);
                     self.users.detail_scroll = next;
                 }
+                Some(ToolKind::Stacks) => {
+                    let next = self.scroll_clamped(self.stacks.detail_scroll, delta, area);
+                    self.stacks.detail_scroll = next;
+                }
                 _ => {}
             },
             ScrollArea::Modal => {
@@ -3812,7 +3840,6 @@ impl App {
                     | HitAction::CommandRow(_)
                     | HitAction::SelectOption(_)
                     | HitAction::PresetOption(_)
-                    | HitAction::OpenFirewallPresets
                     | HitAction::OpenProxyTargets
                     | HitAction::OpenPackages
                     | HitAction::OpenPresets
@@ -3885,8 +3912,9 @@ impl App {
             }
             HitAction::StackRow(idx) => {
                 if idx < self.stacks.stacks.len() {
-                    self.stacks.selected = idx;
+                    self.select_stack(idx);
                     self.stacks.focus = StacksFocus::Details;
+                    self.stacks.last_action = usize::MAX;
                 }
             }
             HitAction::StackActionRow(idx) => {
@@ -3972,7 +4000,6 @@ impl App {
                     self.execute_command(cmd);
                 }
             }
-            HitAction::OpenFirewallPresets => self.open_checklist(ChecklistKind::FirewallPresets),
             HitAction::OpenProxyTargets => self.open_checklist(ChecklistKind::ProxyTargets),
             HitAction::OpenPackages => self.open_packages(),
             HitAction::ToggleAbout => self.toggle_about(),
@@ -4125,6 +4152,14 @@ impl App {
                         self.refresh_cron();
                     }
                     Some(ToolKind::Quick) => self.refresh_quick_values(),
+                    Some(ToolKind::Users) => {
+                        self.users.rx = None;
+                        self.refresh_users();
+                    }
+                    Some(ToolKind::Stacks) => {
+                        self.stacks.rx = None;
+                        self.refresh_stacks();
+                    }
                     Some(ToolKind::Revert) => self.refresh_revert_state(),
                     Some(ToolKind::Config) => self.refresh_config_view(),
                     Some(ToolKind::Audit) => {
@@ -4222,6 +4257,24 @@ impl App {
                                     StatusKind::Error,
                                 ),
                             }
+                        }
+                    } else if modal.key == "fw-add-rule" {
+                        let (port, proto) = raw.split_once('/').unwrap_or((&raw, "tcp"));
+                        let mut ctx = self.make_action_ctx();
+                        match crate::firewall::add_rule(&mut ctx, port.trim(), proto.trim(), None) {
+                            Ok(()) => {
+                                self.set_status(
+                                    format!("Allowed {}/{}", port.trim(), proto.trim()),
+                                    StatusKind::Ok,
+                                );
+                                self.network.snapshot = None;
+                                self.network.rx = None;
+                                self.refresh_network();
+                            }
+                            Err(e) => self.set_status(
+                                format!("Could not add rule: {}", e),
+                                StatusKind::Error,
+                            ),
                         }
                     } else if modal.key == "sync-import" {
                         let payload = if !raw.starts_with('{')
@@ -4770,6 +4823,31 @@ impl App {
                 }
                 self.refresh_users();
             }
+            ConfirmAction::FirewallDeleteRule { idx } => {
+                let rule = self
+                    .network
+                    .snapshot
+                    .as_ref()
+                    .and_then(|snap| snap.firewall.get(idx))
+                    .cloned();
+                if let Some(rule) = rule {
+                    let mut ctx = self.make_action_ctx();
+                    match crate::firewall::delete_rule(&mut ctx, &rule) {
+                        Ok(()) => {
+                            self.set_status(
+                                format!("Deleted firewall rule #{}", rule.num),
+                                StatusKind::Ok,
+                            );
+                            self.network.snapshot = None;
+                            self.network.rx = None;
+                            self.refresh_network();
+                        }
+                        Err(e) => {
+                            self.set_status(format!("Delete failed: {}", e), StatusKind::Error)
+                        }
+                    }
+                }
+            }
             ConfirmAction::TogglePing => {
                 let disable = self
                     .network
@@ -5230,6 +5308,19 @@ impl App {
             KeyCode::Char('p') if self.network.subview == 3 => {
                 self.open_checklist(ChecklistKind::FirewallPresets);
             }
+            KeyCode::Char('a') if self.network.subview == 3 => {
+                self.overlay = Some(Overlay::Input(InputModal {
+                    title: "Add firewall rule".into(),
+                    prompt: "Port with optional protocol: 443/tcp, 53/udp, 9000:9010/tcp".into(),
+                    input: TextInput::new(""),
+                    masked: false,
+                    multiline: false,
+                    key: "fw-add-rule".into(),
+                    env: None,
+                    default: None,
+                    hint: Some("Protocol defaults to tcp.".into()),
+                }));
+            }
             KeyCode::Char('s') if self.network.subview == 3 => {
                 let disable = self
                     .network
@@ -5490,19 +5581,17 @@ impl App {
             self.set_status(e.to_string(), StatusKind::Warn);
             return;
         }
-        let mut ctx = self.make_action_ctx();
-        match crate::firewall::delete_rule(&mut ctx, &rule) {
-            Ok(()) => {
-                self.set_status(
-                    format!("Deleted firewall rule #{}", rule.num),
-                    StatusKind::Ok,
-                );
-                self.network.snapshot = None;
-                self.network.selected = 0;
-                self.refresh_network();
-            }
-            Err(e) => self.set_status(format!("Delete failed: {}", e), StatusKind::Error),
-        }
+        self.overlay = Some(Overlay::Confirm(ConfirmModal {
+            title: format!("Delete firewall rule #{}", rule.num),
+            lines: vec![
+                format!("Delete {} {} from {}?", rule.to, rule.action, rule.from),
+                "Re-read and guarded again before the actual deletion.".to_string(),
+            ],
+            action: ConfirmAction::FirewallDeleteRule {
+                idx: self.network.selected,
+            },
+            scroll: 0,
+        }));
     }
 
     fn network_ban_selected(&mut self) {

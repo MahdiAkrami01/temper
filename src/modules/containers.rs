@@ -1163,6 +1163,7 @@ fn podman_configure_socket_and_user(ctx: &mut Ctx) -> Result<()> {
                     "enable".into(),
                     "--now".into(),
                     "podman.socket".into(),
+                    "podman-restart.service".into(),
                 ];
                 let desc = format!(
                     "Enable user-level podman.socket + podman-restart for {}",
@@ -1368,7 +1369,9 @@ fn podman_configure_user_files(
     else {
         return;
     };
-    let dir = Path::new(&entry.home).join(".config/containers");
+    let config_dir = Path::new(&entry.home).join(".config");
+    let config_existed = config_dir.exists();
+    let dir = config_dir.join("containers");
     if !ctx.dry_run {
         let _ = fs::create_dir_all(&dir);
     }
@@ -1399,7 +1402,12 @@ fn podman_configure_user_files(
     );
     ctx.write_config_file(&nodocker, 0o644, "");
     if !ctx.dry_run {
-        for path in [&dir_s, &containers, &registries, &nodocker] {
+        let mut owned: Vec<String> = vec![dir_s, containers, registries, nodocker];
+        if !config_existed {
+            // We just created ~/.config as root; hand it back to the user.
+            owned.push(config_dir.to_string_lossy().to_string());
+        }
+        for path in owned {
             let _ = Command::new("chown")
                 .arg(format!("{}:{}", entry.uid, entry.gid))
                 .arg(path)

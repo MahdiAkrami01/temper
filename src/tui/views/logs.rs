@@ -240,21 +240,38 @@ fn render_viewer(frame: &mut Frame, area: Rect, app: &mut App) {
     );
 
     let body = Layout::vertical([Constraint::Length(1), Constraint::Min(0)]).split(parts[1]);
-    let header = if width >= 43 {
-        format!(
-            "{:<19} {:<7} {:<14} {}",
-            "DATE", "PRIO", "SERVICE", "MESSAGE"
-        )
+    let query = app.logs.search.value().to_ascii_lowercase();
+    let entries = crate::logs::entries_from_lines(&app.logs.lines);
+    let plain_mode = entries
+        .iter()
+        .all(|e| e.timestamp.is_empty() && e.service.is_empty());
+    let service_name =
+        |raw: &str| -> String { raw.strip_suffix(".service").unwrap_or(raw).to_string() };
+    let longest_service = entries
+        .iter()
+        .map(|e| crate::tui::widgets::display_width(&service_name(&e.service)))
+        .max()
+        .unwrap_or(0);
+    let time_w = if width >= 70 { 19 } else { 8 };
+    let service_w = longest_service
+        .clamp(8, 20)
+        .min(width.saturating_sub(time_w + 31).max(8));
+    let header = if plain_mode {
+        format!("{:<8} {}", "PRIO", "MESSAGE")
     } else {
-        "PRIO  SERVICE  MESSAGE".to_string()
+        format!(
+            "{:<time_w$} {:<8} {:<service_w$} {}",
+            if time_w == 19 { "DATE" } else { "TIME" },
+            "PRIO",
+            "SERVICE",
+            "MESSAGE"
+        )
     };
     frame.render_widget(
         Paragraph::new(Line::from(Span::styled(header, theme::bold()))).style(theme::base()),
         body[0],
     );
 
-    let query = app.logs.search.value().to_ascii_lowercase();
-    let entries = crate::logs::entries_from_lines(&app.logs.lines);
     let mut visual: Vec<Line> = Vec::new();
     if app.logs.lines.is_empty() && app.logs.rx.is_some() {
         visual.push(Line::from(Span::styled("Loading logs…", theme::muted())));
@@ -268,19 +285,52 @@ fn render_viewer(frame: &mut Frame, area: Rect, app: &mut App) {
         }
         let prio_style = priority_style(entry.priority);
         let msg_style = message_style(entry.priority);
-        let prio = format!("[{:<5}]", entry.priority.label());
-        let prefix = format!("{:<19} {} {:<14} ", entry.timestamp, prio, entry.service);
+        let prio = format!("[{:<6}]", entry.priority.label());
+        if entry.timestamp.is_empty() && entry.service.is_empty() {
+            // Plain file/container output: no empty DATE/SERVICE gap.
+            let prefix = format!("{} ", prio);
+            let prefix_w = crate::tui::widgets::display_width(&prefix);
+            for (i, chunk) in wrap_text(&entry.message, width.saturating_sub(prefix_w))
+                .into_iter()
+                .enumerate()
+            {
+                if i == 0 {
+                    visual.push(Line::from(vec![
+                        Span::styled(prio.clone(), prio_style),
+                        Span::styled(format!(" {}", chunk), msg_style),
+                    ]));
+                } else {
+                    visual.push(Line::from(Span::styled(
+                        format!("{}{}", " ".repeat(prefix_w), chunk),
+                        msg_style,
+                    )));
+                }
+            }
+            continue;
+        }
+        let service = service_name(&entry.service);
+        let stamp = if time_w == 8 {
+            entry
+                .timestamp
+                .rsplit(' ')
+                .next()
+                .unwrap_or(&entry.timestamp)
+                .to_string()
+        } else {
+            entry.timestamp.clone()
+        };
+        let prefix = format!("{:<time_w$} {} {:<service_w$} ", stamp, prio, service);
         let prefix_w = crate::tui::widgets::display_width(&prefix);
-        if prefix_w + 8 <= width {
+        if prefix_w + 12 <= width {
             for (i, chunk) in wrap_text(&entry.message, width - prefix_w)
                 .into_iter()
                 .enumerate()
             {
                 if i == 0 {
                     visual.push(Line::from(vec![
-                        Span::styled(format!("{:<19} ", entry.timestamp), theme::muted()),
+                        Span::styled(format!("{:<time_w$} ", stamp), theme::muted()),
                         Span::styled(format!("{} ", prio), prio_style),
-                        Span::styled(format!("{:<14} ", entry.service), theme::accent()),
+                        Span::styled(format!("{:<service_w$} ", service), theme::accent()),
                         Span::styled(chunk, msg_style),
                     ]));
                 } else {
@@ -291,10 +341,7 @@ fn render_viewer(frame: &mut Frame, area: Rect, app: &mut App) {
                 }
             }
         } else {
-            for part in wrap_text(
-                &format!("{} {} {}", entry.timestamp, prio, entry.service),
-                width,
-            ) {
+            for part in wrap_text(&format!("{} {} {}", entry.timestamp, prio, service), width) {
                 visual.push(Line::from(Span::styled(part, theme::muted())));
             }
             for part in wrap_text(&entry.message, width.saturating_sub(2)) {

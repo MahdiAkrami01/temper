@@ -478,8 +478,8 @@ mod tests {
         )];
         let text = frame_text(&mut app, 110, 30);
         assert!(text.contains("PRIO"), "{text}");
-        assert!(text.contains("nginx.service"), "{text}");
-        assert!(text.contains("[Error]"), "{text}");
+        assert!(text.contains("nginx"), "{text}");
+        assert!(text.contains("[Error ]"), "{text}");
         assert!(!text.contains('…'), "{text}");
 
         // Compose stacks.
@@ -562,5 +562,148 @@ mod tests {
         assert!(text.contains("Log Files"), "{text}");
         assert!(text.contains("Recommended"), "{text}");
         assert!(!text.contains('…'), "{text}");
+    }
+    #[test]
+    fn firewall_actions_are_modal_and_stacks_wheel_scrolls() {
+        let mut app = test_app();
+        app.switch_section(app::Section::Firewall);
+        app.network.snapshot = Some(crate::netinfo::NetworkSnapshot {
+            firewall: vec![crate::firewall::Rule {
+                num: 1,
+                to: "8080/tcp".into(),
+                action: "ALLOW IN".into(),
+                from: "Anywhere".into(),
+                kind: crate::firewall::RuleKind::Ufw,
+            }],
+            firewall_status: "Status: active".into(),
+            firewall_backend: "ufw".into(),
+            ..Default::default()
+        });
+        app.handle_key(crossterm::event::KeyEvent::new(
+            crossterm::event::KeyCode::Char('a'),
+            crossterm::event::KeyModifiers::NONE,
+        ));
+        match &app.overlay {
+            Some(app::Overlay::Input(modal)) => assert_eq!(modal.key, "fw-add-rule"),
+            other => panic!("expected add-rule input, got {other:?}"),
+        }
+        app.overlay = None;
+        app.handle_key(crossterm::event::KeyEvent::new(
+            crossterm::event::KeyCode::Char('d'),
+            crossterm::event::KeyModifiers::NONE,
+        ));
+        match &app.overlay {
+            Some(app::Overlay::Confirm(modal)) => assert!(matches!(
+                modal.action,
+                app::ConfirmAction::FirewallDeleteRule { .. }
+            )),
+            other => panic!("expected delete confirmation, got {other:?}"),
+        }
+        app.overlay = None;
+
+        // Compose stacks: wheel over the details pane scrolls, then selecting
+        // another stack clears the logs and resets the offset.
+        app.switch_section(app::Section::Stacks);
+        app.stacks.stacks = vec![
+            crate::stacks::Stack {
+                name: "one".into(),
+                dir: "/opt/one".into(),
+                compose_file: "/opt/one/compose.yaml".into(),
+                runtime: "docker".into(),
+                status: "running".into(),
+                services: Vec::new(),
+                env_exists: false,
+            },
+            crate::stacks::Stack {
+                name: "two".into(),
+                dir: "/opt/two".into(),
+                compose_file: "/opt/two/compose.yaml".into(),
+                runtime: "docker".into(),
+                status: "stopped".into(),
+                services: Vec::new(),
+                env_exists: false,
+            },
+        ];
+        app.stacks.focus = app::StacksFocus::Details;
+        app.stacks.logs = Some(
+            (0..300)
+                .map(|i| format!("log line {}", i))
+                .collect::<Vec<_>>()
+                .join("\n"),
+        );
+        let _ = frame_text(&mut app, 110, 30);
+        assert!(
+            app.scroll_max
+                .get(&crate::tui::hitmap::ScrollArea::ToolsBody)
+                .copied()
+                .unwrap_or(0)
+                > 0
+        );
+        app.handle_mouse(crossterm::event::MouseEvent {
+            kind: crossterm::event::MouseEventKind::ScrollDown,
+            column: 70,
+            row: 15,
+            modifiers: crossterm::event::KeyModifiers::NONE,
+        });
+        assert!(app.stacks.detail_scroll > 0);
+        app.handle_hit(crate::tui::hitmap::HitAction::StackRow(1));
+        assert!(app.stacks.logs.is_none());
+        assert_eq!(app.stacks.detail_scroll, 0);
+    }
+
+    #[test]
+    fn log_priority_badges_align_and_plain_sources_are_compact() {
+        let mut app = test_app();
+        app.switch_section(app::Section::Logs);
+        app.logs.sources = vec![crate::logs::LogSource {
+            id: "journal".into(),
+            title: "Journal".into(),
+            category: crate::logs::LogCategory::System,
+            target: crate::logs::LogTarget::Journal {
+                units: Vec::new(),
+                kernel: false,
+            },
+            failed: false,
+            detail: String::new(),
+        }];
+        app.logs.lines = vec![
+            r#"{"__REALTIME_TIMESTAMP":"1700000000000000","PRIORITY":"3","_SYSTEMD_UNIT":"nginx.service","MESSAGE":"err-msg"}"#.to_string(),
+            r#"{"__REALTIME_TIMESTAMP":"1700000001000000","PRIORITY":"5","_SYSTEMD_UNIT":"cron.service","MESSAGE":"notice-msg"}"#.to_string(),
+        ];
+        let text = frame_text(&mut app, 110, 30);
+        let width = 110usize;
+        let rows: Vec<String> = text
+            .chars()
+            .collect::<Vec<_>>()
+            .chunks(width)
+            .map(|r| r.iter().collect())
+            .collect();
+        let err_row = rows
+            .iter()
+            .find(|r| r.contains("err-msg"))
+            .expect("error row");
+        let notice_row = rows
+            .iter()
+            .find(|r| r.contains("notice-msg"))
+            .expect("notice row");
+        let err_col = err_row.find("err-msg").unwrap();
+        let notice_col = notice_row.find("notice-msg").unwrap();
+        assert_eq!(err_col, notice_col, "priority badges must align");
+        assert!(err_row.contains("[Error ]"), "{err_row}");
+        assert!(notice_row.contains("[Notice]"), "{notice_row}");
+        assert!(err_row.contains("nginx"), "{err_row}");
+        assert!(!err_row.contains("nginx.service"), "{err_row}");
+
+        // Plain file output: no blank DATE/SERVICE column gap.
+        app.logs.lines = vec!["plain file log message".to_string()];
+        let text = frame_text(&mut app, 110, 30);
+        assert!(text.contains("PRIO"), "{text}");
+        assert!(!text.contains("DATE"), "{text}");
+        let info_col = text.find("[Info").expect("priority badge");
+        let msg_col = text.find("plain file log message").expect("plain message");
+        assert!(
+            msg_col - info_col < 12,
+            "plain message should follow the badge directly"
+        );
     }
 }

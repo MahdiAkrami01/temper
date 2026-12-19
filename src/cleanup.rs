@@ -28,6 +28,13 @@ impl CleanupSection {
             CleanupSection::LogFiles => "Log Files",
         }
     }
+    pub fn order(self) -> u8 {
+        match self {
+            CleanupSection::SystemJunk => 0,
+            CleanupSection::ContainerGarbage => 1,
+            CleanupSection::LogFiles => 2,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -457,6 +464,12 @@ pub fn scan_build_cache() -> Option<Candidate> {
     })
 }
 
+/// Stable section order so Up/Down in the cleanup list never jumps between
+/// categories while preserving the scan order inside each section.
+pub fn sort_candidates(candidates: &mut [Candidate]) {
+    candidates.sort_by_key(|c| c.category.section().order());
+}
+
 pub fn grouped(plan: &CleanupPlan) -> Vec<(CleanupSection, Vec<usize>)> {
     [
         CleanupSection::SystemJunk,
@@ -637,6 +650,7 @@ pub fn scan(backup_base: &Path) -> CleanupPlan {
         plan.skipped
             .push("nothing to reclaim — the disk is already tidy".to_string());
     }
+    sort_candidates(&mut plan.candidates);
     plan
 }
 
@@ -1103,5 +1117,27 @@ mod tests {
         assert_eq!(groups[0].0, CleanupSection::SystemJunk);
         assert_eq!(groups[1].0, CleanupSection::ContainerGarbage);
         assert_eq!(groups[2].0, CleanupSection::LogFiles);
+    }
+    #[test]
+    fn candidates_are_sorted_by_section_stably() {
+        let mut rows = vec![
+            cand(Category::Journal),
+            cand(Category::DanglingImages),
+            cand(Category::AptCache),
+            cand(Category::BuildCache),
+        ];
+        sort_candidates(&mut rows);
+        let sections: Vec<CleanupSection> = rows.iter().map(|c| c.category.section()).collect();
+        assert_eq!(
+            sections,
+            vec![
+                CleanupSection::SystemJunk,
+                CleanupSection::ContainerGarbage,
+                CleanupSection::ContainerGarbage,
+                CleanupSection::LogFiles,
+            ]
+        );
+        assert_eq!(rows[1].category, Category::DanglingImages);
+        assert_eq!(rows[2].category, Category::BuildCache);
     }
 }

@@ -211,6 +211,10 @@ fn run(args: &[&str]) -> Result<String> {
 
 /// ufw accepts a single port, a comma list, or an inclusive range, with an
 /// optional tcp/udp protocol.
+fn split_port_range(part: &str) -> Option<(&str, &str)> {
+    part.split_once(':').or_else(|| part.split_once('-'))
+}
+
 pub fn valid_rule_target(port: &str, proto: &str) -> bool {
     if !matches!(proto, "tcp" | "udp") {
         return false;
@@ -218,7 +222,7 @@ pub fn valid_rule_target(port: &str, proto: &str) -> bool {
     !port.trim().is_empty()
         && port.split(',').all(|part| {
             let part = part.trim();
-            match part.split_once(':') {
+            match split_port_range(part) {
                 Some((start, end)) => {
                     crate::sys::valid_port(start)
                         && crate::sys::valid_port(end)
@@ -228,6 +232,23 @@ pub fn valid_rule_target(port: &str, proto: &str) -> bool {
                 None => crate::sys::valid_port(part),
             }
         })
+}
+
+/// ufw wants `start:end`; accept the friendlier `start-end` too.
+pub fn normalize_ufw_ports(port: &str) -> String {
+    port.split(',')
+        .map(|part| part.trim().replace('-', ":"))
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
+/// firewalld wants `start-end` and one `--add-port` per comma entry.
+pub fn firewalld_port_specs(port: &str, proto: &str) -> Vec<String> {
+    port.split(',')
+        .map(str::trim)
+        .filter(|part| !part.is_empty())
+        .map(|part| format!("{}/{}", part.replace(':', "-"), proto))
+        .collect()
 }
 
 /// Locate the exact rule again in a fresh `ufw status numbered` listing.
@@ -409,6 +430,7 @@ pub fn add_rule(ctx: &mut Ctx, port: &str, proto: &str, from: Option<&str>) -> R
         }
     }
     let result: Result<()> = if have("ufw") {
+        let ports = normalize_ufw_ports(port);
         let mut args: Vec<String> = vec!["allow".into()];
         if let Some(from) = from.map(str::trim).filter(|f| !f.is_empty()) {
             args.extend([
@@ -417,12 +439,12 @@ pub fn add_rule(ctx: &mut Ctx, port: &str, proto: &str, from: Option<&str>) -> R
                 "to".into(),
                 "any".into(),
                 "port".into(),
-                port.to_string(),
+                ports,
                 "proto".into(),
                 proto.to_string(),
             ]);
         } else {
-            args.push(format!("{}/{}", port, proto));
+            args.push(format!("{}/{}", ports, proto));
         }
         let mut full: Vec<String> = vec!["ufw".to_string()];
         full.extend(args);
@@ -433,15 +455,20 @@ pub fn add_rule(ctx: &mut Ctx, port: &str, proto: &str, from: Option<&str>) -> R
     } else if have("firewall-cmd") {
         let mut args: Vec<String> = vec!["firewall-cmd".into(), "--permanent".into()];
         if let Some(from) = from.map(str::trim).filter(|f| !f.is_empty()) {
-            args.push(format!(
-                "--add-rich-rule=rule family=\"{}\" source address=\"{}\" port port=\"{}\" protocol=\"{}\" accept",
-                firewalld_family(from),
-                from,
-                port,
-                proto
-            ));
+            for spec in firewalld_port_specs(port, proto) {
+                let port = spec.split('/').next().unwrap_or(&spec);
+                args.push(format!(
+                    "--add-rich-rule=rule family=\"{}\" source address=\"{}\" port port=\"{}\" protocol=\"{}\" accept",
+                    firewalld_family(from),
+                    from,
+                    port,
+                    proto
+                ));
+            }
         } else {
-            args.push(format!("--add-port={}/{}", port, proto));
+            for spec in firewalld_port_specs(port, proto) {
+                args.push(format!("--add-port={}", spec));
+            }
         }
         ctx.run_cmd(&format!("Allow {}/{} in firewalld", port, proto), &args)
             .and_then(|_| {
@@ -680,7 +707,10 @@ pub fn set_ping_disabled(ctx: &mut Ctx, disable: bool) -> Result<()> {
             } else {
                 "--remove-icmp-block=echo-request"
             };
-            let _ = ctx.run_cmd("Update firewalld ICMP block", &["firewall-cmd", arg]);
+            let _ = ctx.run_cmd(
+                "Update firewalld ICMP block",
+                &["firewall-cmd", "--permanent", arg],
+            );
             let _ = ctx.run_cmd("Reload firewalld", &["firewall-cmd", "--reload"]);
         }
         Ok(())
@@ -774,6 +804,14 @@ Status: active
         assert!(valid_rule_target("22", "tcp"));
         assert!(valid_rule_target("80,443", "tcp"));
         assert!(valid_rule_target("9000:9010", "udp"));
+        assert!(valid_rule_target("9000-9010", "tcp"));
+        assert!(valid_rule_target("80,443,9000-9010", "tcp"));
+        assert!(!valid_rule_target("9010-9000", "tcp"));
+        assert_eq!(normalize_ufw_ports("9000-9010,80"), "9000:9010,80");
+        assert_eq!(
+            firewalld_port_specs("9000:9010,80", "tcp"),
+            vec!["9000-9010/tcp".to_string(), "80/tcp".to_string()]
+        );
         assert!(!valid_rule_target("0", "tcp"));
         assert!(!valid_rule_target("70000", "tcp"));
         assert!(!valid_rule_target("9010:9000", "tcp"));

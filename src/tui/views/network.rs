@@ -312,14 +312,32 @@ pub fn render(frame: &mut Frame, area: Rect, app: &mut App) {
     }
     if presets_row {
         let y = inner.y + inner.height.saturating_sub(1);
-        let label = " [p] Firewall Presets — click to toggle port groups ";
+        let items = [
+            ("[a] Add rule", "a"),
+            ("[d] Delete", "d"),
+            ("[b] Ban", "b"),
+            ("[p] Presets", "p"),
+            ("[s] Ping", "s"),
+            ("[g] Guard", "g"),
+        ];
+        let mut spans: Vec<Span> = Vec::new();
+        let mut col = 0u16;
+        for (label, key) in items {
+            let piece = format!("{} ", label);
+            let w = crate::tui::widgets::display_width(&piece) as u16;
+            if col + w > inner.width {
+                break;
+            }
+            app.hitmap.add(
+                Rect::new(inner.x + col, y, w, 1),
+                HitAction::FooterKey(key.to_string()),
+            );
+            spans.push(Span::styled(piece, theme::accent()));
+            col += w;
+        }
         frame.render_widget(
-            Paragraph::new(Line::from(Span::styled(label, theme::accent()))).style(theme::base()),
+            Paragraph::new(Line::from(spans)).style(theme::base()),
             Rect::new(inner.x, y, inner.width, 1),
-        );
-        app.hitmap.add(
-            Rect::new(inner.x, y, inner.width, 1),
-            HitAction::OpenFirewallPresets,
         );
     }
     frame.render_widget(Paragraph::new(lines).style(theme::base()), inner);
