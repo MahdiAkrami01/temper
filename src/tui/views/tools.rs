@@ -500,7 +500,9 @@ pub fn render(frame: &mut Frame, area: Rect, app: &mut App) {
         Some(ToolKind::Cron) => render_cron(frame, area, app),
         Some(ToolKind::Cleanup) => render_cleanup(frame, area, app),
         Some(ToolKind::Vps) => render_vps(frame, area, app),
+        Some(ToolKind::Users) => crate::tui::views::users::render(frame, area, app),
         Some(ToolKind::Revert) => crate::tui::views::revert::render(frame, area, app),
+        Some(ToolKind::Sync) => crate::tui::views::sync::render(frame, area, app),
         Some(ToolKind::Config) => crate::tui::views::config::render(frame, area, app),
         Some(ToolKind::Audit) => render_audit(frame, area, app),
     }

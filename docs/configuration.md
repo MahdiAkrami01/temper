@@ -12,6 +12,10 @@ interactive dashboard. Booleans accept `1/0`, `true/false`, `yes/no` and
 | `-y`, `--unattended`, `--yes`, `--non-interactive` | Run without the interactive UI using settings from environment, `--config` and saved state. |
 | `--dry-run` | Print the plan and changes without modifying the system. |
 | `--config <file-or-url>` | Load shell `KEY=value` or TOML settings from a local file or an HTTP(S) URL. |
+| `--config-b64 <BASE64>` | Decode an exported preset (base64 JSON) and apply its preset name, modules and settings. `TEMPER_CONFIG_B64` works too. |
+| `--export-json` | Print the current preset as JSON and exit. |
+| `--export-env` | Print the current preset as a curl + `TEMPER_*` env command and exit. |
+| `--export-b64` | Print the current preset as a curl + `--config-b64` command and exit. |
 | `--proxy-on [URL]` | Apply the proxy immediately, optionally saving a new URL, and exit. |
 | `--proxy-off` | Remove temper-managed proxy config, keep the saved URL, and exit. |
 | `--health` | Print the live health and verification report and exit (root not required). |
@@ -66,86 +70,77 @@ keys). URLs are fetched with the proxy when the proxy is enabled.
   `TEMPER_BACKUP_DIR`). Dry-run makes no backups and writes nothing to the
   system.
 
-## TUI tabs and keys
+## TUI navigation and keys
 
-The interactive dashboard opens on the live `System` tab. It uses a single-line
-header (`temper v2.2.0`, an amber `[DRY-RUN]` pill when previewing, and the
-hostname, distro and kernel on the right), a clickable tab bar and a bottom
-telemetry bar shown on every tab with CPU, RAM, disk usage, load average and
-network rates (`ST:X%` when CPU steal is high). Values turn amber at 60% and
-red above 85%. Below 105 columns the tab bar drops emoji and switches to compact
-labels. UTF-8 locales get emoji and tree glyphs; `C`/`POSIX` locales use plain
-ASCII fallback.
+The interactive manager is keyboard-first: it starts with the Sidebar focused,
+and the mouse is optional. The header shows the version, breadcrumb, preset
+badge and a clickable `[i] About`. The single telemetry strip at the bottom
+shows CPU/RAM/Disk meters, load, network rates and `OS • hostname` right-aligned
+(or the active status message).
 
-Tabs switch with `1`-`7`, `[` / `]` or a mouse click:
+Sidebar groups:
 
-- `1 📊 System`: three sub-views cycled with `←`/`→` or `Tab` — Overview (host,
-  CPU, RAM/ZRAM/Disk gauges, network, firewall, SSH access), Health (scrollable
-  color-coded verification table) and Processes (top processes with CPU/RAM
-  percentages). `r` refreshes, `PgUp`/`PgDn`/`Home` scroll.
-- `2 🛠️ Setup` (default editing view): left pane lists modules with checkboxes and
-  modified counters (`●N`). Right pane shows a collapsible tree of settings
-  grouped into sections with a fixed inspector box underneath. `↑/↓` move;
-  `Space` toggles a module or setting, cycles enums inline or opens an editor;
-  `Enter` toggles, opens the typed Enum picker, or edits text/password/multiline
-  values; `→` expands a collapsed group; `←` collapses an expanded parent or,
-  when the parent is already collapsed or the row is not a group, moves focus to
-  the Modules pane; `Tab` switches module/tree focus; `/` filters modules or
-  settings by name, env var or value; `p` opens Presets (Fresh VPS Recommended,
-  Minimal Security Only, Docker Host, Podman Host, Select All, Select None);
-  `a`/`n` select all/no modules; `Backspace`/`d` resets the highlighted field to
-  default; `R` resets the current module with confirmation; `r` opens Review &
-  Confirm Plan; `k` opens the grouped Packages checklist for `TEMPER_PACKAGES`
-  (`↑/↓` move, `Space` toggles, `a`/`n` select all/none, `Enter` saves; known
-  packages are grouped into Core & Transfer, Monitoring & Diagnostics and Shell
-  & Editors with `[installed]` badges, and unknown/custom entries are preserved
-  as a comma list — existing env vars and TOML values remain compatible, and
-  `TEMPER_EXTRA_PACKAGES` still appends extra packages below); `o`/`f` apply
-  proxy ON/OFF immediately inside the Proxy module. Modified fields are amber
-  with a `●` prefix and show their default in the inspector. All fixed-choice
-  settings use the typed Enum picker (`●`/`○`, `(default)` tag and description
-  per choice).
-- `3 ⚙️ Services`: systemd unit list with load/active/sub-state/enabled columns.
-  `↑/↓`/`PgUp`/`PgDn`/`Home`/`End` select; `s` starts or stops the selected
-  unit, `e` enables or disables it, `R` restarts it, `r` refreshes. Actions run
-  off the UI thread and report into the status line.
-- `4 🌐 Network`: five sub-views cycled with `←`/`→` — Interfaces, Ports,
-  Connections, Firewall and SSH Logins. Connections are aggregated per remote IP
-  with flood thresholds; SSH logins are parsed from `sshd` and
-  `sshd-session` journal/auth logs. `d` deletes the selected firewall rule
-  (refuses to delete the active SSH port rule or blanket allow/deny rules), `b`
-  bans the selected remote IP (refuses loopback, `::1` and the active
-  `$SSH_CLIENT`/SSH source), `r` refreshes, `↑/↓`/`PgUp`/`PgDn` scroll.
-- `5 📜 Logs`: source selector (journal, auth, syslog, kernel and related
-  sources) with `←`/`→` to switch, `f` cycles severity filters, `r` refreshes,
-  and `↑/↓`/`PgUp`/`PgDn`/`Home`/`End` scroll.
-- `6 🧰 Tools`: a menu of safe server utilities with `↑/↓` and `Enter`; `Esc`
-  returns to the menu. Items: Quick Host Settings (hostname, `/etc/hosts`, DNS,
-  timezone, NTP, admin password — each change backed up and audited), Cron Jobs
-  (read-only monitor of user/system crontabs with plain-English schedules and
-  enabled/disabled state; `r` refreshes), Disk Cleanup (scan preview; `Space`
-  toggles items, `a`/`n` select all/none, `Enter` confirms apply, `r` rescans),
-  VPS Diagnostics (read-only virtualization, CPU, memory, disks, kernel
-  cmdline), Revert / Uninstall (per-module revert list; `Space` toggles the
-  highlighted module or package-purge option, `p` toggles
-  `Also remove packages installed by temper`, `a`/`n` select all/none, `r`
-  opens Review & Confirm Revert Plan, `u` opens Full Uninstall; confirmed
-  reverts execute in the live Runner view), Configuration Viewer (switch
-  `/etc/temper/config.toml` and `/etc/temper/manifest.toml` with `Tab` or `m`,
-  scroll with `↑/↓`/`PgUp`/`PgDn`, `d` resets saved config with `y/N`
-  confirmation), Audit Trail (timestamped JSONL trail of every temper change;
-  `↑/↓` select, `f` cycles status filter, `r` refreshes) and Self-Update
-  (`u` checks GitHub releases, `U` installs the available update after SHA-256
-  verification, `r` re-checks).
-- `7 ℹ️ About`: version, description, license, repository, active paths and
-  shortcut overview; `u` checks for updates and `U` installs them.
-- `?` opens the full Keybindings Help overlay from any tab.
-- Runner view: live logs, overall gauge, per-module status and elapsed time;
-  `↑/↓`/`PgUp`/`PgDn` scroll, `End` follows the tail, `Home` jumps to top.
-- SSH verification countdown: after an SSH-changing run, a modal shows the new
-  port/user and a ticking countdown. A successful new SSH login turns it green
-  automatically (`✔ New SSH login detected — guard disarmed!`); `Enter`/`y`
-  confirms manually; `r` triggers immediate rollback.
+- `MONITOR`: Dashboard, Health, Processes
+- `SYSTEM`: Setup, Host & Time, Users & Access, Services, Cron Jobs
+- `NETWORK`: Network, Firewall, SSH Access
+- `OPERATIONS`: Logs, Disk Cleanup, VPS Diagnostics
+- `CONFIG`: Revert / Uninstall, Export / Import, Config & Manifest, Audit Trail
+
+Global keys:
+
+- `↑/↓` or `j/k` move; `Space`/`Enter`/`←`/`→` collapse or expand groups and
+  open children; `Enter`/`→`/`l` opens a section and focuses content.
+- `F2`, `Shift+Tab` or `Ctrl+←` toggles Sidebar/Content. In content, `Esc`
+  returns to the Sidebar (`Setup` walks Tree → Modules → Sidebar, an active
+  filter clears first) and `←` at the left edge returns too. `q` and `Ctrl+C`
+  quit.
+- `[i] About` in the header, `F1` and `i` toggle About and restore the previous
+  page on the second press (or `Esc`). `?` opens Help and `Ctrl+K` the command
+  palette.
+
+Views:
+
+- `Dashboard` / `Health` / `Processes`: read-only live views; `r` refreshes and
+  `↑/↓`/`PgUp`/`PgDn` scroll.
+- `Setup`: modules on the left, settings tree on the right. `Space` toggles or
+  cycles, `Enter` edits, `←`/`→`/`c` handle groups, `/` filters, `p` presets,
+  `k` packages, `t` proxy targets, `R` resets a module, `r` opens the plan.
+- `Host & Time`: hostname, `/etc/hosts`, DNS, timezone, NTP and admin password.
+  `Space`/`Enter` edits the highlighted field, `s` syncs the clock, `r`
+  refreshes the cached values.
+- `Users & Access`: accounts on the left, details and actions on the right.
+  `Tab`/`←`/`→` switch panes, `↑/↓` select, `s` shows/hides system accounts.
+  Actions cover password (stdin only), lock/unlock, shell, SSH keys, groups,
+  sudo policy, delete and create.
+- `Services`: `↑/↓`/`PgUp`/`PgDn`/`Home`/`End` select; `s` starts or stops,
+  `e` enables or disables, `R` restarts, `r` refreshes.
+- `Network` / `Firewall` / `SSH Access`: Network owns three internal sub-tabs
+  (`Interfaces | Ports | Connections`) cycled with `←/→`; Firewall and SSH
+  Access are separate sidebar items and do not cycle. `d` deletes a firewall
+  rule (guarded), `b` bans a remote IP (guarded), `r` refreshes.
+- `Logs`: two-column browser. Priority sources (SSH/auth, kernel/OOM,
+  firewall/fail2ban, temper/audit) are pinned above discovered services,
+  containers and the full journal. `↑/↓` chooses a source, `Tab`/`→` enters the
+  viewer, `s`/`f` cycle severity, `/` searches, `L` toggles Live Follow, `r`
+  reloads. Live Follow kills and reaps its child on every exit path.
+- `Disk Cleanup`: `Space` toggles, `a`/`n` select all/none, `Enter` reviews and
+  applies, `r` rescans.
+- `VPS Diagnostics`: read-only host details; `↑/↓` scroll, `r` refreshes.
+- `Revert / Uninstall`: `Space` toggles the module or package-purge option,
+  `p` toggles package purge, `r` reviews the revert plan, `u` starts a full
+  uninstall.
+- `Export / Import`: `n` edits the preset name, `1`/`2`/`3` or `f` switch
+  JSON / curl+env / curl+base64, `t` opts into secrets, `c` copies via OSC 52,
+  `w` saves a file and `i` imports (with a diff preview before applying).
+- `Config & Manifest`: `Tab` switches `config.toml`/`manifest.toml`, `d`
+  resets saved config.
+- `Audit Trail`: `↑/↓` select, `f` cycles the status filter, `r` refreshes.
+- `About`: `u` checks for updates and `U` installs the available update.
+- Runner view: live wrapped logs, overall gauge, per-module status and elapsed
+  time; `↑/↓`/`PgUp`/`PgDn` scroll, `End` follows the tail, `Home` jumps to top.
+- SSH verification countdown: after an SSH-changing run a modal shows the new
+  port/user and a countdown. A successful new login turns it green; `Enter`/`y`
+  confirms manually and `r` rolls back immediately.
 
 ## SSH auto-rollback safety guard
 
@@ -202,6 +197,8 @@ are never deleted automatically.
 | Variable | Default | Description |
 | --- | --- | --- |
 | `TEMPER_CONFIG_URL` | *(empty)* | Default config file URL/path loaded at startup (overridden by `--config`). |
+| `TEMPER_CONFIG_B64` | *(empty)* | Base64 preset payload applied like `--config-b64`. |
+| `TEMPER_PRESET_NAME` | *(empty)* | Preset name embedded in exports and shown in the header badge. |
 | `TEMPER_STATE_FILE` | `/etc/temper/config.toml` | Saved state path (mode `0600`). |
 | `TEMPER_LAST_MODULES` | *(empty)* | Last selected modules, used to pre-fill the interactive checklist. |
 | `TEMPER_LAST_RUN` | *(empty)* | UTC timestamp of the last saved run. |

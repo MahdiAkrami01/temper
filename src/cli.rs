@@ -28,6 +28,22 @@ pub struct Cli {
     #[arg(long, value_name = "FILE_OR_URL")]
     pub config: Option<String>,
 
+    /// Apply an exported preset payload (base64 of the JSON preset)
+    #[arg(long = "config-b64", value_name = "BASE64")]
+    pub config_b64: Option<String>,
+
+    /// Print the current preset as JSON and exit
+    #[arg(long = "export-json")]
+    pub export_json: bool,
+
+    /// Print the current preset as a curl + TEMPER_* env command and exit
+    #[arg(long = "export-env")]
+    pub export_env: bool,
+
+    /// Print the current preset as a curl + --config-b64 command and exit
+    #[arg(long = "export-b64")]
+    pub export_b64: bool,
+
     /// Turn the proxy on now, optionally with a URL
     #[arg(long = "proxy-on", value_name = "URL", num_args = 0..=1, default_missing_value = "")]
     pub proxy_on: Option<String>,
@@ -95,5 +111,29 @@ impl Cli {
                 PathBuf::from(s).to_string_lossy().to_string()
             }
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clap::Parser;
+
+    #[test]
+    fn parses_config_b64_and_export_flags() {
+        let cli = Cli::try_parse_from([
+            "temper",
+            "--config-b64",
+            "eyJwcmVzZXRfbmFtZSI6IngifQ==",
+            "--export-json",
+        ])
+        .unwrap();
+        assert_eq!(
+            cli.config_b64.as_deref(),
+            Some("eyJwcmVzZXRfbmFtZSI6IngifQ==")
+        );
+        assert!(cli.export_json);
+        assert!(!cli.export_env);
+        assert!(!cli.export_b64);
     }
 }

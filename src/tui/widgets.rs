@@ -3,7 +3,9 @@
 pub mod input;
 
 use crate::sys::{hostname, metrics};
-use crate::tui::app::{App, Overlay, PackageRow, Section, SshGuardStatus, StatusKind};
+use crate::tui::app::{
+    App, Overlay, PackageRow, PickerAction, PickerModal, Section, SshGuardStatus, StatusKind,
+};
 use crate::tui::hitmap::{HitAction, ScrollArea};
 use crate::tui::meta::{self, SettingKind};
 use crate::tui::theme;
@@ -449,17 +451,6 @@ fn subtab_specs(app: &App) -> Vec<SubTab> {
                 action: HitAction::NetworkSubview(i),
             })
             .collect(),
-        Section::Logs => app
-            .logs
-            .sources
-            .iter()
-            .enumerate()
-            .map(|(i, src)| SubTab {
-                label: src.label(),
-                active: app.logs.source_idx == i,
-                action: HitAction::LogsSource(i),
-            })
-            .collect(),
         _ => Vec::new(),
     }
 }
@@ -799,6 +790,7 @@ pub fn render_overlay(frame: &mut Frame, area: Rect, app: &mut App) {
         Overlay::Packages(modal) => render_packages(frame, area, app, modal),
         Overlay::Checklist(modal) => render_checklist(frame, area, app, modal),
         Overlay::Commands(modal) => render_commands(frame, area, app, modal),
+        Overlay::Picker(modal) => render_picker(frame, area, app, modal),
     }
 }
 
@@ -1239,6 +1231,20 @@ fn render_confirm(
             lines.push(Line::from(Span::styled(wrapped, theme::base())));
         }
     }
+    let mut home_hint: Option<(usize, String)> = None;
+    if matches!(
+        modal.action,
+        crate::tui::app::ConfirmAction::UserDelete { .. }
+    ) {
+        let mark = if app.delete_home {
+            app.glyphs.box_checked()
+        } else {
+            app.glyphs.box_unchecked()
+        };
+        let text = format!("{} Remove home directory (Space toggles)", mark);
+        home_hint = Some((lines.len(), text.clone()));
+        lines.push(Line::from(Span::styled(text, theme::warn())));
+    }
     lines.push(Line::from(""));
     let hint = "[y / Enter] Confirm    [n / Esc] Cancel";
     let hint_idx = lines.len();
@@ -1260,6 +1266,15 @@ fn render_confirm(
             ("[n / Esc] Cancel", "Esc"),
         ],
     );
+    if let Some((idx, text)) = home_hint {
+        register_hint_buttons(
+            app,
+            inner,
+            idx.saturating_sub(scroll as usize),
+            &text,
+            &[("Remove home directory", "Space")],
+        );
+    }
     frame.render_widget(
         Paragraph::new(on_panel_lines(lines))
             .style(theme::panel())
@@ -1734,6 +1749,89 @@ fn render_checklist(
     );
 }
 
+fn render_picker(frame: &mut Frame, area: Rect, app: &mut App, modal: &PickerModal) {
+    let width = area
+        .width
+        .saturating_sub(8)
+        .clamp(area.width.min(50), area.width.min(88));
+    let height = (modal.items.len() as u16 + 5)
+        .min(area.height.saturating_sub(4))
+        .max(9);
+    let modal_rect = centered_rect(area, width.min(area.width), height.min(area.height));
+    let inner = draw_modal_block(frame, modal_rect, &modal.title, theme::border_focus(), app);
+    let visible = inner.height.saturating_sub(1) as usize;
+    let max_scroll = modal.items.len().saturating_sub(visible);
+    app.scroll_max.insert(ScrollArea::Modal, max_scroll);
+    app.scroll_max.insert(ScrollArea::PickerList, max_scroll);
+    let offset = if modal.selected >= visible {
+        modal.selected + 1 - visible
+    } else {
+        0
+    }
+    .min(max_scroll);
+    let g = app.glyphs;
+    let mut lines: Vec<Line> = Vec::new();
+    for (idx, item) in modal.items.iter().enumerate().skip(offset).take(visible) {
+        let focused = idx == modal.selected;
+        let mark = match modal.action {
+            PickerAction::Groups => {
+                if modal.checked.get(idx).copied().unwrap_or(false) {
+                    g.box_checked()
+                } else {
+                    g.box_unchecked()
+                }
+            }
+            PickerAction::Shell | PickerAction::Sudo => {
+                if focused {
+                    g.radio_selected()
+                } else {
+                    g.radio_unselected()
+                }
+            }
+            PickerAction::Keys => {
+                if focused {
+                    "›"
+                } else {
+                    " "
+                }
+            }
+        };
+        let style = if focused {
+            theme::selected()
+        } else {
+            theme::base()
+        };
+        lines.push(Line::from(Span::styled(
+            format!("{} {}", mark, item),
+            style,
+        )));
+        app.hitmap.add(
+            Rect::new(inner.x, inner.y + (idx - offset) as u16, inner.width, 1),
+            HitAction::PickerRow(idx),
+        );
+    }
+    if modal.items.is_empty() {
+        lines.push(Line::from(Span::styled(
+            match modal.action {
+                PickerAction::Keys => "No keys yet. Press a to add one.",
+                _ => "No entries available.",
+            },
+            theme::muted(),
+        )));
+    }
+    let hint = match modal.action {
+        PickerAction::Groups => "Space toggle • a all • n none • Enter apply • Esc cancel",
+        PickerAction::Keys => "a add key • d remove selected • Esc close",
+        _ => "↑↓ choose • Enter apply • Esc cancel",
+    };
+    lines.push(Line::from(Span::styled(hint, theme::dim())));
+    app.hitmap.add_scroll(inner, ScrollArea::PickerList);
+    frame.render_widget(
+        Paragraph::new(on_panel_lines(lines)).style(theme::panel()),
+        inner,
+    );
+}
+
 fn render_commands(
     frame: &mut Frame,
     area: Rect,
@@ -1971,6 +2069,7 @@ mod tests {
             Section::Config,
             Section::Audit,
             Section::About,
+            Section::Logs,
         ] {
             app.switch_section(section);
             assert_eq!(subtabs_height(&app), 0, "{:?}", section);

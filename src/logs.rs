@@ -2,8 +2,13 @@
 
 //! Structured parsing for SSH login records and on-demand system log reads.
 
+use crate::sys::cmd::have;
+use anyhow::Result;
 use std::fs;
-use std::process::Command;
+use std::io::{BufRead, BufReader};
+use std::process::{Child, Command, Stdio};
+use std::sync::mpsc;
+use std::thread::JoinHandle;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LoginEvent {
@@ -121,176 +126,459 @@ pub fn read_ssh_logs() -> Vec<LoginEvent> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SeverityFilter {
     All,
-    Err,
     Warn,
-    Info,
+    Error,
 }
 
 impl SeverityFilter {
     pub fn label(self) -> &'static str {
         match self {
             SeverityFilter::All => "All",
-            SeverityFilter::Err => "Err (0-3)",
-            SeverityFilter::Warn => "Warn+ (0-4)",
-            SeverityFilter::Info => "Info+ (0-6)",
+            SeverityFilter::Warn => "Warn+",
+            SeverityFilter::Error => "Error+",
         }
     }
     pub fn next(self) -> Self {
         match self {
-            SeverityFilter::All => SeverityFilter::Err,
-            SeverityFilter::Err => SeverityFilter::Warn,
-            SeverityFilter::Warn => SeverityFilter::Info,
-            SeverityFilter::Info => SeverityFilter::All,
+            SeverityFilter::All => SeverityFilter::Warn,
+            SeverityFilter::Warn => SeverityFilter::Error,
+            SeverityFilter::Error => SeverityFilter::All,
         }
     }
     pub fn priority(self) -> Option<&'static str> {
         match self {
             SeverityFilter::All => None,
-            SeverityFilter::Err => Some("3"),
             SeverityFilter::Warn => Some("4"),
-            SeverityFilter::Info => Some("6"),
+            SeverityFilter::Error => Some("3"),
+        }
+    }
+}
+
+/// True when a free-form line looks at least as severe as `filter`.
+pub fn severity_matches(line: &str, filter: SeverityFilter) -> bool {
+    let lower = line.to_ascii_lowercase();
+    let is_err = ["error", "fail", "panic", "crit", "emerg", "alert"]
+        .iter()
+        .any(|needle| lower.contains(needle));
+    let is_warn = is_err || lower.contains("warn");
+    match filter {
+        SeverityFilter::All => true,
+        SeverityFilter::Warn => is_warn,
+        SeverityFilter::Error => is_err,
+    }
+}
+
+pub fn filter_lines(lines: Vec<String>, severity: SeverityFilter, search: &str) -> Vec<String> {
+    let query = search.trim().to_ascii_lowercase();
+    lines
+        .into_iter()
+        .filter(|line| severity_matches(line, severity))
+        .filter(|line| query.is_empty() || line.to_ascii_lowercase().contains(&query))
+        .collect()
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LogCategory {
+    Priority,
+    Service,
+    Container,
+    System,
+}
+
+impl LogCategory {
+    pub fn label(self) -> &'static str {
+        match self {
+            LogCategory::Priority => "PRIORITY",
+            LogCategory::Service => "SERVICES",
+            LogCategory::Container => "CONTAINERS",
+            LogCategory::System => "SYSTEM",
+        }
+    }
+    fn order(self) -> u8 {
+        match self {
+            LogCategory::Priority => 0,
+            LogCategory::Service => 1,
+            LogCategory::Container => 2,
+            LogCategory::System => 3,
         }
     }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum LogSource {
-    Journal,
-    Kernel,
-    Ssh,
-    Fail2ban,
-    Firewall,
-    Temper,
-    Audit,
-    #[allow(dead_code)]
-    Unit(String),
+pub enum LogTarget {
+    Journal { units: Vec<String>, kernel: bool },
+    Files(Vec<String>),
+    Container { runtime: String, name: String },
+}
+
+/// One selectable log source in the browser.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LogSource {
+    pub id: String,
+    pub title: String,
+    pub category: LogCategory,
+    pub target: LogTarget,
+    pub failed: bool,
+    pub detail: String,
 }
 
 impl LogSource {
-    pub fn label(&self) -> String {
-        match self {
-            LogSource::Journal => "System Journal".to_string(),
-            LogSource::Kernel => "Kernel".to_string(),
-            LogSource::Ssh => "SSH logins".to_string(),
-            LogSource::Fail2ban => "Fail2ban".to_string(),
-            LogSource::Firewall => "Firewall".to_string(),
-            LogSource::Temper => "temper.log".to_string(),
-            LogSource::Audit => "Audit trail".to_string(),
-            LogSource::Unit(u) => format!("unit: {}", u),
-        }
+    pub fn is_journal(&self) -> bool {
+        matches!(self.target, LogTarget::Journal { .. })
     }
 }
 
-pub fn log_sources() -> Vec<LogSource> {
+fn source(
+    id: &str,
+    title: impl Into<String>,
+    category: LogCategory,
+    target: LogTarget,
+) -> LogSource {
+    LogSource {
+        id: id.to_string(),
+        title: title.into(),
+        category,
+        target,
+        failed: false,
+        detail: String::new(),
+    }
+}
+
+fn priority_sources() -> Vec<LogSource> {
     vec![
-        LogSource::Journal,
-        LogSource::Kernel,
-        LogSource::Ssh,
-        LogSource::Fail2ban,
-        LogSource::Firewall,
-        LogSource::Temper,
-        LogSource::Audit,
+        source(
+            "ssh-auth",
+            "SSH & Auth",
+            LogCategory::Priority,
+            LogTarget::Journal {
+                units: vec!["ssh".into(), "sshd".into(), "sshd-session".into()],
+                kernel: false,
+            },
+        ),
+        source(
+            "kernel",
+            "Kernel & OOM",
+            LogCategory::Priority,
+            LogTarget::Journal {
+                units: Vec::new(),
+                kernel: true,
+            },
+        ),
+        source(
+            "firewall",
+            "Firewall & Fail2ban",
+            LogCategory::Priority,
+            LogTarget::Journal {
+                units: vec!["ufw".into(), "firewalld".into(), "fail2ban".into()],
+                kernel: false,
+            },
+        ),
+        source(
+            "temper-audit",
+            "temper & Audit",
+            LogCategory::Priority,
+            LogTarget::Files(vec![
+                "/var/log/temper.log".into(),
+                "/var/lib/temper/audit.jsonl".into(),
+            ]),
+        ),
     ]
 }
 
-pub fn read_system_log(source: &LogSource, severity: SeverityFilter) -> Vec<String> {
-    let prio = severity.priority();
-    let text = match source {
-        LogSource::Temper => tail("/var/log/temper.log", 500),
-        LogSource::Ssh => {
-            let mut out: Vec<String> = Vec::new();
-            for r in read_ssh_logs() {
-                out.push(format!(
-                    "{}  {}  user={}  from={}  method={}",
-                    r.time,
-                    if r.accepted { "ACCEPTED" } else { "FAILED  " },
-                    r.user,
-                    r.source_ip,
-                    r.method
-                ));
-            }
-            if out.is_empty() {
-                out.push("(no SSH login records found)".to_string());
-            }
-            out.join("\n")
+const COMMON_SERVICES: &[&str] = &[
+    "nginx",
+    "caddy",
+    "apache2",
+    "httpd",
+    "postgresql",
+    "mariadb",
+    "mysqld",
+    "redis",
+    "redis-server",
+    "docker",
+    "podman",
+    "cron",
+    "crond",
+];
+
+fn service_rank(unit: &str, failed: bool) -> usize {
+    if failed {
+        return 0;
+    }
+    if let Some(pos) = COMMON_SERVICES
+        .iter()
+        .position(|common| unit.contains(common))
+    {
+        return 1 + pos;
+    }
+    100
+}
+
+fn service_sources() -> Vec<LogSource> {
+    let out = Command::new("systemctl")
+        .args(["list-units", "--type=service", "--no-legend", "--no-pager"])
+        .output();
+    let Ok(out) = out else {
+        return Vec::new();
+    };
+    let text = String::from_utf8_lossy(&out.stdout);
+    let mut rows: Vec<(usize, String, String, String)> = Vec::new();
+    for line in text.lines() {
+        let cols: Vec<&str> = line.split_whitespace().collect();
+        if cols.len() < 4 {
+            continue;
         }
-        LogSource::Audit => {
-            let mut out: Vec<String> = Vec::new();
-            for r in crate::audit::read(500) {
-                out.push(format!(
-                    "{}  [{}]  {}  {}  {}  ({})",
-                    r.timestamp, r.category, r.action, r.target, r.status, r.detail
-                ));
-            }
-            if out.is_empty() {
-                out.push("(audit trail is empty)".to_string());
-            }
-            out.join("\n")
+        let unit = cols[0].to_string();
+        let active = cols[2].to_string();
+        let sub = cols[3].to_string();
+        let failed = active == "failed";
+        rows.push((service_rank(&unit, failed), unit, active, sub));
+    }
+    rows.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+    rows.into_iter()
+        .map(|(_, unit, active, sub)| LogSource {
+            id: format!("unit:{}", unit),
+            title: unit.clone(),
+            category: LogCategory::Service,
+            target: LogTarget::Journal {
+                units: vec![unit],
+                kernel: false,
+            },
+            failed: active == "failed",
+            detail: format!("{} {}", active, sub),
+        })
+        .collect()
+}
+
+fn container_sources() -> Vec<LogSource> {
+    let mut out = Vec::new();
+    for runtime in ["docker", "podman"] {
+        if !have(runtime) {
+            continue;
         }
-        LogSource::Kernel => {
-            let mut args = vec!["-k", "--no-pager", "-n", "500", "-o", "short"];
-            if let Some(p) = prio {
-                args.push("-p");
-                args.push(p);
-            }
-            run("journalctl", &args)
+        let Ok(res) = Command::new(runtime)
+            .args(["ps", "--format", "{{.Names}}"])
+            .output()
+        else {
+            continue;
+        };
+        if !res.status.success() {
+            continue;
         }
-        LogSource::Fail2ban => {
-            let mut args = vec!["-u", "fail2ban", "--no-pager", "-n", "500", "-o", "short"];
-            if let Some(p) = prio {
-                args.push("-p");
-                args.push(p);
+        for name in String::from_utf8_lossy(&res.stdout).lines() {
+            let name = name.trim();
+            if name.is_empty() {
+                continue;
             }
-            run("journalctl", &args)
+            out.push(source(
+                &format!("{}:{}", runtime, name),
+                format!("{}: {}", runtime, name),
+                LogCategory::Container,
+                LogTarget::Container {
+                    runtime: runtime.to_string(),
+                    name: name.to_string(),
+                },
+            ));
         }
-        LogSource::Firewall => {
-            let mut args = vec![
-                "-u",
-                "ufw",
-                "-u",
-                "firewalld",
-                "--no-pager",
-                "-n",
-                "500",
-                "-o",
-                "short",
-            ];
-            if let Some(p) = prio {
-                args.push("-p");
-                args.push(p);
+    }
+    out
+}
+
+/// Keep the browser's category order stable and testable.
+pub fn ordered_sources(
+    priority: Vec<LogSource>,
+    services: Vec<LogSource>,
+    containers: Vec<LogSource>,
+    system: Option<LogSource>,
+) -> Vec<LogSource> {
+    let mut all = Vec::new();
+    for group in [priority, services, containers] {
+        all.extend(group);
+    }
+    if let Some(system) = system {
+        all.push(system);
+    }
+    all.sort_by_key(|s| s.category.order());
+    all
+}
+
+/// Discover every source. Runs subprocesses, so the TUI calls it on a worker.
+pub fn discover_sources() -> Vec<LogSource> {
+    let system = source(
+        "journal-all",
+        "System Journal (all)",
+        LogCategory::System,
+        LogTarget::Journal {
+            units: Vec::new(),
+            kernel: false,
+        },
+    );
+    ordered_sources(
+        priority_sources(),
+        service_sources(),
+        container_sources(),
+        Some(system),
+    )
+}
+
+fn read_file_tail(path: &str, lines: usize) -> Vec<String> {
+    let text = fs::read_to_string(path).unwrap_or_default();
+    let all: Vec<&str> = text.lines().collect();
+    let start = all.len().saturating_sub(lines);
+    all[start..].iter().map(|s| s.to_string()).collect()
+}
+
+fn run_lines(program: &str, args: &[&str]) -> Vec<String> {
+    Command::new(program)
+        .args(args)
+        .output()
+        .ok()
+        .map(|o| String::from_utf8_lossy(&o.stdout).to_string())
+        .unwrap_or_default()
+        .lines()
+        .map(str::to_string)
+        .collect()
+}
+
+fn journal_args(
+    units: &[String],
+    kernel: bool,
+    follow: bool,
+    severity: SeverityFilter,
+) -> Vec<String> {
+    let mut args: Vec<String> = Vec::new();
+    if follow {
+        args.extend(["-f".into(), "-n".into(), "100".into()]);
+    } else {
+        args.extend(["-n".into(), "300".into()]);
+    }
+    args.extend(["--no-pager".into(), "-o".into(), "short".into()]);
+    if kernel {
+        args.push("-k".into());
+    }
+    for unit in units {
+        args.push("-u".into());
+        args.push(unit.clone());
+    }
+    if let Some(prio) = severity.priority() {
+        args.push("-p".into());
+        args.push(prio.to_string());
+    }
+    args
+}
+
+pub fn read_source(source: &LogSource, severity: SeverityFilter) -> Vec<String> {
+    let mut lines = match &source.target {
+        LogTarget::Journal { units, kernel } => {
+            let args = journal_args(units, *kernel, false, severity);
+            let refs: Vec<&str> = args.iter().map(String::as_str).collect();
+            let mut out = run_lines("journalctl", &refs);
+            if out.is_empty() && source.id == "ssh-auth" {
+                out = read_file_tail("/var/log/auth.log", 300);
+                if out.is_empty() {
+                    out = read_file_tail("/var/log/secure", 300);
+                }
             }
-            run("journalctl", &args)
+            out
         }
-        LogSource::Unit(unit) => {
-            let mut args = vec![
-                "-u",
-                unit.as_str(),
-                "--no-pager",
-                "-n",
-                "500",
-                "-o",
-                "short",
-            ];
-            if let Some(p) = prio {
-                args.push("-p");
-                args.push(p);
+        LogTarget::Files(paths) => {
+            let mut out = Vec::new();
+            for path in paths {
+                for line in read_file_tail(path, 300) {
+                    if paths.len() > 1 {
+                        out.push(format!("{}: {}", path, line));
+                    } else {
+                        out.push(line);
+                    }
+                }
             }
-            run("journalctl", &args)
+            filter_lines(out, severity, "")
         }
-        LogSource::Journal => {
-            let mut args = vec!["--no-pager", "-n", "500", "-o", "short"];
-            if let Some(p) = prio {
-                args.push("-p");
-                args.push(p);
-            }
-            run("journalctl", &args)
+        LogTarget::Container { runtime, name } => {
+            let out = run_lines(runtime, &["logs", "--tail", "200", name]);
+            filter_lines(out, severity, "")
         }
     };
-    let mut lines: Vec<String> = text.lines().map(str::to_string).collect();
     if lines.is_empty() {
         lines.push("(no log entries available)".to_string());
     }
     lines
+}
+
+/// RAII owner of a streaming log child. Drop kills AND waits, so no
+/// `journalctl -f`, `tail -F` or `docker logs -f` can survive the app.
+pub struct LiveFollowGuard {
+    child: std::sync::Arc<std::sync::Mutex<Child>>,
+    reader: Option<JoinHandle<()>>,
+}
+
+impl LiveFollowGuard {
+    pub fn spawn(mut command: Command) -> Result<(Self, mpsc::Receiver<String>)> {
+        command
+            .stdin(Stdio::null())
+            .stderr(Stdio::null())
+            .stdout(Stdio::piped());
+        let mut child = command.spawn()?;
+        let stdout = child
+            .stdout
+            .take()
+            .ok_or_else(|| anyhow::anyhow!("child has no stdout"))?;
+        let child = std::sync::Arc::new(std::sync::Mutex::new(child));
+        let (tx, rx) = mpsc::channel();
+        let reader = std::thread::spawn(move || {
+            let reader = BufReader::new(stdout);
+            for line in reader.lines().map_while(std::result::Result::ok) {
+                if tx.send(line).is_err() {
+                    break;
+                }
+            }
+        });
+        Ok((
+            Self {
+                child,
+                reader: Some(reader),
+            },
+            rx,
+        ))
+    }
+}
+
+impl Drop for LiveFollowGuard {
+    fn drop(&mut self) {
+        if let Ok(mut child) = self.child.lock() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+        if let Some(reader) = self.reader.take() {
+            let _ = reader.join();
+        }
+    }
+}
+
+pub fn start_live(
+    source: &LogSource,
+    severity: SeverityFilter,
+) -> Result<(LiveFollowGuard, mpsc::Receiver<String>)> {
+    let command = match &source.target {
+        LogTarget::Journal { units, kernel } => {
+            let args = journal_args(units, *kernel, true, severity);
+            let mut cmd = Command::new("journalctl");
+            cmd.args(args);
+            cmd
+        }
+        LogTarget::Files(paths) => {
+            let mut cmd = Command::new("tail");
+            cmd.args(["-n", "100", "-F"]);
+            cmd.args(paths);
+            cmd
+        }
+        LogTarget::Container { runtime, name } => {
+            let mut cmd = Command::new(runtime);
+            cmd.args(["logs", "-f", "--tail", "100", name]);
+            cmd
+        }
+    };
+    LiveFollowGuard::spawn(command)
 }
 
 #[allow(dead_code)]
@@ -314,6 +602,7 @@ pub fn filter_login<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::path::Path;
 
     #[test]
     fn parses_accepted_and_failed_for_sshd_and_sshd_session() {
@@ -375,5 +664,99 @@ mod tests {
         assert_eq!(filter_login(&rows, "", true).len(), 1);
         assert_eq!(filter_login(&rows, "root", false).len(), 1);
         assert_eq!(filter_login(&rows, "2.2.2", false)[0].user, "admin");
+    }
+    fn test_source(id: &str, category: LogCategory) -> LogSource {
+        source(
+            id,
+            id.to_uppercase(),
+            category,
+            LogTarget::Journal {
+                units: Vec::new(),
+                kernel: false,
+            },
+        )
+    }
+
+    #[test]
+    fn priority_sources_are_pinned_above_services_and_containers() {
+        let ordered = ordered_sources(
+            vec![test_source("auth", LogCategory::Priority)],
+            vec![test_source("nginx", LogCategory::Service)],
+            vec![test_source("docker:web", LogCategory::Container)],
+            Some(test_source("journal", LogCategory::System)),
+        );
+        let ids: Vec<&str> = ordered.iter().map(|s| s.id.as_str()).collect();
+        assert_eq!(ids, ["auth", "nginx", "docker:web", "journal"]);
+    }
+
+    #[test]
+    fn severity_and_search_filters_narrow_lines() {
+        let lines = vec![
+            "all good".to_string(),
+            "warning here".to_string(),
+            "ERROR boom".to_string(),
+        ];
+        assert_eq!(
+            filter_lines(lines.clone(), SeverityFilter::All, "").len(),
+            3
+        );
+        assert_eq!(
+            filter_lines(lines.clone(), SeverityFilter::Warn, "").len(),
+            2
+        );
+        assert_eq!(
+            filter_lines(lines.clone(), SeverityFilter::Error, "").len(),
+            1
+        );
+        assert_eq!(
+            filter_lines(lines, SeverityFilter::All, "boom"),
+            vec!["ERROR boom".to_string()]
+        );
+    }
+
+    #[test]
+    fn live_follow_guard_kills_and_reaps_the_child() {
+        use std::time::Duration;
+        let dir = std::env::temp_dir().join(format!("temper-live-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let pidfile = dir.join("pid");
+        let mut cmd = Command::new("sh");
+        cmd.args([
+            "-c",
+            &format!("echo $$ > '{}'; exec sleep 30", pidfile.display()),
+        ]);
+        let (guard, _rx) = LiveFollowGuard::spawn(cmd).unwrap();
+        let mut pid = None;
+        for _ in 0..200 {
+            if let Ok(text) = fs::read_to_string(&pidfile) {
+                if let Ok(p) = text.trim().parse::<u32>() {
+                    pid = Some(p);
+                    break;
+                }
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let pid = pid.expect("child pid");
+        let proc_path = format!("/proc/{}", pid);
+        assert!(Path::new(&proc_path).exists());
+        drop(guard);
+        assert!(
+            !Path::new(&proc_path).exists(),
+            "child {} must be killed and reaped, not left as a zombie",
+            pid
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn live_follow_forwards_output_lines() {
+        use std::time::Duration;
+        let mut cmd = Command::new("sh");
+        cmd.args(["-c", "printf 'one\\ntwo\\n'; exec sleep 30"]);
+        let (guard, rx) = LiveFollowGuard::spawn(cmd).unwrap();
+        assert_eq!(rx.recv_timeout(Duration::from_secs(2)).unwrap(), "one");
+        assert_eq!(rx.recv_timeout(Duration::from_secs(2)).unwrap(), "two");
+        drop(guard);
     }
 }

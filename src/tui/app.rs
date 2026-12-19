@@ -69,6 +69,7 @@ pub enum Section {
     Processes,
     Setup,
     HostTime,
+    Users,
     Services,
     CronJobs,
     Network,
@@ -78,6 +79,7 @@ pub enum Section {
     Cleanup,
     Vps,
     Revert,
+    Sync,
     Config,
     Audit,
     About,
@@ -93,6 +95,7 @@ pub const SIDEBAR_GROUPS: &[(&str, &[Section])] = &[
         &[
             Section::Setup,
             Section::HostTime,
+            Section::Users,
             Section::Services,
             Section::CronJobs,
         ],
@@ -121,12 +124,13 @@ pub fn sidebar_sections() -> Vec<Section> {
 
 impl Section {
     #[allow(dead_code)]
-    pub const ALL: [Section; 17] = [
+    pub const ALL: [Section; 19] = [
         Section::Dashboard,
         Section::Health,
         Section::Processes,
         Section::Setup,
         Section::HostTime,
+        Section::Users,
         Section::Services,
         Section::CronJobs,
         Section::Network,
@@ -136,6 +140,7 @@ impl Section {
         Section::Cleanup,
         Section::Vps,
         Section::Revert,
+        Section::Sync,
         Section::Config,
         Section::Audit,
         Section::About,
@@ -148,6 +153,7 @@ impl Section {
             Section::Processes => "Processes",
             Section::Setup => "Setup",
             Section::HostTime => "Host & Time",
+            Section::Users => "Users & Access",
             Section::Services => "Services",
             Section::CronJobs => "Cron Jobs",
             Section::Network => "Network",
@@ -155,6 +161,7 @@ impl Section {
             Section::Logs => "Logs",
             Section::Ssh => "SSH Access",
             Section::Revert => "Revert / Uninstall",
+            Section::Sync => "Export / Import",
             Section::Cleanup => "Disk Cleanup",
             Section::Vps => "VPS Diagnostics",
             Section::Config => "Config & Manifest",
@@ -184,7 +191,9 @@ impl Section {
             Section::Network | Section::Firewall | Section::Ssh => Tab::Network,
             Section::Logs => Tab::Logs,
             Section::HostTime
+            | Section::Users
             | Section::CronJobs
+            | Section::Sync
             | Section::Revert
             | Section::Cleanup
             | Section::Vps
@@ -203,6 +212,7 @@ impl Section {
             Section::Processes => "Pr",
             Section::Setup => "Se",
             Section::HostTime => "HT",
+            Section::Users => "Us",
             Section::Services => "Sv",
             Section::CronJobs => "CJ",
             Section::Network => "Nw",
@@ -212,6 +222,7 @@ impl Section {
             Section::Cleanup => "Cl",
             Section::Vps => "VP",
             Section::Revert => "Rv",
+            Section::Sync => "Sy",
             Section::Config => "Cf",
             Section::Audit => "Au",
             Section::About => "Ab",
@@ -407,6 +418,24 @@ pub struct SelectModal {
     pub meta: &'static SettingMeta,
     pub selected: usize,
     pub scroll: usize,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PickerAction {
+    Shell,
+    Groups,
+    Sudo,
+    Keys,
+}
+
+#[derive(Debug, Clone)]
+pub struct PickerModal {
+    pub title: String,
+    pub user: String,
+    pub items: Vec<String>,
+    pub checked: Vec<bool>,
+    pub selected: usize,
+    pub action: PickerAction,
 }
 
 #[derive(Debug, Clone)]
@@ -659,6 +688,7 @@ impl Command {
         Command::Section(Section::Processes),
         Command::Section(Section::Setup),
         Command::Section(Section::HostTime),
+        Command::Section(Section::Users),
         Command::Section(Section::Services),
         Command::Section(Section::CronJobs),
         Command::Section(Section::Network),
@@ -668,6 +698,7 @@ impl Command {
         Command::Section(Section::Cleanup),
         Command::Section(Section::Vps),
         Command::Section(Section::Revert),
+        Command::Section(Section::Sync),
         Command::Section(Section::Config),
         Command::Section(Section::Audit),
         Command::Section(Section::About),
@@ -764,6 +795,11 @@ pub enum ConfirmAction {
     FullUninstall,
     Cleanup,
     ServiceAction,
+    SyncIncludeSecrets,
+    ApplyImport,
+    UserLock { idx: usize, lock: bool, force: bool },
+    UserDelete { idx: usize },
+    UserKeyRemove { account_idx: usize, key_idx: usize },
 }
 
 #[derive(Debug, Clone)]
@@ -805,6 +841,7 @@ pub enum Overlay {
     Packages(PackagesModal),
     Checklist(ChecklistModal),
     Commands(CommandModal),
+    Picker(PickerModal),
 }
 
 #[derive(Debug, Clone, Default)]
@@ -907,25 +944,47 @@ pub struct NetworkState {
     pub last_selected: usize,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum LogsFocus {
+    #[default]
+    Sources,
+    Viewer,
+}
+
 pub struct LogsState {
     pub sources: Vec<crate::logs::LogSource>,
+    pub sources_rx: Option<Receiver<Vec<crate::logs::LogSource>>>,
     pub source_idx: usize,
     pub severity: crate::logs::SeverityFilter,
+    pub search: TextInput,
+    pub search_editing: bool,
     pub lines: Vec<String>,
     pub rx: Option<Receiver<Vec<String>>>,
+    pub live: bool,
+    pub live_rx: Option<Receiver<String>>,
+    pub live_guard: Option<crate::logs::LiveFollowGuard>,
+    pub auto_scroll: bool,
     pub scroll: usize,
+    pub focus: LogsFocus,
 }
 
 impl Default for LogsState {
     fn default() -> Self {
         Self {
-            sources: crate::logs::log_sources(),
+            sources: Vec::new(),
+            sources_rx: None,
             source_idx: 0,
             severity: crate::logs::SeverityFilter::All,
+            search: TextInput::new(""),
+            search_editing: false,
             lines: Vec::new(),
             rx: None,
+            live: false,
+            live_rx: None,
+            live_guard: None,
+            auto_scroll: true,
             scroll: 0,
+            focus: LogsFocus::Sources,
         }
     }
 }
@@ -936,7 +995,9 @@ pub enum ToolKind {
     Cron,
     Cleanup,
     Vps,
+    Users,
     Revert,
+    Sync,
     Config,
     Audit,
 }
@@ -979,6 +1040,60 @@ pub const QUICK_FIELDS: &[(&str, &str, &str)] = &[
         "Change the admin user's password (min 6 chars)",
     ),
 ];
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum UsersFocus {
+    #[default]
+    Accounts,
+    Details,
+}
+
+#[derive(Debug, Default)]
+pub struct UsersState {
+    pub accounts: Vec<crate::users::UserAccount>,
+    pub rx: Option<Receiver<Vec<crate::users::UserAccount>>>,
+    pub selected: usize,
+    pub focus: UsersFocus,
+    pub action: usize,
+    pub show_system: bool,
+    pub detail_scroll: usize,
+    pub message: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SyncFormat {
+    #[default]
+    Json,
+    Env,
+    B64,
+}
+
+impl SyncFormat {
+    pub fn label(self) -> &'static str {
+        match self {
+            SyncFormat::Json => "JSON",
+            SyncFormat::Env => "curl+env",
+            SyncFormat::B64 => "curl+b64",
+        }
+    }
+    pub fn next(self) -> Self {
+        match self {
+            SyncFormat::Json => SyncFormat::Env,
+            SyncFormat::Env => SyncFormat::B64,
+            SyncFormat::B64 => SyncFormat::Json,
+        }
+    }
+}
+
+#[derive(Debug, Default)]
+pub struct SyncState {
+    pub format: SyncFormat,
+    pub include_secrets: bool,
+    pub scroll: usize,
+    pub controls_scroll: usize,
+    pub message: Option<String>,
+    pub pending_import: Option<crate::sync::Preset>,
+}
 
 #[derive(Debug, Default)]
 pub struct CleanupState {
@@ -1158,6 +1273,9 @@ pub struct App {
     pub logs: LogsState,
     pub tools: ToolsState,
     pub revert: RevertState,
+    pub users: UsersState,
+    pub sync_view: SyncState,
+    pub delete_home: bool,
     pub config_view: ConfigState,
     pub overlay: Option<Overlay>,
     pub runner: Option<RunnerState>,
@@ -1285,6 +1403,9 @@ impl App {
             logs: LogsState::default(),
             tools: ToolsState::default(),
             revert: RevertState::default(),
+            users: UsersState::default(),
+            sync_view: SyncState::default(),
+            delete_home: false,
             config_view: ConfigState::default(),
             overlay: None,
             runner: None,
@@ -1390,7 +1511,11 @@ impl App {
         match self.active_tab {
             Tab::Setup => self.setup.focus == Focus::Modules,
             Tab::Network => !(self.section == Section::Network && self.network.subview > 0),
-            Tab::Logs => self.logs.source_idx == 0,
+            Tab::Logs => self.logs.focus == LogsFocus::Sources,
+            Tab::Tools => {
+                !(self.tools.active == Some(ToolKind::Users)
+                    && self.users.focus == UsersFocus::Details)
+            }
             _ => true,
         }
     }
@@ -1610,13 +1735,19 @@ impl App {
         });
     }
 
-    fn refresh_logs(&mut self) {
-        if self.logs.rx.is_some() {
+    fn refresh_log_sources(&mut self) {
+        if self.logs.sources_rx.is_some() {
             return;
         }
-        if self.logs.sources.is_empty() {
-            self.logs.sources = crate::logs::log_sources();
-        }
+        let (tx, rx) = channel::<Vec<crate::logs::LogSource>>();
+        self.logs.sources_rx = Some(rx);
+        std::thread::spawn(move || {
+            let _ = tx.send(crate::logs::discover_sources());
+        });
+    }
+
+    fn refresh_logs(&mut self) {
+        self.logs.rx = None;
         let Some(source) = self.logs.sources.get(self.logs.source_idx).cloned() else {
             return;
         };
@@ -1624,8 +1755,68 @@ impl App {
         let (tx, rx) = channel::<Vec<String>>();
         self.logs.rx = Some(rx);
         std::thread::spawn(move || {
-            let _ = tx.send(crate::logs::read_system_log(&source, severity));
+            let _ = tx.send(crate::logs::read_source(&source, severity));
         });
+    }
+
+    fn stop_live_follow(&mut self) {
+        self.logs.live = false;
+        self.logs.live_rx = None;
+        if let Some(guard) = self.logs.live_guard.take() {
+            drop(guard);
+        }
+    }
+
+    fn start_live_follow(&mut self) {
+        self.stop_live_follow();
+        let Some(source) = self.logs.sources.get(self.logs.source_idx).cloned() else {
+            return;
+        };
+        match crate::logs::start_live(&source, self.logs.severity) {
+            Ok((guard, rx)) => {
+                self.logs.live = true;
+                self.logs.live_guard = Some(guard);
+                self.logs.live_rx = Some(rx);
+                self.logs.auto_scroll = true;
+            }
+            Err(e) => {
+                self.set_status(format!("Live follow failed: {}", e), StatusKind::Error);
+            }
+        }
+    }
+
+    fn toggle_live_follow(&mut self) {
+        if self.logs.live {
+            self.stop_live_follow();
+            self.set_status("Live follow stopped", StatusKind::Info);
+        } else {
+            self.start_live_follow();
+            if self.logs.live {
+                self.set_status("Live follow started", StatusKind::Ok);
+            }
+        }
+    }
+
+    fn select_log_source(&mut self, idx: usize) {
+        if idx >= self.logs.sources.len() || idx == self.logs.source_idx {
+            return;
+        }
+        self.stop_live_follow();
+        self.logs.source_idx = idx;
+        self.logs.lines.clear();
+        self.logs.scroll = 0;
+        self.logs.auto_scroll = true;
+        self.refresh_logs();
+    }
+
+    fn set_log_severity(&mut self, severity: crate::logs::SeverityFilter) {
+        if self.logs.severity == severity {
+            return;
+        }
+        self.stop_live_follow();
+        self.logs.severity = severity;
+        self.logs.scroll = 0;
+        self.refresh_logs();
     }
 
     fn backup_base(&self) -> PathBuf {
@@ -1651,6 +1842,443 @@ impl App {
         std::thread::spawn(move || {
             let _ = tx.send(crate::cleanup::scan(&base));
         });
+    }
+
+    fn refresh_users(&mut self) {
+        if self.users.rx.is_some() {
+            return;
+        }
+        let show_system = self.users.show_system;
+        let (tx, rx) = channel::<Vec<crate::users::UserAccount>>();
+        self.users.rx = Some(rx);
+        std::thread::spawn(move || {
+            let _ = tx.send(crate::users::collect_accounts(show_system));
+        });
+    }
+
+    pub fn user_actions() -> [&'static str; 8] {
+        [
+            "Change password",
+            "Lock / Unlock",
+            "Change shell",
+            "SSH keys",
+            "Groups",
+            "Sudo policy",
+            "Delete user",
+            "Create user",
+        ]
+    }
+
+    fn current_account(&self) -> Option<&crate::users::UserAccount> {
+        self.users.accounts.get(self.users.selected)
+    }
+
+    fn key_users(&mut self, key: KeyEvent) {
+        if self.users.accounts.is_empty() {
+            if key.code == KeyCode::Char('r') {
+                self.refresh_users();
+            }
+            return;
+        }
+        self.users.selected = self.users.selected.min(self.users.accounts.len() - 1);
+        match self.users.focus {
+            UsersFocus::Accounts => match key.code {
+                KeyCode::Up | KeyCode::Char('k') => {
+                    self.users.selected = self.users.selected.saturating_sub(1)
+                }
+                KeyCode::Down | KeyCode::Char('j') => {
+                    if self.users.selected + 1 < self.users.accounts.len() {
+                        self.users.selected += 1;
+                    }
+                }
+                KeyCode::PageUp => self.users.selected = self.users.selected.saturating_sub(10),
+                KeyCode::PageDown => {
+                    self.users.selected =
+                        (self.users.selected + 10).min(self.users.accounts.len() - 1)
+                }
+                KeyCode::Home => self.users.selected = 0,
+                KeyCode::End => self.users.selected = self.users.accounts.len() - 1,
+                KeyCode::Enter | KeyCode::Right | KeyCode::Tab | KeyCode::Char('l') => {
+                    self.users.focus = UsersFocus::Details
+                }
+                KeyCode::Char('s') => {
+                    self.users.show_system = !self.users.show_system;
+                    self.refresh_users();
+                }
+                KeyCode::Char('r') => self.refresh_users(),
+                _ => {}
+            },
+            UsersFocus::Details => match key.code {
+                KeyCode::Up | KeyCode::Char('k') => {
+                    self.users.action = self.users.action.saturating_sub(1)
+                }
+                KeyCode::Down | KeyCode::Char('j') => {
+                    if self.users.action + 1 < Self::user_actions().len() {
+                        self.users.action += 1;
+                    }
+                }
+                KeyCode::Enter | KeyCode::Char(' ') => self.activate_user_action(),
+                KeyCode::Left | KeyCode::Tab | KeyCode::Char('h') => {
+                    self.users.focus = UsersFocus::Accounts
+                }
+                KeyCode::Char('r') => self.refresh_users(),
+                _ => {}
+            },
+        }
+    }
+
+    fn activate_user_action(&mut self) {
+        let Some(acct) = self.current_account().cloned() else {
+            return;
+        };
+        match self.users.action {
+            0 => {
+                self.overlay = Some(Overlay::Input(InputModal {
+                    title: format!("Password for {}", acct.name),
+                    prompt: "Minimum 6 characters; never echoed, logged or stored.".into(),
+                    input: TextInput::new(""),
+                    masked: true,
+                    multiline: false,
+                    key: format!("user-password:{}", acct.name),
+                    env: None,
+                    default: None,
+                    hint: Some("Enter applies with chpasswd over stdin.".into()),
+                }));
+            }
+            1 => {
+                let lock = !acct.locked;
+                if acct.is_root || acct.is_current {
+                    self.overlay = Some(Overlay::Confirm(ConfirmModal {
+                        title: format!("{} {}", if lock { "Lock" } else { "Unlock" }, acct.name),
+                        lines: vec![
+                            format!(
+                                "This is the {} account.",
+                                if acct.is_root {
+                                    "root"
+                                } else {
+                                    "currently logged-in"
+                                }
+                            ),
+                            if lock {
+                                "Locking it can lock you out of this server immediately."
+                                    .to_string()
+                            } else {
+                                "Unlocking restores password login for this account.".to_string()
+                            },
+                            "Make sure you have a second working SSH key or console access."
+                                .to_string(),
+                            "Really continue?".to_string(),
+                        ],
+                        action: ConfirmAction::UserLock {
+                            idx: self.users.selected,
+                            lock,
+                            force: true,
+                        },
+                        scroll: 0,
+                    }));
+                } else {
+                    self.run_user_lock(self.users.selected, lock, false);
+                }
+            }
+            2 => self.open_user_picker(PickerAction::Shell),
+            3 => self.open_user_picker(PickerAction::Keys),
+            4 => self.open_user_picker(PickerAction::Groups),
+            5 => self.open_user_picker(PickerAction::Sudo),
+            6 => {
+                self.delete_home = false;
+                self.overlay = Some(Overlay::Confirm(ConfirmModal {
+                    title: format!("Delete user {}", acct.name),
+                    lines: vec![
+                        format!("Permanently delete '{}' (UID {})?", acct.name, acct.uid),
+                        "The home directory is kept unless the checkbox is enabled.".to_string(),
+                        "This cannot be undone.".to_string(),
+                    ],
+                    action: ConfirmAction::UserDelete {
+                        idx: self.users.selected,
+                    },
+                    scroll: 0,
+                }));
+            }
+            _ => {
+                self.overlay = Some(Overlay::Input(InputModal {
+                    title: "Create user".into(),
+                    prompt: "Lowercase login name (a-z, 0-9, _ and -, max 32).".into(),
+                    input: TextInput::new(""),
+                    masked: false,
+                    multiline: false,
+                    key: "user-create".into(),
+                    env: None,
+                    default: None,
+                    hint: Some(
+                        "Creates a home directory; set shell, groups and keys afterwards.".into(),
+                    ),
+                }));
+            }
+        }
+    }
+
+    fn open_user_picker(&mut self, action: PickerAction) {
+        let Some(acct) = self.current_account().cloned() else {
+            return;
+        };
+        let (title, items, checked, selected) = match action {
+            PickerAction::Shell => {
+                let items = crate::users::shell_choices();
+                let selected = items.iter().position(|s| s == &acct.shell).unwrap_or(0);
+                (
+                    format!("Shell for {}", acct.name),
+                    items,
+                    Vec::new(),
+                    selected,
+                )
+            }
+            PickerAction::Sudo => {
+                let items = vec![
+                    "None".to_string(),
+                    "Password sudo".to_string(),
+                    "NOPASSWD sudo".to_string(),
+                ];
+                let selected = match acct.sudo {
+                    crate::users::SudoPolicy::None => 0,
+                    crate::users::SudoPolicy::Password => 1,
+                    crate::users::SudoPolicy::Nopasswd => 2,
+                };
+                (
+                    format!("Sudo policy for {}", acct.name),
+                    items,
+                    Vec::new(),
+                    selected,
+                )
+            }
+            PickerAction::Groups => {
+                let all = crate::users::parse_group(
+                    &fs::read_to_string("/etc/group").unwrap_or_default(),
+                );
+                let mut names: Vec<String> = [
+                    "sudo",
+                    "wheel",
+                    "docker",
+                    "podman",
+                    "adm",
+                    "systemd-journal",
+                    "www-data",
+                    "render",
+                    "video",
+                ]
+                .iter()
+                .filter(|n| all.iter().any(|g| g.name == **n))
+                .map(|n| n.to_string())
+                .collect();
+                for g in &acct.groups {
+                    if !names.contains(g) {
+                        names.push(g.clone());
+                    }
+                }
+                names.sort();
+                names.dedup();
+                let checked = names.iter().map(|n| acct.groups.contains(n)).collect();
+                (format!("Groups for {}", acct.name), names, checked, 0)
+            }
+            PickerAction::Keys => {
+                let items = acct
+                    .keys
+                    .iter()
+                    .map(|k| format!("{}  {}  {}", k.kind, k.fingerprint, k.comment))
+                    .collect();
+                (format!("SSH keys for {}", acct.name), items, Vec::new(), 0)
+            }
+        };
+        self.overlay = Some(Overlay::Picker(PickerModal {
+            title,
+            user: acct.name,
+            items,
+            checked,
+            selected,
+            action,
+        }));
+    }
+
+    fn run_user_lock(&mut self, idx: usize, lock: bool, force: bool) {
+        let Some(name) = self.users.accounts.get(idx).map(|a| a.name.clone()) else {
+            return;
+        };
+        let mut ctx = self.make_action_ctx();
+        match crate::users::set_locked(&mut ctx, &name, lock, force) {
+            Ok(()) => {
+                self.users.message = Some(format!(
+                    "{} {}",
+                    if lock { "Locked" } else { "Unlocked" },
+                    name
+                ));
+                self.set_status(
+                    format!("{} {}", if lock { "Locked" } else { "Unlocked" }, name),
+                    StatusKind::Ok,
+                );
+            }
+            Err(e) => {
+                self.users.message = Some(format!("Account change failed: {}", e));
+                self.set_status(format!("Account change failed: {}", e), StatusKind::Error);
+            }
+        }
+        self.refresh_users();
+    }
+
+    fn apply_picker(&mut self, modal: &PickerModal) {
+        let user = modal.user.clone();
+        let mut ctx = self.make_action_ctx();
+        let result = match modal.action {
+            PickerAction::Shell => {
+                let shell = modal.items.get(modal.selected).cloned().unwrap_or_default();
+                crate::users::set_shell(&mut ctx, &user, &shell)
+            }
+            PickerAction::Groups => {
+                let groups: Vec<String> = modal
+                    .items
+                    .iter()
+                    .zip(modal.checked.iter())
+                    .filter(|(_, on)| **on)
+                    .map(|(g, _)| g.clone())
+                    .collect();
+                crate::users::set_groups(&mut ctx, &user, &groups)
+            }
+            PickerAction::Sudo => {
+                let policy = match modal.selected {
+                    0 => crate::users::SudoPolicy::None,
+                    1 => crate::users::SudoPolicy::Password,
+                    _ => crate::users::SudoPolicy::Nopasswd,
+                };
+                crate::users::set_sudo_policy(&mut ctx, &user, policy)
+            }
+            PickerAction::Keys => Ok(()),
+        };
+        match result {
+            Ok(()) => {
+                self.overlay = None;
+                self.users.message = Some(format!("Updated {}", user));
+                self.set_status(format!("Updated {}", user), StatusKind::Ok);
+                self.refresh_users();
+            }
+            Err(e) => {
+                self.users.message = Some(format!("Update failed: {}", e));
+                self.set_status(format!("Update failed: {}", e), StatusKind::Error);
+            }
+        }
+    }
+
+    pub fn sync_preset(&self) -> crate::sync::Preset {
+        crate::sync::Preset::from_settings(
+            &self.settings,
+            &self.selected_modules(),
+            self.sync_view.include_secrets,
+        )
+    }
+
+    pub fn sync_payload(&self) -> String {
+        let preset = self.sync_preset();
+        match self.sync_view.format {
+            SyncFormat::Json => preset.to_json(),
+            SyncFormat::Env => preset.to_env_command(),
+            SyncFormat::B64 => preset.to_b64_command(),
+        }
+    }
+
+    fn key_sync(&mut self, key: KeyEvent) {
+        let max = self
+            .scroll_max
+            .get(&ScrollArea::ToolsBody)
+            .copied()
+            .unwrap_or(0);
+        match key.code {
+            KeyCode::Up => self.sync_view.scroll = self.sync_view.scroll.saturating_sub(1),
+            KeyCode::Down => self.sync_view.scroll = (self.sync_view.scroll + 1).min(max),
+            KeyCode::PageUp => self.sync_view.scroll = self.sync_view.scroll.saturating_sub(10),
+            KeyCode::PageDown => self.sync_view.scroll = (self.sync_view.scroll + 10).min(max),
+            KeyCode::Home => self.sync_view.scroll = 0,
+            KeyCode::Char('1') => self.sync_view.format = SyncFormat::Json,
+            KeyCode::Char('2') => self.sync_view.format = SyncFormat::Env,
+            KeyCode::Char('3') => self.sync_view.format = SyncFormat::B64,
+            KeyCode::Char('f') => self.sync_view.format = self.sync_view.format.next(),
+            KeyCode::Char('n') => {
+                let current = self.settings.preset_name.clone();
+                self.overlay = Some(Overlay::Input(InputModal {
+                    title: "Preset Name".into(),
+                    prompt: "Shown in the header badge and embedded in every export format.".into(),
+                    input: TextInput::new(current),
+                    masked: false,
+                    multiline: false,
+                    key: "preset_name".into(),
+                    env: Some("TEMPER_PRESET_NAME".into()),
+                    default: None,
+                    hint: None,
+                }));
+            }
+            KeyCode::Char('t') => {
+                if self.sync_view.include_secrets {
+                    self.sync_view.include_secrets = false;
+                    self.sync_view.message = Some("Secrets excluded from the export".into());
+                } else {
+                    self.overlay = Some(Overlay::Confirm(ConfirmModal {
+                        title: "Include secrets?".into(),
+                        lines: vec![
+                            "The export will contain passwords, SSH public keys and proxy credentials in plain text."
+                                .to_string(),
+                            "Only do this on a trusted machine and never paste it into a public place."
+                                .to_string(),
+                            "Continue with secrets included?".to_string(),
+                        ],
+                        action: ConfirmAction::SyncIncludeSecrets,
+                        scroll: 0,
+                    }));
+                }
+            }
+            KeyCode::Char('c') => {
+                let payload = self.sync_payload();
+                let seq = crate::sync::osc52(&payload);
+                use std::io::Write;
+                let mut out = std::io::stdout();
+                let _ = out.write_all(seq.as_bytes());
+                let _ = out.flush();
+                self.sync_view.message = Some(format!(
+                    "Copied {} to clipboard (OSC 52)",
+                    self.sync_view.format.label()
+                ));
+            }
+            KeyCode::Char('w') => {
+                let preset = self.sync_preset();
+                let (name, body) = match self.sync_view.format {
+                    SyncFormat::Json => ("temper-preset.json", preset.to_json()),
+                    SyncFormat::Env => ("temper-preset.env.sh", preset.to_env_command()),
+                    SyncFormat::B64 => ("temper-preset.b64.sh", preset.to_b64_command()),
+                };
+                let path = std::env::current_dir()
+                    .unwrap_or_else(|_| PathBuf::from("."))
+                    .join(name);
+                match fs::write(&path, body) {
+                    Ok(()) => {
+                        self.sync_view.message = Some(format!("Saved {}", path.display()));
+                    }
+                    Err(e) => {
+                        self.sync_view.message =
+                            Some(format!("Could not save {}: {}", path.display(), e));
+                    }
+                }
+            }
+            KeyCode::Char('i') => {
+                self.overlay = Some(Overlay::Input(InputModal {
+                    title: "Import preset".into(),
+                    prompt: "Paste JSON, a base64 --config-b64 payload or TEMPER_*=... lines."
+                        .into(),
+                    input: TextInput::multiline(""),
+                    masked: false,
+                    multiline: true,
+                    key: "sync-import".into(),
+                    env: None,
+                    default: None,
+                    hint: Some("A diff preview is shown before anything is applied.".into()),
+                }));
+            }
+            _ => {}
+        }
     }
 
     fn refresh_revert_state(&mut self) {
@@ -1773,6 +2401,20 @@ impl App {
                 Err(TryRecvError::Empty) => {}
             }
         }
+        if let Some(rx) = &self.users.rx {
+            match rx.try_recv() {
+                Ok(accounts) => {
+                    self.users.accounts = accounts;
+                    self.users.selected = self
+                        .users
+                        .selected
+                        .min(self.users.accounts.len().saturating_sub(1));
+                    self.users.rx = None;
+                }
+                Err(TryRecvError::Disconnected) => self.users.rx = None,
+                Err(TryRecvError::Empty) => {}
+            }
+        }
         if let Some(rx) = &self.system_state.dashboard_rx {
             match rx.try_recv() {
                 Ok(dash) => {
@@ -1813,6 +2455,27 @@ impl App {
                 Err(TryRecvError::Empty) => {}
             }
         }
+        if let Some(rx) = &self.logs.sources_rx {
+            match rx.try_recv() {
+                Ok(sources) => {
+                    let current = self
+                        .logs
+                        .sources
+                        .get(self.logs.source_idx)
+                        .map(|s| s.id.clone());
+                    self.logs.sources = sources;
+                    self.logs.source_idx = current
+                        .and_then(|id| self.logs.sources.iter().position(|s| s.id == id))
+                        .unwrap_or(0);
+                    self.logs.sources_rx = None;
+                    if self.logs.lines.is_empty() {
+                        self.refresh_logs();
+                    }
+                }
+                Err(TryRecvError::Disconnected) => self.logs.sources_rx = None,
+                Err(TryRecvError::Empty) => {}
+            }
+        }
         if let Some(rx) = &self.logs.rx {
             match rx.try_recv() {
                 Ok(lines) => {
@@ -1823,6 +2486,41 @@ impl App {
                 Err(TryRecvError::Disconnected) => self.logs.rx = None,
                 Err(TryRecvError::Empty) => {}
             }
+        }
+        let mut incoming: Vec<String> = Vec::new();
+        let mut live_closed = false;
+        if let Some(rx) = &self.logs.live_rx {
+            loop {
+                match rx.try_recv() {
+                    Ok(line) => incoming.push(line),
+                    Err(TryRecvError::Empty) => break,
+                    Err(TryRecvError::Disconnected) => {
+                        live_closed = true;
+                        break;
+                    }
+                }
+            }
+        }
+        if !incoming.is_empty() {
+            let journal = self
+                .logs
+                .sources
+                .get(self.logs.source_idx)
+                .map(|s| s.is_journal())
+                .unwrap_or(false);
+            for line in incoming {
+                if !journal && !crate::logs::severity_matches(&line, self.logs.severity) {
+                    continue;
+                }
+                self.logs.lines.push(line);
+            }
+            if self.logs.lines.len() > 5000 {
+                let excess = self.logs.lines.len() - 5000;
+                self.logs.lines.drain(0..excess);
+            }
+        }
+        if live_closed {
+            self.stop_live_follow();
         }
         if let Some(rx) = &self.tools.cleanup.rx {
             match rx.try_recv() {
@@ -1969,6 +2667,9 @@ impl App {
     }
 
     pub fn switch_section(&mut self, section: Section) {
+        if self.section == Section::Logs && section != Section::Logs {
+            self.stop_live_follow();
+        }
         if section != Section::About {
             self.about_return = None;
         }
@@ -1998,6 +2699,7 @@ impl App {
             }
             Section::Setup => {}
             Section::HostTime => self.open_tool(ToolKind::Quick),
+            Section::Users => self.open_tool(ToolKind::Users),
             Section::Services => {
                 if self.services.rows.is_empty() && self.services.rx.is_none() {
                     self.refresh_services();
@@ -2023,7 +2725,9 @@ impl App {
                 self.ensure_network();
             }
             Section::Logs => {
-                if self.logs.lines.is_empty() && self.logs.rx.is_none() {
+                if self.logs.sources.is_empty() {
+                    self.refresh_log_sources();
+                } else if self.logs.lines.is_empty() && self.logs.rx.is_none() {
                     self.refresh_logs();
                 }
             }
@@ -2033,6 +2737,7 @@ impl App {
                 self.tools.active = Some(ToolKind::Revert);
                 self.refresh_revert_state();
             }
+            Section::Sync => self.open_tool(ToolKind::Sync),
             Section::Config => {
                 self.tools.active = Some(ToolKind::Config);
                 self.config_view.scroll = 0;
@@ -2459,6 +3164,24 @@ impl App {
                     return;
                 }
             }
+            if self.active_tab == Tab::Tools
+                && self.tools.active == Some(ToolKind::Users)
+                && self.users.focus == UsersFocus::Details
+            {
+                self.users.focus = UsersFocus::Accounts;
+                return;
+            }
+            if self.active_tab == Tab::Logs {
+                if self.logs.search_editing || !self.logs.search.value().is_empty() {
+                    self.logs.search = TextInput::new("");
+                    self.logs.search_editing = false;
+                    return;
+                }
+                if self.logs.focus == LogsFocus::Viewer {
+                    self.logs.focus = LogsFocus::Sources;
+                    return;
+                }
+            }
             self.focus_sidebar();
             return;
         }
@@ -2545,6 +3268,21 @@ impl App {
                 let next = self.scroll_clamped(self.system_state.scroll, delta, area);
                 self.system_state.scroll = next;
             }
+            ScrollArea::SyncControls => {
+                let next = self.scroll_clamped(self.sync_view.controls_scroll, delta, area);
+                self.sync_view.controls_scroll = next;
+            }
+            ScrollArea::UsersAccounts => {
+                let len = self.users.accounts.len();
+                if len > 0 {
+                    let next = if delta >= 0 {
+                        (self.users.selected + delta as usize).min(len - 1)
+                    } else {
+                        self.users.selected.saturating_sub(delta.unsigned_abs())
+                    };
+                    self.users.selected = next;
+                }
+            }
             ScrollArea::DashboardHw => {
                 let next = self.scroll_clamped(self.system_state.hw_scroll, delta, area);
                 self.system_state.hw_scroll = next;
@@ -2590,6 +3328,18 @@ impl App {
             ScrollArea::Logs => {
                 let next = self.scroll_clamped(self.logs.scroll, delta, area);
                 self.logs.scroll = next;
+                self.logs.auto_scroll = false;
+            }
+            ScrollArea::LogSources => {
+                let len = self.logs.sources.len();
+                if len > 0 {
+                    let next = if delta >= 0 {
+                        (self.logs.source_idx + delta as usize).min(len - 1)
+                    } else {
+                        self.logs.source_idx.saturating_sub(delta.unsigned_abs())
+                    };
+                    self.select_log_source(next);
+                }
             }
             ScrollArea::ToolsBody => match self.tools.active {
                 Some(ToolKind::Vps) => {
@@ -2665,6 +3415,10 @@ impl App {
                 Some(ToolKind::Quick) => {
                     let next = self.scroll_clamped(self.tools.quick.scroll, delta, area);
                     self.tools.quick.scroll = next;
+                }
+                Some(ToolKind::Users) => {
+                    let next = self.scroll_clamped(self.users.detail_scroll, delta, area);
+                    self.users.detail_scroll = next;
                 }
                 _ => {}
             },
@@ -2756,6 +3510,11 @@ impl App {
                     modal.selected = step_index(modal.selected, len, delta);
                 }
             }
+            ScrollArea::PickerList => {
+                if let Some(Overlay::Picker(modal)) = self.overlay.as_mut() {
+                    modal.selected = step_index(modal.selected, modal.items.len(), delta);
+                }
+            }
             ScrollArea::PresetsList => {
                 if let Some(Overlay::Presets(modal)) = self.overlay.as_mut() {
                     modal.selected = step_index(modal.selected, PRESETS.len(), delta);
@@ -2773,7 +3532,10 @@ impl App {
             && matches!(
                 &action,
                 HitAction::NetworkSubview(_)
-                    | HitAction::LogsSource(_)
+                    | HitAction::LogSourceRow(_)
+                    | HitAction::LogSeverity(_)
+                    | HitAction::LogToggleLive
+                    | HitAction::LogSearch
                     | HitAction::SetupModule(_)
                     | HitAction::SetupModuleToggle(_)
                     | HitAction::SetupRow(_)
@@ -2784,6 +3546,8 @@ impl App {
                     | HitAction::AuditRow(_)
                     | HitAction::CleanupRow(_)
                     | HitAction::RevertRow(_)
+                    | HitAction::AccountRow(_)
+                    | HitAction::UserAction(_)
                     | HitAction::PackageRow(_)
                     | HitAction::PackageAddCustom
                     | HitAction::ChecklistRow(_)
@@ -2833,17 +3597,61 @@ impl App {
                 self.network.scroll = 0;
                 self.ensure_network();
             }
-            HitAction::LogsSource(idx) => {
-                if idx < self.logs.sources.len() {
-                    self.logs.source_idx = idx;
-                    self.logs.scroll = 0;
-                    self.logs.rx = None;
-                    self.refresh_logs();
-                }
+            HitAction::LogSourceRow(idx) => {
+                self.select_log_source(idx);
+                self.logs.focus = LogsFocus::Viewer;
+            }
+            HitAction::LogSeverity(idx) => {
+                let severity = match idx {
+                    1 => crate::logs::SeverityFilter::Warn,
+                    2 => crate::logs::SeverityFilter::Error,
+                    _ => crate::logs::SeverityFilter::All,
+                };
+                self.set_log_severity(severity);
+            }
+            HitAction::LogToggleLive => self.toggle_live_follow(),
+            HitAction::LogSearch => {
+                self.logs.focus = LogsFocus::Viewer;
+                self.logs.search_editing = true;
             }
             HitAction::FooterKey(key) => self.activate_footer_key(&key),
             HitAction::SelectOption(_) | HitAction::PresetOption(_) => {
                 self.handle_modal_click(action);
+            }
+            HitAction::AccountRow(idx) => {
+                if idx < self.users.accounts.len() {
+                    self.users.selected = idx;
+                    self.users.focus = UsersFocus::Details;
+                    self.users.action = 0;
+                }
+            }
+            HitAction::UserAction(idx) => {
+                if idx < Self::user_actions().len() {
+                    self.users.action = idx;
+                    self.activate_user_action();
+                }
+            }
+            HitAction::PickerRow(idx) => {
+                if let Some(Overlay::Picker(modal)) = self.overlay.as_ref() {
+                    let mut modal = modal.clone();
+                    if !modal.items.is_empty() {
+                        modal.selected = idx.min(modal.items.len() - 1);
+                    }
+                    match modal.action {
+                        PickerAction::Groups => {
+                            if let Some(on) = modal.checked.get_mut(modal.selected) {
+                                *on = !*on;
+                            }
+                            self.overlay = Some(Overlay::Picker(modal));
+                        }
+                        PickerAction::Shell | PickerAction::Sudo => {
+                            self.apply_picker(&modal);
+                        }
+                        PickerAction::Keys => {
+                            self.overlay = Some(Overlay::Picker(modal));
+                        }
+                    }
+                }
             }
             HitAction::PackageRow(idx) => {
                 if let Some(Overlay::Packages(modal)) = self.overlay.as_mut() {
@@ -3102,6 +3910,64 @@ impl App {
                     };
                     if let Some(field) = modal.key.strip_prefix("quick:").map(str::to_string) {
                         self.apply_quick_input(&field, &raw);
+                    } else if let Some(user) =
+                        modal.key.strip_prefix("user-password:").map(str::to_string)
+                    {
+                        self.apply_user_password(&user, &raw);
+                    } else if let Some(user) =
+                        modal.key.strip_prefix("user-key:").map(str::to_string)
+                    {
+                        self.apply_user_key(&user, &raw);
+                    } else if modal.key == "user-create" {
+                        let mut ctx = self.make_action_ctx();
+                        match crate::users::create_user(&mut ctx, &raw, None, &[], None) {
+                            Ok(()) => {
+                                self.set_status(format!("Created user {}", raw), StatusKind::Ok);
+                            }
+                            Err(e) => self.set_status(
+                                format!("Could not create user: {}", e),
+                                StatusKind::Error,
+                            ),
+                        }
+                        self.refresh_users();
+                    } else if modal.key == "sync-import" {
+                        let payload = if !raw.starts_with('{')
+                            && !raw.contains("TEMPER_")
+                            && std::path::Path::new(&raw).is_file()
+                        {
+                            fs::read_to_string(&raw).unwrap_or(raw.clone())
+                        } else {
+                            raw.clone()
+                        };
+                        match crate::sync::Preset::parse(&payload) {
+                            Ok(preset) => {
+                                let diff = preset.diff(&self.settings, &self.selected);
+                                if diff.is_empty() {
+                                    self.sync_view.message =
+                                        Some("Nothing to import (already applied)".into());
+                                } else {
+                                    let lines = diff
+                                        .iter()
+                                        .map(|row| {
+                                            format!(
+                                                "{}: {} -> {}",
+                                                row.label, row.current, row.incoming
+                                            )
+                                        })
+                                        .collect();
+                                    self.sync_view.pending_import = Some(preset);
+                                    self.overlay = Some(Overlay::Confirm(ConfirmModal {
+                                        title: "Import preset".into(),
+                                        lines,
+                                        action: ConfirmAction::ApplyImport,
+                                        scroll: 0,
+                                    }));
+                                }
+                            }
+                            Err(e) => {
+                                self.sync_view.message = Some(format!("Import failed: {}", e));
+                            }
+                        }
                     } else {
                         self.settings.set(&modal.key, raw);
                     }
@@ -3197,10 +4063,17 @@ impl App {
                 _ => self.overlay = Some(Overlay::Plan(modal)),
             },
             Overlay::Confirm(mut modal) => match key.code {
+                KeyCode::Char(' ') if matches!(modal.action, ConfirmAction::UserDelete { .. }) => {
+                    self.delete_home = !self.delete_home;
+                    self.overlay = Some(Overlay::Confirm(modal));
+                }
                 KeyCode::Char('y') | KeyCode::Char('Y') | KeyCode::Enter | KeyCode::Char(' ') => {
                     self.execute_confirm(modal.action);
                 }
                 KeyCode::Char('n') | KeyCode::Char('N') | KeyCode::Esc => {
+                    if modal.action == ConfirmAction::ApplyImport {
+                        self.sync_view.pending_import = None;
+                    }
                     self.set_status("Cancelled", StatusKind::Info);
                 }
                 KeyCode::Up => {
@@ -3358,6 +4231,101 @@ impl App {
                     _ => self.overlay = Some(Overlay::Checklist(modal)),
                 }
             }
+            Overlay::Picker(mut modal) => {
+                let len = modal.items.len();
+                match key.code {
+                    KeyCode::Esc => {}
+                    KeyCode::Up | KeyCode::Char('k') => {
+                        modal.selected = modal.selected.saturating_sub(1);
+                        self.overlay = Some(Overlay::Picker(modal));
+                    }
+                    KeyCode::Down | KeyCode::Char('j') => {
+                        if len > 0 && modal.selected + 1 < len {
+                            modal.selected += 1;
+                        }
+                        self.overlay = Some(Overlay::Picker(modal));
+                    }
+                    KeyCode::PageUp => {
+                        modal.selected = modal.selected.saturating_sub(10);
+                        self.overlay = Some(Overlay::Picker(modal));
+                    }
+                    KeyCode::PageDown => {
+                        if len > 0 {
+                            modal.selected = (modal.selected + 10).min(len - 1);
+                        }
+                        self.overlay = Some(Overlay::Picker(modal));
+                    }
+                    KeyCode::Home => {
+                        modal.selected = 0;
+                        self.overlay = Some(Overlay::Picker(modal));
+                    }
+                    KeyCode::End => {
+                        modal.selected = len.saturating_sub(1);
+                        self.overlay = Some(Overlay::Picker(modal));
+                    }
+                    KeyCode::Char(' ') => match modal.action {
+                        PickerAction::Groups => {
+                            if let Some(on) = modal.checked.get_mut(modal.selected) {
+                                *on = !*on;
+                            }
+                            self.overlay = Some(Overlay::Picker(modal));
+                        }
+                        PickerAction::Shell | PickerAction::Sudo => {
+                            self.apply_picker(&modal);
+                        }
+                        PickerAction::Keys => {
+                            self.overlay = Some(Overlay::Picker(modal));
+                        }
+                    },
+                    KeyCode::Enter => match modal.action {
+                        PickerAction::Keys => {
+                            self.overlay = Some(Overlay::Picker(modal));
+                        }
+                        _ => self.apply_picker(&modal),
+                    },
+                    KeyCode::Char('a') => match modal.action {
+                        PickerAction::Groups => {
+                            modal.checked.iter_mut().for_each(|on| *on = true);
+                            self.overlay = Some(Overlay::Picker(modal));
+                        }
+                        PickerAction::Keys => {
+                            self.overlay = Some(Overlay::Input(InputModal {
+                                title: format!("Add SSH key for {}", modal.user),
+                                prompt: "Paste one OpenSSH public key line.".into(),
+                                input: TextInput::multiline(""),
+                                masked: false,
+                                multiline: true,
+                                key: format!("user-key:{}", modal.user),
+                                env: None,
+                                default: None,
+                                hint: Some("Validated before writing 0600 authorized_keys.".into()),
+                            }));
+                        }
+                        _ => self.overlay = Some(Overlay::Picker(modal)),
+                    },
+                    KeyCode::Char('n') if modal.action == PickerAction::Groups => {
+                        modal.checked.iter_mut().for_each(|on| *on = false);
+                        self.overlay = Some(Overlay::Picker(modal));
+                    }
+                    KeyCode::Char('d') if modal.action == PickerAction::Keys => {
+                        if !modal.items.is_empty() {
+                            self.overlay = Some(Overlay::Confirm(ConfirmModal {
+                                title: format!("Remove SSH key from {}", modal.user),
+                                lines: vec![
+                                    modal.items[modal.selected].clone(),
+                                    "Remove this key from authorized_keys?".to_string(),
+                                ],
+                                action: ConfirmAction::UserKeyRemove {
+                                    account_idx: self.users.selected,
+                                    key_idx: modal.selected,
+                                },
+                                scroll: 0,
+                            }));
+                        }
+                    }
+                    _ => self.overlay = Some(Overlay::Picker(modal)),
+                }
+            }
             Overlay::Commands(mut modal) => match key.code {
                 KeyCode::Esc => {}
                 KeyCode::Up => {
@@ -3456,6 +4424,78 @@ impl App {
                 });
             }
             ConfirmAction::Cleanup => self.apply_cleanup(),
+            ConfirmAction::SyncIncludeSecrets => {
+                self.sync_view.include_secrets = true;
+                self.sync_view.message = Some("Secrets INCLUDED in the export".into());
+                self.set_status(
+                    "Export now includes secrets in plain text",
+                    StatusKind::Warn,
+                );
+            }
+            ConfirmAction::UserLock { idx, lock, force } => {
+                self.run_user_lock(idx, lock, force);
+            }
+            ConfirmAction::UserDelete { idx } => {
+                let Some(name) = self.users.accounts.get(idx).map(|a| a.name.clone()) else {
+                    return;
+                };
+                let mut ctx = self.make_action_ctx();
+                match crate::users::delete_user(&mut ctx, &name, self.delete_home) {
+                    Ok(()) => {
+                        self.users.message = Some(format!("Deleted {}", name));
+                        self.set_status(format!("Deleted {}", name), StatusKind::Ok);
+                    }
+                    Err(e) => {
+                        self.users.message = Some(format!("Delete failed: {}", e));
+                        self.set_status(format!("Delete failed: {}", e), StatusKind::Error);
+                    }
+                }
+                self.refresh_users();
+            }
+            ConfirmAction::UserKeyRemove {
+                account_idx,
+                key_idx,
+            } => {
+                let Some((name, raw)) = self
+                    .users
+                    .accounts
+                    .get(account_idx)
+                    .and_then(|a| a.keys.get(key_idx).map(|k| (a.name.clone(), k.raw.clone())))
+                else {
+                    return;
+                };
+                let mut ctx = self.make_action_ctx();
+                match crate::users::remove_ssh_key(&mut ctx, &name, &raw) {
+                    Ok(()) => {
+                        self.users.message = Some(format!("Removed key from {}", name));
+                        self.set_status(format!("Removed key from {}", name), StatusKind::Ok);
+                    }
+                    Err(e) => {
+                        self.users.message = Some(format!("Key removal failed: {}", e));
+                        self.set_status(format!("Key removal failed: {}", e), StatusKind::Error);
+                    }
+                }
+                self.refresh_users();
+            }
+            ConfirmAction::ApplyImport => {
+                if let Some(preset) = self.sync_view.pending_import.take() {
+                    preset.apply(&mut self.settings);
+                    preset.apply_selection(&mut self.selected);
+                    self.ensure_visible_module();
+                    self.clamp_tree_selection();
+                    let name = if self.settings.preset_name.is_empty() {
+                        "imported preset".to_string()
+                    } else {
+                        self.settings.preset_name.clone()
+                    };
+                    self.sync_view.message = Some(format!("Imported {}", name));
+                    self.set_status(format!("Imported {}", name), StatusKind::Ok);
+                    self.health_rx = None;
+                    self.refresh_health();
+                    self.system_state.dashboard_rx = None;
+                    self.refresh_dashboard();
+                }
+            }
             ConfirmAction::ServiceAction => {
                 if let Some((unit, verb)) = self.pending_service.take() {
                     self.run_service_action(unit, verb);
@@ -3960,45 +5000,97 @@ impl App {
     }
 
     fn key_logs(&mut self, key: KeyEvent) {
-        match key.code {
-            KeyCode::Left | KeyCode::Right | KeyCode::Tab => {
-                if !self.logs.sources.is_empty() {
-                    let n = self.logs.sources.len();
-                    self.logs.source_idx = if key.code == KeyCode::Left {
-                        (self.logs.source_idx + n - 1) % n
-                    } else {
-                        (self.logs.source_idx + 1) % n
-                    };
+        if self.logs.search_editing {
+            match key.code {
+                KeyCode::Esc => {
+                    self.logs.search = TextInput::new("");
+                    self.logs.search_editing = false;
                 }
-                self.logs.scroll = 0;
-                self.logs.rx = None;
-                self.refresh_logs();
+                KeyCode::Enter => self.logs.search_editing = false,
+                KeyCode::Up => self.logs.scroll = self.logs.scroll.saturating_sub(1),
+                KeyCode::Down => self.logs.scroll = self.logs.scroll.saturating_add(1),
+                _ => {
+                    let _ = self.logs.search.handle_key(key);
+                }
             }
-            KeyCode::Char('f') => {
-                self.logs.severity = self.logs.severity.next();
-                self.logs.scroll = 0;
-                self.logs.rx = None;
-                self.refresh_logs();
-                self.set_status(
-                    format!("Severity filter: {}", self.logs.severity.label()),
-                    StatusKind::Info,
-                );
-            }
-            KeyCode::Char('r') => {
-                self.logs.rx = None;
-                self.refresh_logs();
-                self.set_status("Refreshing logs…", StatusKind::Info);
-            }
-            KeyCode::Up => self.logs.scroll = self.logs.scroll.saturating_sub(1),
-            KeyCode::Down => self.logs.scroll = self.logs.scroll.saturating_add(1),
-            KeyCode::PageUp => self.logs.scroll = self.logs.scroll.saturating_sub(10),
-            KeyCode::PageDown => self.logs.scroll = self.logs.scroll.saturating_add(10),
-            KeyCode::Home => self.logs.scroll = 0,
-            KeyCode::Char('q') | KeyCode::Esc => {
-                self.should_quit = true;
-                self.aborted = self.last_run.is_none();
-            }
-            _ => {}
+            return;
+        }
+        match self.logs.focus {
+            LogsFocus::Sources => match key.code {
+                KeyCode::Up | KeyCode::Char('k') => {
+                    if self.logs.source_idx > 0 {
+                        self.select_log_source(self.logs.source_idx - 1);
+                    }
+                }
+                KeyCode::Down | KeyCode::Char('j') => {
+                    if self.logs.source_idx + 1 < self.logs.sources.len() {
+                        self.select_log_source(self.logs.source_idx + 1);
+                    }
+                }
+                KeyCode::PageUp => {
+                    let next = self.logs.source_idx.saturating_sub(10);
+                    self.select_log_source(next);
+                }
+                KeyCode::PageDown => {
+                    let next =
+                        (self.logs.source_idx + 10).min(self.logs.sources.len().saturating_sub(1));
+                    self.select_log_source(next);
+                }
+                KeyCode::Home => self.select_log_source(0),
+                KeyCode::End => {
+                    let last = self.logs.sources.len().saturating_sub(1);
+                    self.select_log_source(last);
+                }
+                KeyCode::Enter | KeyCode::Right | KeyCode::Tab | KeyCode::Char('l') => {
+                    self.logs.focus = LogsFocus::Viewer
+                }
+                KeyCode::Char('r') => {
+                    self.refresh_log_sources();
+                    self.set_status("Refreshing log sources…", StatusKind::Info);
+                }
+                _ => {}
+            },
+            LogsFocus::Viewer => match key.code {
+                KeyCode::Up => {
+                    self.logs.auto_scroll = false;
+                    self.logs.scroll = self.logs.scroll.saturating_sub(1);
+                }
+                KeyCode::Down => {
+                    self.logs.auto_scroll = false;
+                    self.logs.scroll = self.logs.scroll.saturating_add(1);
+                }
+                KeyCode::PageUp => {
+                    self.logs.auto_scroll = false;
+                    self.logs.scroll = self.logs.scroll.saturating_sub(10);
+                }
+                KeyCode::PageDown => {
+                    self.logs.auto_scroll = false;
+                    self.logs.scroll = self.logs.scroll.saturating_add(10);
+                }
+                KeyCode::Home => {
+                    self.logs.auto_scroll = false;
+                    self.logs.scroll = 0;
+                }
+                KeyCode::End => self.logs.auto_scroll = true,
+                KeyCode::Char('s') | KeyCode::Char('f') => {
+                    let next = self.logs.severity.next();
+                    self.set_log_severity(next);
+                    self.set_status(
+                        format!("Severity filter: {}", next.label()),
+                        StatusKind::Info,
+                    );
+                }
+                KeyCode::Char('1') => self.set_log_severity(crate::logs::SeverityFilter::All),
+                KeyCode::Char('2') => self.set_log_severity(crate::logs::SeverityFilter::Warn),
+                KeyCode::Char('3') => self.set_log_severity(crate::logs::SeverityFilter::Error),
+                KeyCode::Char('L') | KeyCode::Char('l') => self.toggle_live_follow(),
+                KeyCode::Char('/') => self.logs.search_editing = true,
+                KeyCode::Char('r') => self.refresh_logs(),
+                KeyCode::Left | KeyCode::Tab | KeyCode::Char('h') => {
+                    self.logs.focus = LogsFocus::Sources
+                }
+                _ => {}
+            },
         }
     }
 
@@ -4011,7 +5103,9 @@ impl App {
             ToolKind::Cron => self.key_cron(key),
             ToolKind::Cleanup => self.key_cleanup(key),
             ToolKind::Vps => self.key_vps(key),
+            ToolKind::Users => self.key_users(key),
             ToolKind::Revert => self.key_revert(key),
+            ToolKind::Sync => self.key_sync(key),
             ToolKind::Config => self.key_config(key),
             ToolKind::Audit => self.key_audit(key),
         }
@@ -4050,7 +5144,12 @@ impl App {
                 self.tools.audit.selected = 0;
                 self.tools.audit.scroll = 0;
             }
+            ToolKind::Users => self.refresh_users(),
             ToolKind::Revert => self.refresh_revert_state(),
+            ToolKind::Sync => {
+                self.sync_view.message = None;
+                self.sync_view.pending_import = None;
+            }
             ToolKind::Config => self.refresh_config_view(),
         }
     }
@@ -4210,6 +5309,36 @@ impl App {
             Err(e) => self.set_status(format!("{} failed: {}", field, e), StatusKind::Error),
         }
         self.refresh_quick_values();
+    }
+
+    fn apply_user_key(&mut self, user: &str, key: &str) {
+        let mut ctx = self.make_action_ctx();
+        match crate::users::add_ssh_key(&mut ctx, user, key) {
+            Ok(()) => {
+                self.users.message = Some(format!("Added SSH key to {}", user));
+                self.set_status(format!("Added SSH key to {}", user), StatusKind::Ok);
+            }
+            Err(e) => {
+                self.users.message = Some(format!("Could not add key: {}", e));
+                self.set_status(format!("Could not add key: {}", e), StatusKind::Error);
+            }
+        }
+        self.refresh_users();
+    }
+
+    fn apply_user_password(&mut self, user: &str, password: &str) {
+        let mut ctx = self.make_action_ctx();
+        match crate::users::change_password(&mut ctx, user, password) {
+            Ok(()) => {
+                self.users.message = Some(format!("Password changed for {}", user));
+                self.set_status(format!("Password changed for {}", user), StatusKind::Ok);
+                self.refresh_users();
+            }
+            Err(e) => {
+                self.users.message = Some(format!("Password change failed: {}", e));
+                self.set_status(format!("Password change failed: {}", e), StatusKind::Error);
+            }
+        }
     }
 
     fn key_cron(&mut self, key: KeyEvent) {
@@ -4508,6 +5637,20 @@ impl App {
 
     fn key_config(&mut self, key: KeyEvent) {
         match key.code {
+            KeyCode::Char('n') => {
+                let current = self.settings.preset_name.clone();
+                self.overlay = Some(Overlay::Input(InputModal {
+                    title: "Preset Name".into(),
+                    prompt: "Shown in the header badge and embedded in exports.".into(),
+                    input: TextInput::new(current),
+                    masked: false,
+                    multiline: false,
+                    key: "preset_name".into(),
+                    env: Some("TEMPER_PRESET_NAME".into()),
+                    default: None,
+                    hint: None,
+                }));
+            }
             KeyCode::Tab | KeyCode::Char('m') => {
                 self.config_view.file = self.config_view.file.toggle();
                 self.config_view.scroll = 0;
@@ -4961,6 +6104,7 @@ impl App {
     }
 
     pub fn take_outcome(mut self) -> TuiOutcome {
+        self.stop_live_follow();
         TuiOutcome {
             aborted: self.aborted || (self.last_run.is_none() && self.should_quit),
             last_run: self.last_run.take(),

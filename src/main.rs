@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
 mod audit;
+mod b64;
 mod cleanup;
 mod cli;
 mod config;
@@ -17,9 +18,11 @@ mod procs;
 mod quick;
 mod selfupdate;
 mod services;
+mod sync;
 mod sys;
 mod tui;
 mod uninstall;
+mod users;
 mod vpsinfo;
 
 use clap::Parser;
@@ -275,6 +278,21 @@ fn real_main() -> i32 {
             ));
         }
     }
+    if let Some(payload) = cli
+        .config_b64
+        .clone()
+        .or_else(|| explicit_env.get("TEMPER_CONFIG_B64").cloned())
+    {
+        match sync::Preset::parse(&payload) {
+            Ok(preset) => {
+                preset.apply(&mut settings);
+            }
+            Err(e) => {
+                eprintln!("temper: ERROR invalid --config-b64 payload: {}", e);
+                return 1;
+            }
+        }
+    }
     config::apply_explicit_env(&mut settings, &explicit_env);
     if no_state {
         // explicit environment still wins even when saved state is ignored
@@ -328,6 +346,21 @@ fn real_main() -> i32 {
     let verbose = cli.verbose || settings.flag("verbose");
     settings.verbose = if verbose { "1".into() } else { "0".into() };
     let mut unattended = cli.unattended;
+
+    if cli.export_json || cli.export_env || cli.export_b64 {
+        let selected = select_modules(&settings.modules, None);
+        let preset = sync::Preset::from_settings(&settings, &selected, false);
+        if cli.export_json {
+            println!("{}", preset.to_json());
+        }
+        if cli.export_env {
+            println!("{}", preset.to_env_command());
+        }
+        if cli.export_b64 {
+            println!("{}", preset.to_b64_command());
+        }
+        return 0;
+    }
 
     let mut ctx = Ctx::new(settings, unattended, dry_run, verbose);
     ctx.config_set_proxy_url = config_set_proxy_url;

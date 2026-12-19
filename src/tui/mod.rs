@@ -219,4 +219,119 @@ mod tests {
         // The dashboard is a single sidebar item: no sub-tab bar.
         assert!(!text.contains(" View "), "{text}");
     }
+    fn test_app() -> App {
+        let ctx = crate::sys::Ctx::new(crate::config::Settings::default(), false, true, false);
+        App::new(
+            ctx,
+            TuiOptions {
+                dry_run: true,
+                verbose: false,
+                no_state: true,
+                state_loaded: false,
+                config_set_proxy_url: false,
+            },
+        )
+    }
+
+    fn frame_text(app: &mut App, width: u16, height: u16) -> String {
+        let backend = ratatui::backend::TestBackend::new(width, height);
+        let mut terminal = ratatui::Terminal::new(backend).unwrap();
+        terminal.draw(|f| draw(f, app)).unwrap();
+        terminal
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|c| c.symbol())
+            .collect()
+    }
+
+    #[test]
+    fn users_logs_and_sync_render_cleanly() {
+        let mut app = test_app();
+        app.switch_section(app::Section::Users);
+        app.users.accounts = vec![crate::users::UserAccount {
+            name: "root".into(),
+            uid: 0,
+            gid: 0,
+            gecos: "root".into(),
+            home: "/root".into(),
+            shell: "/bin/bash".into(),
+            groups: vec!["root".into()],
+            locked: false,
+            sudo: crate::users::SudoPolicy::None,
+            keys: Vec::new(),
+            is_root: true,
+            is_current: true,
+        }];
+        let text = frame_text(&mut app, 110, 30);
+        assert!(text.contains("Accounts"), "{text}");
+        assert!(text.contains("root"), "{text}");
+        assert!(text.contains("Change password"), "{text}");
+        assert!(!text.contains('…'), "{text}");
+
+        app.switch_section(app::Section::Logs);
+        app.logs.sources = vec![crate::logs::LogSource {
+            id: "ssh-auth".into(),
+            title: "SSH & Auth".into(),
+            category: crate::logs::LogCategory::Priority,
+            target: crate::logs::LogTarget::Journal {
+                units: Vec::new(),
+                kernel: false,
+            },
+            failed: false,
+            detail: String::new(),
+        }];
+        app.logs.lines = vec!["a very long log line without any ellipsis ".repeat(8)];
+        let text = frame_text(&mut app, 110, 30);
+        assert!(text.contains("SSH & Auth"), "{text}");
+        assert!(text.contains("PRIORITY"), "{text}");
+        assert!(text.contains("Live:"), "{text}");
+        assert!(!text.contains('…'), "{text}");
+
+        app.switch_section(app::Section::Sync);
+        let text = frame_text(&mut app, 110, 30);
+        assert!(text.contains("Export / Import"), "{text}");
+        assert!(text.contains("Preset"), "{text}");
+        assert!(text.contains("JSON"), "{text}");
+        assert!(!text.contains('…'), "{text}");
+    }
+
+    #[test]
+    fn logs_and_users_walk_back_to_the_sidebar() {
+        let mut app = test_app();
+        app.switch_section(app::Section::Logs);
+        app.handle_key(crossterm::event::KeyEvent::new(
+            crossterm::event::KeyCode::Left,
+            crossterm::event::KeyModifiers::NONE,
+        ));
+        assert_eq!(app.nav_focus, app::NavFocus::Sidebar);
+        app.handle_key(crossterm::event::KeyEvent::new(
+            crossterm::event::KeyCode::Enter,
+            crossterm::event::KeyModifiers::NONE,
+        ));
+        assert_eq!(app.nav_focus, app::NavFocus::Content);
+        app.handle_key(crossterm::event::KeyEvent::new(
+            crossterm::event::KeyCode::Tab,
+            crossterm::event::KeyModifiers::NONE,
+        ));
+        assert_eq!(app.logs.focus, app::LogsFocus::Viewer);
+        app.handle_key(crossterm::event::KeyEvent::new(
+            crossterm::event::KeyCode::Esc,
+            crossterm::event::KeyModifiers::NONE,
+        ));
+        assert_eq!(app.logs.focus, app::LogsFocus::Sources);
+        app.handle_key(crossterm::event::KeyEvent::new(
+            crossterm::event::KeyCode::Esc,
+            crossterm::event::KeyModifiers::NONE,
+        ));
+        assert_eq!(app.nav_focus, app::NavFocus::Sidebar);
+
+        app.switch_section(app::Section::Users);
+        app.handle_key(crossterm::event::KeyEvent::new(
+            crossterm::event::KeyCode::Left,
+            crossterm::event::KeyModifiers::NONE,
+        ));
+        assert_eq!(app.nav_focus, app::NavFocus::Sidebar);
+    }
 }

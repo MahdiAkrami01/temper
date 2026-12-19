@@ -9,5 +9,7 @@ pub mod revert;
 pub mod runner;
 pub mod services;
 pub mod setup;
+pub mod sync;
 pub mod system;
 pub mod tools;
+pub mod users;
