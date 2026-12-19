@@ -524,7 +524,7 @@ mod tests {
         app.switch_section(app::Section::Firewall);
         app.network.snapshot = Some(snapshot.clone());
         let text = frame_text(&mut app, 110, 30);
-        assert!(text.contains("USED:"), "{text}");
+        assert!(text.contains("USED"), "{text}");
         assert!(text.contains("ctr:web (8080)"), "{text}");
         assert!(!text.contains('…'), "{text}");
 
@@ -705,5 +705,154 @@ mod tests {
             msg_col - info_col < 12,
             "plain message should follow the badge directly"
         );
+    }
+    #[test]
+    fn phase3b_views_and_service_wizard_render_cleanly() {
+        let mut app = test_app();
+
+        app.switch_section(app::Section::Triage);
+        app.triage.report = Some(crate::triage::TriageReport {
+            cpu: crate::triage::CpuSample {
+                user: 10.0,
+                system: 5.0,
+                iowait: 20.0,
+                steal: 12.0,
+                idle: 50.0,
+            },
+            cpu_level: Some(crate::triage::Level::Warn),
+            cpu_notes: vec!["CPU steal 12%".into()],
+            inodes: vec![crate::triage::InodeRow {
+                mount: "/".into(),
+                fs_type: "ext4".into(),
+                used: 85,
+                total: 100,
+                pct: 85.0,
+            }],
+            oom: vec![crate::triage::OomEvent {
+                timestamp: "2026-12-20".into(),
+                victim: "1234 (nginx)".into(),
+                message: "Out of memory: Killed process 1234 (nginx)".into(),
+            }],
+            tcp: std::collections::BTreeMap::from([("LISTEN".to_string(), 2)]),
+            tcp_notes: vec!["SYN_RECV 30".into()],
+            collected: "now".into(),
+        });
+        let text = frame_text(&mut app, 110, 30);
+        for needle in [
+            "CPU pressure",
+            "Inode usage",
+            "OOM killer history",
+            "TCP socket states",
+        ] {
+            assert!(text.contains(needle), "{needle}: {text}");
+        }
+        assert!(!text.contains('…'), "{text}");
+
+        app.switch_section(app::Section::SecurityAudit);
+        app.secaudit.report = Some(crate::secaudit::SecurityAuditReport {
+            score: 84,
+            max_score: 100,
+            checks: vec![crate::secaudit::AuditCheck {
+                id: "ssh-root".into(),
+                category: "SSH".into(),
+                title: "PermitRootLogin".into(),
+                status: crate::secaudit::AuditStatus::Fail,
+                weight: 20,
+                detail: "PermitRootLogin is 'yes'".into(),
+                fix: Some(crate::secaudit::FixAction::SetSysctl {
+                    key: "net.ipv4.tcp_syncookies".into(),
+                    value: "1".into(),
+                }),
+            }],
+        });
+        let text = frame_text(&mut app, 110, 30);
+        assert!(text.contains("Security Score"), "{text}");
+        assert!(text.contains("[FAIL]"), "{text}");
+        assert!(text.contains("fix:"), "{text}");
+        assert!(!text.contains('…'), "{text}");
+
+        app.switch_section(app::Section::Ssl);
+        app.ssl_view.certs = vec![crate::ssl::CertInfo {
+            subject_cn: "demo.example.com".into(),
+            issuer_cn: "Demo CA".into(),
+            sans: vec!["demo.example.com".into()],
+            not_before: None,
+            not_after: None,
+            days_left: 12,
+            urgency: crate::ssl::Urgency::Critical,
+            source: "/etc/ssl/demo.pem".into(),
+            verified: Some(true),
+        }];
+        let text = frame_text(&mut app, 110, 30);
+        assert!(text.contains("SSL / TLS Radar"), "{text}");
+        assert!(text.contains("Days left"), "{text}");
+        assert!(text.contains("demo.example.com"), "{text}");
+        assert!(!text.contains('…'), "{text}");
+
+        app.switch_section(app::Section::Vpn);
+        app.vpn.snapshot = Some(crate::vpn::VpnSnapshot {
+            wg: vec![crate::vpn::WgInterface {
+                name: "wg0".into(),
+                listen_port: 51820,
+                peers: vec![crate::vpn::WgPeer {
+                    public_key: "peer-public".into(),
+                    endpoint: "1.2.3.4:51820".into(),
+                    allowed_ips: "10.0.0.2/32".into(),
+                    latest_handshake: 1,
+                    rx_bytes: 1024,
+                    tx_bytes: 2048,
+                    persistent_keepalive: "25".into(),
+                    handshake: crate::vpn::Handshake::Online,
+                    age: "12s ago".into(),
+                }],
+            }],
+            tunnels: vec![crate::vpn::TunnelIface {
+                name: "throne-tun".into(),
+                operstate: "up".into(),
+                mtu: 1420,
+                ipv4: vec!["10.8.0.1/24".into()],
+                ipv6: Vec::new(),
+                rx_bytes: 10,
+                tx_bytes: 20,
+            }],
+            services: vec![crate::vpn::VpnService {
+                unit: "tailscaled.service".into(),
+                active: "active".into(),
+            }],
+            collected: "now".into(),
+        });
+        let text = frame_text(&mut app, 110, 30);
+        assert!(text.contains("WireGuard"), "{text}");
+        assert!(text.contains("Tunnel interfaces"), "{text}");
+        assert!(text.contains("VPN services"), "{text}");
+        assert!(text.contains("peer-public"), "{text}");
+        assert!(!text.contains('…'), "{text}");
+
+        app.switch_section(app::Section::Services);
+        app.overlay = Some(app::Overlay::ServiceWizard(app::ServiceWizardModal {
+            name: "demo".into(),
+            exec_start: "/usr/bin/demo --flag".into(),
+            ..Default::default()
+        }));
+        let text = frame_text(&mut app, 110, 30);
+        assert!(text.contains("New systemd Service"), "{text}");
+        assert!(text.contains("[Unit]"), "{text}");
+        assert!(text.contains("ExecStart=/usr/bin/demo --flag"), "{text}");
+        assert!(!text.contains('…'), "{text}");
+        app.overlay = None;
+
+        for section in [
+            app::Section::Triage,
+            app::Section::SecurityAudit,
+            app::Section::Ssl,
+            app::Section::Vpn,
+        ] {
+            app.switch_section(section);
+            app.handle_key(crossterm::event::KeyEvent::new(
+                crossterm::event::KeyCode::Esc,
+                crossterm::event::KeyModifiers::NONE,
+            ));
+            assert_eq!(app.nav_focus, app::NavFocus::Sidebar, "{:?}", section);
+        }
     }
 }

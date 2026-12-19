@@ -44,7 +44,8 @@ Both `amd64` and `arm64` are supported on Linux with a static musl binary. The l
 - **Setup & hardening:** proxy configuration, hostname/DNS/hosts/timezone/NTP, packages, ZRAM and swap, tuned profiles with TCP BBR/FQ, journald limits, SSH hardening and firewall/fail2ban.
 - **SSH & rollback guard:** admin user, sudo, SSH keys, OpenSSH hardening and a temporary auto-rollback watchdog that restores the old config if no new login succeeds.
 - **Security & updates:** firewall rules, fail2ban with incremental bans that never lock out the active SSH client, and security-only automatic updates.
-- **Containers (optional):** Docker CE, or Podman with the official Docker Compose binary.
+- **Containers (optional):** Docker CE or Podman with pasta networking, registry mirrors and the official Docker Compose binary.
+- **Operations toolkit:** incident triage (CPU steal/I/O wait, inodes, OOM history, TCP states), weighted security audit with one-key safe fixes and `--audit`, SSL/TLS certificate radar with live probing, a validated systemd service wizard and a WireGuard/VPN monitor.
 
 Every module is reversible. The manifest at `/etc/temper/manifest.toml` records applied modules, changed files, earliest backups and installed packages. The first backup of each modified file is preserved.
 

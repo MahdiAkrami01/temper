@@ -375,7 +375,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("temper-stack-scan-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(dir.join("web")).unwrap();
-        fs::write(dir.join("web/compose.yaml"), "services: {}\\n").unwrap();
+        fs::write(dir.join("web/compose.yaml"), "services: {}\n").unwrap();
         let mut out = Vec::new();
         scan_dir(&dir, 2, &mut out);
         assert_eq!(out.len(), 1);
@@ -407,10 +407,10 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         let path = dir.join(".env");
-        fs::write(&path, "OLD=1\\n").unwrap();
+        fs::write(&path, "OLD=1\n").unwrap();
         fs::set_permissions(&path, fs::Permissions::from_mode(0o640)).unwrap();
-        write_env_atomic(&path, "SECRET=value\\n").unwrap();
-        assert_eq!(fs::read_to_string(&path).unwrap(), "SECRET=value\\n");
+        write_env_atomic(&path, "SECRET=value\n").unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), "SECRET=value\n");
         let mode = fs::metadata(&path).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode, 0o600);
         assert!(!dir

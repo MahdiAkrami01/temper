@@ -63,33 +63,17 @@ fn render_sources(frame: &mut Frame, area: Rect, app: &mut App) {
     }
     let rows = source_rows(app);
     let height = inner.height as usize;
-    let selected = rows
-        .iter()
-        .position(|r| matches!(r, Row::Source(idx) if *idx == app.logs.source_idx))
-        .unwrap_or(0);
-    let max_scroll = rows.len().saturating_sub(height);
-    app.scroll_max.insert(ScrollArea::LogSources, max_scroll);
-    if app.logs.last_source_idx != app.logs.source_idx {
-        if selected < app.logs.sources_scroll {
-            app.logs.sources_scroll = selected;
-        } else if selected >= app.logs.sources_scroll + height {
-            app.logs.sources_scroll = selected + 1 - height;
-        }
-        app.logs.last_source_idx = app.logs.source_idx;
-    }
-    app.logs.sources_scroll = app.logs.sources_scroll.min(max_scroll);
-    let start = app.logs.sources_scroll;
     let g = app.glyphs;
-    let mut lines: Vec<Line> = Vec::new();
-    for (pos, row) in rows.iter().enumerate().skip(start).take(height) {
-        let y = inner.y + (pos - start) as u16;
+    let mut visual: Vec<(Option<usize>, Line)> = Vec::new();
+    for (pos, row) in rows.iter().enumerate() {
         match row {
-            Row::Group(label) => {
-                lines.push(Line::from(Span::styled(
+            Row::Group(label) => visual.push((
+                None,
+                Line::from(Span::styled(
                     format!("{} {}", g.tree_open(), label),
                     theme::accent(),
-                )));
-            }
+                )),
+            )),
             Row::Source(idx) => {
                 let source = &app.logs.sources[*idx];
                 let last = rows
@@ -106,30 +90,89 @@ fn render_sources(frame: &mut Frame, area: Rect, app: &mut App) {
                     theme::selected()
                 } else if active {
                     theme::accent()
-                } else if source.failed {
-                    theme::err()
                 } else {
                     theme::base()
                 };
-                let detail = if source.detail.is_empty() {
-                    String::new()
-                } else {
-                    format!("  ({})", source.detail)
-                };
-                lines.push(Line::from(vec![
-                    Span::styled(
-                        format!("  {} ", connector),
-                        Style::default().fg(theme::ACCENT_DIM).bg(theme::BG),
-                    ),
-                    Span::styled(format!("{}{}", source.title, detail), style),
-                ]));
+                let title = source
+                    .title
+                    .strip_suffix(".service")
+                    .unwrap_or(&source.title);
+                let prefix = format!("  {} ", connector);
+                let prefix_w = crate::tui::widgets::display_width(&prefix);
+                for (line_no, part) in wrap_text(
+                    title,
+                    (inner.width as usize).saturating_sub(prefix_w).max(1),
+                )
+                .into_iter()
+                .enumerate()
+                {
+                    let mut spans = Vec::new();
+                    if line_no == 0 {
+                        spans.push(Span::styled(
+                            prefix.clone(),
+                            Style::default().fg(theme::ACCENT_DIM).bg(theme::BG),
+                        ));
+                    } else {
+                        spans.push(Span::styled(" ".repeat(prefix_w), theme::base()));
+                    }
+                    spans.push(Span::styled(part, style));
+                    if line_no == 0 && source.failed {
+                        spans.push(Span::styled(" [failed]", theme::err()));
+                    }
+                    visual.push((Some(*idx), Line::from(spans)));
+                }
+            }
+        }
+    }
+    let max_scroll = visual.len().saturating_sub(height);
+    app.scroll_max.insert(ScrollArea::LogSources, max_scroll);
+    let selected = visual
+        .iter()
+        .position(|(idx, _)| *idx == Some(app.logs.source_idx))
+        .unwrap_or(0);
+    if app.logs.last_source_idx != app.logs.source_idx {
+        if selected < app.logs.sources_scroll {
+            app.logs.sources_scroll = selected;
+        } else if selected >= app.logs.sources_scroll + height {
+            app.logs.sources_scroll = selected + 1 - height;
+        }
+        app.logs.last_source_idx = app.logs.source_idx;
+    }
+    app.logs.sources_scroll = app.logs.sources_scroll.min(max_scroll);
+    let start = app.logs.sources_scroll;
+    let mut entry_start = 0usize;
+    let mut last: Option<usize> = None;
+    for (pos, (idx, _)) in visual.iter().enumerate() {
+        let Some(idx) = idx else {
+            last = None;
+            continue;
+        };
+        if last != Some(*idx) {
+            entry_start = pos;
+            last = Some(*idx);
+        }
+        if pos + 1 == visual.len() || visual[pos + 1].0 != Some(*idx) {
+            let from = entry_start.max(start);
+            let to = (pos + 1).min(start + height);
+            if from < to {
                 app.hitmap.add(
-                    Rect::new(inner.x, y, inner.width, 1),
+                    Rect::new(
+                        inner.x,
+                        inner.y + (from - start) as u16,
+                        inner.width,
+                        (to - from) as u16,
+                    ),
                     HitAction::LogSourceRow(*idx),
                 );
             }
         }
     }
+    let lines: Vec<Line> = visual
+        .into_iter()
+        .skip(start)
+        .take(height)
+        .map(|(_, line)| line)
+        .collect();
     frame.render_widget(Paragraph::new(lines).style(theme::base()), inner);
 }
 

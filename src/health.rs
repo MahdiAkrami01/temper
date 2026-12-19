@@ -147,6 +147,22 @@ fn sysctl(key: &str) -> Option<String> {
     capture("sysctl", &["-n", key]).filter(|s| !s.is_empty())
 }
 
+fn zram_disksize_bytes() -> Option<u64> {
+    fs::read_to_string("/sys/block/zram0/disksize")
+        .ok()?
+        .trim()
+        .parse::<u64>()
+        .ok()
+}
+
+fn zram_size_mib(reported: u64, disksize_bytes: Option<u64>) -> u64 {
+    if reported == 0 {
+        disksize_bytes.unwrap_or(0) / 1_048_576
+    } else {
+        reported
+    }
+}
+
 fn sshd_bin() -> Option<String> {
     if have("sshd") {
         Some("sshd".into())
@@ -411,7 +427,10 @@ fn collect_rows(settings: &Settings, info: &SystemInfo) -> Vec<HealthRow> {
             if let Some(line) = out.lines().next() {
                 let c: Vec<&str> = line.split_whitespace().collect();
                 if c.len() >= 3 {
-                    let mib = c[2].parse::<u64>().unwrap_or(0) / 1048576;
+                    let mib = zram_size_mib(
+                        c[2].parse::<u64>().unwrap_or(0) / 1_048_576,
+                        zram_disksize_bytes(),
+                    );
                     zram_detail = format!("{} algo={} size={}MiB", c[0], c[1], mib);
                 }
             }
@@ -556,11 +575,19 @@ fn collect_rows(settings: &Settings, info: &SystemInfo) -> Vec<HealthRow> {
 
     // SSH
     if let Some(bin) = sshd_bin() {
-        let test_ok = Command::new(&bin)
-            .arg("-t")
-            .output()
-            .map(|o| o.status.success())
-            .unwrap_or(false);
+        let output = Command::new(&bin).arg("-t").output();
+        let (test_ok, test_err) = match output {
+            Ok(o) => (
+                o.status.success(),
+                format!(
+                    "{}{}",
+                    String::from_utf8_lossy(&o.stdout),
+                    String::from_utf8_lossy(&o.stderr)
+                )
+                .to_ascii_lowercase(),
+            ),
+            Err(e) => (false, e.to_string().to_ascii_lowercase()),
+        };
         let eff_port = ssh_port_effective(settings);
         let mut listens = "not detected";
         if have("ss") {
@@ -583,12 +610,25 @@ fn collect_rows(settings: &Settings, info: &SystemInfo) -> Vec<HealthRow> {
                 detail: format!("sshd -t ok | effective port {} ({})", eff_port, listens),
             });
         } else {
-            rows.push(HealthRow {
-                status: Status::Fail,
-                check: "SSH".into(),
-                detail: "sshd -t failed - inspect /etc/ssh/sshd_config.d/99-temper-hardening.conf"
-                    .into(),
-            });
+            let non_root = unsafe { libc::geteuid() } != 0;
+            let dropin_exists =
+                Path::new("/etc/ssh/sshd_config.d/99-temper-hardening.conf").exists();
+            let permission_denied = test_err.contains("permission denied");
+            if non_root && (permission_denied || !dropin_exists) {
+                rows.push(HealthRow {
+                    status: Status::Skip,
+                    check: "SSH".into(),
+                    detail: "requires root for sshd -t".into(),
+                });
+            } else {
+                rows.push(HealthRow {
+                    status: Status::Fail,
+                    check: "SSH".into(),
+                    detail:
+                        "sshd -t failed - inspect /etc/ssh/sshd_config.d/99-temper-hardening.conf"
+                            .into(),
+                });
+            }
         }
     } else {
         rows.push(HealthRow {
@@ -866,4 +906,16 @@ pub fn render_text(report: &HealthReport, color: bool) -> String {
 #[allow(dead_code)]
 pub fn has_reboot_required() -> bool {
     Path::new("/var/run/reboot-required").exists()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn zram_size_falls_back_to_sysfs_disksize() {
+        assert_eq!(zram_size_mib(0, Some(8_589_934_592)), 8192);
+        assert_eq!(zram_size_mib(512, Some(8_589_934_592)), 512);
+        assert_eq!(zram_size_mib(0, None), 0);
+    }
 }

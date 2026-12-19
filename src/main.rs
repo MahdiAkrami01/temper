@@ -16,14 +16,18 @@ mod netinfo;
 mod pkglist;
 mod procs;
 mod quick;
+mod secaudit;
 mod selfupdate;
 mod services;
+mod ssl;
 mod stacks;
 mod sync;
 mod sys;
+mod triage;
 mod tui;
 mod uninstall;
 mod users;
+mod vpn;
 mod vpsinfo;
 
 use clap::Parser;
@@ -391,6 +395,13 @@ fn real_main() -> i32 {
     if cli.health {
         let report = health::collect(&ctx.settings);
         print!("{}", health::render_text(&report, stdout_color()));
+        let _ = std::io::stdout().flush();
+        return 0;
+    }
+
+    if cli.audit {
+        let report = secaudit::run_audit(&ctx.settings);
+        print!("{}", secaudit::render_text(&report, stdout_color()));
         let _ = std::io::stdout().flush();
         return 0;
     }

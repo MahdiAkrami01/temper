@@ -8,6 +8,165 @@ use anyhow::{anyhow, Result};
 use std::collections::BTreeMap;
 use std::process::Command;
 
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ServiceSpec {
+    pub name: String,
+    pub description: String,
+    pub exec_start: String,
+    pub working_dir: String,
+    pub user: String,
+    pub restart: String,
+    pub env_file: String,
+    pub enable_now: bool,
+}
+
+impl ServiceSpec {
+    pub fn unit_name(&self) -> String {
+        format!("{}.service", self.name.trim().trim_end_matches(".service"))
+    }
+}
+
+pub fn validate_spec(spec: &ServiceSpec, user_exists: bool) -> Result<()> {
+    let name = spec.name.trim().trim_end_matches(".service");
+    if name.is_empty()
+        || name.len() > 64
+        || name.contains('/')
+        || name.contains("..")
+        || !name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '@' | '_' | '.' | '-'))
+    {
+        return Err(anyhow!("invalid service name '{}'", spec.name));
+    }
+    if spec.exec_start.trim().is_empty() {
+        return Err(anyhow!("ExecStart is required"));
+    }
+    if spec.exec_start.contains('\n') || spec.exec_start.contains('\r') {
+        return Err(anyhow!("ExecStart must be a single line"));
+    }
+    let first = spec.exec_start.split_whitespace().next().unwrap_or("");
+    if !first.starts_with('/') {
+        return Err(anyhow!(
+            "ExecStart must begin with an absolute path (got '{}')",
+            first
+        ));
+    }
+    if !spec.working_dir.trim().is_empty()
+        && (!spec.working_dir.starts_with('/')
+            || spec.working_dir.contains('\n')
+            || spec.working_dir.contains('\r'))
+    {
+        return Err(anyhow!(
+            "WorkingDirectory must be an absolute single-line path"
+        ));
+    }
+    if !spec.user.trim().is_empty() {
+        if spec.user.contains('\n')
+            || spec.user.contains('\r')
+            || spec.user.contains(char::is_whitespace)
+        {
+            return Err(anyhow!("invalid user name"));
+        }
+        if !user_exists {
+            return Err(anyhow!("user '{}' does not exist", spec.user));
+        }
+    }
+    if !matches!(spec.restart.as_str(), "on-failure" | "always" | "no") {
+        return Err(anyhow!(
+            "Restart must be on-failure, always or no (got '{}')",
+            spec.restart
+        ));
+    }
+    if !spec.env_file.trim().is_empty()
+        && (!spec.env_file.starts_with('/')
+            || spec.env_file.contains('\n')
+            || spec.env_file.contains('\r'))
+    {
+        return Err(anyhow!(
+            "EnvironmentFile must be an absolute single-line path"
+        ));
+    }
+    Ok(())
+}
+
+pub fn render_unit_file(spec: &ServiceSpec) -> String {
+    let unit = spec.unit_name();
+    let desc = if spec.description.trim().is_empty() {
+        unit.clone()
+    } else {
+        spec.description.trim().to_string()
+    };
+    let mut out = format!(
+        "[Unit]\nDescription={}\nAfter=network-online.target\nWants=network-online.target\n\n[Service]\nType=simple\nExecStart={}\nRestart={}\nRestartSec=5\n",
+        desc,
+        spec.exec_start.trim(),
+        if spec.restart.is_empty() {
+            "on-failure"
+        } else {
+            &spec.restart
+        }
+    );
+    if !spec.working_dir.trim().is_empty() {
+        out.push_str(&format!("WorkingDirectory={}\n", spec.working_dir.trim()));
+    }
+    if !spec.user.trim().is_empty() {
+        out.push_str(&format!("User={}\n", spec.user.trim()));
+    }
+    if !spec.env_file.trim().is_empty() {
+        out.push_str(&format!("EnvironmentFile=-{}\n", spec.env_file.trim()));
+    }
+    out.push_str("NoNewPrivileges=true\nPrivateTmp=true\nProtectSystem=full\nProtectControlGroups=true\nProtectKernelModules=true\n\n[Install]\nWantedBy=multi-user.target\n");
+    out
+}
+
+pub fn create_service(ctx: &mut Ctx, spec: &ServiceSpec) -> Result<String> {
+    let passwd = std::fs::read_to_string("/etc/passwd").unwrap_or_default();
+    let user_ok = spec.user.trim().is_empty()
+        || crate::users::parse_passwd(&passwd)
+            .iter()
+            .any(|e| e.name == spec.user.trim());
+    validate_spec(spec, user_ok)?;
+    let unit = spec.unit_name();
+    let path = format!("/etc/systemd/system/{}", unit);
+    if std::path::Path::new(&path).exists() {
+        return Err(anyhow!("{} already exists", path));
+    }
+    let content = render_unit_file(spec);
+    if ctx.dry_run {
+        ctx.log
+            .info(&format!("[dry-run] would write {}:\n{}", path, content));
+        return Ok(unit);
+    }
+    ctx.write_config_file(&path, 0o644, &content);
+    if crate::sys::cmd::have("systemd-analyze") {
+        match Command::new("systemd-analyze")
+            .args(["verify", &path])
+            .output()
+        {
+            Ok(out) if !out.status.success() => {
+                ctx.log.warn(&format!(
+                    "systemd-analyze verify reported issues for {}: {}",
+                    path,
+                    String::from_utf8_lossy(&out.stderr).trim()
+                ));
+            }
+            _ => {}
+        }
+    }
+    let _ = ctx.run_cmd(
+        "Reload systemd manager configuration",
+        &["systemctl", "daemon-reload"],
+    );
+    if spec.enable_now {
+        ctx.run_cmd(
+            &format!("Enable and start {}", unit),
+            &["systemctl", "enable", "--now", &unit],
+        )?;
+    }
+    audit::append("service", "create", &unit, true, path.clone());
+    Ok(unit)
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ServiceRow {
     pub unit: String,

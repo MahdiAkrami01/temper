@@ -616,6 +616,7 @@ pub fn render(frame: &mut Frame, area: Rect, app: &mut App) {
     match app.system_state.subview {
         0 => render_overview(frame, area, app),
         1 => super::health::render(frame, area, app),
-        _ => render_processes(frame, area, app),
+        2 => render_processes(frame, area, app),
+        _ => super::triage::render(frame, area, app),
     }
 }

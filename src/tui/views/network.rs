@@ -152,16 +152,40 @@ pub fn render(frame: &mut Frame, area: Rect, app: &mut App) {
             }
         }
         3 => {
+            let num_w = snap
+                .firewall
+                .iter()
+                .map(|r| r.num.to_string().len())
+                .max()
+                .unwrap_or(1)
+                .max(1);
+            let action_w = snap
+                .firewall
+                .iter()
+                .map(|r| crate::tui::widgets::display_width(&r.action))
+                .max()
+                .unwrap_or(8)
+                .clamp(8, 18);
+            let to_w = snap
+                .firewall
+                .iter()
+                .map(|r| crate::tui::widgets::display_width(&r.to))
+                .max()
+                .unwrap_or(10)
+                .clamp(10, 30);
+            let from_w = snap
+                .firewall
+                .iter()
+                .map(|r| crate::tui::widgets::display_width(&r.from))
+                .max()
+                .unwrap_or(10)
+                .clamp(10, 30);
             let mut rows = Vec::new();
             for (idx, rule) in snap.firewall.iter().enumerate() {
-                let note = rule
-                    .port()
-                    .map(|p| format!("port {}", p))
-                    .unwrap_or_default();
                 let used = crate::netinfo::usage_for_rule(rule, &snap.ports);
                 let text = format!(
-                    "#{}  {}  {} → {}  {}  USED: {}",
-                    rule.num, rule.action, rule.to, rule.from, note, used
+                    "{:<num_w$} {:<action_w$} {:<to_w$} {:<from_w$} {}",
+                    rule.num, rule.action, rule.to, rule.from, used
                 );
                 let style = if idx == selected {
                     theme::selected()
@@ -173,13 +197,18 @@ pub fn render(frame: &mut Frame, area: Rect, app: &mut App) {
                 rows.push((text, style));
             }
             let header = format!(
-                "Firewall: {}  [{}]  IPv6: {}  Ping: {}  {}  ({} rule(s))\n#  ACTION  TO → FROM  NOTE  USED",
+                "Firewall: {}  [{}]  IPv6: {}  Ping: {}  {}  ({} rule(s))\n{:<num_w$} {:<action_w$} {:<to_w$} {:<from_w$} {}",
                 snap.firewall_status,
                 snap.firewall_backend,
                 if snap.ipv6_enabled { "on" } else { "off" },
                 if snap.ping_disabled { "blocked" } else { "allowed" },
                 snap.docker_guard,
-                snap.firewall.len()
+                snap.firewall.len(),
+                "#",
+                "ACTION",
+                "TO",
+                "FROM",
+                "USED"
             );
             TableShell {
                 header,
@@ -340,5 +369,14 @@ pub fn render(frame: &mut Frame, area: Rect, app: &mut App) {
             Rect::new(inner.x, y, inner.width, 1),
         );
     }
-    frame.render_widget(Paragraph::new(lines).style(theme::base()), inner);
+    let reserved_bar = ports_actions || presets_row;
+    frame.render_widget(
+        Paragraph::new(lines).style(theme::base()),
+        Rect::new(
+            inner.x,
+            inner.y,
+            inner.width,
+            inner.height.saturating_sub(u16::from(reserved_bar)),
+        ),
+    );
 }

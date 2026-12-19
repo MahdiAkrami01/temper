@@ -60,11 +60,12 @@ impl Tab {
     }
 }
 
-/// Sidebar sections — 15 destinations grouped under six headings. Every
-/// section maps onto one of the preserved backend views and its subviews.
+/// Sidebar destinations grouped under MONITOR, SYSTEM, NETWORK, OPERATIONS and
+/// CONFIG. About is reachable from the header instead of the sidebar.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Section {
     Dashboard,
+    Triage,
     Health,
     Processes,
     Setup,
@@ -75,10 +76,13 @@ pub enum Section {
     Network,
     Firewall,
     Ssh,
+    Vpn,
     Logs,
     Stacks,
     Cleanup,
     Vps,
+    SecurityAudit,
+    Ssl,
     Revert,
     Sync,
     Config,
@@ -89,7 +93,12 @@ pub enum Section {
 pub const SIDEBAR_GROUPS: &[(&str, &[Section])] = &[
     (
         "MONITOR",
-        &[Section::Dashboard, Section::Health, Section::Processes],
+        &[
+            Section::Dashboard,
+            Section::Triage,
+            Section::Health,
+            Section::Processes,
+        ],
     ),
     (
         "SYSTEM",
@@ -103,7 +112,12 @@ pub const SIDEBAR_GROUPS: &[(&str, &[Section])] = &[
     ),
     (
         "NETWORK",
-        &[Section::Network, Section::Firewall, Section::Ssh],
+        &[
+            Section::Network,
+            Section::Firewall,
+            Section::Ssh,
+            Section::Vpn,
+        ],
     ),
     (
         "OPERATIONS",
@@ -135,8 +149,9 @@ pub fn sidebar_sections() -> Vec<Section> {
 
 impl Section {
     #[allow(dead_code)]
-    pub const ALL: [Section; 20] = [
+    pub const ALL: [Section; 24] = [
         Section::Dashboard,
+        Section::Triage,
         Section::Health,
         Section::Processes,
         Section::Setup,
@@ -147,10 +162,13 @@ impl Section {
         Section::Network,
         Section::Firewall,
         Section::Ssh,
+        Section::Vpn,
         Section::Logs,
         Section::Stacks,
         Section::Cleanup,
         Section::Vps,
+        Section::SecurityAudit,
+        Section::Ssl,
         Section::Revert,
         Section::Sync,
         Section::Config,
@@ -161,6 +179,7 @@ impl Section {
     pub fn title(self) -> &'static str {
         match self {
             Section::Dashboard => "Dashboard",
+            Section::Triage => "Triage",
             Section::Health => "Health",
             Section::Processes => "Processes",
             Section::Setup => "Setup",
@@ -173,10 +192,13 @@ impl Section {
             Section::Logs => "Logs",
             Section::Stacks => "Compose Stacks",
             Section::Ssh => "SSH Access",
+            Section::Vpn => "VPN / WireGuard",
             Section::Revert => "Revert / Uninstall",
             Section::Sync => "Export / Import",
             Section::Cleanup => "Disk Cleanup",
             Section::Vps => "VPS Diagnostics",
+            Section::SecurityAudit => "Security Audit",
+            Section::Ssl => "SSL / TLS Radar",
             Section::Config => "Config & Manifest",
             Section::Audit => "Audit Trail",
             Section::About => "About",
@@ -198,7 +220,9 @@ impl Section {
 
     pub fn tab(self) -> Tab {
         match self {
-            Section::Dashboard | Section::Health | Section::Processes => Tab::System,
+            Section::Dashboard | Section::Triage | Section::Health | Section::Processes => {
+                Tab::System
+            }
             Section::Setup => Tab::Setup,
             Section::Services => Tab::Services,
             Section::Network | Section::Firewall | Section::Ssh => Tab::Network,
@@ -207,6 +231,9 @@ impl Section {
             | Section::Users
             | Section::CronJobs
             | Section::Stacks
+            | Section::Vpn
+            | Section::SecurityAudit
+            | Section::Ssl
             | Section::Sync
             | Section::Revert
             | Section::Cleanup
@@ -222,6 +249,7 @@ impl Section {
     pub fn short(self) -> &'static str {
         match self {
             Section::Dashboard => "Da",
+            Section::Triage => "Tr",
             Section::Health => "He",
             Section::Processes => "Pr",
             Section::Setup => "Se",
@@ -232,10 +260,13 @@ impl Section {
             Section::Network => "Nw",
             Section::Firewall => "Fw",
             Section::Ssh => "SS",
+            Section::Vpn => "VN",
             Section::Logs => "Lg",
             Section::Stacks => "St",
             Section::Cleanup => "Cl",
             Section::Vps => "VP",
+            Section::SecurityAudit => "SA",
+            Section::Ssl => "TLS",
             Section::Revert => "Rv",
             Section::Sync => "Sy",
             Section::Config => "Cf",
@@ -694,11 +725,13 @@ pub enum Command {
     Presets,
     ProxyTargets,
     FirewallPresets,
+    NewService,
 }
 
 impl Command {
     pub const ALL: &'static [Command] = &[
         Command::Section(Section::Dashboard),
+        Command::Section(Section::Triage),
         Command::Section(Section::Health),
         Command::Section(Section::Processes),
         Command::Section(Section::Setup),
@@ -709,10 +742,13 @@ impl Command {
         Command::Section(Section::Network),
         Command::Section(Section::Firewall),
         Command::Section(Section::Ssh),
+        Command::Section(Section::Vpn),
         Command::Section(Section::Logs),
         Command::Section(Section::Stacks),
         Command::Section(Section::Cleanup),
         Command::Section(Section::Vps),
+        Command::Section(Section::SecurityAudit),
+        Command::Section(Section::Ssl),
         Command::Section(Section::Revert),
         Command::Section(Section::Sync),
         Command::Section(Section::Config),
@@ -724,6 +760,7 @@ impl Command {
         Command::Presets,
         Command::ProxyTargets,
         Command::FirewallPresets,
+        Command::NewService,
         Command::ToggleSidebar,
         Command::Quit,
     ];
@@ -739,6 +776,7 @@ impl Command {
             Command::Presets => "Apply a preset".into(),
             Command::ProxyTargets => "Edit proxy targets".into(),
             Command::FirewallPresets => "Edit firewall presets".into(),
+            Command::NewService => "Create a systemd service".into(),
         }
     }
 
@@ -753,6 +791,7 @@ impl Command {
             Command::Presets => "Pick a quick starting point for selected modules",
             Command::ProxyTargets => "Toggle proxy targets with checkboxes",
             Command::FirewallPresets => "Toggle firewall port groups with checkboxes",
+            Command::NewService => "Open the guided unit-file wizard",
         }
     }
 
@@ -767,6 +806,7 @@ impl Command {
             Command::Presets => "p",
             Command::ProxyTargets => "t",
             Command::FirewallPresets => "p",
+            Command::NewService => "n",
         }
     }
 
@@ -823,6 +863,7 @@ pub enum ConfirmAction {
     StackDown { idx: usize },
     TogglePing,
     FirewallDeleteRule { idx: usize },
+    SecAuditFix { idx: usize },
 }
 
 #[derive(Debug, Clone)]
@@ -865,6 +906,7 @@ pub enum Overlay {
     Checklist(ChecklistModal),
     Commands(CommandModal),
     Picker(PickerModal),
+    ServiceWizard(ServiceWizardModal),
 }
 
 #[derive(Debug, Clone, Default)]
@@ -1024,6 +1066,9 @@ pub enum ToolKind {
     Vps,
     Users,
     Stacks,
+    Vpn,
+    SecurityAudit,
+    Ssl,
     Revert,
     Sync,
     Config,
@@ -1109,6 +1154,114 @@ pub struct StacksState {
     pub action_rx: Option<Receiver<Result<String, String>>>,
     pub pending_logs: bool,
     pub last_action: usize,
+}
+
+#[derive(Debug, Default)]
+pub struct TriageState {
+    pub report: Option<crate::triage::TriageReport>,
+    pub rx: Option<Receiver<crate::triage::TriageReport>>,
+    pub scroll: usize,
+}
+
+#[derive(Debug, Default)]
+pub struct SecAuditState {
+    pub report: Option<crate::secaudit::SecurityAuditReport>,
+    pub rx: Option<Receiver<crate::secaudit::SecurityAuditReport>>,
+    pub selected: usize,
+    pub scroll: usize,
+    pub message: Option<String>,
+}
+
+#[derive(Debug, Default)]
+pub struct SslState {
+    pub certs: Vec<crate::ssl::CertInfo>,
+    pub rx: Option<Receiver<Vec<crate::ssl::CertInfo>>>,
+    pub probe_rx: Option<Receiver<Result<crate::ssl::CertInfo, String>>>,
+    pub selected: usize,
+    pub scroll: usize,
+    pub message: Option<String>,
+}
+
+#[derive(Debug, Default)]
+pub struct VpnState {
+    pub snapshot: Option<crate::vpn::VpnSnapshot>,
+    pub rx: Option<Receiver<crate::vpn::VpnSnapshot>>,
+    pub scroll: usize,
+}
+
+#[derive(Debug, Clone)]
+pub struct ServiceWizardModal {
+    pub name: String,
+    pub description: String,
+    pub exec_start: String,
+    pub working_dir: String,
+    pub user: String,
+    pub restart: String,
+    pub env_file: String,
+    pub enable_now: bool,
+    pub selected: usize,
+    pub editing: Option<TextInput>,
+    pub error: Option<String>,
+}
+
+impl Default for ServiceWizardModal {
+    fn default() -> Self {
+        Self {
+            name: String::new(),
+            description: String::new(),
+            exec_start: String::new(),
+            working_dir: String::new(),
+            user: String::new(),
+            restart: "on-failure".into(),
+            env_file: String::new(),
+            enable_now: true,
+            selected: 0,
+            editing: None,
+            error: None,
+        }
+    }
+}
+
+impl ServiceWizardModal {
+    pub fn field_count() -> usize {
+        8
+    }
+    pub fn field_label(idx: usize) -> &'static str {
+        match idx {
+            0 => "Name",
+            1 => "Description",
+            2 => "ExecStart",
+            3 => "WorkingDirectory",
+            4 => "User",
+            5 => "Restart",
+            6 => "EnvironmentFile",
+            _ => "Enable & start now",
+        }
+    }
+    pub fn value(&self, idx: usize) -> String {
+        match idx {
+            0 => self.name.clone(),
+            1 => self.description.clone(),
+            2 => self.exec_start.clone(),
+            3 => self.working_dir.clone(),
+            4 => self.user.clone(),
+            5 => self.restart.clone(),
+            6 => self.env_file.clone(),
+            _ => if self.enable_now { "yes" } else { "no" }.to_string(),
+        }
+    }
+    pub fn spec(&self) -> crate::services::ServiceSpec {
+        crate::services::ServiceSpec {
+            name: self.name.clone(),
+            description: self.description.clone(),
+            exec_start: self.exec_start.clone(),
+            working_dir: self.working_dir.clone(),
+            user: self.user.clone(),
+            restart: self.restart.clone(),
+            env_file: self.env_file.clone(),
+            enable_now: self.enable_now,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -1327,6 +1480,10 @@ pub struct App {
     pub revert: RevertState,
     pub users: UsersState,
     pub stacks: StacksState,
+    pub triage: TriageState,
+    pub secaudit: SecAuditState,
+    pub ssl_view: SslState,
+    pub vpn: VpnState,
     pub sync_view: SyncState,
     pub delete_home: bool,
     pub config_view: ConfigState,
@@ -1458,6 +1615,10 @@ impl App {
             revert: RevertState::default(),
             users: UsersState::default(),
             stacks: StacksState::default(),
+            triage: TriageState::default(),
+            secaudit: SecAuditState::default(),
+            ssl_view: SslState::default(),
+            vpn: VpnState::default(),
             sync_view: SyncState::default(),
             delete_home: false,
             config_view: ConfigState::default(),
@@ -2405,6 +2566,179 @@ impl App {
         }
     }
 
+    fn refresh_triage(&mut self) {
+        if self.triage.rx.is_some() {
+            return;
+        }
+        let (tx, rx) = channel::<crate::triage::TriageReport>();
+        self.triage.rx = Some(rx);
+        std::thread::spawn(move || {
+            let _ = tx.send(crate::triage::collect_report());
+        });
+    }
+
+    fn refresh_sec_audit(&mut self) {
+        if self.secaudit.rx.is_some() {
+            return;
+        }
+        let settings = self.settings.clone();
+        let (tx, rx) = channel::<crate::secaudit::SecurityAuditReport>();
+        self.secaudit.rx = Some(rx);
+        std::thread::spawn(move || {
+            let _ = tx.send(crate::secaudit::run_audit(&settings));
+        });
+    }
+
+    fn refresh_ssl(&mut self) {
+        if self.ssl_view.rx.is_some() {
+            return;
+        }
+        let (tx, rx) = channel::<Vec<crate::ssl::CertInfo>>();
+        self.ssl_view.rx = Some(rx);
+        std::thread::spawn(move || {
+            let _ = tx.send(crate::ssl::discover_certificates());
+        });
+    }
+
+    fn refresh_vpn(&mut self) {
+        if self.vpn.rx.is_some() {
+            return;
+        }
+        let (tx, rx) = channel::<crate::vpn::VpnSnapshot>();
+        self.vpn.rx = Some(rx);
+        std::thread::spawn(move || {
+            let _ = tx.send(crate::vpn::collect_snapshot());
+        });
+    }
+
+    fn key_vpn(&mut self, key: KeyEvent) {
+        match key.code {
+            KeyCode::Up => self.vpn.scroll = self.vpn.scroll.saturating_sub(1),
+            KeyCode::Down => self.vpn.scroll = self.vpn.scroll.saturating_add(1),
+            KeyCode::PageUp => self.vpn.scroll = self.vpn.scroll.saturating_sub(10),
+            KeyCode::PageDown => self.vpn.scroll = self.vpn.scroll.saturating_add(10),
+            KeyCode::Home => self.vpn.scroll = 0,
+            KeyCode::Char('r') => {
+                self.vpn.rx = None;
+                self.refresh_vpn();
+            }
+            _ => {}
+        }
+    }
+
+    fn key_sec_audit(&mut self, key: KeyEvent) {
+        let len = self
+            .secaudit
+            .report
+            .as_ref()
+            .map(|r| r.checks.len())
+            .unwrap_or(0);
+        match key.code {
+            KeyCode::Up => self.secaudit.selected = self.secaudit.selected.saturating_sub(1),
+            KeyCode::Down => {
+                if len > 0 {
+                    self.secaudit.selected = (self.secaudit.selected + 1).min(len - 1);
+                }
+            }
+            KeyCode::PageUp => self.secaudit.selected = self.secaudit.selected.saturating_sub(10),
+            KeyCode::PageDown => {
+                if len > 0 {
+                    self.secaudit.selected = (self.secaudit.selected + 10).min(len - 1);
+                }
+            }
+            KeyCode::Home => self.secaudit.selected = 0,
+            KeyCode::End => self.secaudit.selected = len.saturating_sub(1),
+            KeyCode::Char('f') => self.open_sec_audit_fix(),
+            KeyCode::Char('r') => {
+                self.secaudit.rx = None;
+                self.refresh_sec_audit();
+            }
+            _ => {}
+        }
+    }
+
+    fn open_sec_audit_fix(&mut self) {
+        let Some(report) = &self.secaudit.report else {
+            return;
+        };
+        let Some(check) = report.checks.get(self.secaudit.selected) else {
+            return;
+        };
+        let Some(fix) = &check.fix else {
+            self.secaudit.message = Some("This check has no automatic fix".into());
+            return;
+        };
+        let ssh_port = if self.settings.ssh_port.trim().is_empty() {
+            "22".to_string()
+        } else {
+            self.settings.ssh_port.trim().to_string()
+        };
+        if !crate::secaudit::fix_allowed(fix, &ssh_port) {
+            self.secaudit.message = Some("Refusing to block the active SSH port".into());
+            return;
+        }
+        self.overlay = Some(Overlay::Confirm(ConfirmModal {
+            title: format!("Fix: {}", check.title),
+            lines: vec![
+                check.detail.clone(),
+                format!("Apply: {}", fix.label()),
+                "This honors --dry-run and is recorded in the audit trail.".to_string(),
+            ],
+            action: ConfirmAction::SecAuditFix {
+                idx: self.secaudit.selected,
+            },
+            scroll: 0,
+        }));
+    }
+
+    fn key_ssl(&mut self, key: KeyEvent) {
+        match key.code {
+            KeyCode::Up => self.ssl_view.selected = self.ssl_view.selected.saturating_sub(1),
+            KeyCode::Down => {
+                if !self.ssl_view.certs.is_empty() {
+                    self.ssl_view.selected =
+                        (self.ssl_view.selected + 1).min(self.ssl_view.certs.len() - 1);
+                }
+            }
+            KeyCode::PageUp => self.ssl_view.scroll = self.ssl_view.scroll.saturating_sub(10),
+            KeyCode::PageDown => self.ssl_view.scroll = self.ssl_view.scroll.saturating_add(10),
+            KeyCode::Home => self.ssl_view.scroll = 0,
+            KeyCode::Char('p') => {
+                self.overlay = Some(Overlay::Input(InputModal {
+                    title: "Probe TLS host".into(),
+                    prompt: "Host or host:port (default port 443).".into(),
+                    input: TextInput::new(""),
+                    masked: false,
+                    multiline: false,
+                    key: "ssl-probe".into(),
+                    env: None,
+                    default: None,
+                    hint: Some("5 second connect/read timeout.".into()),
+                }));
+            }
+            KeyCode::Char('r') => {
+                self.ssl_view.rx = None;
+                self.refresh_ssl();
+            }
+            _ => {}
+        }
+    }
+
+    fn spawn_service_create(&mut self, spec: crate::services::ServiceSpec) {
+        let mut ctx = self.make_action_ctx();
+        let label = format!("Create {}", spec.unit_name());
+        let (tx, rx) = channel::<Result<(), String>>();
+        self.services.action_rx = Some(rx);
+        self.services.action_label = Some(label);
+        std::thread::spawn(move || {
+            let res = crate::services::create_service(&mut ctx, &spec)
+                .map(|_| ())
+                .map_err(|e| e.to_string());
+            let _ = tx.send(res);
+        });
+        self.overlay = None;
+    }
+
     fn key_sync(&mut self, key: KeyEvent) {
         let max = self
             .scroll_max
@@ -2784,6 +3118,80 @@ impl App {
         if live_closed {
             self.stop_live_follow();
         }
+        if let Some(rx) = &self.triage.rx {
+            match rx.try_recv() {
+                Ok(report) => {
+                    self.triage.report = Some(report);
+                    self.triage.rx = None;
+                }
+                Err(TryRecvError::Disconnected) => self.triage.rx = None,
+                Err(TryRecvError::Empty) => {}
+            }
+        }
+        if let Some(rx) = &self.secaudit.rx {
+            match rx.try_recv() {
+                Ok(report) => {
+                    self.secaudit.report = Some(report);
+                    self.secaudit.rx = None;
+                }
+                Err(TryRecvError::Disconnected) => self.secaudit.rx = None,
+                Err(TryRecvError::Empty) => {}
+            }
+        }
+        if let Some(rx) = &self.ssl_view.rx {
+            match rx.try_recv() {
+                Ok(certs) => {
+                    self.ssl_view.certs = certs;
+                    self.ssl_view.rx = None;
+                    self.ssl_view.selected = self
+                        .ssl_view
+                        .selected
+                        .min(self.ssl_view.certs.len().saturating_sub(1));
+                }
+                Err(TryRecvError::Disconnected) => self.ssl_view.rx = None,
+                Err(TryRecvError::Empty) => {}
+            }
+        }
+        let mut probe: Option<Result<crate::ssl::CertInfo, String>> = None;
+        if let Some(rx) = &self.ssl_view.probe_rx {
+            match rx.try_recv() {
+                Ok(res) => {
+                    probe = Some(res);
+                    self.ssl_view.probe_rx = None;
+                }
+                Err(TryRecvError::Disconnected) => self.ssl_view.probe_rx = None,
+                Err(TryRecvError::Empty) => {}
+            }
+        }
+        if let Some(res) = probe {
+            match res {
+                Ok(cert) => {
+                    self.ssl_view.message = Some(format!("Probed {}", cert.source));
+                    if let Some(existing) = self
+                        .ssl_view
+                        .certs
+                        .iter_mut()
+                        .find(|c| c.source == cert.source)
+                    {
+                        *existing = cert;
+                    } else {
+                        self.ssl_view.certs.push(cert);
+                    }
+                    self.ssl_view.certs.sort_by_key(|c| c.days_left);
+                }
+                Err(e) => self.ssl_view.message = Some(format!("Probe failed: {}", e)),
+            }
+        }
+        if let Some(rx) = &self.vpn.rx {
+            match rx.try_recv() {
+                Ok(snapshot) => {
+                    self.vpn.snapshot = Some(snapshot);
+                    self.vpn.rx = None;
+                }
+                Err(TryRecvError::Disconnected) => self.vpn.rx = None,
+                Err(TryRecvError::Empty) => {}
+            }
+        }
         if let Some(rx) = &self.tools.cleanup.rx {
             match rx.try_recv() {
                 Ok(plan) => {
@@ -2948,6 +3356,14 @@ impl App {
                     self.refresh_dashboard();
                 }
             }
+            Section::Triage => {
+                self.system_state.subview = 3;
+                self.system_state.scroll = 0;
+                self.triage.scroll = 0;
+                if self.triage.report.is_none() {
+                    self.refresh_triage();
+                }
+            }
             Section::Health => {
                 self.system_state.subview = 1;
                 self.health.scroll = 0;
@@ -2987,6 +3403,7 @@ impl App {
                 self.network.scroll = 0;
                 self.ensure_network();
             }
+            Section::Vpn => self.open_tool(ToolKind::Vpn),
             Section::Logs => {
                 if self.logs.sources.is_empty() {
                     self.refresh_log_sources();
@@ -3002,6 +3419,8 @@ impl App {
                 self.refresh_revert_state();
             }
             Section::Sync => self.open_tool(ToolKind::Sync),
+            Section::SecurityAudit => self.open_tool(ToolKind::SecurityAudit),
+            Section::Ssl => self.open_tool(ToolKind::Ssl),
             Section::Config => {
                 self.tools.active = Some(ToolKind::Config);
                 self.config_view.scroll = 0;
@@ -3563,12 +3982,20 @@ impl App {
                     } else {
                         self.stacks.selected.saturating_sub(delta.unsigned_abs())
                     };
-                    self.stacks.selected = next;
+                    self.select_stack(next);
                 }
             }
             ScrollArea::SyncControls => {
                 let next = self.scroll_clamped(self.sync_view.controls_scroll, delta, area);
                 self.sync_view.controls_scroll = next;
+            }
+            ScrollArea::Triage => {
+                let next = self.scroll_clamped(self.triage.scroll, delta, area);
+                self.triage.scroll = next;
+            }
+            ScrollArea::Vpn => {
+                let next = self.scroll_clamped(self.vpn.scroll, delta, area);
+                self.vpn.scroll = next;
             }
             ScrollArea::UsersAccounts => {
                 let len = self.users.accounts.len();
@@ -3703,6 +4130,23 @@ impl App {
                 Some(ToolKind::Stacks) => {
                     let next = self.scroll_clamped(self.stacks.detail_scroll, delta, area);
                     self.stacks.detail_scroll = next;
+                }
+                Some(ToolKind::SecurityAudit) => {
+                    let len = self
+                        .secaudit
+                        .report
+                        .as_ref()
+                        .map(|r| r.checks.len())
+                        .unwrap_or(0);
+                    if len > 0 {
+                        self.secaudit.selected = step_index(self.secaudit.selected, len, delta);
+                    }
+                }
+                Some(ToolKind::Ssl) => {
+                    let len = self.ssl_view.certs.len();
+                    if len > 0 {
+                        self.ssl_view.selected = step_index(self.ssl_view.selected, len, delta);
+                    }
                 }
                 _ => {}
             },
@@ -3903,6 +4347,22 @@ impl App {
             HitAction::SelectOption(_) | HitAction::PresetOption(_) => {
                 self.handle_modal_click(action);
             }
+            HitAction::SecAuditRow(idx) => {
+                if self
+                    .secaudit
+                    .report
+                    .as_ref()
+                    .map(|r| idx < r.checks.len())
+                    .unwrap_or(false)
+                {
+                    self.secaudit.selected = idx;
+                }
+            }
+            HitAction::SslRow(idx) => {
+                if idx < self.ssl_view.certs.len() {
+                    self.ssl_view.selected = idx;
+                }
+            }
             HitAction::AccountRow(idx) => {
                 if idx < self.users.accounts.len() {
                     self.users.selected = idx;
@@ -3927,6 +4387,26 @@ impl App {
                 if idx < Self::user_actions().len() {
                     self.users.action = idx;
                     self.activate_user_action();
+                }
+            }
+            HitAction::WizardRow(idx) => {
+                if let Some(Overlay::ServiceWizard(modal)) = self.overlay.as_ref() {
+                    let mut modal = modal.clone();
+                    modal.selected = idx.min(ServiceWizardModal::field_count() - 1);
+                    match modal.selected {
+                        5 => {
+                            modal.restart = match modal.restart.as_str() {
+                                "on-failure" => "always".into(),
+                                "always" => "no".into(),
+                                _ => "on-failure".into(),
+                            }
+                        }
+                        7 => modal.enable_now = !modal.enable_now,
+                        selected => {
+                            modal.editing = Some(TextInput::new(modal.value(selected)));
+                        }
+                    }
+                    self.overlay = Some(Overlay::ServiceWizard(modal));
                 }
             }
             HitAction::PickerRow(idx) => {
@@ -4182,6 +4662,7 @@ impl App {
             Command::Presets => self.open_presets(),
             Command::ProxyTargets => self.open_checklist(ChecklistKind::ProxyTargets),
             Command::FirewallPresets => self.open_checklist(ChecklistKind::FirewallPresets),
+            Command::NewService => self.open_service_wizard(),
         }
     }
 
@@ -4258,6 +4739,15 @@ impl App {
                                 ),
                             }
                         }
+                    } else if modal.key == "ssl-probe" {
+                        let (host, port) = crate::ssl::parse_host_port(&raw);
+                        let (tx, rx) = channel::<Result<crate::ssl::CertInfo, String>>();
+                        self.ssl_view.probe_rx = Some(rx);
+                        std::thread::spawn(move || {
+                            let _ = tx.send(
+                                crate::ssl::probe_tls(&host, port).map_err(|e| e.to_string()),
+                            );
+                        });
                     } else if modal.key == "fw-add-rule" {
                         let (port, proto) = raw.split_once('/').unwrap_or((&raw, "tcp"));
                         let mut ctx = self.make_action_ctx();
@@ -4672,6 +5162,78 @@ impl App {
                     _ => self.overlay = Some(Overlay::Picker(modal)),
                 }
             }
+            Overlay::ServiceWizard(mut modal) => {
+                if let Some(mut input) = modal.editing.take() {
+                    match key.code {
+                        KeyCode::Esc => {}
+                        KeyCode::Enter => {
+                            let value = input.value().to_string();
+                            match modal.selected {
+                                0 => modal.name = value,
+                                1 => modal.description = value,
+                                2 => modal.exec_start = value,
+                                3 => modal.working_dir = value,
+                                4 => modal.user = value,
+                                6 => modal.env_file = value,
+                                _ => {}
+                            }
+                        }
+                        _ => {
+                            let _ = input.handle_key(key);
+                            modal.editing = Some(input);
+                        }
+                    }
+                    self.overlay = Some(Overlay::ServiceWizard(modal));
+                    return;
+                }
+                match key.code {
+                    KeyCode::Up => modal.selected = modal.selected.saturating_sub(1),
+                    KeyCode::Down => {
+                        if modal.selected + 1 < ServiceWizardModal::field_count() {
+                            modal.selected += 1;
+                        }
+                    }
+                    KeyCode::Enter | KeyCode::Char(' ') => match modal.selected {
+                        5 => {
+                            modal.restart = match modal.restart.as_str() {
+                                "on-failure" => "always".into(),
+                                "always" => "no".into(),
+                                _ => "on-failure".into(),
+                            }
+                        }
+                        7 => modal.enable_now = !modal.enable_now,
+                        idx => {
+                            modal.editing = Some(TextInput::new(modal.value(idx)));
+                        }
+                    },
+                    KeyCode::Char('c') | KeyCode::Char('s')
+                        if key.modifiers.contains(KeyModifiers::CONTROL)
+                            || key.code == KeyCode::Char('c') =>
+                    {
+                        let spec = modal.spec();
+                        match crate::services::validate_spec(
+                            &spec,
+                            spec.user.trim().is_empty()
+                                || crate::users::parse_passwd(
+                                    &fs::read_to_string("/etc/passwd").unwrap_or_default(),
+                                )
+                                .iter()
+                                .any(|e| e.name == spec.user.trim()),
+                        ) {
+                            Ok(()) => self.spawn_service_create(spec),
+                            Err(e) => {
+                                modal.error = Some(e.to_string());
+                                self.overlay = Some(Overlay::ServiceWizard(modal));
+                            }
+                        }
+                    }
+                    KeyCode::Esc => {}
+                    _ => self.overlay = Some(Overlay::ServiceWizard(modal)),
+                }
+                if self.overlay.is_none() {
+                    // create path already closed the overlay
+                }
+            }
             Overlay::Commands(mut modal) => match key.code {
                 KeyCode::Esc => {}
                 KeyCode::Up => {
@@ -4822,6 +5384,32 @@ impl App {
                     }
                 }
                 self.refresh_users();
+            }
+            ConfirmAction::SecAuditFix { idx } => {
+                let fix = self
+                    .secaudit
+                    .report
+                    .as_ref()
+                    .and_then(|r| r.checks.get(idx))
+                    .and_then(|c| c.fix.clone());
+                if let Some(fix) = fix {
+                    let ssh_port = if self.settings.ssh_port.trim().is_empty() {
+                        "22".to_string()
+                    } else {
+                        self.settings.ssh_port.trim().to_string()
+                    };
+                    let mut ctx = self.make_action_ctx();
+                    match crate::secaudit::apply_fix(&mut ctx, &fix, &ssh_port) {
+                        Ok(()) => {
+                            self.secaudit.message = Some(format!("Applied: {}", fix.label()));
+                            self.secaudit.rx = None;
+                            self.refresh_sec_audit();
+                        }
+                        Err(e) => {
+                            self.secaudit.message = Some(format!("Fix failed: {}", e));
+                        }
+                    }
+                }
             }
             ConfirmAction::FirewallDeleteRule { idx } => {
                 let rule = self
@@ -5146,6 +5734,12 @@ impl App {
             } else {
                 self.health.scroll = self.health.scroll.saturating_add(delta as usize);
             }
+        } else if self.system_state.subview == 3 {
+            if delta < 0 {
+                self.triage.scroll = self.triage.scroll.saturating_sub((-delta) as usize);
+            } else {
+                self.triage.scroll = self.triage.scroll.saturating_add(delta as usize);
+            }
         } else if delta < 0 {
             self.system_state.scroll = self.system_state.scroll.saturating_sub((-delta) as usize);
         } else {
@@ -5154,10 +5748,10 @@ impl App {
     }
 
     fn scroll_system_to(&mut self, value: usize) {
-        if self.system_state.subview == 1 {
-            self.health.scroll = value;
-        } else {
-            self.system_state.scroll = value;
+        match self.system_state.subview {
+            1 => self.health.scroll = value,
+            3 => self.triage.scroll = value,
+            _ => self.system_state.scroll = value,
         }
     }
 
@@ -5171,9 +5765,13 @@ impl App {
                 self.health_rx = None;
                 self.refresh_health();
             }
-            _ => {
+            2 => {
                 self.system_state.process_rx = None;
                 self.refresh_processes();
+            }
+            _ => {
+                self.triage.rx = None;
+                self.refresh_triage();
             }
         }
     }
@@ -5217,6 +5815,7 @@ impl App {
                 self.service_action(verb);
             }
             KeyCode::Char('R') => self.service_action("restart"),
+            KeyCode::Char('n') => self.open_service_wizard(),
             KeyCode::Char('r') => {
                 self.services.rx = None;
                 self.refresh_services();
@@ -5228,6 +5827,10 @@ impl App {
             }
             _ => {}
         }
+    }
+
+    fn open_service_wizard(&mut self) {
+        self.overlay = Some(Overlay::ServiceWizard(ServiceWizardModal::default()));
     }
 
     fn service_action(&mut self, verb: &str) {
@@ -5751,6 +6354,9 @@ impl App {
             ToolKind::Vps => self.key_vps(key),
             ToolKind::Users => self.key_users(key),
             ToolKind::Stacks => self.key_stacks(key),
+            ToolKind::Vpn => self.key_vpn(key),
+            ToolKind::SecurityAudit => self.key_sec_audit(key),
+            ToolKind::Ssl => self.key_ssl(key),
             ToolKind::Revert => self.key_revert(key),
             ToolKind::Sync => self.key_sync(key),
             ToolKind::Config => self.key_config(key),
@@ -5794,6 +6400,9 @@ impl App {
             }
             ToolKind::Users => self.refresh_users(),
             ToolKind::Stacks => self.refresh_stacks(),
+            ToolKind::Vpn => self.refresh_vpn(),
+            ToolKind::SecurityAudit => self.refresh_sec_audit(),
+            ToolKind::Ssl => self.refresh_ssl(),
             ToolKind::Revert => self.refresh_revert_state(),
             ToolKind::Sync => {
                 self.sync_view.message = None;

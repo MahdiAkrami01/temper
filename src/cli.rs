@@ -56,6 +56,10 @@ pub struct Cli {
     #[arg(long)]
     pub health: bool,
 
+    /// Run the read-only security audit, print the score and exit
+    #[arg(long)]
+    pub audit: bool,
+
     /// Ignore and do not write the saved configuration
     #[arg(long)]
     pub no_state: bool,
@@ -135,5 +139,7 @@ mod tests {
         assert!(cli.export_json);
         assert!(!cli.export_env);
         assert!(!cli.export_b64);
+        let audit = Cli::try_parse_from(["temper", "--audit"]).unwrap();
+        assert!(audit.audit);
     }
 }

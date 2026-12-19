@@ -9,7 +9,7 @@ use crate::tui::app::{
 use crate::tui::hitmap::{HitAction, ScrollArea};
 use crate::tui::meta::{self, SettingKind};
 use crate::tui::theme;
-use ratatui::layout::Rect;
+use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Clear, Paragraph, Wrap};
@@ -791,6 +791,7 @@ pub fn render_overlay(frame: &mut Frame, area: Rect, app: &mut App) {
         Overlay::Checklist(modal) => render_checklist(frame, area, app, modal),
         Overlay::Commands(modal) => render_commands(frame, area, app, modal),
         Overlay::Picker(modal) => render_picker(frame, area, app, modal),
+        Overlay::ServiceWizard(modal) => render_service_wizard(frame, area, app, modal),
     }
 }
 
@@ -1151,21 +1152,25 @@ fn render_help(frame: &mut Frame, area: Rect, app: &mut App, modal: &crate::tui:
         "  Paste           Bracketed paste is supported (multiline keys kept)",
         "",
         "SYSTEM / SERVICES / NETWORK / LOGS",
-        "  System: Dashboard / Health / Processes are separate sidebar items; r refreshes",
-        "  Services: ↑↓ select, s start/stop, e enable/disable, R restart, r refresh",
+        "  System: Dashboard / Triage / Health / Processes are separate sidebar items; r refreshes",
+        "  Services: ↑↓ select, s start/stop, e enable/disable, R restart, n new service, r refresh",
         "  Network: ←/→ cycle Interfaces / Ports / Connections only",
         "           Ports: a allow, x block/remove, k kill process (all guarded)",
         "  Firewall: d delete rule, b ban IP, s toggle ICMP ping, g restart port guard",
         "           Firewall and SSH Access are separate sidebar items",
+        "  VPN / WireGuard: ↑↓/PgUp/PgDn scroll, r refresh (read-only)",
         "",
         "SIDEBAR VIEWS / ABOUT",
         "  Sidebar: F2 focuses it; ↑↓ move, Space/←/→ collapse or expand, Enter opens",
         "  Host & Time: ↑↓ select, Space/Enter edit, s sync clock, r refresh values",
+        "  Triage: CPU steal/I/O wait, inodes, OOM history and TCP states; r refresh",
         "  Users & Access: Tab/←/→ panes, ↑↓ select, Enter action, s system accounts",
         "  Cron Jobs: ↑↓ select, r refresh (read-only)",
         "  Compose Stacks: Tab/←/→ panes, ↑↓ select, Enter action, r refresh",
         "  Disk Cleanup: Space toggle, a/n all/none, Enter review, r rescan",
         "  VPS Diagnostics: ↑↓ scroll, r refresh (read-only)",
+        "  Security Audit: ↑↓ select, f fix, r rescan",
+        "  SSL / TLS Radar: ↑↓ select, p probe host, r rescan",
         "  Logs: ↑↓ source, Tab/→ viewer, s/f severity, / search, L live follow, Esc back",
         "  Revert: ↑↓ item, Space toggle, p purge packages, r review, u full uninstall",
         "  Export / Import: n name, 1/2/3 or f format, t secrets, c copy, w save, p import",
@@ -1753,6 +1758,120 @@ fn render_checklist(
     );
 }
 
+fn render_service_wizard(
+    frame: &mut Frame,
+    area: Rect,
+    app: &mut App,
+    modal: &crate::tui::app::ServiceWizardModal,
+) {
+    let width = area
+        .width
+        .saturating_sub(8)
+        .clamp(area.width.min(60), area.width.min(110));
+    let height = area.height.saturating_sub(4).max(12);
+    let modal_rect = centered_rect(area, width.min(area.width), height.min(area.height));
+    let inner = draw_modal_block(
+        frame,
+        modal_rect,
+        "New systemd Service",
+        theme::border_focus(),
+        app,
+    );
+    if inner.height == 0 || inner.width == 0 {
+        return;
+    }
+    let layout = Layout::vertical([Constraint::Min(0), Constraint::Length(1)]).split(inner);
+    let (fields_area, preview_area) = if layout[0].width >= 80 {
+        let panes =
+            Layout::horizontal([Constraint::Length(40), Constraint::Min(0)]).split(layout[0]);
+        (panes[0], Some(panes[1]))
+    } else {
+        (layout[0], None)
+    };
+    let left_w = fields_area.width as usize;
+    let mut lines: Vec<Line> = Vec::new();
+    let mut rows: Vec<(usize, u16, u16)> = Vec::new();
+    for idx in 0..crate::tui::app::ServiceWizardModal::field_count() {
+        let selected = idx == modal.selected;
+        let label = crate::tui::app::ServiceWizardModal::field_label(idx);
+        let start = lines.len() as u16;
+        if selected {
+            if let Some(input) = modal.editing.as_ref() {
+                let vis =
+                    input.visible_lines(left_w.saturating_sub(display_width(label) + 2), false);
+                let mut spans = vec![Span::styled(format!("{}: ", label), theme::accent())];
+                if let Some(v) = vis.first() {
+                    spans.push(Span::styled(v.before.clone(), theme::bold()));
+                    spans.push(Span::styled(
+                        v.cursor.clone(),
+                        Style::default()
+                            .fg(theme::BG)
+                            .bg(theme::ACCENT)
+                            .add_modifier(ratatui::style::Modifier::BOLD),
+                    ));
+                    spans.push(Span::styled(v.after.clone(), theme::bold()));
+                }
+                lines.push(Line::from(spans));
+                rows.push((idx, start, lines.len() as u16 - start));
+                continue;
+            }
+        }
+        let value = modal.value(idx);
+        let row = if selected {
+            crate::tui::widgets::value_lines_selected(label, &value, left_w)
+        } else {
+            crate::tui::widgets::value_lines(label, &value, left_w)
+        };
+        lines.extend(row);
+        rows.push((idx, start, lines.len() as u16 - start));
+    }
+    if let Some(err) = &modal.error {
+        lines.push(Line::from(Span::styled(err.clone(), theme::err())));
+    }
+    frame.render_widget(
+        Paragraph::new(on_panel_lines(lines)).style(theme::panel()),
+        fields_area,
+    );
+    for (idx, y, h) in rows {
+        if y < fields_area.height {
+            app.hitmap.add(
+                Rect::new(fields_area.x, fields_area.y + y, fields_area.width, h),
+                HitAction::WizardRow(idx),
+            );
+        }
+    }
+    if let Some(preview_area) = preview_area {
+        let spec = modal.spec();
+        let unit = crate::services::render_unit_file(&spec);
+        let mut preview: Vec<Line> = Vec::new();
+        for raw in unit.lines() {
+            for part in wrap_text(raw, preview_area.width as usize) {
+                preview.push(Line::from(Span::styled(part, theme::base())));
+            }
+        }
+        frame.render_widget(
+            Paragraph::new(on_panel_lines(preview)).style(theme::panel()),
+            preview_area,
+        );
+    }
+    let hint = "[Enter] edit/toggle  [c] Create  [Esc] Cancel";
+    register_hint_buttons(
+        app,
+        inner,
+        inner.height as usize - 1,
+        hint,
+        &[("[c] Create", "c")],
+    );
+    frame.render_widget(
+        Paragraph::new(Line::from(Span::styled(
+            hint,
+            theme::on_panel(theme::accent()),
+        )))
+        .style(theme::panel()),
+        Rect::new(inner.x, inner.y + inner.height - 1, inner.width, 1),
+    );
+}
+
 fn render_picker(frame: &mut Frame, area: Rect, app: &mut App, modal: &PickerModal) {
     let width = area
         .width
@@ -2078,7 +2197,7 @@ mod tests {
         );
         app.handle_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
         app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
-        assert_eq!(app.section, Section::Health);
+        assert_eq!(app.section, Section::Triage);
         assert_eq!(app.nav_focus, NavFocus::Content);
         // ← at the left edge of a single-pane view also returns to the sidebar.
         app.handle_key(KeyEvent::new(KeyCode::Left, KeyModifiers::NONE));

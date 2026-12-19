@@ -19,6 +19,7 @@ interactive dashboard. Booleans accept `1/0`, `true/false`, `yes/no` and
 | `--proxy-on [URL]` | Apply the proxy immediately, optionally saving a new URL, and exit. |
 | `--proxy-off` | Remove temper-managed proxy config, keep the saved URL, and exit. |
 | `--health` | Print the live health and verification report and exit (root not required). |
+| `--audit` | Run the read-only security audit, print the weighted 0–100 score and per-check remediation hints, and exit (root not required). |
 | `--no-state` | Ignore saved state for this run and do not write it. |
 | `--reset-state` | Delete saved state before starting; the new run choices are saved when it completes/confirms. |
 | `--install` | Copy the running binary to `/usr/local/bin/temper` (mode `0755`). |
@@ -80,10 +81,10 @@ shows CPU/RAM/Disk meters, load, network rates and `OS • hostname` right-align
 
 Sidebar groups:
 
-- `MONITOR`: Dashboard, Health, Processes
+- `MONITOR`: Dashboard, Triage, Health, Processes
 - `SYSTEM`: Setup, Host & Time, Users & Access, Services, Cron Jobs
-- `NETWORK`: Network, Firewall, SSH Access
-- `OPERATIONS`: Logs, Compose Stacks, Disk Cleanup, VPS Diagnostics
+- `NETWORK`: Network, Firewall, SSH Access, VPN / WireGuard
+- `OPERATIONS`: Logs, Compose Stacks, Disk Cleanup, VPS Diagnostics, Security Audit, SSL / TLS Radar
 - `CONFIG`: Revert / Uninstall, Export / Import, Config & Manifest, Audit Trail
 
 Global keys:
@@ -100,8 +101,9 @@ Global keys:
 
 Views:
 
-- `Dashboard` / `Health` / `Processes`: read-only live views; `r` refreshes and
-  `↑/↓`/`PgUp`/`PgDn` scroll.
+- `Dashboard` / `Triage` / `Health` / `Processes`: read-only live views; `r`
+  refreshes and `↑/↓`/`PgUp`/`PgDn` scroll. Triage pins CPU steal/I/O wait,
+  inode usage, OOM history and TCP socket states with OK/WARN/CRIT badges.
 - `Setup`: modules on the left, settings tree on the right. `Space` toggles or
   cycles, `Enter` edits, `←`/`→`/`c` handle groups, `/` filters, `p` presets,
   `k` packages, `t` proxy targets, `R` resets a module, `r` opens the plan.
@@ -113,7 +115,9 @@ Views:
   Actions cover password (stdin only), lock/unlock, shell, SSH keys, groups,
   sudo policy, delete and create.
 - `Services`: `↑/↓`/`PgUp`/`PgDn`/`Home`/`End` select; `s` starts or stops,
-  `e` enables or disables, `R` restarts, `r` refreshes.
+  `e` enables or disables, `R` restarts, `n` opens the new-service wizard
+  (name, description, ExecStart, working directory, user, restart policy,
+  environment file, enable-now, live unit preview) and `r` refreshes.
 - `Compose Stacks`: two panes; `Tab`/`←`/`→` switch, `↑/↓` select,
   `Enter` runs the highlighted action (`up`, `stop`, `restart`, `pull`,
   `down` without volumes, logs or `.env` editing), `r` rediscovers.
@@ -134,6 +138,13 @@ Views:
 - `Disk Cleanup`: `Space` toggles, `a`/`n` select all/none, `Enter` reviews and
   applies, `r` rescans.
 - `VPS Diagnostics`: read-only host details; `↑/↓` scroll, `r` refreshes.
+- `Security Audit`: weighted score with PASS/WARN/FAIL checks, `↑/↓` select,
+  `f` applies the selected safe fix after confirmation, `r` rescans.
+- `SSL / TLS Radar`: local certificates sorted by expiry with CN, SANs, issuer,
+  source and days left; `p` probes a live host (5s timeout), `r` rescans.
+- `VPN / WireGuard`: WireGuard interfaces and peers (handshake age, transfer),
+  tunnel interfaces (including custom names with `tun_flags`) and VPN services;
+  `↑/↓`/`PgUp`/`PgDn` scroll, `r` refreshes.
 - `Revert / Uninstall`: `Space` toggles the module or package-purge option,
   `p` toggles package purge, `r` reviews the revert plan, `u` starts a full
   uninstall.

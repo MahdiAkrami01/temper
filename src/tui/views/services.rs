@@ -34,14 +34,27 @@ pub fn render(frame: &mut Frame, area: Rect, app: &mut App) {
         return;
     }
     let width = inner.width as usize;
+    let active_w = 11usize;
+    let sub_w = 9usize;
+    let enabled_w = 9usize;
+    let unit_w = width
+        .saturating_sub(active_w + sub_w + enabled_w + 3)
+        .max(8);
     lines.push(Line::from(Span::styled(
         format!(
-            "{:<30} {:<11} {:<9} {:<9}",
+            "{:<unit_w$} {:<active_w$} {:<sub_w$} {:<enabled_w$}",
             "UNIT", "ACTIVE", "SUB", "ENABLED"
         ),
         theme::bold(),
     )));
-    let view_rows = height.saturating_sub(1).max(1);
+    let bar_h = u16::from(height >= 3);
+    let list_area = Rect::new(
+        inner.x,
+        inner.y,
+        inner.width,
+        inner.height.saturating_sub(bar_h),
+    );
+    let view_rows = (list_area.height as usize).saturating_sub(1).max(1);
     let selected = app.services.selected.min(app.services.rows.len() - 1);
     let rendered: Vec<(usize, Vec<Line>)> = app
         .services
@@ -49,10 +62,6 @@ pub fn render(frame: &mut Frame, area: Rect, app: &mut App) {
         .iter()
         .enumerate()
         .map(|(idx, row)| {
-            let text = format!(
-                "{:<30} {:<11} {:<9} {:<9}",
-                row.unit, row.active, row.sub, row.enabled
-            );
             let style = if idx == selected {
                 theme::selected()
             } else if row.is_active() {
@@ -62,9 +71,20 @@ pub fn render(frame: &mut Frame, area: Rect, app: &mut App) {
             } else {
                 theme::muted()
             };
-            let lines = crate::tui::widgets::wrap_text(&text, width)
+            let lines = crate::tui::widgets::wrap_text(&row.unit, unit_w)
                 .into_iter()
-                .map(|part| Line::from(Span::styled(part, style)))
+                .enumerate()
+                .map(|(i, part)| {
+                    let text = if i == 0 {
+                        format!(
+                            "{:<unit_w$} {:<active_w$} {:<sub_w$} {:<enabled_w$}",
+                            part, row.active, row.sub, row.enabled
+                        )
+                    } else {
+                        format!("  {}", part)
+                    };
+                    Line::from(Span::styled(text, style))
+                })
                 .collect();
             (idx, lines)
         })
@@ -79,7 +99,7 @@ pub fn render(frame: &mut Frame, area: Rect, app: &mut App) {
         .min(max_scroll);
     app.services.scroll = start;
     app.scroll_max.insert(ScrollArea::Services, max_scroll);
-    app.hitmap.add_scroll(inner, ScrollArea::Services);
+    app.hitmap.add_scroll(list_area, ScrollArea::Services);
     // Hit rects span every visual line of an entry.
     let mut entry_start = 0usize;
     for (idx, h) in heights.iter().enumerate() {
@@ -106,5 +126,34 @@ pub fn render(frame: &mut Frame, area: Rect, app: &mut App) {
         .take(view_rows)
         .collect();
     lines.extend(flat);
-    frame.render_widget(Paragraph::new(lines).style(theme::base()), inner);
+    frame.render_widget(Paragraph::new(lines).style(theme::base()), list_area);
+    if bar_h > 0 {
+        let y = inner.y + inner.height - 1;
+        let items = [
+            ("[n] + New Service", "n"),
+            ("[s] Start/Stop", "s"),
+            ("[e] Enable/Disable", "e"),
+            ("[R] Restart", "R"),
+            ("[r] Refresh", "r"),
+        ];
+        let mut spans = Vec::new();
+        let mut col = 0u16;
+        for (label, key) in items {
+            let piece = format!("{} ", label);
+            let w = crate::tui::widgets::display_width(&piece) as u16;
+            if col + w > inner.width {
+                break;
+            }
+            app.hitmap.add(
+                Rect::new(inner.x + col, y, w, 1),
+                HitAction::FooterKey(key.to_string()),
+            );
+            spans.push(Span::styled(piece, theme::accent()));
+            col += w;
+        }
+        frame.render_widget(
+            Paragraph::new(Line::from(spans)).style(theme::base()),
+            Rect::new(inner.x, y, inner.width, 1),
+        );
+    }
 }
