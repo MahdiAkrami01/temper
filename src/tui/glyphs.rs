@@ -118,9 +118,18 @@ impl Glyphs {
         if total <= visible || visible == 0 {
             return String::new();
         }
+        let max_scroll = total - visible;
+        let pos = pos.min(max_scroll);
+        // Thumb length is proportional to the visible fraction (at least one
+        // cell), and it travels across the remaining cells as pos advances.
+        let thumb = ((visible * visible) / total).max(1).min(visible);
+        let travel = visible - thumb;
+        let start = (pos * travel + max_scroll / 2)
+            .checked_div(max_scroll)
+            .unwrap_or(0);
         let mut out = String::new();
         for i in 0..visible {
-            if i == pos.min(visible.saturating_sub(1)) {
+            if i >= start && i < start + thumb {
                 out.push_str(if self.utf8 { "█\n" } else { "#\n" });
             } else {
                 out.push_str(if self.utf8 { "░\n" } else { ".\n" });
@@ -142,5 +151,38 @@ mod tests {
         assert_eq!(ascii.branch_mid(), "|-");
         assert_eq!(ascii.radio_selected(), "(*)");
         assert_eq!(ascii.module_emoji("ssh"), "");
+    }
+
+    fn thumb_range(bar: &str, width: usize) -> (usize, usize) {
+        let cells: Vec<bool> = bar
+            .chars()
+            .filter(|c| *c != '\n')
+            .map(|c| c == '█')
+            .collect();
+        assert_eq!(cells.len(), width, "one cell per visible row");
+        let start = cells.iter().position(|on| *on).unwrap_or(0);
+        let len = cells.iter().filter(|on| **on).count();
+        (start, len)
+    }
+
+    #[test]
+    fn scrollbar_thumb_is_proportional_and_travels() {
+        let g = Glyphs { utf8: true };
+        assert_eq!(g.scrollbar(0, 10, 10), "");
+        assert_eq!(g.scrollbar(0, 10, 0), "");
+        // Half the list visible: a five-cell thumb over five cells of travel.
+        let top = g.scrollbar(0, 20, 10);
+        let bottom = g.scrollbar(10, 20, 10);
+        assert_eq!(thumb_range(&top, 10), (0, 5));
+        assert_eq!(thumb_range(&bottom, 10), (5, 5));
+        assert_eq!(thumb_range(&g.scrollbar(5, 20, 10), 10), (3, 5));
+        // A huge list gets a one-cell thumb pinned to the ends.
+        assert_eq!(thumb_range(&g.scrollbar(0, 1_000, 10), 10).0, 0);
+        assert_eq!(thumb_range(&g.scrollbar(990, 1_000, 10), 10).0, 9);
+        // Out-of-range positions clamp instead of scrolling past the end.
+        assert_eq!(
+            g.scrollbar(usize::MAX, 1_000, 10),
+            g.scrollbar(990, 1_000, 10)
+        );
     }
 }

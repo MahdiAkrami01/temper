@@ -86,38 +86,14 @@ fn render_quick(frame: &mut Frame, area: Rect, app: &mut App) {
         theme::muted(),
     ))];
     lines.push(Line::from(""));
-    let current = |field: &str| -> String {
-        match field {
-            "hostname" => crate::quick::read_hostname(),
-            "hosts" => std::fs::read_to_string("/etc/hosts")
-                .ok()
-                .and_then(|t| {
-                    crate::quick::parse_hosts(&t)
-                        .into_iter()
-                        .find_map(|l| match l {
-                            crate::quick::HostsLine::Entry(e) if e.ip == "127.0.1.1" => {
-                                Some(format!("{} {}", e.ip, e.names.join(" ")))
-                            }
-                            _ => None,
-                        })
-                })
-                .unwrap_or_default(),
-            "dns" => crate::quick::read_dns_servers().join(", "),
-            "timezone" => std::fs::read_to_string("/etc/timezone")
-                .map(|t| t.trim().to_string())
-                .unwrap_or_default(),
-            "password" => "(hidden)".to_string(),
-            _ => "(keypress applies)".to_string(),
-        }
-    };
-    for (idx, (field, label, desc)) in QUICK_FIELDS.iter().enumerate() {
+    for (idx, (_, label, desc)) in QUICK_FIELDS.iter().enumerate() {
         let selected = idx == app.tools.quick.selected;
         let style = if selected {
             theme::selected()
         } else {
             theme::base()
         };
-        let val = current(field);
+        let val = app.tools.quick.values.get(idx).cloned().unwrap_or_default();
         let line_idx = lines.len();
         if (line_idx as u16) < inner.height {
             app.hitmap.add(
@@ -457,17 +433,21 @@ fn render_audit(frame: &mut Frame, area: Rect, app: &mut App) {
         )));
     } else {
         let view_rows = height.saturating_sub(1).max(1);
-        app.scroll_max.insert(
-            ScrollArea::ToolsBody,
-            records.len().saturating_sub(view_rows),
-        );
+        let max_scroll = records.len().saturating_sub(view_rows);
+        app.scroll_max.insert(ScrollArea::ToolsBody, max_scroll);
         let selected = app.tools.audit.selected.min(records.len() - 1);
+        if app.tools.audit.scroll > max_scroll {
+            app.tools.audit.scroll = max_scroll;
+        }
         let offset = app.tools.audit.scroll.min(selected);
         let start = if selected >= offset + view_rows {
             selected + 1 - view_rows
         } else {
             offset
         };
+        // Keep the stored offset in sync with what is drawn so the next wheel
+        // tick starts from the same place instead of snapping back.
+        app.tools.audit.scroll = start;
         let detail_w = width
             .saturating_sub(19 + 1 + 14 + 1 + 22 + 1 + 22 + 1 + 8 + 1)
             .max(4);

@@ -4,7 +4,7 @@
 
 Set up, harden, and tune a fresh Linux VPS (Debian & RedHat)
 
-[![Release](https://img.shields.io/github/v/release/MahdiAkrami01/temper?style=flat-square)](https://github.com/MahdiAkrami01/temper/releases/latest)
+[![Release](https://img.shields.io/github/v/release/MahdiAkrami01/temper?include_prereleases&style=flat-square)](https://github.com/MahdiAkrami01/temper/releases)
 [![CI](https://img.shields.io/github/actions/workflow/status/MahdiAkrami01/temper/ci.yml?branch=main&style=flat-square)](https://github.com/MahdiAkrami01/temper/actions/workflows/ci.yml)
 [![License](https://img.shields.io/badge/License-AGPL--3.0-blue?style=flat-square)](LICENSE)
 ![Linux](https://img.shields.io/badge/Linux-amd64%20%7C%20arm64-informational?style=flat-square)
@@ -15,22 +15,25 @@ Set up, harden, and tune a fresh Linux VPS (Debian & RedHat)
 
 temper prepares a fresh Linux server from one static binary and a single command. It works on Debian, Ubuntu, RHEL, Rocky Linux, AlmaLinux and Fedora. Use the full-screen tabbed server manager or run it unattended across your fleet.
 
+> [!WARNING]
+> temper is pre-1.0 software (`0.1.0-pre.N`): flags, config keys and the TUI may still change between prereleases. Every change is reversible through the manifest and backups, but test on a disposable VPS first. Stable installs should pin a specific prerelease tag instead of `latest`.
+
 ## 🚀 Quick start
 
 ```bash
-curl -fsSL https://github.com/MahdiAkrami01/temper/releases/latest/download/run.sh | sudo sh
+curl -fsSL https://raw.githubusercontent.com/MahdiAkrami01/temper/main/scripts/run.sh | sudo sh
 ```
 
 Already root? Use `wget`:
 
 ```bash
-wget -qO- https://github.com/MahdiAkrami01/temper/releases/latest/download/run.sh | sh
+wget -qO- https://raw.githubusercontent.com/MahdiAkrami01/temper/main/scripts/run.sh | sh
 ```
 
 Install the binary once, then run it anytime:
 
 ```bash
-curl -fsSL https://github.com/MahdiAkrami01/temper/releases/latest/download/run.sh | sudo sh -s -- --install
+curl -fsSL https://raw.githubusercontent.com/MahdiAkrami01/temper/main/scripts/run.sh | sudo sh -s -- --install
 sudo temper
 sudo temper --update          # fetch, verify with SHA256SUMS and install the latest release
 ```
@@ -38,7 +41,7 @@ sudo temper --update          # fetch, verify with SHA256SUMS and install the la
 Preview without changing anything (works without root):
 
 ```bash
-curl -fsSL https://github.com/MahdiAkrami01/temper/releases/latest/download/run.sh | sh -s -- --dry-run
+curl -fsSL https://raw.githubusercontent.com/MahdiAkrami01/temper/main/scripts/run.sh | sh -s -- --dry-run
 ```
 
 ## 💻 Supported systems
@@ -73,7 +76,7 @@ Every module is reversible. The manifest at `/etc/temper/manifest.toml` records 
 Every setting is an environment variable, TOML key or interactive field. Unattended changes use the same safe plan:
 
 ```bash
-curl -fsSL https://github.com/MahdiAkrami01/temper/releases/latest/download/run.sh | sudo env \
+curl -fsSL https://raw.githubusercontent.com/MahdiAkrami01/temper/main/scripts/run.sh | sudo env \
   TEMPER_ADMIN_USER=ops \
   TEMPER_SSH_PUBKEY="$(cat ~/.ssh/id_ed25519.pub)" \
   TEMPER_SSH_PORT=2222 \
@@ -86,7 +89,7 @@ Keep settings in a file or URL and pass `--config`:
 
 ```bash
 sudo temper --unattended --config /etc/temper/fleet.conf
-curl -fsSL https://github.com/MahdiAkrami01/temper/releases/latest/download/run.sh | sudo env TEMPER_CONFIG_URL="https://config.example.com/web.conf" sh -s -- --unattended
+curl -fsSL https://raw.githubusercontent.com/MahdiAkrami01/temper/main/scripts/run.sh | sudo env TEMPER_CONFIG_URL="https://config.example.com/web.conf" sh -s -- --unattended
 ```
 
 The last choices are saved in `/etc/temper/config.toml` (mode `0600`, root only); `--no-state` ignores them and `--reset-state` deletes them. Passwords and SSH public keys are never saved. Logs go to `/var/log/temper.log`; modified files are backed up under `/var/backups/temper-<timestamp>/` and tracked in `/etc/temper/manifest.toml`.

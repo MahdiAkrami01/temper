@@ -38,9 +38,8 @@ pub fn render(frame: &mut Frame, area: Rect, app: &mut App) {
         theme::muted(),
     )));
     lines.push(Line::from(""));
-    let content = match std::fs::read_to_string(&path) {
-        Ok(text) if !text.trim().is_empty() => text,
-        _ => match file {
+    let content = if app.config_view.content.trim().is_empty() {
+        match file {
             ConfigFile::Config => format!(
                 "No saved config at {}.\n\nIt is created after your first confirmed run with state enabled.\nSecrets (admin_password, ssh_pubkey) are never written to it.",
                 path.display()
@@ -49,7 +48,9 @@ pub fn render(frame: &mut Frame, area: Rect, app: &mut App) {
                 "No manifest at {} yet.\n\nIt is created when modules are applied and records created/modified files, original backup paths and newly installed packages per module.",
                 path.display()
             ),
-        },
+        }
+    } else {
+        app.config_view.content.clone()
     };
     for raw in content.lines() {
         let style = if raw.trim_start().starts_with('#') {

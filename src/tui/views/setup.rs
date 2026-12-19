@@ -3,7 +3,7 @@
 use crate::sys::MODULE_ORDER;
 use crate::tui::app::{App, Focus};
 use crate::tui::hitmap::{HitAction, ScrollArea};
-use crate::tui::meta::{self, GroupMeta, SettingKind, SettingMeta, TreeRow};
+use crate::tui::meta::{self, SettingKind, SettingMeta, TreeRow};
 use crate::tui::theme;
 use crate::tui::widgets::{display_width, wrap_text};
 use ratatui::layout::{Constraint, Layout, Rect};
@@ -112,24 +112,28 @@ fn render_modules(frame: &mut Frame, area: Rect, app: &mut App) {
             .saturating_sub(filter_extra)
             .saturating_sub(action_row),
     );
-    app.scroll_max.insert(ScrollArea::SetupModules, 0);
-    app.hitmap.add_scroll(list_area, ScrollArea::SetupModules);
     let visible = app.visible_modules();
     let current_pos = visible
         .iter()
         .position(|i| *i == app.setup.module_idx)
         .unwrap_or(0);
     let row_h = list_area.height as usize;
+    let max_scroll = visible.len().saturating_sub(row_h);
+    app.scroll_max.insert(ScrollArea::SetupModules, max_scroll);
+    app.hitmap.add_scroll(list_area, ScrollArea::SetupModules);
     if row_h > 0 {
-        if current_pos < app.setup.module_scroll {
-            app.setup.module_scroll = current_pos;
-        } else if current_pos >= app.setup.module_scroll + row_h {
-            app.setup.module_scroll = current_pos + 1 - row_h;
+        // Only follow the selection when it actually moved. Wheel scrolling
+        // changes module_scroll alone, so re-running this every frame would
+        // snap the viewport back to the selected row.
+        if app.setup.last_module_pos != current_pos {
+            if current_pos < app.setup.module_scroll {
+                app.setup.module_scroll = current_pos;
+            } else if current_pos >= app.setup.module_scroll + row_h {
+                app.setup.module_scroll = current_pos + 1 - row_h;
+            }
+            app.setup.last_module_pos = current_pos;
         }
-        let max_scroll = visible.len().saturating_sub(row_h);
-        if app.setup.module_scroll > max_scroll {
-            app.setup.module_scroll = max_scroll;
-        }
+        app.setup.module_scroll = app.setup.module_scroll.min(max_scroll);
         let main_w = list_area.width.saturating_sub(1).max(1);
         let main_area = Rect::new(list_area.x, list_area.y, main_w, list_area.height);
         let scroll_area = Rect::new(
@@ -410,17 +414,20 @@ fn render_tree(frame: &mut Frame, area: Rect, app: &mut App) {
     );
     let rows = app.current_tree_rows();
     let row_h = rows_area.height as usize;
+    let max_scroll = rows.len().saturating_sub(row_h);
+    app.scroll_max.insert(ScrollArea::SetupTree, max_scroll);
     if row_h > 0 {
-        if app.setup.selected_row < app.setup.tree_scroll {
-            app.setup.tree_scroll = app.setup.selected_row;
-        } else if app.setup.selected_row >= app.setup.tree_scroll + row_h {
-            app.setup.tree_scroll = app.setup.selected_row + 1 - row_h;
+        // Follow the selection only when it moved; wheel scrolling changes
+        // tree_scroll alone and must persist across frames.
+        if app.setup.last_tree_row != app.setup.selected_row {
+            if app.setup.selected_row < app.setup.tree_scroll {
+                app.setup.tree_scroll = app.setup.selected_row;
+            } else if app.setup.selected_row >= app.setup.tree_scroll + row_h {
+                app.setup.tree_scroll = app.setup.selected_row + 1 - row_h;
+            }
+            app.setup.last_tree_row = app.setup.selected_row;
         }
-        let max_scroll = rows.len().saturating_sub(row_h);
-        if app.setup.tree_scroll > max_scroll {
-            app.setup.tree_scroll = max_scroll;
-        }
-        app.scroll_max.insert(ScrollArea::SetupTree, max_scroll);
+        app.setup.tree_scroll = app.setup.tree_scroll.min(max_scroll);
         let main_w = rows_area.width.saturating_sub(1).max(1);
         let main_area = Rect::new(rows_area.x, rows_area.y, main_w, rows_area.height);
         let scroll_area = Rect::new(
@@ -464,125 +471,6 @@ fn render_tree(frame: &mut Frame, area: Rect, app: &mut App) {
     }
 }
 
-fn group_inspector_lines(
-    app: &App,
-    group: &GroupMeta,
-    toggle: Option<&'static SettingMeta>,
-    width: usize,
-) -> Vec<Line<'static>> {
-    let mut raw: Vec<(String, Style)> = Vec::new();
-    if let Some(meta) = toggle {
-        raw.extend(meta_inspector_raw(app, meta, width));
-        raw.push((format!(" Group: {}", group.desc), theme::muted()));
-    } else {
-        raw.push((format!(" {} — {}", group.title, group.desc), theme::base()));
-        raw.push((
-            " Enter or Space expands / collapses this group; ←/→ or c also work.".to_string(),
-            theme::dim(),
-        ));
-    }
-    let mut lines = Vec::new();
-    for (text, style) in raw {
-        for wrapped in wrap_text(&text, width) {
-            lines.push(Line::from(Span::styled(wrapped, style)));
-        }
-    }
-    lines
-}
-
-fn meta_inspector_raw(app: &App, meta: &'static SettingMeta, width: usize) -> Vec<(String, Style)> {
-    let modified = meta::is_modified(&app.settings, meta);
-    let raw_default = meta::default_value(meta);
-    let default = if raw_default.is_empty() {
-        "(empty)".to_string()
-    } else {
-        raw_default
-    };
-    let current = meta::formatted_value(&app.settings, meta);
-    let mut out = Vec::new();
-    let title = if modified {
-        format!(
-            " {} {}  (modified — default: {})",
-            app.glyphs.modified_dot(),
-            meta.label,
-            default
-        )
-    } else {
-        format!(" {}  (default: {})", meta.label, default)
-    };
-    out.push((
-        title,
-        if modified {
-            theme::warn()
-        } else {
-            theme::bold()
-        },
-    ));
-    out.push((format!(" Env var: {}", meta.env), theme::accent()));
-    for wrapped in wrap_text(meta.desc, width.saturating_sub(1)) {
-        out.push((format!(" {}", wrapped), theme::base()));
-    }
-    if let SettingKind::Enum(options) = meta.kind {
-        let choices: Vec<&str> = options.iter().map(|o| o.value).collect();
-        out.push((format!(" Choices: {}", choices.join(" | ")), theme::muted()));
-    } else {
-        out.push((format!(" Format: {}", meta.hint), theme::muted()));
-    }
-    if modified {
-        out.push((
-            format!(" Current: {} (default: {})", current, default),
-            theme::warn(),
-        ));
-    }
-    out
-}
-
-fn setting_inspector_lines(
-    app: &App,
-    meta: &'static SettingMeta,
-    width: usize,
-) -> Vec<Line<'static>> {
-    let mut lines = Vec::new();
-    for (raw, style) in meta_inspector_raw(app, meta, width) {
-        for wrapped in wrap_text(&raw, width) {
-            lines.push(Line::from(Span::styled(wrapped, style)));
-        }
-    }
-    lines.push(Line::from(Span::styled(
-        " [Enter] edit  [Space] toggle/cycle  [Backspace] reset  [R] reset module",
-        theme::dim(),
-    )));
-    lines
-}
-
-fn render_inspector(frame: &mut Frame, area: Rect, app: &mut App) {
-    let block = Block::default()
-        .borders(Borders::ALL)
-        .border_style(theme::border())
-        .style(theme::base())
-        .title(Span::styled(" Inspector ", theme::bold()));
-    let inner = block.inner(area);
-    frame.render_widget(block, area);
-    if inner.height == 0 || inner.width == 0 {
-        return;
-    }
-    let width = inner.width.saturating_sub(1).max(1) as usize;
-    let rows = app.current_tree_rows();
-    let lines = match rows.get(app.setup.selected_row).cloned() {
-        Some(TreeRow::Setting { meta, .. }) => setting_inspector_lines(app, meta, width),
-        Some(TreeRow::Group { group, toggle, .. }) => {
-            group_inspector_lines(app, group, toggle, width)
-        }
-        None => vec![Line::from(Span::styled(
-            " No setting highlighted",
-            theme::muted(),
-        ))],
-    };
-    let max_lines = inner.height as usize;
-    let rendered: Vec<Line> = lines.into_iter().take(max_lines).collect();
-    frame.render_widget(Paragraph::new(rendered).style(theme::base()), inner);
-}
-
 pub fn render(frame: &mut Frame, area: Rect, app: &mut App) {
     app.ensure_visible_module();
     app.clamp_tree_selection();
@@ -591,7 +479,5 @@ pub fn render(frame: &mut Frame, area: Rect, app: &mut App) {
         .spacing(1)
         .split(area);
     render_modules(frame, chunks[0], app);
-    let right = Layout::vertical([Constraint::Min(0), Constraint::Length(8)]).split(chunks[1]);
-    render_tree(frame, right[0], app);
-    render_inspector(frame, right[1], app);
+    render_tree(frame, chunks[1], app);
 }

@@ -16,6 +16,7 @@ use std::time::{Duration, SystemTime};
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Category {
     AptCache,
+    DnfCache,
     Journal,
     RotatedLogs,
     TmpFiles,
@@ -27,6 +28,7 @@ impl Category {
     pub fn label(self) -> &'static str {
         match self {
             Category::AptCache => "Package cache",
+            Category::DnfCache => "Package cache",
             Category::Journal => "Journal",
             Category::RotatedLogs => "Rotated logs",
             Category::TmpFiles => "Temp files",
@@ -43,6 +45,10 @@ pub struct Candidate {
     pub size_bytes: u64,
     pub detail: String,
     pub selected: bool,
+    /// Age floor the scanner used for this candidate. The apply step reuses
+    /// it so scanning and deletion can never disagree (e.g. /tmp at 7 days
+    /// but /var/tmp at 14).
+    pub min_age_days: u64,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -96,17 +102,23 @@ fn older_than(meta: &fs::Metadata, days: u64) -> bool {
     age_of(meta) >= Duration::from_secs(days * 86_400)
 }
 
-/// Collect `*.deb` archives from the apt cache.
-pub fn scan_apt_cache(root: &Path) -> Option<Candidate> {
-    if !root.is_dir() {
-        return None;
-    }
+/// Sum regular files with `ext` under `root`, optionally walking subdirectories.
+fn cached_archives(root: &Path, ext: &str, recursive: bool) -> (u64, usize) {
     let mut size = 0u64;
     let mut count = 0usize;
-    if let Ok(rd) = fs::read_dir(root) {
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let Ok(rd) = fs::read_dir(&dir) else {
+            continue;
+        };
         for entry in rd.flatten() {
+            let Ok(ft) = entry.file_type() else { continue };
             let path = entry.path();
-            if path.extension().and_then(|e| e.to_str()) == Some("deb") {
+            if ft.is_dir() {
+                if recursive {
+                    stack.push(path);
+                }
+            } else if ft.is_file() && path.extension().and_then(|e| e.to_str()) == Some(ext) {
                 if let Ok(meta) = entry.metadata() {
                     size += meta.len();
                     count += 1;
@@ -114,6 +126,15 @@ pub fn scan_apt_cache(root: &Path) -> Option<Candidate> {
             }
         }
     }
+    (size, count)
+}
+
+/// Collect `*.deb` archives from the apt cache.
+pub fn scan_apt_cache(root: &Path) -> Option<Candidate> {
+    if !root.is_dir() {
+        return None;
+    }
+    let (size, count) = cached_archives(root, "deb", false);
     if count == 0 {
         return None;
     }
@@ -123,6 +144,26 @@ pub fn scan_apt_cache(root: &Path) -> Option<Candidate> {
         size_bytes: size,
         detail: format!("{} archived .deb package(s)", count),
         selected: true,
+        min_age_days: 0,
+    })
+}
+
+/// Collect `*.rpm` archives from the DNF cache (repo subdirectories included).
+pub fn scan_dnf_cache(root: &Path) -> Option<Candidate> {
+    if !root.is_dir() {
+        return None;
+    }
+    let (size, count) = cached_archives(root, "rpm", true);
+    if count == 0 {
+        return None;
+    }
+    Some(Candidate {
+        category: Category::DnfCache,
+        target: root.to_string_lossy().to_string(),
+        size_bytes: size,
+        detail: format!("{} archived .rpm package(s)", count),
+        selected: true,
+        min_age_days: 0,
     })
 }
 
@@ -166,6 +207,7 @@ pub fn scan_rotated_logs(root: &Path, days: u64) -> Option<Candidate> {
         size_bytes: size,
         detail: format!("{} rotated file(s) older than {} days", count, days),
         selected: true,
+        min_age_days: days,
     })
 }
 
@@ -199,6 +241,7 @@ pub fn scan_tmp(root: &Path, days: u64) -> Option<Candidate> {
         size_bytes: size,
         detail: format!("{} stale file(s) older than {} days", count, days),
         selected: true,
+        min_age_days: days,
     })
 }
 
@@ -238,6 +281,7 @@ pub fn scan_dangling_images() -> Option<Candidate> {
         size_bytes: size,
         detail: format!("{} dangling image(s) (no volumes touched)", count),
         selected: true,
+        min_age_days: 0,
     })
 }
 
@@ -341,6 +385,7 @@ pub fn scan_backups(base: &Path, keep_extra: usize) -> Option<Candidate> {
             keep_extra
         ),
         selected: true,
+        min_age_days: 0,
     })
 }
 
@@ -348,6 +393,11 @@ pub fn scan(backup_base: &Path) -> CleanupPlan {
     let mut plan = CleanupPlan::default();
     if let Some(c) = scan_apt_cache(Path::new("/var/cache/apt/archives")) {
         plan.candidates.push(c);
+    }
+    if have("dnf") {
+        if let Some(c) = scan_dnf_cache(Path::new("/var/cache/dnf")) {
+            plan.candidates.push(c);
+        }
     }
     if have("journalctl") {
         let size = output("journalctl", &["--disk-usage"]);
@@ -359,6 +409,7 @@ pub fn scan(backup_base: &Path) -> CleanupPlan {
                     size_bytes: bytes,
                     detail: "journal entries older than 7 days".to_string(),
                     selected: true,
+                    min_age_days: 7,
                 });
             }
         }
@@ -450,6 +501,10 @@ pub fn apply(ctx: &mut Ctx, plan: &CleanupPlan) -> Result<usize> {
                 ctx.run_cmd("Clean the apt cache", &["apt-get", "clean"])?;
                 done += 1;
             }
+            Category::DnfCache => {
+                ctx.run_cmd("Clean the DNF package cache", &["dnf", "clean", "packages"])?;
+                done += 1;
+            }
             Category::Journal => {
                 ctx.run_cmd(
                     "Vacuum the systemd journal",
@@ -458,10 +513,10 @@ pub fn apply(ctx: &mut Ctx, plan: &CleanupPlan) -> Result<usize> {
                 done += 1;
             }
             Category::RotatedLogs => {
-                done += remove_rotated(Path::new(&row.target), 14, ctx.dry_run)?;
+                done += remove_rotated(Path::new(&row.target), row.min_age_days, ctx.dry_run)?;
             }
             Category::TmpFiles => {
-                done += remove_stale(Path::new(&row.target), 7, ctx.dry_run)?;
+                done += remove_stale(Path::new(&row.target), row.min_age_days, ctx.dry_run)?;
             }
             Category::DanglingImages => {
                 let program = if have("docker") { "docker" } else { "podman" };
@@ -724,6 +779,45 @@ mod tests {
     }
 
     #[test]
+    fn package_cache_scans_handle_nested_layouts() {
+        let dir = std::env::temp_dir().join(format!("temper-cleanup-dnf-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("repo/packages")).unwrap();
+        fs::write(dir.join("repo/packages/a.rpm"), vec![0u8; 10]).unwrap();
+        fs::write(dir.join("repo/packages/b.rpm"), vec![0u8; 20]).unwrap();
+        fs::write(dir.join("repo/packages/notes.txt"), b"ignored").unwrap();
+        let cand = scan_dnf_cache(&dir).expect("rpm cache detected");
+        assert_eq!(cand.size_bytes, 30);
+        assert_eq!(cand.min_age_days, 0);
+        assert!(cand.detail.contains("2 archived"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn tmp_candidates_carry_their_own_age_floor() {
+        let dir = std::env::temp_dir().join(format!("temper-cleanup-age-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("ten-days-old.tmp");
+        fs::write(&file, b"x").unwrap();
+        let old = SystemTime::now() - Duration::from_secs(10 * 86_400);
+        let handle = fs::OpenOptions::new().write(true).open(&file).unwrap();
+        handle
+            .set_times(std::fs::FileTimes::new().set_modified(old))
+            .unwrap();
+        // 7-day scan sees it and stores the floor the apply step must reuse.
+        let cand = scan_tmp(&dir, 7).expect("file is older than 7 days");
+        assert_eq!(cand.min_age_days, 7);
+        // The 14-day scan (/var/tmp) must not propose it at all…
+        assert!(scan_tmp(&dir, 14).is_none());
+        // …and the apply step must honour the stored floor: 14 days keeps the
+        // file, while the 7-day floor the old code hardcoded would delete it.
+        assert_eq!(remove_stale(&dir, 14, true).unwrap(), 0);
+        assert_eq!(remove_stale(&dir, cand.min_age_days, true).unwrap(), 1);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn selection_total_only_counts_selected() {
         let mut plan = CleanupPlan {
             candidates: vec![
@@ -733,6 +827,7 @@ mod tests {
                     size_bytes: 100,
                     detail: String::new(),
                     selected: true,
+                    min_age_days: 0,
                 },
                 Candidate {
                     category: Category::TmpFiles,
@@ -740,6 +835,7 @@ mod tests {
                     size_bytes: 50,
                     detail: String::new(),
                     selected: false,
+                    min_age_days: 7,
                 },
             ],
             skipped: Vec::new(),

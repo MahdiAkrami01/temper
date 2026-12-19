@@ -522,10 +522,6 @@ fn render_overview(frame: &mut Frame, area: Rect, app: &mut App) {
         Span::styled(" Firewall     ", theme::muted()),
         Span::styled(trunc(&data.firewall, nw.saturating_sub(14)), theme::base()),
     ]));
-    lines.push(Line::from(Span::styled(
-        " Press [r] to refresh system information",
-        theme::dim(),
-    )));
     frame.render_widget(Paragraph::new(lines).style(theme::base()), net_inner);
 }
 

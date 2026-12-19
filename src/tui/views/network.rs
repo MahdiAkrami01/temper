@@ -40,20 +40,6 @@ struct TableShell {
     lines: Vec<(String, Style)>,
 }
 
-fn selected_offset(selected: usize, len: usize, view_rows: usize, scroll: usize) -> usize {
-    if len == 0 || view_rows == 0 {
-        return 0;
-    }
-    let selected = selected.min(len - 1);
-    let base = scroll.min(selected);
-    let visible_end = base.saturating_add(view_rows);
-    if selected >= visible_end {
-        selected + 1 - view_rows
-    } else {
-        base
-    }
-}
-
 pub fn render(frame: &mut Frame, area: Rect, app: &mut App) {
     let subview = app.network.subview;
     let block = Block::default()
@@ -79,7 +65,6 @@ pub fn render(frame: &mut Frame, area: Rect, app: &mut App) {
     };
     let width = inner.width.saturating_sub(1).max(1) as usize;
     let selected = app.network.selected;
-    let scroll = app.network.scroll;
     let mut lines: Vec<Line> = Vec::new();
 
     let table = match subview {
@@ -259,8 +244,20 @@ pub fn render(frame: &mut Frame, area: Rect, app: &mut App) {
     let reserved = header_lines.len() + usize::from(presets_row);
     let view_rows = inner_h.saturating_sub(reserved).max(1);
     let body_len = table.lines.len();
-    let offset = selected_offset(selected, body_len, view_rows, scroll);
     let max_scroll = body_len.saturating_sub(view_rows);
+    // Keep the viewport where the user scrolled it unless the selection moved.
+    if app.network.last_selected != selected {
+        let mut s = app.network.scroll;
+        if selected < s {
+            s = selected;
+        } else if selected >= s + view_rows {
+            s = selected + 1 - view_rows;
+        }
+        app.network.scroll = s.min(max_scroll);
+        app.network.last_selected = selected;
+    }
+    app.network.scroll = app.network.scroll.min(max_scroll);
+    let offset = app.network.scroll;
     app.scroll_max.insert(ScrollArea::Network, max_scroll);
     app.hitmap.add_scroll(inner, ScrollArea::Network);
     if body_len == 0 {

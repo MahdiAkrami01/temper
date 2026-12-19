@@ -356,12 +356,7 @@ fn set_hostname(ctx: &mut Ctx) -> Result<()> {
     if !done {
         out.push_str(&format!("127.0.1.1\t{}\n", h));
     }
-    ctx.backup_file("/etc/hosts");
-    if let Some(parent) = path.parent() {
-        let _ = std::fs::create_dir_all(parent);
-    }
-    std::fs::write(path, out)?;
-    let _ = files::selinux_relabel(path);
+    ctx.write_config_file("/etc/hosts", 0o644, &out);
     ctx.log
         .info(&format!("Ensured /etc/hosts maps 127.0.1.1 to {}", h));
     Ok(())

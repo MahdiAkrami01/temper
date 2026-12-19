@@ -104,7 +104,31 @@ pub fn validate_dns_servers(input: &str) -> Result<Vec<String>> {
     Ok(out)
 }
 
+/// Extract resolver addresses from the `[Resolve]` drop-in temper writes.
+pub fn parse_dns_dropin(text: &str) -> Vec<String> {
+    text.lines()
+        .filter_map(|l| l.trim().strip_prefix("DNS="))
+        .flat_map(|s| s.split_whitespace())
+        .map(str::to_string)
+        .filter(|s| !s.is_empty())
+        .collect()
+}
+
 pub fn read_dns_servers() -> Vec<String> {
+    // When systemd-resolved owns resolution, resolv.conf only mirrors its
+    // state; the drop-in temper wrote is the authoritative configuration.
+    let link = fs::read_link("/etc/resolv.conf")
+        .ok()
+        .map(|p| p.to_string_lossy().to_string());
+    let resolved_running = Path::new("/run/systemd/resolve").exists();
+    if dns_target(link.as_deref(), resolved_running) == DnsTarget::ResolvedDropIn {
+        if let Ok(text) = fs::read_to_string("/etc/systemd/resolved.conf.d/99-temper-dns.conf") {
+            let servers = parse_dns_dropin(&text);
+            if !servers.is_empty() {
+                return servers;
+            }
+        }
+    }
     if let Ok(text) = fs::read_to_string("/etc/resolv.conf") {
         return text
             .lines()
@@ -292,6 +316,11 @@ pub fn set_timezone(ctx: &mut Ctx, tz: &str) -> Result<()> {
     let result: Result<()> = {
         if have("timedatectl") {
             ctx.run_cmd("Set timezone", &["timedatectl", "set-timezone", tz])?;
+        } else if ctx.dry_run {
+            ctx.log.info(&format!(
+                "[dry-run] would set /etc/timezone to {} and link /etc/localtime",
+                tz
+            ));
         } else {
             ctx.write_config_file("/etc/timezone", 0o644, &format!("{}\n", tz));
             let target = format!("/usr/share/zoneinfo/{}", tz);
@@ -472,6 +501,17 @@ mod tests {
         assert!(out.contains("search example.com"));
         assert!(out.contains("options edns0 rotate"));
         assert_eq!(out.matches("nameserver").count(), 2);
+    }
+
+    #[test]
+    fn resolved_dropin_dns_is_parsed() {
+        let text =
+            "# Managed by temper\n[Resolve]\nDNS=1.1.1.1 2606:4700:4700::1111\nFallbackDNS=\n";
+        assert_eq!(
+            parse_dns_dropin(text),
+            vec!["1.1.1.1", "2606:4700:4700::1111"]
+        );
+        assert!(parse_dns_dropin("[Resolve]\nDNS=\n").is_empty());
     }
 
     #[test]

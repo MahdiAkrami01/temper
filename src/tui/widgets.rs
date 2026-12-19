@@ -111,12 +111,13 @@ pub fn render_header(frame: &mut Frame, area: Rect, app: &mut App) {
     let dry = if app.dry_run { " [DRY-RUN]" } else { "" };
     let fixed_left = display_width(&left) + display_width(dry) + display_width(&crumb) + 2;
     let fixed_pill = display_width(&preset_pill);
-    let max_right = width.saturating_sub(fixed_left + fixed_pill + 1);
+    let pill_sep = usize::from(!preset_pill.is_empty());
+    let max_right = width.saturating_sub(fixed_left + fixed_pill + pill_sep + 1);
     if display_width(&right) > max_right {
         right = truncate_width(&right, max_right);
     }
     let right_len = display_width(&right);
-    let used = fixed_left + fixed_pill + right_len;
+    let used = fixed_left + fixed_pill + pill_sep + right_len;
     let gap = width.saturating_sub(used).max(1);
     let left_style = Style::default()
         .fg(theme::ACCENT)
@@ -143,6 +144,7 @@ pub fn render_header(frame: &mut Frame, area: Rect, app: &mut App) {
                 .bg(theme::ACCENT)
                 .add_modifier(Modifier::BOLD),
         ));
+        spans.push(Span::styled(" ", theme::base()));
     } else {
         spans.push(Span::styled(" ".repeat(gap), theme::base()));
     }
@@ -592,6 +594,15 @@ fn status_style(kind: StatusKind) -> Style {
     }
 }
 
+fn footer_key_parts(key: &str) -> Vec<&str> {
+    match key {
+        "←→" => vec!["←", "→"],
+        "↑↓" => vec!["↑", "↓"],
+        "PgUp/PgDn" => vec!["PgUp", "PgDn"],
+        _ => vec![key],
+    }
+}
+
 pub fn render_footer(frame: &mut Frame, area: Rect, app: &mut App) {
     if area.width == 0 || area.height == 0 {
         return;
@@ -615,19 +626,25 @@ pub fn render_footer(frame: &mut Frame, area: Rect, app: &mut App) {
         if col + need > width {
             break;
         }
-        app.hitmap.add(
-            Rect::new(
-                area.x + col as u16,
-                area.y,
-                display_width(&key_text) as u16,
-                1,
-            ),
-            if key == "?" {
-                HitAction::OpenHelp
+        let key_w = display_width(&key_text) as u16;
+        let parts = footer_key_parts(key);
+        let seg = key_w / parts.len().max(1) as u16;
+        for (i, part) in parts.iter().enumerate() {
+            let x = area.x + col as u16 + (i as u16 * seg);
+            let w = if i + 1 == parts.len() {
+                key_w - seg * i as u16
             } else {
-                HitAction::FooterKey(key.to_string())
-            },
-        );
+                seg
+            };
+            app.hitmap.add(
+                Rect::new(x, area.y, w, 1),
+                if *part == "?" {
+                    HitAction::OpenHelp
+                } else {
+                    HitAction::FooterKey(part.to_string())
+                },
+            );
+        }
         spans.push(Span::styled(key_text, theme::accent()));
         spans.push(Span::styled(label_text, theme::muted()));
         col += need;
@@ -790,7 +807,13 @@ fn centered_rect(area: Rect, width: u16, height: u16) -> Rect {
     Rect::new(x, y, width, height)
 }
 
-fn draw_modal_block(frame: &mut Frame, area: Rect, title: &str, border_style: Style) -> Rect {
+fn draw_modal_block(
+    frame: &mut Frame,
+    area: Rect,
+    title: &str,
+    border_style: Style,
+    app: &mut App,
+) -> Rect {
     frame.render_widget(Clear, area);
     let block = Block::default()
         .borders(Borders::ALL)
@@ -799,12 +822,44 @@ fn draw_modal_block(frame: &mut Frame, area: Rect, title: &str, border_style: St
         .title(Span::styled(format!(" {} ", title), theme::accent()));
     let inner = block.inner(area);
     frame.render_widget(block, area);
+    // The modal body is not a backdrop: clicking it must do nothing, while a
+    // click outside closes/cancels through the backdrop registered below.
+    app.hitmap.add(area, HitAction::Noop);
     inner
 }
 
 fn modal_shell(_frame: &mut Frame, area: Rect, app: &mut App) -> Rect {
-    app.hitmap.add(area, HitAction::Noop);
+    app.hitmap
+        .add(area, HitAction::FooterKey("Esc".to_string()));
     area
+}
+
+/// Make labelled fragments of a modal's hint line clickable. `buttons` maps
+/// the exact on-screen label to the key it should synthesize.
+fn register_hint_buttons(
+    app: &mut App,
+    inner: Rect,
+    line_idx: usize,
+    hint: &str,
+    buttons: &[(&str, &str)],
+) {
+    if line_idx >= inner.height as usize {
+        return;
+    }
+    let y = inner.y + line_idx as u16;
+    for (label, key) in buttons {
+        let Some(pos) = hint.find(label) else {
+            continue;
+        };
+        let x = inner.x + display_width(&hint[..pos]) as u16;
+        let w = display_width(label) as u16;
+        if w > 0 && x.saturating_add(w) <= inner.x.saturating_add(inner.width) {
+            app.hitmap.add(
+                Rect::new(x, y, w, 1),
+                HitAction::FooterKey((*key).to_string()),
+            );
+        }
+    }
 }
 
 pub fn render_overlay(frame: &mut Frame, area: Rect, app: &mut App) {
@@ -829,12 +884,7 @@ pub fn render_overlay(frame: &mut Frame, area: Rect, app: &mut App) {
     }
 }
 
-fn render_input(
-    frame: &mut Frame,
-    area: Rect,
-    _app: &mut App,
-    modal: &crate::tui::app::InputModal,
-) {
+fn render_input(frame: &mut Frame, area: Rect, app: &mut App, modal: &crate::tui::app::InputModal) {
     let width = area.width.saturating_sub(8).min(88).max(area.width.min(44));
     let inner_w = width.saturating_sub(2).max(1) as usize;
     let mut lines: Vec<Line> = Vec::new();
@@ -882,13 +932,19 @@ fn render_input(
         lines.push(Line::from(spans));
     }
     lines.push(Line::from(""));
-    lines.push(Line::from(Span::styled(
-        "Enter save • Esc cancel • ←→/Home/End • Ctrl+A/E/U/K/W • Ctrl+←→ word",
-        theme::dim(),
-    )));
+    let hint = "Enter save • Esc cancel • ←→/Home/End • Ctrl+A/E/U/K/W • Ctrl+←→ word";
+    let hint_idx = lines.len();
+    lines.push(Line::from(Span::styled(hint, theme::dim())));
     let height = ((lines.len() as u16) + 2).max(10).min(area.height.max(1));
     let modal_rect = centered_rect(area, width.min(area.width), height);
-    let inner = draw_modal_block(frame, modal_rect, &modal.title, theme::border_focus());
+    let inner = draw_modal_block(frame, modal_rect, &modal.title, theme::border_focus(), app);
+    register_hint_buttons(
+        app,
+        inner,
+        hint_idx,
+        hint,
+        &[("Enter save", "Enter"), ("Esc cancel", "Esc")],
+    );
     frame.render_widget(
         Paragraph::new(lines)
             .style(theme::panel())
@@ -956,17 +1012,23 @@ fn render_select(
         format!(" Env: {}  •  Default: {}", modal.meta.env, default),
         theme::muted(),
     )));
-    lines.push(Line::from(Span::styled(
-        "↑↓/click choose • Enter select • Esc cancel",
-        theme::dim(),
-    )));
+    let hint = "↑↓/click choose • Enter select • Esc cancel";
+    let hint_idx = lines.len();
+    lines.push(Line::from(Span::styled(hint, theme::dim())));
     let height = ((lines.len() as u16) + 2).max(10).min(area.height.max(1));
     let modal_rect = centered_rect(area, width.min(area.width), height);
-    let inner = draw_modal_block(frame, modal_rect, &modal.title, theme::border_focus());
+    let inner = draw_modal_block(frame, modal_rect, &modal.title, theme::border_focus(), app);
     let max_scroll = lines.len().saturating_sub(inner.height as usize);
     app.scroll_max.insert(ScrollArea::Modal, max_scroll);
     app.scroll_max.insert(ScrollArea::SelectList, max_scroll);
     let scroll = modal.scroll.min(max_scroll);
+    register_hint_buttons(
+        app,
+        inner,
+        hint_idx.saturating_sub(scroll),
+        hint,
+        &[("Enter select", "Enter"), ("Esc cancel", "Esc")],
+    );
     let shown: Vec<Line> = lines.into_iter().skip(scroll).collect();
     app.hitmap.add_scroll(inner, ScrollArea::SelectList);
     for (idx, line_idx, count) in option_rows {
@@ -1032,13 +1094,19 @@ fn render_presets(
             )));
         }
     }
-    lines.push(Line::from(Span::styled(
-        "↑↓/click choose • Enter apply • Esc cancel",
-        theme::dim(),
-    )));
+    let hint = "↑↓/click choose • Enter apply • Esc cancel";
+    let hint_idx = lines.len();
+    lines.push(Line::from(Span::styled(hint, theme::dim())));
     let height = ((lines.len() as u16) + 2).max(10).min(area.height.max(1));
     let modal_rect = centered_rect(area, width.min(area.width), height);
-    let inner = draw_modal_block(frame, modal_rect, "Presets", theme::border_focus());
+    let inner = draw_modal_block(frame, modal_rect, "Presets", theme::border_focus(), app);
+    register_hint_buttons(
+        app,
+        inner,
+        hint_idx,
+        hint,
+        &[("Enter apply", "Enter"), ("Esc cancel", "Esc")],
+    );
     app.hitmap.add_scroll(inner, ScrollArea::PresetsList);
     app.scroll_max.insert(ScrollArea::PresetsList, 0);
     for (idx, line) in offsets {
@@ -1069,6 +1137,7 @@ fn render_plan(frame: &mut Frame, area: Rect, app: &mut App, modal: &crate::tui:
         modal_rect,
         "Review & Confirm Plan",
         theme::border_focus(),
+        app,
     );
     let inner_w = inner.width.saturating_sub(1).max(1) as usize;
     let mut lines: Vec<Line> = Vec::new();
@@ -1091,14 +1160,20 @@ fn render_plan(frame: &mut Frame, area: Rect, app: &mut App, modal: &crate::tui:
         }
     }
     lines.push(Line::from(""));
-    lines.push(Line::from(Span::styled(
-        "Enter/y Run  •  Esc/b Back  •  ↑↓/PgUp/PgDn Scroll",
-        theme::accent(),
-    )));
+    let hint = "Enter/y Run  •  Esc/b Back  •  ↑↓/PgUp/PgDn Scroll";
+    let hint_idx = lines.len();
+    lines.push(Line::from(Span::styled(hint, theme::accent())));
     let max_scroll = lines.len().saturating_sub(inner.height as usize);
     app.scroll_max.insert(ScrollArea::Modal, max_scroll);
     app.hitmap.add_scroll(inner, ScrollArea::Modal);
     let scroll = modal.scroll.min(max_scroll) as u16;
+    register_hint_buttons(
+        app,
+        inner,
+        hint_idx.saturating_sub(scroll as usize),
+        hint,
+        &[("Enter/y Run", "Enter"), ("Esc/b Back", "Esc")],
+    );
     frame.render_widget(
         Paragraph::new(lines)
             .style(theme::panel())
@@ -1114,7 +1189,13 @@ fn render_help(frame: &mut Frame, area: Rect, app: &mut App, modal: &crate::tui:
         .clamp(area.width.min(56), area.width.min(88));
     let height = area.height.saturating_sub(4).max(12);
     let modal_rect = centered_rect(area, width.min(area.width), height.min(area.height));
-    let inner = draw_modal_block(frame, modal_rect, "Keybindings Help", theme::border_focus());
+    let inner = draw_modal_block(
+        frame,
+        modal_rect,
+        "Keybindings Help",
+        theme::border_focus(),
+        app,
+    );
     let lines_data = [
         "GLOBAL",
         "  Ctrl+K          Open the command palette",
@@ -1193,14 +1274,20 @@ fn render_help(frame: &mut Frame, area: Rect, app: &mut App, modal: &crate::tui:
         };
         lines.push(Line::from(Span::styled(raw, style)));
     }
-    lines.push(Line::from(Span::styled(
-        "Esc / ? close help • ↑↓ scroll",
-        theme::dim(),
-    )));
+    let hint = "Esc / ? close help • ↑↓ scroll";
+    let hint_idx = lines.len();
+    lines.push(Line::from(Span::styled(hint, theme::dim())));
     let max_scroll = lines.len().saturating_sub(inner.height as usize);
     app.scroll_max.insert(ScrollArea::Modal, max_scroll);
     app.hitmap.add_scroll(inner, ScrollArea::Modal);
     let scroll = modal.scroll.min(max_scroll) as u16;
+    register_hint_buttons(
+        app,
+        inner,
+        hint_idx.saturating_sub(scroll as usize),
+        hint,
+        &[("Esc / ? close help", "Esc")],
+    );
     frame.render_widget(
         Paragraph::new(lines)
             .style(theme::panel())
@@ -1228,20 +1315,30 @@ fn render_confirm(
         }
     }
     lines.push(Line::from(""));
-    lines.push(Line::from(Span::styled(
-        "[y / Enter] Confirm    [n / Esc] Cancel",
-        theme::accent(),
-    )));
+    let hint = "[y / Enter] Confirm    [n / Esc] Cancel";
+    let hint_idx = lines.len();
+    lines.push(Line::from(Span::styled(hint, theme::accent())));
     let height = ((lines.len() as u16) + 2).max(8).min(area.height.max(1));
     let modal_rect = centered_rect(area, width.min(area.width), height);
-    let inner = draw_modal_block(frame, modal_rect, &modal.title, theme::border_focus());
+    let inner = draw_modal_block(frame, modal_rect, &modal.title, theme::border_focus(), app);
     let max_scroll = lines.len().saturating_sub(inner.height as usize);
     app.scroll_max.insert(ScrollArea::Modal, max_scroll);
     app.hitmap.add_scroll(inner, ScrollArea::Modal);
+    let scroll = modal.scroll.min(max_scroll) as u16;
+    register_hint_buttons(
+        app,
+        inner,
+        hint_idx.saturating_sub(scroll as usize),
+        hint,
+        &[
+            ("[y / Enter] Confirm", "Enter"),
+            ("[n / Esc] Cancel", "Esc"),
+        ],
+    );
     frame.render_widget(
         Paragraph::new(lines)
             .style(theme::panel())
-            .scroll((modal.scroll.min(max_scroll) as u16, 0)),
+            .scroll((scroll, 0)),
         inner,
     );
 }
@@ -1249,7 +1346,7 @@ fn render_confirm(
 fn render_ssh_guard(
     frame: &mut Frame,
     area: Rect,
-    _app: &mut App,
+    app: &mut App,
     modal: &crate::tui::app::SshGuardModal,
 ) {
     let width = area
@@ -1282,6 +1379,7 @@ fn render_ssh_guard(
         Span::styled(modal.user.clone(), theme::bold()),
     ]));
     lines.push(Line::from(""));
+    let hint_idx: Option<usize>;
     match modal.status {
         SshGuardStatus::Active => {
             lines.push(Line::from(Span::styled(
@@ -1303,6 +1401,7 @@ fn render_ssh_guard(
                 theme::muted(),
             )));
             lines.push(Line::from(""));
+            hint_idx = Some(lines.len());
             lines.push(Line::from(Span::styled(
                 "[Enter / y] Confirm manually    [r] Rollback now",
                 theme::accent(),
@@ -1318,6 +1417,7 @@ fn render_ssh_guard(
                 theme::muted(),
             )));
             lines.push(Line::from(""));
+            hint_idx = Some(lines.len());
             lines.push(Line::from(Span::styled(
                 " Press Enter to continue",
                 theme::dim(),
@@ -1332,6 +1432,7 @@ fn render_ssh_guard(
                 " The previous SSH configuration was restored and the old port reopened.",
                 theme::muted(),
             )));
+            hint_idx = Some(lines.len());
             lines.push(Line::from(Span::styled(
                 " Press Enter to continue",
                 theme::dim(),
@@ -1340,7 +1441,28 @@ fn render_ssh_guard(
     }
     let height = ((lines.len() as u16) + 2).max(11).min(area.height.max(1));
     let modal_rect = centered_rect(area, width.min(area.width), height);
-    let inner = draw_modal_block(frame, modal_rect, title, border_style);
+    let inner = draw_modal_block(frame, modal_rect, title, border_style, app);
+    if let Some(idx) = hint_idx {
+        match modal.status {
+            SshGuardStatus::Active => register_hint_buttons(
+                app,
+                inner,
+                idx,
+                "[Enter / y] Confirm manually    [r] Rollback now",
+                &[
+                    ("[Enter / y] Confirm manually", "Enter"),
+                    ("[r] Rollback now", "r"),
+                ],
+            ),
+            _ => register_hint_buttons(
+                app,
+                inner,
+                idx,
+                " Press Enter to continue",
+                &[("Press Enter to continue", "Enter")],
+            ),
+        }
+    }
     frame.render_widget(
         Paragraph::new(lines)
             .style(theme::panel())
@@ -1366,6 +1488,7 @@ fn render_packages(
         modal_rect,
         "Packages — checkbox tree (TEMPER_PACKAGES)",
         theme::border_focus(),
+        app,
     );
     let inner_w = inner.width.saturating_sub(1).max(1) as usize;
     let rows = modal.rows();
@@ -1525,6 +1648,17 @@ fn render_packages(
     } else {
         "Space/click toggle • a all • n none • d remove custom • Space on + Add custom • Enter save • Esc cancel"
     };
+    register_hint_buttons(
+        app,
+        inner,
+        inner.height.saturating_sub(2) as usize,
+        hint_text,
+        if modal.adding_custom {
+            &[("Enter add", "Enter"), ("Esc cancel", "Esc")]
+        } else {
+            &[("Enter save", "Enter"), ("Esc cancel", "Esc")]
+        },
+    );
     frame.render_widget(
         Paragraph::new(Line::from(Span::styled(hint_text, theme::dim())))
             .style(theme::panel())
@@ -1546,7 +1680,7 @@ fn render_checklist(
         .clamp(area.width.min(54), area.width.min(92));
     let height = area.height.saturating_sub(2).max(12);
     let modal_rect = centered_rect(area, width.min(area.width), height.min(area.height));
-    let inner = draw_modal_block(frame, modal_rect, modal.title(), theme::border_focus());
+    let inner = draw_modal_block(frame, modal_rect, modal.title(), theme::border_focus(), app);
     let inner_w = inner.width.saturating_sub(1).max(1) as usize;
     let visible = inner.height.saturating_sub(4) as usize;
     let max_scroll = entries.len().saturating_sub(visible);
@@ -1623,12 +1757,16 @@ fn render_checklist(
         inner.width,
         1,
     );
+    let hint_text = "Space/Enter/click toggle • ↑↓ choose • Esc close";
+    register_hint_buttons(
+        app,
+        inner,
+        inner.height.saturating_sub(1) as usize,
+        hint_text,
+        &[("Esc close", "Esc")],
+    );
     frame.render_widget(
-        Paragraph::new(Line::from(Span::styled(
-            "Space/Enter/click toggle • ↑↓ choose • Esc close",
-            theme::dim(),
-        )))
-        .style(theme::panel()),
+        Paragraph::new(Line::from(Span::styled(hint_text, theme::dim()))).style(theme::panel()),
         hint,
     );
 }
@@ -1650,6 +1788,7 @@ fn render_commands(
         modal_rect,
         "Command Palette — Ctrl+K",
         theme::border_focus(),
+        app,
     );
     app.hitmap.add_scroll(inner, ScrollArea::CommandList);
     let inner_w = inner.width.saturating_sub(2).max(1) as usize;
@@ -1710,10 +1849,16 @@ fn render_commands(
             theme::muted(),
         )));
     }
-    lines.push(Line::from(Span::styled(
-        "Type to filter • ↑↓ choose • Enter run • Esc close",
-        theme::dim(),
-    )));
+    let hint = "Type to filter • ↑↓ choose • Enter run • Esc close";
+    let hint_idx = lines.len();
+    lines.push(Line::from(Span::styled(hint, theme::dim())));
+    register_hint_buttons(
+        app,
+        inner,
+        hint_idx,
+        hint,
+        &[("Enter run", "Enter"), ("Esc close", "Esc")],
+    );
     for (idx, line_y) in hit_rows {
         if (line_y as u16) < inner.height {
             app.hitmap.add(

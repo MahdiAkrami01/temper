@@ -152,8 +152,17 @@ impl TextInput {
 
     pub fn move_word_right(&mut self) {
         let mut idx = self.cursor;
+        // Skip the rest of the current word.
         while let Some(ch) = self.value[idx..].chars().next() {
             if ch.is_whitespace() {
+                break;
+            }
+            idx += ch.len_utf8();
+        }
+        // Readline-style: cross the whitespace so the cursor lands on the
+        // start of the next word instead of snapping back to this one.
+        while let Some(ch) = self.value[idx..].chars().next() {
+            if !ch.is_whitespace() {
                 break;
             }
             idx += ch.len_utf8();
@@ -544,14 +553,64 @@ mod tests {
         input.insert_str("abc def");
         input.home();
         input.move_word_right();
-        assert_eq!(&input.value()[input.cursor()..], " def");
+        assert_eq!(&input.value()[input.cursor()..], "def");
         input.kill_to_end();
-        assert_eq!(input.value(), "abc");
+        assert_eq!(input.value(), "abc ");
         input.insert_str(" def ghi");
         input.end();
         input.home();
         input.kill_to_end();
         assert_eq!(input.value(), "");
+    }
+
+    #[test]
+    fn move_word_right_crosses_whitespace_like_readline() {
+        let mut input = TextInput::new("alpha beta gamma");
+        input.home();
+        input.move_word_right();
+        assert_eq!(input.cursor(), 6);
+        assert_eq!(&input.value()[input.cursor()..], "beta gamma");
+        input.move_word_right();
+        assert_eq!(input.cursor(), 11);
+        assert_eq!(&input.value()[input.cursor()..], "gamma");
+        input.move_word_right();
+        assert_eq!(input.cursor(), input.value().len());
+        // A second move at the end is a no-op rather than panicking.
+        input.move_word_right();
+        assert_eq!(input.cursor(), input.value().len());
+
+        // Repeated words and runs of whitespace still advance one word at a time.
+        let mut repeated = TextInput::new("foo   foo\tfoo");
+        repeated.home();
+        repeated.move_word_right();
+        assert_eq!(&repeated.value()[repeated.cursor()..], "foo\tfoo");
+        repeated.move_word_right();
+        assert_eq!(&repeated.value()[repeated.cursor()..], "foo");
+        repeated.move_word_right();
+        assert_eq!(repeated.cursor(), repeated.value().len());
+
+        // Starting on whitespace skips straight to the next word.
+        let mut spaced = TextInput::new("one  two");
+        spaced.home();
+        spaced.move_right();
+        spaced.move_word_right();
+        assert_eq!(&spaced.value()[spaced.cursor()..], "two");
+    }
+
+    #[test]
+    fn move_word_right_is_utf8_safe() {
+        let mut input = TextInput::new("héllo wörld 🚀 end");
+        input.home();
+        input.move_word_right();
+        assert_eq!(&input.value()[input.cursor()..], "wörld 🚀 end");
+        assert!(input.value().is_char_boundary(input.cursor()));
+        input.move_word_right();
+        assert_eq!(&input.value()[input.cursor()..], "🚀 end");
+        assert!(input.value().is_char_boundary(input.cursor()));
+        input.move_word_right();
+        assert_eq!(&input.value()[input.cursor()..], "end");
+        input.move_word_right();
+        assert_eq!(input.cursor(), input.value().len());
     }
 
     #[test]
@@ -563,11 +622,15 @@ mod tests {
         assert_eq!(input.cursor(), input.value().len());
         input.home();
         input.move_word_right();
-        input.handle_paste(" big");
+        // Ctrl+→ crosses the space and lands on the next word.
+        assert_eq!(&input.value()[input.cursor()..], "world");
+        input.handle_paste("big ");
         assert_eq!(input.value(), "hello big world");
         // Newlines become spaces in single-line mode.
-        input.handle_paste("\nnext\r\nline");
-        assert_eq!(input.value(), "hello big next  line world");
+        let mut tail = TextInput::new("hello big world");
+        tail.end();
+        tail.handle_paste("\nnext\r\nline");
+        assert_eq!(tail.value(), "hello big world next  line");
     }
 
     #[test]

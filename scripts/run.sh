@@ -35,7 +35,7 @@ if [ "$tag" = "latest" ]; then
     probe="$(curl -sSL -o /dev/null -w '%{url_effective}' --retry 3 --connect-timeout 15 "https://github.com/$repo/releases/latest" 2>/dev/null || true)"
     probe="${probe##*/}"
   elif command -v wget >/dev/null 2>&1; then
-    probe="$(wget -q -S --spider "https://github.com/$repo/releases/latest" 2>&1 | sed -n 's/.*Location: *//p' | tail -n 1 | tr -d '\r' | sed 's#.*/##' || true)"
+    probe="$(wget -q -S --spider "https://github.com/$repo/releases/latest" 2>&1 | sed -n 's/.*[Ll]ocation:[[:space:]]*//p' | tail -n 1 | tr -d '\r' | sed 's#.*/##' || true)"
   fi
   case "$probe" in
     "" | latest | releases | download) probe="" ;;

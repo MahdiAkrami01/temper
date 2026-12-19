@@ -321,6 +321,11 @@ pub struct SetupState {
     pub selected_row: usize,
     pub tree_scroll: usize,
     pub module_scroll: usize,
+    /// Selection positions the scroll offsets were last synced to. Wheel
+    /// scrolling changes only the offsets, so comparing against these keeps a
+    /// render from snapping the viewport back to the selection every frame.
+    pub last_tree_row: usize,
+    pub last_module_pos: usize,
     pub collapsed: BTreeSet<String>,
     pub filter: String,
     pub filter_editing: bool,
@@ -334,6 +339,8 @@ impl Default for SetupState {
             selected_row: 0,
             tree_scroll: 0,
             module_scroll: 0,
+            last_tree_row: usize::MAX,
+            last_module_pos: usize::MAX,
             collapsed: BTreeSet::new(),
             filter: String::new(),
             filter_editing: false,
@@ -802,6 +809,9 @@ impl ConfigFile {
 pub struct ConfigState {
     pub file: ConfigFile,
     pub scroll: usize,
+    /// Last read of the selected file, refreshed on enter, toggle and reset
+    /// instead of hitting the disk on every frame.
+    pub content: String,
 }
 
 impl Default for ConfigState {
@@ -809,6 +819,7 @@ impl Default for ConfigState {
         Self {
             file: ConfigFile::Config,
             scroll: 0,
+            content: String::new(),
         }
     }
 }
@@ -818,6 +829,8 @@ pub struct RevertState {
     pub index: usize,
     pub selected: [bool; 9],
     pub purge_packages: bool,
+    /// Cached per-module "managed files present" state, refreshed on enter.
+    pub module_states: [bool; 9],
 }
 
 #[derive(Debug, Default)]
@@ -849,6 +862,9 @@ pub struct NetworkState {
     pub rx: Option<Receiver<crate::netinfo::NetworkSnapshot>>,
     pub selected: usize,
     pub scroll: usize,
+    /// Selection the scroll offset was last synced to; wheel scrolling leaves
+    /// the selection alone, so the viewport must not snap back to it.
+    pub last_selected: usize,
 }
 
 #[derive(Debug)]
@@ -932,6 +948,9 @@ pub const TOOL_ITEMS: &[(ToolKind, &str, &str)] = &[
 #[derive(Debug, Clone, Default)]
 pub struct QuickState {
     pub selected: usize,
+    /// Current values of `QUICK_FIELDS`, refreshed on enter and after each
+    /// change so rendering never re-reads the disk every frame.
+    pub values: Vec<String>,
 }
 
 pub const QUICK_FIELDS: &[(&str, &str, &str)] = &[
@@ -1449,6 +1468,29 @@ impl App {
         });
     }
 
+    fn refresh_revert_state(&mut self) {
+        for (idx, module) in MODULE_ORDER.iter().enumerate() {
+            self.revert.module_states[idx] = crate::uninstall::module_has_state(module);
+        }
+    }
+
+    fn refresh_config_view(&mut self) {
+        let path = self.config_view.file.path();
+        self.config_view.content = fs::read_to_string(&path).unwrap_or_default();
+    }
+
+    fn refresh_quick_values(&mut self) {
+        self.tools.quick.values = QUICK_FIELDS
+            .iter()
+            .map(|(field, _, _)| match *field {
+                // Never render a secret, and NTP is applied on keypress.
+                "password" => "(hidden)".to_string(),
+                "ntp" => "(keypress applies)".to_string(),
+                _ => self.quick_current_value(field),
+            })
+            .collect();
+    }
+
     fn refresh_vps(&mut self) {
         if self.tools.vps.rx.is_some() {
             return;
@@ -1778,6 +1820,7 @@ impl App {
             }
             Section::Revert => {
                 self.tools.active = Some(ToolKind::Revert);
+                self.refresh_revert_state();
             }
             Section::Tools => {
                 self.tools.active = None;
@@ -1792,6 +1835,7 @@ impl App {
             Section::Config => {
                 self.tools.active = Some(ToolKind::Config);
                 self.config_view.scroll = 0;
+                self.refresh_config_view();
             }
             Section::About => {}
         }
@@ -1893,6 +1937,10 @@ impl App {
                 open,
                 ..
             } => {
+                if group.id == "packages_packages" {
+                    self.open_packages();
+                    return;
+                }
                 if let Some(meta) = toggle {
                     if matches!(meta.kind, SettingKind::Bool) {
                         self.toggle_bool_key(meta.key);
@@ -1928,6 +1976,10 @@ impl App {
                 open,
                 ..
             } => {
+                if group.id == "packages_packages" {
+                    self.open_packages();
+                    return;
+                }
                 if let Some(meta) = toggle {
                     if matches!(meta.kind, SettingKind::Bool) {
                         self.toggle_bool_key(meta.key);
@@ -2212,21 +2264,10 @@ impl App {
                 self.setup.tree_scroll = next;
             }
             ScrollArea::SetupModules => {
-                let visible = self.visible_modules();
-                if !visible.is_empty() {
-                    let pos = visible
-                        .iter()
-                        .position(|i| *i == self.setup.module_idx)
-                        .unwrap_or(0);
-                    let next = if delta >= 0 {
-                        (pos + delta as usize).min(visible.len() - 1)
-                    } else {
-                        pos.saturating_sub(delta.unsigned_abs())
-                    };
-                    self.setup.module_idx = visible[next];
-                    self.setup.selected_row = 0;
-                    self.setup.tree_scroll = 0;
-                }
+                // Wheel scrolls the list viewport; it must not move the
+                // selection (which would fight the user's scrolling).
+                let next = self.scroll_clamped(self.setup.module_scroll, delta, area);
+                self.setup.module_scroll = next;
             }
             ScrollArea::Services => {
                 let len = self.services.rows.len();
@@ -2303,7 +2344,12 @@ impl App {
                     }
                 }
                 Some(ToolKind::Audit) => {
-                    let len = self.tools.audit.records.len();
+                    let len = crate::audit::filter(
+                        &self.tools.audit.records,
+                        "",
+                        self.tools.audit.filter,
+                    )
+                    .len();
                     if len > 0 {
                         let next = if delta >= 0 {
                             (self.tools.audit.selected + delta as usize).min(len - 1)
@@ -2559,23 +2605,25 @@ impl App {
             HitAction::OpenPresets => self.open_presets(),
             HitAction::OpenHelp => self.open_help(),
             HitAction::SetupModule(idx) => {
-                let visible = self.visible_modules();
-                if let Some(m) = visible.get(idx) {
-                    self.setup.module_idx = *m;
+                // `idx` is a real module index (the renderer walks
+                // MODULE_ORDER), never a position in the filtered list.
+                if MODULE_ORDER.get(idx).is_some() {
+                    self.setup.module_idx = idx;
                     self.setup.selected_row = 0;
                     self.setup.tree_scroll = 0;
+                    self.setup.focus = Focus::Tree;
                 }
             }
             HitAction::SetupModuleToggle(idx) => {
-                let visible = self.visible_modules();
-                if let Some(m) = visible.get(idx).copied() {
-                    self.setup.module_idx = m;
-                    self.selected[m] = !self.selected[m];
+                if MODULE_ORDER.get(idx).is_some() {
+                    self.setup.module_idx = idx;
+                    self.selected[idx] = !self.selected[idx];
                 }
             }
             HitAction::SetupRow(idx) => {
                 if idx < self.current_tree_rows().len() {
                     self.setup.selected_row = idx;
+                    self.setup.focus = Focus::Tree;
                 }
             }
             HitAction::ServiceRow(idx) => {
@@ -3065,6 +3113,7 @@ impl App {
                     match config::delete_state(false) {
                         Ok(()) => {
                             self.state_loaded = false;
+                            self.refresh_config_view();
                             self.set_status(
                                 "Deleted saved config; next run starts from defaults",
                                 StatusKind::Ok,
@@ -3724,6 +3773,7 @@ impl App {
         match kind {
             ToolKind::Quick => {
                 self.quick_prefill_selected();
+                self.refresh_quick_values();
             }
             ToolKind::Cron => {
                 self.tools.cron.selected = 0;
@@ -3749,7 +3799,8 @@ impl App {
                 self.tools.audit.selected = 0;
                 self.tools.audit.scroll = 0;
             }
-            ToolKind::Revert | ToolKind::Config => {}
+            ToolKind::Revert => self.refresh_revert_state(),
+            ToolKind::Config => self.refresh_config_view(),
             ToolKind::Update => {
                 self.tools.update.checking = false;
                 self.tools.update.installing = false;
@@ -3914,6 +3965,7 @@ impl App {
             }
             Err(e) => self.set_status(format!("{} failed: {}", field, e), StatusKind::Error),
         }
+        self.refresh_quick_values();
     }
 
     fn key_cron(&mut self, key: KeyEvent) {
@@ -4233,6 +4285,7 @@ impl App {
             KeyCode::Tab | KeyCode::Char('m') => {
                 self.config_view.file = self.config_view.file.toggle();
                 self.config_view.scroll = 0;
+                self.refresh_config_view();
             }
             KeyCode::Char('d') => {
                 let path = config::default_state_path();
@@ -4580,6 +4633,11 @@ impl App {
         let full_uninstall = finished.full_uninstall;
         self.last_run = Some(finished.clone());
         self.runner = None;
+        // A run may have changed files, packages and saved config: drop the
+        // cached views so the next frame shows the real state.
+        self.refresh_revert_state();
+        self.refresh_quick_values();
+        self.refresh_config_view();
         self.active_tab = Tab::System;
         self.section = Section::Health;
         self.system_state.subview = 1;

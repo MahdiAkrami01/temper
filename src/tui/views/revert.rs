@@ -5,7 +5,6 @@ use crate::tui::app::App;
 use crate::tui::hitmap::{HitAction, ScrollArea};
 use crate::tui::meta;
 use crate::tui::theme;
-use crate::uninstall;
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Paragraph};
@@ -31,7 +30,7 @@ pub fn render(frame: &mut Frame, area: Rect, app: &mut App) {
     let g = app.glyphs;
     for (idx, module) in MODULE_ORDER.iter().enumerate() {
         let selected = app.revert.selected[idx];
-        let has_state = uninstall::module_has_state(module);
+        let has_state = app.revert.module_states[idx];
         let info = meta::module_info(module);
         let focused = app.revert.index == idx;
         let mark = if selected {
