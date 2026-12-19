@@ -12,14 +12,6 @@ impl Glyphs {
         }
     }
 
-    pub fn flame(self) -> &'static str {
-        if self.utf8 {
-            "◆"
-        } else {
-            "*"
-        }
-    }
-
     pub fn box_checked(self) -> &'static str {
         if self.utf8 {
             "[✓]"
@@ -96,25 +88,6 @@ impl Glyphs {
         }
     }
 
-    pub fn module_emoji(self, module: &str) -> &'static str {
-        if !self.utf8 {
-            return "";
-        }
-        // Single-cell text glyphs only: wide color emoji break alignment.
-        match module {
-            "proxy" => "⇄ ",
-            "system" => "⚙ ",
-            "packages" => "▦ ",
-            "memory" => "▤ ",
-            "tuned" => "▲ ",
-            "systemd" => "≡ ",
-            "ssh" => "⌁ ",
-            "security" => "▣ ",
-            "containers" => "◉ ",
-            _ => "",
-        }
-    }
-
     pub fn scrollbar(self, pos: usize, total: usize, visible: usize) -> String {
         if total <= visible || visible == 0 {
             return String::new();
@@ -147,44 +120,17 @@ mod tests {
     #[test]
     fn glyphs_have_ascii_fallback() {
         let ascii = Glyphs { utf8: false };
-        assert_eq!(ascii.flame(), "*");
         assert_eq!(ascii.tree_open(), "v");
         assert_eq!(ascii.branch_mid(), "|-");
         assert_eq!(ascii.radio_selected(), "(*)");
-        assert_eq!(ascii.module_emoji("ssh"), "");
     }
 
     #[test]
-    fn navigation_glyphs_are_uniformly_single_cell() {
-        use crate::tui::app::Section;
+    fn tree_glyphs_are_uniformly_single_cell() {
         use unicode_width::UnicodeWidthStr;
         let g = Glyphs { utf8: true };
-        for module in [
-            "proxy",
-            "system",
-            "packages",
-            "memory",
-            "tuned",
-            "systemd",
-            "ssh",
-            "security",
-            "containers",
-        ] {
-            // One cell for the glyph plus one for the trailing space.
-            assert_eq!(
-                UnicodeWidthStr::width(g.module_emoji(module)),
-                2,
-                "{module}"
-            );
-        }
-        for section in Section::ALL {
-            assert!(
-                UnicodeWidthStr::width(section.icon(true)) <= 1,
-                "{:?}",
-                section
-            );
-        }
-        assert_eq!(UnicodeWidthStr::width(g.flame()), 1);
+        assert_eq!(UnicodeWidthStr::width(g.tree_open()), 1);
+        assert_eq!(UnicodeWidthStr::width(g.tree_closed()), 1);
         assert_eq!(UnicodeWidthStr::width(g.branch_mid()), 2);
         assert_eq!(UnicodeWidthStr::width(g.branch_last()), 2);
     }

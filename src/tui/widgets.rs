@@ -3,9 +3,7 @@
 pub mod input;
 
 use crate::sys::{hostname, metrics};
-use crate::tui::app::{
-    App, Overlay, PackageRow, Section, SshGuardStatus, StatusKind, Tab, ToolKind,
-};
+use crate::tui::app::{App, Overlay, PackageRow, Section, SshGuardStatus, StatusKind};
 use crate::tui::hitmap::{HitAction, ScrollArea};
 use crate::tui::meta::{self, SettingKind};
 use crate::tui::theme;
@@ -47,6 +45,18 @@ pub fn wrap_text(text: &str, width: usize) -> Vec<String> {
 /// for rendering, so hitboxes and padding line up with what is on screen.
 pub fn display_width(text: &str) -> usize {
     UnicodeWidthStr::width(text)
+}
+
+/// Inset a block's inner rect by uniform horizontal padding (1 cell left & right).
+pub fn padded_inner(block: &Block<'_>, area: Rect) -> Rect {
+    let inner = block.inner(area);
+    let h = if inner.width >= 4 { 1 } else { 0 };
+    Rect::new(
+        inner.x + h,
+        inner.y,
+        inner.width.saturating_sub(h * 2),
+        inner.height,
+    )
 }
 
 fn truncate_width(text: &str, max: usize) -> String {
@@ -102,42 +112,35 @@ pub fn render_header(frame: &mut Frame, area: Rect, app: &mut App) {
         .borders(Borders::ALL)
         .border_style(theme::border_focus())
         .style(theme::base());
-    let inner = block.inner(area);
+    let inner = padded_inner(&block, area);
     frame.render_widget(block, area);
     if inner.height == 0 || inner.width == 0 {
         return;
     }
     let width = inner.width as usize;
     let g = app.glyphs;
-    let left = format!("{} temper v{}", g.flame(), env!("CARGO_PKG_VERSION"));
+    let left = format!("temper v{}", env!("CARGO_PKG_VERSION"));
     let crumb = format!("{} › {}", app.section.group(), app.section.title());
     let preset = app.settings.preset_name.trim().to_string();
     let preset_pill = if preset.is_empty() {
         String::new()
     } else if g.utf8 {
-        format!(" 🏷 {} ", preset)
+        format!("🏷 {} ", preset)
     } else {
-        format!(" [{}] ", preset)
+        format!("[{}] ", preset)
     };
-    // Never let a long preset name crowd out the OS/host and About actions.
     let preset_pill = truncate_width(&preset_pill, (width / 3).max(8));
-    let os = app.env.os_short_label();
-    let host = hostname();
-    let sep = format!(" {} ", g.bullet());
-    let mut right = format!("{}{}{}", os, sep, host);
-    let about = " [i] About";
+    let about = "[i] About";
     let about_w = display_width(about);
     let dry = if app.dry_run { " [DRY-RUN]" } else { "" };
-    let fixed_left = display_width(&left) + display_width(dry) + display_width(&crumb) + 2;
-    let fixed_pill = display_width(&preset_pill);
-    let pill_sep = usize::from(!preset_pill.is_empty());
-    let max_right = width.saturating_sub(fixed_left + fixed_pill + pill_sep + about_w + 1);
-    if display_width(&right) > max_right {
-        right = truncate_width(&right, max_right);
-    }
-    let right_len = display_width(&right);
-    let used = fixed_left + fixed_pill + pill_sep + right_len + about_w;
-    let gap = width.saturating_sub(used).max(1);
+    let left_w = display_width(&left) + display_width(dry) + 2 + display_width(&crumb);
+    let pill_w = display_width(&preset_pill);
+    let right_w = if pill_w == 0 {
+        about_w
+    } else {
+        pill_w + 1 + about_w
+    };
+    let gap = width.saturating_sub(left_w + right_w).max(1);
     let left_style = Style::default()
         .fg(theme::ACCENT)
         .bg(theme::BG)
@@ -154,8 +157,8 @@ pub fn render_header(frame: &mut Frame, area: Rect, app: &mut App) {
     }
     spans.push(Span::styled("  ", theme::dim()));
     spans.push(Span::styled(crumb, theme::bold()));
+    spans.push(Span::styled(" ".repeat(gap), theme::base()));
     if !preset_pill.is_empty() {
-        spans.push(Span::styled(" ".repeat(gap.max(1)), theme::base()));
         spans.push(Span::styled(
             preset_pill,
             Style::default()
@@ -164,16 +167,15 @@ pub fn render_header(frame: &mut Frame, area: Rect, app: &mut App) {
                 .add_modifier(Modifier::BOLD),
         ));
         spans.push(Span::styled(" ", theme::base()));
-    } else {
-        spans.push(Span::styled(" ".repeat(gap), theme::base()));
-    }
-    if !right.is_empty() {
-        spans.push(Span::styled(right, theme::muted()));
     }
     spans.push(Span::styled(about, theme::accent()));
-    let about_x = inner.x + inner.width.saturating_sub(about_w as u16);
     app.hitmap.add(
-        Rect::new(about_x, inner.y, about_w as u16, 1),
+        Rect::new(
+            inner.x + inner.width.saturating_sub(about_w as u16),
+            inner.y,
+            about_w as u16,
+            1,
+        ),
         HitAction::Section(Section::About),
     );
     frame.render_widget(
@@ -188,12 +190,7 @@ fn sidebar_child_text(g: crate::tui::glyphs::Glyphs, section: Section, last: boo
     } else {
         g.branch_mid()
     };
-    let icon = section.icon(g.utf8);
-    if icon.is_empty() {
-        format!("   {} {}", connector, section.title())
-    } else {
-        format!("   {} {} {}", connector, icon, section.title())
-    }
+    format!("  {} {}", connector, section.title())
 }
 
 pub fn render_sidebar(frame: &mut Frame, area: Rect, app: &mut App) {
@@ -215,7 +212,7 @@ pub fn render_sidebar(frame: &mut Frame, area: Rect, app: &mut App) {
         })
         .style(theme::base())
         .title(Span::styled(title, theme::accent()));
-    let inner = block.inner(area);
+    let inner = padded_inner(&block, area);
     frame.render_widget(block, area);
     app.hitmap.add(
         Rect::new(area.x, area.y, area.width.min(3), 1),
@@ -250,13 +247,7 @@ pub fn render_sidebar(frame: &mut Frame, area: Rect, app: &mut App) {
             } else {
                 theme::muted()
             };
-            let icon = section.icon(g.utf8);
-            let text = if icon.is_empty() {
-                section.title().chars().next().unwrap_or('?').to_string()
-            } else {
-                icon.to_string()
-            };
-            lines.push(Line::from(Span::styled(format!(" {}", text), style)));
+            lines.push(Line::from(Span::styled(section.short(), style)));
             app.hitmap.add(
                 Rect::new(inner.x, inner.y + (i - start) as u16, inner.width, 1),
                 HitAction::Section(*section),
@@ -284,7 +275,7 @@ pub fn render_sidebar(frame: &mut Frame, area: Rect, app: &mut App) {
             } else {
                 g.tree_open()
             };
-            let text = truncate_width(&format!(" {} {}", arrow, label), width);
+            let text = truncate_width(&format!("{} {}", arrow, label), width);
             let style = if cursor {
                 theme::selected()
             } else {
@@ -338,101 +329,31 @@ struct SubTab {
 }
 
 fn subtab_specs(app: &App) -> Vec<SubTab> {
-    match app.active_tab {
-        Tab::System => ["Overview", "Health", "Processes"]
+    // Only a single sidebar item with several internal views gets a sub-tab
+    // bar. Sidebar siblings (Dashboard/Health/Processes, Firewall, SSH, the
+    // tools) are never duplicated here.
+    match app.section {
+        Section::Network => ["Interfaces", "Ports", "Connections"]
             .iter()
             .enumerate()
             .map(|(i, label)| SubTab {
                 label: (*label).to_string(),
-                active: app.section
-                    == match i {
-                        0 => Section::Dashboard,
-                        1 => Section::Health,
-                        _ => Section::Processes,
-                    },
-                action: HitAction::SystemSubview(i),
+                active: app.network.subview == i,
+                action: HitAction::NetworkSubview(i),
             })
             .collect(),
-        Tab::Setup => vec![
-            SubTab {
-                label: "Modules".into(),
-                active: app.setup.focus == crate::tui::app::Focus::Modules,
-                action: HitAction::SetupSubtab(0),
-            },
-            SubTab {
-                label: "Settings".into(),
-                active: app.setup.focus == crate::tui::app::Focus::Tree,
-                action: HitAction::SetupSubtab(1),
-            },
-        ],
-        Tab::Services => vec![SubTab {
-            label: "Systemd Units".into(),
-            active: true,
-            action: HitAction::Section(Section::Services),
-        }],
-        Tab::Network => match app.section {
-            Section::Firewall => vec![SubTab {
-                label: "Firewall".into(),
-                active: true,
-                action: HitAction::NetworkSubview(3),
-            }],
-            Section::Ssh => vec![SubTab {
-                label: "SSH Logins".into(),
-                active: true,
-                action: HitAction::NetworkSubview(4),
-            }],
-            _ => ["Interfaces", "Ports", "Connections"]
-                .iter()
-                .enumerate()
-                .map(|(i, label)| SubTab {
-                    label: (*label).to_string(),
-                    active: app.network.subview == i,
-                    action: HitAction::NetworkSubview(i),
-                })
-                .collect(),
-        },
-        Tab::Logs => {
-            if app.logs.sources.is_empty() {
-                vec![SubTab {
-                    label: "Logs".into(),
-                    active: true,
-                    action: HitAction::Noop,
-                }]
-            } else {
-                app.logs
-                    .sources
-                    .iter()
-                    .enumerate()
-                    .map(|(i, src)| SubTab {
-                        label: src.label(),
-                        active: app.logs.source_idx == i,
-                        action: HitAction::LogsSource(i),
-                    })
-                    .collect()
-            }
-        }
-        Tab::Tools => {
-            let label = match app.tools.active {
-                None => "Menu",
-                Some(ToolKind::Quick) => "Host & Time",
-                Some(ToolKind::Cron) => "Cron Jobs",
-                Some(ToolKind::Cleanup) => "Disk Cleanup",
-                Some(ToolKind::Vps) => "VPS Diagnostics",
-                Some(ToolKind::Revert) => "Revert / Uninstall",
-                Some(ToolKind::Config) => "Config & Manifest",
-                Some(ToolKind::Audit) => "Audit Trail",
-            };
-            vec![SubTab {
-                label: label.into(),
-                active: true,
-                action: HitAction::Noop,
-            }]
-        }
-        Tab::About => vec![SubTab {
-            label: "About".into(),
-            active: true,
-            action: HitAction::Section(Section::About),
-        }],
+        Section::Logs => app
+            .logs
+            .sources
+            .iter()
+            .enumerate()
+            .map(|(i, src)| SubTab {
+                label: src.label(),
+                active: app.logs.source_idx == i,
+                action: HitAction::LogsSource(i),
+            })
+            .collect(),
+        _ => Vec::new(),
     }
 }
 
@@ -457,7 +378,7 @@ pub fn render_subtabs(frame: &mut Frame, area: Rect, app: &mut App) {
         .borders(Borders::ALL)
         .border_style(app.content_border())
         .style(theme::base());
-    let inner = block.inner(area);
+    let inner = padded_inner(&block, area);
     frame.render_widget(block, area);
     if inner.width == 0 || inner.height == 0 {
         return;
@@ -476,7 +397,7 @@ pub fn render_subtabs(frame: &mut Frame, area: Rect, app: &mut App) {
             spans.push(Span::styled(sep, theme::dim()));
             col += sep_w;
         }
-        let label = format!(" {} ", spec.label);
+        let label = format!("{} ", spec.label);
         let w = display_width(&label);
         if col + w > max_cols {
             let remaining = max_cols.saturating_sub(col);
@@ -523,135 +444,6 @@ pub fn render_subtabs(frame: &mut Frame, area: Rect, app: &mut App) {
     );
 }
 
-fn footer_hints(app: &App) -> Vec<(&'static str, &'static str)> {
-    match app.active_tab {
-        Tab::System => vec![
-            ("Ctrl+K", "Commands"),
-            ("←→", "Sub-view"),
-            ("↑↓", "Scroll"),
-            ("r", "Refresh"),
-            ("?", "Help"),
-            ("q", "Quit"),
-        ],
-        Tab::Setup => vec![
-            ("Ctrl+K", "Commands"),
-            ("Space", "Toggle"),
-            ("Enter", "Edit"),
-            ("Tab", "Pane"),
-            ("/", "Filter"),
-            ("p", "Presets"),
-            ("k", "Packages"),
-            ("t", "Proxy targets"),
-            ("r", "Run"),
-            ("?", "Help"),
-            ("q", "Quit"),
-        ],
-        Tab::Services => vec![
-            ("Ctrl+K", "Commands"),
-            ("↑↓", "Select"),
-            ("s", "Start/Stop"),
-            ("e", "Enable/Disable"),
-            ("R", "Restart"),
-            ("r", "Refresh"),
-            ("?", "Help"),
-            ("q", "Quit"),
-        ],
-        Tab::Network => vec![
-            ("Ctrl+K", "Commands"),
-            ("←→", "Section"),
-            ("↑↓", "Select"),
-            ("d", "Del rule"),
-            ("b", "Ban IP"),
-            ("p", "Firewall presets"),
-            ("r", "Refresh"),
-            ("?", "Help"),
-            ("q", "Quit"),
-        ],
-        Tab::Logs => vec![
-            ("Ctrl+K", "Commands"),
-            ("←→", "Source"),
-            ("f", "Severity"),
-            ("↑↓", "Scroll"),
-            ("r", "Refresh"),
-            ("?", "Help"),
-            ("q", "Quit"),
-        ],
-        Tab::Tools => match app.tools.active {
-            Some(ToolKind::Cleanup) => vec![
-                ("Space", "Toggle"),
-                ("a", "All"),
-                ("n", "None"),
-                ("Enter", "Review"),
-                ("r", "Rescan"),
-                ("Esc", "Back"),
-                ("?", "Help"),
-                ("q", "Quit"),
-            ],
-            Some(ToolKind::Revert) => vec![
-                ("Space", "Toggle"),
-                ("r", "Review"),
-                ("u", "Uninstall"),
-                ("p", "Purge pkgs"),
-                ("Esc", "Back"),
-                ("?", "Help"),
-                ("q", "Quit"),
-            ],
-            Some(ToolKind::Config) => vec![
-                ("Tab", "File"),
-                ("d", "Reset config"),
-                ("↑↓", "Scroll"),
-                ("Esc", "Back"),
-                ("?", "Help"),
-                ("q", "Quit"),
-            ],
-            Some(ToolKind::Audit) => vec![
-                ("↑↓", "Select"),
-                ("f", "Filter"),
-                ("r", "Refresh"),
-                ("Esc", "Back"),
-                ("?", "Help"),
-                ("q", "Quit"),
-            ],
-            Some(ToolKind::Vps) => vec![
-                ("↑↓", "Scroll"),
-                ("r", "Refresh"),
-                ("Esc", "Back"),
-                ("?", "Help"),
-                ("q", "Quit"),
-            ],
-            Some(ToolKind::Quick) => vec![
-                ("↑↓", "Select"),
-                ("Enter", "Edit"),
-                ("r", "Refresh"),
-                ("Esc", "Back"),
-                ("?", "Help"),
-                ("q", "Quit"),
-            ],
-            Some(ToolKind::Cron) => vec![
-                ("↑↓", "Select"),
-                ("r", "Refresh"),
-                ("Esc", "Back"),
-                ("?", "Help"),
-                ("q", "Quit"),
-            ],
-            _ => vec![
-                ("Ctrl+K", "Commands"),
-                ("↑↓", "Select"),
-                ("Enter", "Open"),
-                ("?", "Help"),
-                ("q", "Quit"),
-            ],
-        },
-        Tab::About => vec![
-            ("Ctrl+K", "Commands"),
-            ("u", "Check updates"),
-            ("U", "Install update"),
-            ("?", "Help"),
-            ("q", "Quit"),
-        ],
-    }
-}
-
 fn status_style(kind: StatusKind) -> Style {
     match kind {
         StatusKind::Info => theme::accent(),
@@ -659,98 +451,6 @@ fn status_style(kind: StatusKind) -> Style {
         StatusKind::Warn => theme::warn(),
         StatusKind::Error => theme::err(),
     }
-}
-
-fn footer_key_parts(key: &str) -> Vec<&str> {
-    match key {
-        "←→" => vec!["←", "→"],
-        "↑↓" => vec!["↑", "↓"],
-        "PgUp/PgDn" => vec!["PgUp", "PgDn"],
-        _ => vec![key],
-    }
-}
-
-pub fn render_footer(frame: &mut Frame, area: Rect, app: &mut App) {
-    if area.width == 0 || area.height == 0 {
-        return;
-    }
-    let hints = if app.runner.is_some() {
-        vec![
-            ("↑↓", "Scroll log"),
-            ("PgUp/PgDn", "Page"),
-            ("Ctrl+C", "Quit"),
-        ]
-    } else {
-        footer_hints(app)
-    };
-    let width = area.width as usize;
-    let mut spans: Vec<Span> = Vec::new();
-    let mut col = 0usize;
-    for (key, label) in hints {
-        let key_text = format!("[{}]", key);
-        let label_text = format!(" {}  ", label);
-        let need = display_width(&key_text) + display_width(&label_text);
-        if col + need > width {
-            break;
-        }
-        let key_w = display_width(&key_text) as u16;
-        let parts = footer_key_parts(key);
-        let seg = key_w / parts.len().max(1) as u16;
-        for (i, part) in parts.iter().enumerate() {
-            let x = area.x + col as u16 + (i as u16 * seg);
-            let w = if i + 1 == parts.len() {
-                key_w - seg * i as u16
-            } else {
-                seg
-            };
-            app.hitmap.add(
-                Rect::new(x, area.y, w, 1),
-                if *part == "?" {
-                    HitAction::OpenHelp
-                } else {
-                    HitAction::FooterKey(part.to_string())
-                },
-            );
-        }
-        spans.push(Span::styled(key_text, theme::accent()));
-        spans.push(Span::styled(label_text, theme::muted()));
-        col += need;
-    }
-    if app.runner.is_none() {
-        let key_text = "[i]";
-        let label_text = " About  ";
-        let need = display_width(key_text) + display_width(label_text);
-        if col + need <= width {
-            app.hitmap.add(
-                Rect::new(
-                    area.x + col as u16,
-                    area.y,
-                    display_width(key_text) as u16,
-                    1,
-                ),
-                HitAction::Section(Section::About),
-            );
-            spans.push(Span::styled(key_text, theme::accent()));
-            spans.push(Span::styled(label_text, theme::muted()));
-            col += need;
-        }
-    }
-    if let Some(msg) = &app.status {
-        let sep = " │ ";
-        let sep_w = display_width(sep);
-        let room = width.saturating_sub(col + sep_w);
-        if room > 2 {
-            spans.push(Span::styled(sep, theme::dim()));
-            spans.push(Span::styled(
-                truncate_width(&msg.text, room),
-                status_style(msg.kind),
-            ));
-        }
-    }
-    frame.render_widget(
-        Paragraph::new(Line::from(spans)).style(theme::base()),
-        Rect::new(area.x, area.y, area.width, 1),
-    );
 }
 
 fn level_style(pct: f32) -> Style {
@@ -761,8 +461,8 @@ fn level_style(pct: f32) -> Style {
     }
 }
 
-/// Always-visible telemetry strip: CPU, RAM, disk, load and throughput.
-/// Segments are dropped on narrow terminals, with the least important first.
+/// Always-visible htop-style telemetry strip. CPU, RAM and Disk share the
+/// same meter shape; OS • hostname (or a status toast) is right-aligned.
 pub fn render_telemetry(frame: &mut Frame, area: Rect, app: &App) {
     if area.width == 0 || area.height == 0 {
         return;
@@ -770,20 +470,37 @@ pub fn render_telemetry(frame: &mut Frame, area: Rect, app: &App) {
     let g = app.glyphs;
     let snap = metrics::snapshot();
     let width = area.width as usize;
-    let compact = width < 90;
     let sep = if g.utf8 { " │ " } else { " | " };
-    let mut spans: Vec<Span<'static>> = Vec::new();
+    let sep_w = display_width(sep);
+
+    // Right side: an active status message wins over the host label.
+    let (right_text, right_style) = match &app.status {
+        Some(msg) => (
+            truncate_width(&msg.text, (width / 2).max(8)),
+            status_style(msg.kind),
+        ),
+        None => (
+            truncate_width(
+                &format!("{} {} {}", app.env.os_short_label(), g.bullet(), hostname()),
+                (width / 3).max(8),
+            ),
+            theme::muted(),
+        ),
+    };
+    let right_w = display_width(&right_text);
+    let budget = width.saturating_sub(right_w + 2);
+
+    let mut spans: Vec<Span> = Vec::new();
     let mut used = 0usize;
-    let push = |spans: &mut Vec<Span<'static>>, used: &mut usize, text: String, style: Style| {
+    let push = |text: String, style: Style, spans: &mut Vec<Span>, used: &mut usize| -> bool {
         let w = display_width(&text);
         if !spans.is_empty() {
-            let sep_w = display_width(sep);
-            if *used + sep_w + w > width {
+            if *used + sep_w + w > budget {
                 return false;
             }
             spans.push(Span::styled(sep, theme::dim()));
             *used += sep_w;
-        } else if w > width {
+        } else if w > budget {
             return false;
         }
         spans.push(Span::styled(text, style));
@@ -792,66 +509,57 @@ pub fn render_telemetry(frame: &mut Frame, area: Rect, app: &App) {
     };
 
     let cpu = format!("CPU {} {:.0}%", metrics::bar(snap.cpu_pct, 6), snap.cpu_pct);
-    let ram = if compact {
-        format!("RAM {:.0}%", snap.ram_pct)
-    } else if snap.ram_total_mb > 0 {
+    let ram = if snap.ram_total_mb > 0 {
         format!(
-            "RAM {:.1}/{:.1}G {:.0}%",
+            "RAM {} {:.1}/{:.1}G {:.0}%",
+            metrics::bar(snap.ram_pct, 6),
             snap.ram_used_mb as f64 / 1024.0,
             snap.ram_total_mb as f64 / 1024.0,
             snap.ram_pct
         )
     } else {
-        format!("RAM {:.0}%", snap.ram_pct)
+        format!("RAM {} {:.0}%", metrics::bar(snap.ram_pct, 6), snap.ram_pct)
     };
-    let disk = if compact {
-        format!("Disk {:.0}%", snap.disk_pct)
-    } else if snap.disk_total_gb > 0.0 {
+    let disk = if snap.disk_total_gb > 0.0 {
         format!(
-            "Disk {:.0}/{:.0}G {:.0}%",
-            snap.disk_used_gb, snap.disk_total_gb, snap.disk_pct
+            "Disk {} {:.0}/{:.0}G {:.0}%",
+            metrics::bar(snap.disk_pct, 6),
+            snap.disk_used_gb,
+            snap.disk_total_gb,
+            snap.disk_pct
         )
     } else {
-        format!("Disk {:.0}%", snap.disk_pct)
+        format!(
+            "Disk {} {:.0}%",
+            metrics::bar(snap.disk_pct, 6),
+            snap.disk_pct
+        )
     };
     let load = format!("Load {:.2}", snap.load1);
     let net = format!(
-        "Net ↓{} ↑{}",
+        "↓{} ↑{}",
         metrics::format_rate(snap.rx_bps),
         metrics::format_rate(snap.tx_bps)
     );
 
-    let mut ok = push(&mut spans, &mut used, cpu, level_style(snap.cpu_pct));
-    if ok {
-        ok = push(&mut spans, &mut used, ram, level_style(snap.ram_pct));
+    push(cpu, level_style(snap.cpu_pct), &mut spans, &mut used);
+    push(ram, level_style(snap.ram_pct), &mut spans, &mut used);
+    push(disk, level_style(snap.disk_pct), &mut spans, &mut used);
+    push(load, theme::muted(), &mut spans, &mut used);
+    push(net, theme::muted(), &mut spans, &mut used);
+
+    // One background color for every span plus the filler: no two-tone tail.
+    if right_w > 0 && used < width {
+        let pad = width.saturating_sub(used + right_w);
+        spans.push(Span::styled(" ".repeat(pad), theme::base()));
+        spans.push(Span::styled(right_text, right_style));
+    } else {
+        spans.push(Span::styled(
+            " ".repeat(width.saturating_sub(used)),
+            theme::base(),
+        ));
     }
-    if ok {
-        ok = push(&mut spans, &mut used, disk, level_style(snap.disk_pct));
-    }
-    if ok && snap.steal_pct >= 5.0 {
-        let style = if snap.steal_pct > 85.0 {
-            theme::err()
-        } else {
-            theme::warn()
-        };
-        ok = push(
-            &mut spans,
-            &mut used,
-            format!("ST:{:.0}%", snap.steal_pct),
-            style,
-        );
-    }
-    if ok && !compact {
-        ok = push(&mut spans, &mut used, load, theme::muted());
-    }
-    if ok && !compact {
-        push(&mut spans, &mut used, net, theme::muted());
-    }
-    spans.insert(0, Span::styled(" ", theme::panel()));
-    frame.render_widget(
-        Paragraph::new(Line::from(spans)).style(theme::panel()),
-        Rect::new(area.x, area.y, area.width, 1),
-    );
+    frame.render_widget(Paragraph::new(Line::from(spans)).style(theme::base()), area);
 }
 
 pub fn render_bottom(frame: &mut Frame, area: Rect, app: &mut App) {
@@ -862,24 +570,12 @@ pub fn render_bottom(frame: &mut Frame, area: Rect, app: &mut App) {
         .borders(Borders::ALL)
         .border_style(theme::border())
         .style(theme::base());
-    let inner = block.inner(area);
+    let inner = padded_inner(&block, area);
     frame.render_widget(block, area);
     if inner.height == 0 || inner.width == 0 {
         return;
     }
-    let telemetry = Rect::new(inner.x, inner.y, inner.width, 1);
-    render_telemetry(frame, telemetry, app);
-    if inner.height > 1 {
-        // Leave the row between telemetry and hints empty: the telemetry strip
-        // sits on its own panel band, the key hints on the base row below.
-        let footer_y = if inner.height > 2 {
-            inner.y + inner.height - 1
-        } else {
-            inner.y + 1
-        };
-        let footer = Rect::new(inner.x, footer_y, inner.width, 1);
-        render_footer(frame, footer, app);
-    }
+    render_telemetry(frame, inner, app);
 }
 
 fn centered_rect(area: Rect, width: u16, height: u16) -> Rect {
@@ -903,7 +599,7 @@ fn draw_modal_block(
         .border_style(border_style)
         .style(theme::panel())
         .title(Span::styled(format!(" {} ", title), theme::accent()));
-    let inner = block.inner(area);
+    let inner = padded_inner(&block, area);
     frame.render_widget(block, area);
     // The modal body is not a backdrop: clicking it must do nothing, while a
     // click outside closes/cancels through the backdrop registered below.
@@ -1073,7 +769,7 @@ fn render_select(
             ""
         };
         let line_idx = lines.len();
-        let text = format!(" {} {}{}", radio, opt.label, default_tag);
+        let text = format!("{} {}{}", radio, opt.label, default_tag);
         let style = if selected {
             theme::selected()
         } else {
@@ -1092,7 +788,7 @@ fn render_select(
     }
     lines.push(Line::from(""));
     lines.push(Line::from(Span::styled(
-        format!(" Env: {}  •  Default: {}", modal.meta.env, default),
+        format!("Env: {}  •  Default: {}", modal.meta.env, default),
         theme::muted(),
     )));
     let hint = "↑↓/click choose • Enter select • Esc cancel";
@@ -1167,7 +863,7 @@ fn render_presets(
         };
         offsets.push((idx, lines.len()));
         lines.push(Line::from(vec![
-            Span::styled(format!(" {} ", radio), style),
+            Span::styled(format!("{} ", radio), style),
             Span::styled(preset.name, style),
         ]));
         for wrapped in wrap_text(preset.desc, inner_w.saturating_sub(4)) {
@@ -1462,7 +1158,7 @@ fn render_ssh_guard(
     let ss = remaining % 60;
     let mut lines: Vec<Line> = Vec::new();
     lines.push(Line::from(vec![
-        Span::styled(" New SSH port: ", theme::muted()),
+        Span::styled("New SSH port: ", theme::muted()),
         Span::styled(modal.port.clone(), theme::bold()),
         Span::styled("    User: ", theme::muted()),
         Span::styled(modal.user.clone(), theme::bold()),
@@ -1472,21 +1168,21 @@ fn render_ssh_guard(
     match modal.status {
         SshGuardStatus::Active => {
             lines.push(Line::from(Span::styled(
-                format!(" ⏱  Rollback in {:02}:{:02}", mm, ss),
+                format!("Rollback in {:02}:{:02}", mm, ss),
                 Style::default()
                     .fg(theme::WARN)
                     .add_modifier(Modifier::BOLD),
             )));
             lines.push(Line::from(Span::styled(
-                " Log in from a second terminal now to verify the new SSH port.",
+                "Log in from a second terminal now to verify the new SSH port.",
                 theme::base(),
             )));
             lines.push(Line::from(Span::styled(
-                " A successful login disarms the guard automatically (green).",
+                "A successful login disarms the guard automatically (green).",
                 theme::muted(),
             )));
             lines.push(Line::from(Span::styled(
-                " If no login is verified before 00:00, the old SSH config is restored.",
+                "If no login is verified before 00:00, the old SSH config is restored.",
                 theme::muted(),
             )));
             lines.push(Line::from(""));
@@ -1497,33 +1193,30 @@ fn render_ssh_guard(
             )));
         }
         SshGuardStatus::ConfirmedAuto | SshGuardStatus::ConfirmedManual => {
+            lines.push(Line::from(Span::styled(modal.message.clone(), theme::ok())));
             lines.push(Line::from(Span::styled(
-                format!(" {}", modal.message),
-                theme::ok(),
-            )));
-            lines.push(Line::from(Span::styled(
-                " The temporary watchdog, timer/cron job and confirm binary were removed.",
+                "The temporary watchdog, timer/cron job and confirm binary were removed.",
                 theme::muted(),
             )));
             lines.push(Line::from(""));
             hint_idx = Some(lines.len());
             lines.push(Line::from(Span::styled(
-                " Press Enter to continue",
+                "Press Enter to continue",
                 theme::dim(),
             )));
         }
         SshGuardStatus::RolledBack => {
             lines.push(Line::from(Span::styled(
-                format!(" {}", modal.message),
+                modal.message.clone(),
                 theme::err(),
             )));
             lines.push(Line::from(Span::styled(
-                " The previous SSH configuration was restored and the old port reopened.",
+                "The previous SSH configuration was restored and the old port reopened.",
                 theme::muted(),
             )));
             hint_idx = Some(lines.len());
             lines.push(Line::from(Span::styled(
-                " Press Enter to continue",
+                "Press Enter to continue",
                 theme::dim(),
             )));
         }
@@ -1547,7 +1240,7 @@ fn render_ssh_guard(
                 app,
                 inner,
                 idx,
-                " Press Enter to continue",
+                "Press Enter to continue",
                 &[("Press Enter to continue", "Enter")],
             ),
         }
@@ -1599,7 +1292,7 @@ fn render_packages(
         let is_add_custom = matches!(row, PackageRow::AddCustom);
         if is_add_custom && modal.adding_custom {
             let mut spans = vec![Span::styled(
-                "   + Add custom package: ",
+                "+ Add custom package: ",
                 if focused {
                     theme::selected()
                 } else {
@@ -1641,7 +1334,7 @@ fn render_packages(
                 };
                 (
                     format!(
-                        " {} {} {}  ({}/{} selected, {} installed)",
+                        "{} {} {}  ({}/{} selected, {} installed)",
                         g.tree_open(),
                         mark,
                         group.title,
@@ -1673,7 +1366,7 @@ fn render_packages(
                     g.branch_mid()
                 };
                 let text = format!(
-                    "   {} {} {:<16} {}{}",
+                    "  {} {} {:<16} {}{}",
                     connector, mark, item.name, item.label, badge
                 );
                 let style = if focused {
@@ -1687,9 +1380,9 @@ fn render_packages(
             }
             PackageRow::AddCustom => {
                 let text = if modal.adding_custom {
-                    format!("   + Add custom package: {}", modal.new_custom.value())
+                    format!("+ Add custom package: {}", modal.new_custom.value())
                 } else {
-                    "   + Add custom package…".to_string()
+                    "+ Add custom package…".to_string()
                 };
                 (
                     text,
@@ -1711,7 +1404,7 @@ fn render_packages(
                     g.branch_last()
                 };
                 let text = format!(
-                    "   {} {} {}  [custom]  (d remove)",
+                    "  {} {} {}  [custom]  (d remove)",
                     connector,
                     g.box_checked(),
                     name
@@ -1815,7 +1508,7 @@ fn render_checklist(
             g.box_unchecked()
         };
         let text = format!(
-            " {} {:<20} {}",
+            "{} {:<20} {}",
             mark,
             truncate_width(&entry.label, 20),
             truncate_width(&entry.detail, inner_w.saturating_sub(28))
@@ -1853,7 +1546,7 @@ fn render_checklist(
     frame.render_widget(Paragraph::new(lines).style(theme::panel()), list_rect);
     if let Some(entry) = entries.get(modal.cursor) {
         let desc_y = inner.y + inner.height.saturating_sub(3);
-        let desc = format!(" {} — {}", entry.label, entry.desc);
+        let desc = format!("{} — {}", entry.label, entry.desc);
         let desc_w = inner.width.saturating_sub(1) as usize;
         frame.render_widget(
             Paragraph::new(Line::from(Span::styled(
@@ -1909,7 +1602,7 @@ fn render_commands(
     let query_w = inner_w.saturating_sub(2).max(4);
     let vis = modal.query.visible_lines(query_w, false);
     if let Some(line) = vis.first() {
-        let mut spans = vec![Span::styled(" > ", theme::accent())];
+        let mut spans = vec![Span::styled("> ", theme::accent())];
         spans.push(Span::styled(line.before.clone(), theme::bold()));
         spans.push(Span::styled(
             line.cursor.clone(),
@@ -1945,7 +1638,7 @@ fn render_commands(
             theme::base()
         };
         let text = format!(
-            " {:<38} {:<10} {}",
+            "{:<38} {:<10} {}",
             truncate_width(&cmd.label(), 38),
             cmd.hint(),
             truncate_width(cmd.desc(), inner_w.saturating_sub(52))
@@ -2045,41 +1738,50 @@ mod tests {
     fn sidebar_tree_uses_indented_connectors() {
         let g = Glyphs { utf8: true };
         let mid = sidebar_child_text(g, Section::Setup, false);
-        assert!(mid.starts_with("   ├─ "), "{mid}");
+        assert!(mid.starts_with("  ├─ "), "{mid}");
         let last = sidebar_child_text(g, Section::Processes, true);
-        assert!(last.starts_with("   └─ "), "{last}");
+        assert!(last.starts_with("  └─ "), "{last}");
     }
 
     #[test]
-    fn keyboard_focuses_sidebar_and_opens_sections() {
+    fn keyboard_first_flow_opens_sections_and_esc_returns() {
         let mut app = test_app();
-        assert_eq!(app.nav_focus, NavFocus::Content);
-        app.handle_key(KeyEvent::new(KeyCode::F(2), KeyModifiers::NONE));
+        // Startup focus is the sidebar, so ↑/↓ work immediately.
         assert_eq!(app.nav_focus, NavFocus::Sidebar);
+        let rows = app.sidebar_rows();
+        assert!(
+            matches!(
+                rows[app.sidebar_cursor],
+                (false, _, Some(Section::Dashboard))
+            ),
+            "cursor starts on Dashboard"
+        );
+        app.handle_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
+        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert_eq!(app.section, Section::Health);
+        assert_eq!(app.nav_focus, NavFocus::Content);
+        // ← at the left edge of a single-pane view also returns to the sidebar.
+        app.handle_key(KeyEvent::new(KeyCode::Left, KeyModifiers::NONE));
+        assert_eq!(app.nav_focus, NavFocus::Sidebar);
+        // Esc walks back to the sidebar and must not quit.
+        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert_eq!(app.nav_focus, NavFocus::Content);
+        app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        assert_eq!(app.nav_focus, NavFocus::Sidebar);
+        assert!(!app.should_quit);
+        app.handle_key(KeyEvent::new(KeyCode::Char('q'), KeyModifiers::NONE));
+        assert!(app.should_quit);
+    }
+
+    #[test]
+    fn sidebar_groups_collapse_and_expand_from_the_keyboard() {
+        let mut app = test_app();
         app.sidebar_cursor = 0;
         let before = app.sidebar_rows().len();
         app.handle_key(KeyEvent::new(KeyCode::Char(' '), KeyModifiers::NONE));
         assert!(app.sidebar_rows().len() < before);
         app.handle_key(KeyEvent::new(KeyCode::Char(' '), KeyModifiers::NONE));
         assert_eq!(app.sidebar_rows().len(), before);
-        let rows = app.sidebar_rows();
-        let setup = rows
-            .iter()
-            .position(|(is_group, _, section)| !*is_group && *section == Some(Section::Setup))
-            .unwrap_or_else(|| {
-                panic!(
-                    "setup row missing: {:?}",
-                    rows.iter()
-                        .map(|(g, l, s)| (*g, *l, *s))
-                        .collect::<Vec<_>>()
-                )
-            });
-        app.sidebar_cursor = setup;
-        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
-        assert_eq!(app.section, Section::Setup);
-        assert_eq!(app.nav_focus, NavFocus::Content);
-        app.handle_key(KeyEvent::new(KeyCode::BackTab, KeyModifiers::SHIFT));
-        assert_eq!(app.nav_focus, NavFocus::Sidebar);
     }
 
     #[test]
@@ -2096,22 +1798,54 @@ mod tests {
     #[test]
     fn single_view_sections_hide_the_subtab_bar() {
         let mut app = test_app();
-        assert_eq!(subtabs_height(&app), 3, "System has three sub-views");
         for section in [
+            Section::Dashboard,
+            Section::Health,
+            Section::Processes,
+            Section::Setup,
             Section::Services,
-            Section::About,
+            Section::Firewall,
+            Section::Ssh,
             Section::HostTime,
             Section::Revert,
             Section::Config,
             Section::Audit,
+            Section::About,
         ] {
             app.switch_section(section);
             assert_eq!(subtabs_height(&app), 0, "{:?}", section);
         }
         app.switch_section(Section::Network);
         assert_eq!(subtabs_height(&app), 3);
-        app.switch_section(Section::Firewall);
-        assert_eq!(subtabs_height(&app), 0);
+    }
+
+    #[test]
+    fn telemetry_renders_uniform_bars_and_right_aligned_host() {
+        use ratatui::backend::TestBackend;
+        use ratatui::Terminal;
+
+        let app = test_app();
+        let backend = TestBackend::new(120, 1);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal
+            .draw(|f| {
+                render_telemetry(f, f.area(), &app);
+            })
+            .unwrap();
+        let buffer = terminal.backend().buffer();
+        let row: String = buffer.content().iter().map(|c| c.symbol()).collect();
+        assert!(row.contains("CPU ["), "{row}");
+        assert!(row.contains("RAM ["), "{row}");
+        assert!(row.contains("Disk ["), "{row}");
+        let host = crate::sys::hostname();
+        assert!(row.trim_end().ends_with(&host), "{row}");
+        let os = app.env.os_short_label();
+        assert!(row.contains(os.as_str()), "{row}");
+        // Every cell shares one background: no dark-text/light-tail split.
+        assert!(
+            buffer.content().iter().all(|c| c.bg == theme::BG),
+            "telemetry background must be uniform"
+        );
     }
 
     #[test]
@@ -2135,6 +1869,19 @@ mod tests {
             .map(|c| c.symbol())
             .collect();
         assert!(header.contains("[i] About"), "{header}");
+        assert!(
+            !header.contains('•'),
+            "OS • hostname belongs in telemetry: {header}"
+        );
+        let os = app.env.os_short_label();
+        assert!(!header.contains(os.as_str()), "{header}");
+        // The header About entry is clickable through the hit map.
+        let about_w = display_width("[i] About") as u16;
+        let about_x = 2 + (90 - 4) - about_w;
+        assert_eq!(
+            app.hitmap.hit(about_x, 1),
+            Some(&HitAction::Section(Section::About))
+        );
 
         terminal
             .draw(|f| {
@@ -2149,9 +1896,14 @@ mod tests {
             .map(|c| c.symbol())
             .collect();
         assert!(sidebar.contains("MONITOR"), "{sidebar}");
+        assert!(sidebar.contains("▼ MONITOR"), "{sidebar}");
         assert!(sidebar.contains("├─"), "{sidebar}");
         assert!(sidebar.contains("└─"), "{sidebar}");
         assert!(!sidebar.contains("Navigation"), "{sidebar}");
+        assert!(
+            !sidebar.contains("▦"),
+            "decorative icons are gone: {sidebar}"
+        );
     }
 
     #[test]

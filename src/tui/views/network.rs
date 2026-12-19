@@ -3,6 +3,7 @@
 use crate::tui::app::App;
 use crate::tui::hitmap::{HitAction, ScrollArea};
 use crate::tui::theme;
+use crate::tui::widgets::padded_inner;
 use ratatui::layout::Rect;
 use ratatui::style::Style;
 use ratatui::text::{Line, Span};
@@ -50,7 +51,7 @@ pub fn render(frame: &mut Frame, area: Rect, app: &mut App) {
             format!(" Network — {} ", subview_label(subview)),
             theme::accent(),
         ));
-    let inner = block.inner(area);
+    let inner = padded_inner(&block, area);
     frame.render_widget(block, area);
     let Some(snap) = &app.network.snapshot else {
         frame.render_widget(
@@ -84,7 +85,7 @@ pub fn render(frame: &mut Frame, area: Rect, app: &mut App) {
                 };
                 let name_w = 14usize;
                 let text = format!(
-                    " {:<name_w$} {:<4} {:<17} {:>5} {:<24} {:<24} {:>10} {:>10}",
+                    "{:<name_w$} {:<4} {:<17} {:>5} {:<24} {:<24} {:>10} {:>10}",
                     trunc(&iface.name, name_w),
                     state,
                     trunc(&iface.mac, 17),
@@ -105,7 +106,7 @@ pub fn render(frame: &mut Frame, area: Rect, app: &mut App) {
             }
             TableShell {
                 header: format!(
-                    " {:<14} {:<4} {:<17} {:>5} {:<24} {:<24} {:>10} {:>10}",
+                    "{:<14} {:<4} {:<17} {:>5} {:<24} {:<24} {:>10} {:>10}",
                     "IFACE", "UP", "MAC", "MTU", "IPV4", "IPV6", "RX", "TX"
                 ),
                 lines: rows,
@@ -115,7 +116,7 @@ pub fn render(frame: &mut Frame, area: Rect, app: &mut App) {
             let mut rows = Vec::new();
             for (idx, port) in snap.ports.iter().enumerate() {
                 let text = format!(
-                    " {:<6} {:<6} {:<40} {}",
+                    "{:<6} {:<6} {:<40} {}",
                     port.port,
                     trunc(&port.proto, 6),
                     trunc(&port.bind, 40),
@@ -130,7 +131,7 @@ pub fn render(frame: &mut Frame, area: Rect, app: &mut App) {
             }
             TableShell {
                 header: format!(
-                    " {:<6} {:<6} {:<40} {}",
+                    "{:<6} {:<6} {:<40} {}",
                     "PORT", "PROTO", "BIND ADDRESS", "PROCESS"
                 ),
                 lines: rows,
@@ -140,7 +141,7 @@ pub fn render(frame: &mut Frame, area: Rect, app: &mut App) {
             let mut rows = Vec::new();
             for (idx, remote) in snap.remotes.iter().enumerate() {
                 let text = format!(
-                    " {:<40} {:>6} {:>5} {:>8} {:>9}  {}",
+                    "{:<40} {:>6} {:>5} {:>8} {:>9}  {}",
                     trunc(&remote.ip, 40),
                     remote.total,
                     remote.established,
@@ -161,7 +162,7 @@ pub fn render(frame: &mut Frame, area: Rect, app: &mut App) {
             }
             TableShell {
                 header: format!(
-                    " {:<40} {:>6} {:>5} {:>8} {:>9}  {}",
+                    "{:<40} {:>6} {:>5} {:>8} {:>9}  {}",
                     "REMOTE IP", "TOTAL", "ESTAB", "SYN_RECV", "TIME_WAIT", "STATUS"
                 ),
                 lines: rows,
@@ -171,7 +172,7 @@ pub fn render(frame: &mut Frame, area: Rect, app: &mut App) {
             let mut rows = Vec::new();
             for (idx, rule) in snap.firewall.iter().enumerate() {
                 let text = format!(
-                    " {:<4} {:<8} {:<34} {:<34} {}",
+                    "{:<4} {:<8} {:<34} {:<34} {}",
                     rule.num,
                     trunc(&rule.action, 8),
                     trunc(&rule.to, 34),
@@ -190,7 +191,7 @@ pub fn render(frame: &mut Frame, area: Rect, app: &mut App) {
                 rows.push((text, style));
             }
             let header = format!(
-                " Firewall: {}   ({} rule(s))\n {:<4} {:<8} {:<34} {:<34} {}",
+                "Firewall: {}   ({} rule(s))\n{:<4} {:<8} {:<34} {:<34} {}",
                 snap.firewall_status,
                 snap.firewall.len(),
                 "#",
@@ -209,7 +210,7 @@ pub fn render(frame: &mut Frame, area: Rect, app: &mut App) {
             for (idx, login) in snap.logins.iter().enumerate() {
                 let result = if login.accepted { "OK" } else { "FAIL" };
                 let text = format!(
-                    " {:<4} {:<19} {:<16} {:<39} {}",
+                    "{:<4} {:<19} {:<16} {:<39} {}",
                     result,
                     trunc(&login.time, 19),
                     trunc(&login.user, 16),
@@ -227,7 +228,7 @@ pub fn render(frame: &mut Frame, area: Rect, app: &mut App) {
             }
             TableShell {
                 header: format!(
-                    " {:<4} {:<19} {:<16} {:<39} {}",
+                    "{:<4} {:<19} {:<16} {:<39} {}",
                     "RES", "TIME", "USER", "SOURCE IP", "METHOD"
                 ),
                 lines: rows,
@@ -261,7 +262,7 @@ pub fn render(frame: &mut Frame, area: Rect, app: &mut App) {
     app.scroll_max.insert(ScrollArea::Network, max_scroll);
     app.hitmap.add_scroll(inner, ScrollArea::Network);
     if body_len == 0 {
-        lines.push(Line::from(Span::styled("  (no entries)", theme::muted())));
+        lines.push(Line::from(Span::styled("(no entries)", theme::muted())));
     } else {
         let mut rel = 0u16;
         for (idx, (text, style)) in table

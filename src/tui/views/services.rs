@@ -3,6 +3,7 @@
 use crate::tui::app::App;
 use crate::tui::hitmap::{HitAction, ScrollArea};
 use crate::tui::theme;
+use crate::tui::widgets::padded_inner;
 use ratatui::layout::Rect;
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Paragraph};
@@ -32,7 +33,7 @@ pub fn render(frame: &mut Frame, area: Rect, app: &mut App) {
             format!(" Services ({}) ", app.services.rows.len()),
             theme::accent(),
         ));
-    let inner = block.inner(area);
+    let inner = padded_inner(&block, area);
     frame.render_widget(block, area);
     let height = inner.height as usize;
     let mut lines: Vec<Line> = Vec::new();
@@ -49,7 +50,7 @@ pub fn render(frame: &mut Frame, area: Rect, app: &mut App) {
     }
     lines.push(Line::from(Span::styled(
         format!(
-            " {:<30} {:<11} {:<9} {:<9}",
+            "{:<30} {:<11} {:<9} {:<9}",
             "UNIT", "ACTIVE", "SUB", "ENABLED"
         ),
         theme::bold(),
@@ -79,7 +80,7 @@ pub fn render(frame: &mut Frame, area: Rect, app: &mut App) {
         .take(view_rows)
     {
         let text = format!(
-            " {:<unit_w$} {:<11} {:<9} {:<enabled_w$}",
+            "{:<unit_w$} {:<11} {:<9} {:<enabled_w$}",
             trunc(&row.unit, unit_w),
             trunc(&row.active, 11),
             trunc(&row.sub, 9),

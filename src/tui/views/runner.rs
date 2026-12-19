@@ -4,6 +4,7 @@ use crate::sys::LogLevel;
 use crate::tui::app::{App, RunStatus};
 use crate::tui::hitmap::ScrollArea;
 use crate::tui::theme;
+use crate::tui::widgets::padded_inner;
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Gauge, Paragraph};
@@ -77,13 +78,14 @@ pub fn render(frame: &mut Frame, area: Rect, app: &mut App) {
         .border_style(theme::border_focus())
         .style(theme::base())
         .title(Span::styled(format!(" {} ", r.title), theme::accent()));
+    let gauge_inner = padded_inner(&gauge_block, chunks[0]);
+    frame.render_widget(gauge_block, chunks[0]);
     let gauge = Gauge::default()
-        .block(gauge_block)
         .percent(pct)
         .label(Span::styled(label, theme::bold()))
         .gauge_style(theme::accent())
         .style(theme::base());
-    frame.render_widget(gauge, chunks[0]);
+    frame.render_widget(gauge, gauge_inner);
 
     let modules_block = Block::default()
         .borders(Borders::ALL)
@@ -93,7 +95,7 @@ pub fn render(frame: &mut Frame, area: Rect, app: &mut App) {
             format!(" Modules ({}/{}) ", completed, r.modules.len()),
             theme::bold(),
         ));
-    let modules_inner = modules_block.inner(chunks[1]);
+    let modules_inner = padded_inner(&modules_block, chunks[1]);
     frame.render_widget(modules_block, chunks[1]);
     let col_w = (modules_inner.width as usize / 3).max(8);
     let mut module_lines = Vec::new();
@@ -112,7 +114,7 @@ pub fn render(frame: &mut Frame, area: Rect, app: &mut App) {
                     .elapsed_ms
                     .map(|ms| format!(" {:.1}s", ms as f64 / 1000.0))
                     .unwrap_or_default();
-                let cell = format!(" {} {}{}", symbol, m.module, elapsed_txt);
+                let cell = format!("{} {}{}", symbol, m.module, elapsed_txt);
                 let fitted = format!(
                     "{:<width$}",
                     truncate(&cell, col_w.saturating_sub(1)),
@@ -135,7 +137,7 @@ pub fn render(frame: &mut Frame, area: Rect, app: &mut App) {
         .border_style(theme::border())
         .style(theme::base())
         .title(Span::styled(" Live log ", theme::bold()));
-    let log_inner = log_block.inner(chunks[2]);
+    let log_inner = padded_inner(&log_block, chunks[2]);
     frame.render_widget(log_block, chunks[2]);
     let view_h = log_inner.height as usize;
     if view_h == 0 {

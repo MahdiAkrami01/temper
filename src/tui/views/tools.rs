@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
-use crate::tui::app::{App, ToolKind, QUICK_FIELDS, TOOL_ITEMS};
+use crate::tui::app::{App, ToolKind, QUICK_FIELDS};
 use crate::tui::hitmap::{HitAction, ScrollArea};
 use crate::tui::theme;
+use crate::tui::widgets::padded_inner;
 use ratatui::layout::Rect;
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Paragraph};
@@ -34,39 +35,9 @@ fn frame_block(title: &str, app: &App) -> Block<'static> {
         ))
 }
 
-fn render_menu(frame: &mut Frame, area: Rect, app: &mut App) {
-    let block = frame_block("Tools", app);
-    let inner = block.inner(area);
-    frame.render_widget(block, area);
-    let mut lines: Vec<Line> = Vec::new();
-    app.scroll_max.insert(ScrollArea::ToolsMenu, 0);
-    app.hitmap.add_scroll(inner, ScrollArea::ToolsMenu);
-    for (idx, (_, name, _)) in TOOL_ITEMS.iter().enumerate() {
-        let selected = idx == app.tools.selected;
-        let marker = if selected { "›" } else { " " };
-        let style = if selected {
-            theme::selected()
-        } else {
-            theme::base()
-        };
-        let line_idx = lines.len();
-        if (line_idx as u16) < inner.height {
-            app.hitmap.add(
-                Rect::new(inner.x, inner.y + line_idx as u16, inner.width, 1),
-                HitAction::ToolsItem(idx),
-            );
-        }
-        lines.push(Line::from(Span::styled(
-            format!(" {} {}", marker, name),
-            style,
-        )));
-    }
-    frame.render_widget(Paragraph::new(lines).style(theme::base()), inner);
-}
-
 fn render_quick(frame: &mut Frame, area: Rect, app: &mut App) {
     let block = frame_block("Host & Time", app);
-    let inner = block.inner(area);
+    let inner = padded_inner(&block, area);
     frame.render_widget(block, area);
     app.scroll_max.insert(ScrollArea::ToolsBody, 0);
     app.hitmap.add_scroll(inner, ScrollArea::ToolsBody);
@@ -116,7 +87,7 @@ fn render_cron(frame: &mut Frame, area: Rect, app: &mut App) {
         &format!("Cron Jobs — {} schedule(s), read-only", entries.len()),
         app,
     );
-    let inner = block.inner(area);
+    let inner = padded_inner(&block, area);
     frame.render_widget(block, area);
     app.hitmap.add_scroll(inner, ScrollArea::ToolsBody);
     let width = inner.width.saturating_sub(1).max(1) as usize;
@@ -167,7 +138,7 @@ fn render_cron(frame: &mut Frame, area: Rect, app: &mut App) {
         };
         let summary = crate::cronjobs::humanize(&entry.schedule);
         let text = format!(
-            " {} {:<8} {:<30} {:<24} {}",
+            "{} {:<8} {:<30} {:<24} {}",
             if idx == selected { "›" } else { " " },
             status,
             trunc(&summary, 30),
@@ -178,7 +149,7 @@ fn render_cron(frame: &mut Frame, area: Rect, app: &mut App) {
     }
     if let Some(entry) = entries.get(selected) {
         lines.push(Line::from(Span::styled(
-            format!(" Source: {}", entry.source),
+            format!("Source: {}", entry.source),
             theme::dim(),
         )));
     }
@@ -192,7 +163,7 @@ fn render_cleanup(frame: &mut Frame, area: Rect, app: &mut App) {
         "Disk Cleanup"
     };
     let block = frame_block(title, app);
-    let inner = block.inner(area);
+    let inner = padded_inner(&block, area);
     frame.render_widget(block, area);
     app.hitmap.add_scroll(inner, ScrollArea::ToolsBody);
     app.scroll_max.insert(ScrollArea::ToolsBody, 0);
@@ -201,7 +172,7 @@ fn render_cleanup(frame: &mut Frame, area: Rect, app: &mut App) {
     let Some(plan) = &app.tools.cleanup.plan else {
         frame.render_widget(
             Paragraph::new(Line::from(Span::styled(
-                " Scanning package caches, old logs, temp files, dangling images and old backups…",
+                "Scanning package caches, old logs, temp files, dangling images and old backups…",
                 theme::muted(),
             )))
             .style(theme::base()),
@@ -211,7 +182,7 @@ fn render_cleanup(frame: &mut Frame, area: Rect, app: &mut App) {
     };
     let mut lines: Vec<Line> = Vec::new();
     lines.push(Line::from(vec![
-        Span::styled(" Selected: ", theme::muted()),
+        Span::styled("Selected: ", theme::muted()),
         Span::styled(
             crate::cleanup::format_size(plan.total_bytes()),
             theme::bold(),
@@ -279,7 +250,7 @@ fn render_cleanup(frame: &mut Frame, area: Rect, app: &mut App) {
     }
     for skip in plan.skipped.iter().take(3) {
         lines.push(Line::from(Span::styled(
-            format!("  skipped: {}", trunc(skip, width.saturating_sub(12))),
+            format!("skipped: {}", trunc(skip, width.saturating_sub(12))),
             theme::dim(),
         )));
     }
@@ -288,7 +259,7 @@ fn render_cleanup(frame: &mut Frame, area: Rect, app: &mut App) {
 
 fn render_vps(frame: &mut Frame, area: Rect, app: &mut App) {
     let block = frame_block("VPS Diagnostics", app);
-    let inner = block.inner(area);
+    let inner = padded_inner(&block, area);
     frame.render_widget(block, area);
     app.hitmap.add_scroll(inner, ScrollArea::ToolsBody);
     let width = inner.width.saturating_sub(1).max(1) as usize;
@@ -297,7 +268,7 @@ fn render_vps(frame: &mut Frame, area: Rect, app: &mut App) {
         app.scroll_max.insert(ScrollArea::ToolsBody, 0);
         frame.render_widget(
             Paragraph::new(Line::from(Span::styled(
-                " Collecting hardware, virtualization, disk and kernel diagnostics…",
+                "Collecting hardware, virtualization, disk and kernel diagnostics…",
                 theme::muted(),
             )))
             .style(theme::base()),
@@ -376,7 +347,7 @@ fn render_audit(frame: &mut Frame, area: Rect, app: &mut App) {
         ),
         app,
     );
-    let inner = block.inner(area);
+    let inner = padded_inner(&block, area);
     frame.render_widget(block, area);
     app.hitmap.add_scroll(inner, ScrollArea::ToolsBody);
     let width = inner.width.saturating_sub(1).max(1) as usize;
@@ -384,7 +355,7 @@ fn render_audit(frame: &mut Frame, area: Rect, app: &mut App) {
     let mut lines: Vec<Line> = Vec::new();
     lines.push(Line::from(Span::styled(
         format!(
-            " {:<19} {:<14} {:<22} {:<22} {:<8} {}",
+            "{:<19} {:<14} {:<22} {:<22} {:<8} {}",
             "TIME", "CATEGORY", "ACTION", "TARGET", "STATUS", "DETAIL"
         ),
         theme::bold(),
@@ -424,7 +395,7 @@ fn render_audit(frame: &mut Frame, area: Rect, app: &mut App) {
                 theme::err()
             };
             let text = format!(
-                " {:<19} {:<14} {:<22} {:<22} {:<8} {}",
+                "{:<19} {:<14} {:<22} {:<22} {:<8} {}",
                 trunc(&rec.timestamp, 19),
                 trunc(&rec.category, 14),
                 trunc(&rec.action, 22),
@@ -446,7 +417,7 @@ fn render_audit(frame: &mut Frame, area: Rect, app: &mut App) {
 
 pub fn render(frame: &mut Frame, area: Rect, app: &mut App) {
     match app.tools.active {
-        None => render_menu(frame, area, app),
+        None => {}
         Some(ToolKind::Quick) => render_quick(frame, area, app),
         Some(ToolKind::Cron) => render_cron(frame, area, app),
         Some(ToolKind::Cleanup) => render_cleanup(frame, area, app),

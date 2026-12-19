@@ -6,6 +6,7 @@ use crate::sys::{cmd::have, current_ssh_client_ip, format_mb};
 use crate::tui::app::App;
 use crate::tui::hitmap::ScrollArea;
 use crate::tui::theme;
+use crate::tui::widgets::padded_inner;
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::Style;
 use ratatui::text::{Line, Span};
@@ -266,10 +267,10 @@ impl SystemDashboard {
     }
 }
 
-fn card_block(title: &str, color: Style) -> Block<'static> {
+fn card_block(title: &str, color: Style, border: Style) -> Block<'static> {
     Block::default()
         .borders(Borders::ALL)
-        .border_style(theme::border())
+        .border_style(border)
         .style(theme::base())
         .title(Span::styled(format!(" {} ", title), color))
 }
@@ -292,8 +293,8 @@ fn status_style(color: ratatui::style::Color) -> Style {
 
 fn render_overview(frame: &mut Frame, area: Rect, app: &mut App) {
     let Some(data) = app.system_state.dashboard.clone() else {
-        let block = card_block("System Overview", theme::accent());
-        let inner = block.inner(area);
+        let block = card_block("System Overview", theme::accent(), app.content_border());
+        let inner = padded_inner(&block, area);
         frame.render_widget(block, area);
         app.scroll_max.insert(ScrollArea::System, 0);
         app.hitmap.add_scroll(inner, ScrollArea::System);
@@ -311,8 +312,8 @@ fn render_overview(frame: &mut Frame, area: Rect, app: &mut App) {
     let width = area.width as usize;
     let live = metrics::snapshot();
     if width < 80 || area.height < 12 {
-        let block = card_block("System Info", theme::accent());
-        let inner = block.inner(area);
+        let block = card_block("System Info", theme::accent(), app.content_border());
+        let inner = padded_inner(&block, area);
         frame.render_widget(block, area);
         let mut lines: Vec<Line> = Vec::new();
         let rows = [
@@ -363,7 +364,7 @@ fn render_overview(frame: &mut Frame, area: Rect, app: &mut App) {
         for (label, value) in rows {
             let max = inner.width.saturating_sub(label.len() as u16 + 3) as usize;
             lines.push(Line::from(vec![
-                Span::styled(format!(" {:<14} ", label), theme::accent()),
+                Span::styled(format!("{:<14} ", label), theme::accent()),
                 Span::styled(trunc(&value, max), theme::base()),
             ]));
         }
@@ -387,8 +388,8 @@ fn render_overview(frame: &mut Frame, area: Rect, app: &mut App) {
         .split(outer[0]);
 
     // OS & Hardware card
-    let hw_block = card_block("OS & Hardware", theme::accent());
-    let hw_inner = hw_block.inner(top[0]);
+    let hw_block = card_block("OS & Hardware", theme::accent(), app.content_border());
+    let hw_inner = padded_inner(&hw_block, top[0]);
     frame.render_widget(hw_block, top[0]);
     let w = hw_inner.width.saturating_sub(1) as usize;
     let hw_rows = [
@@ -413,7 +414,7 @@ fn render_overview(frame: &mut Frame, area: Rect, app: &mut App) {
         let label_w = 15usize;
         let value_w = w.saturating_sub(label_w + 2).max(4);
         hw_lines.push(Line::from(vec![
-            Span::styled(format!(" {:<label_w$}", label), theme::muted()),
+            Span::styled(format!("{:<label_w$}", label), theme::muted()),
             Span::styled(trunc(&value, value_w), theme::base()),
         ]));
     }
@@ -421,24 +422,26 @@ fn render_overview(frame: &mut Frame, area: Rect, app: &mut App) {
 
     // Resources card with gauges — the same snapshot that feeds the telemetry
     // bar so both always show identical numbers.
-    let res_block = card_block("Resources", theme::ok());
-    let res_inner = res_block.inner(top[1]);
+    let res_block = card_block("Resources", theme::ok(), app.content_border());
+    let res_inner = padded_inner(&res_block, top[1]);
     frame.render_widget(res_block, top[1]);
-    let res_w = res_inner.width.saturating_sub(1) as usize;
+    let res_w = res_inner.width as usize;
     let mem_pct = live.ram_pct.round().clamp(0.0, 100.0) as u16;
     let swap_pct = live.swap_pct.round().clamp(0.0, 100.0) as u16;
     let disk_pct = live.disk_pct.round().clamp(0.0, 100.0) as u16;
     let rows = Layout::vertical([
-        Constraint::Length(1),
-        Constraint::Length(1),
-        Constraint::Length(1),
-        Constraint::Length(1),
-        Constraint::Length(1),
-        Constraint::Length(1),
+        Constraint::Length(1), // RAM label
+        Constraint::Length(1), // RAM gauge
+        Constraint::Length(1), // breathing room
+        Constraint::Length(1), // swap label
+        Constraint::Length(1), // swap gauge
+        Constraint::Length(1), // breathing room
+        Constraint::Length(1), // disk label
+        Constraint::Length(1), // disk gauge
         Constraint::Min(0),
     ])
     .split(res_inner);
-    let ram_title = trunc(&format!(" {}", live.ram_title()), res_w);
+    let ram_title = trunc(&live.ram_title(), res_w);
     frame.render_widget(
         Paragraph::new(Line::from(Span::styled(ram_title, theme::bold()))).style(theme::base()),
         rows[0],
@@ -454,7 +457,7 @@ fn render_overview(frame: &mut Frame, area: Rect, app: &mut App) {
             .style(theme::panel()),
         rows[1],
     );
-    let swap_title = trunc(&format!(" {}", live.swap_title()), res_w);
+    let swap_title = trunc(&live.swap_title(), res_w);
     frame.render_widget(
         Paragraph::new(Line::from(Span::styled(
             swap_title,
@@ -465,7 +468,7 @@ fn render_overview(frame: &mut Frame, area: Rect, app: &mut App) {
             },
         )))
         .style(theme::base()),
-        rows[2],
+        rows[3],
     );
     if live.swap_configured() {
         frame.render_widget(
@@ -477,13 +480,13 @@ fn render_overview(frame: &mut Frame, area: Rect, app: &mut App) {
                     theme::OK
                 }))
                 .style(theme::panel()),
-            rows[3],
+            rows[4],
         );
     }
-    let disk_title = trunc(&format!(" {}", live.disk_title()), res_w);
+    let disk_title = trunc(&live.disk_title(), res_w);
     frame.render_widget(
         Paragraph::new(Line::from(Span::styled(disk_title, theme::bold()))).style(theme::base()),
-        rows[4],
+        rows[6],
     );
     frame.render_widget(
         Gauge::default()
@@ -494,12 +497,12 @@ fn render_overview(frame: &mut Frame, area: Rect, app: &mut App) {
                 theme::ACCENT
             }))
             .style(theme::panel()),
-        rows[5],
+        rows[7],
     );
 
     // Network & Access card
-    let net_block = card_block("Network & Access", theme::accent());
-    let net_inner = net_block.inner(outer[1]);
+    let net_block = card_block("Network & Access", theme::accent(), app.content_border());
+    let net_inner = padded_inner(&net_block, outer[1]);
     frame.render_widget(net_block, outer[1]);
     let nw = net_inner.width.saturating_sub(1) as usize;
     let mut lines = Vec::new();
@@ -509,17 +512,17 @@ fn render_overview(frame: &mut Frame, area: Rect, app: &mut App) {
         data.interfaces.join("  |  ")
     };
     lines.push(Line::from(vec![
-        Span::styled(" Interfaces   ", theme::muted()),
+        Span::styled("Interfaces   ", theme::muted()),
         Span::styled(trunc(&iface_text, nw.saturating_sub(14)), theme::base()),
     ]));
     lines.push(Line::from(vec![
-        Span::styled(" SSH client   ", theme::muted()),
+        Span::styled("SSH client   ", theme::muted()),
         Span::styled(data.ssh_client_ip.clone(), theme::base()),
         Span::styled("    Listening port: ", theme::muted()),
         Span::styled(data.ssh_port.clone(), theme::bold()),
     ]));
     lines.push(Line::from(vec![
-        Span::styled(" Firewall     ", theme::muted()),
+        Span::styled("Firewall     ", theme::muted()),
         Span::styled(trunc(&data.firewall, nw.saturating_sub(14)), theme::base()),
     ]));
     frame.render_widget(Paragraph::new(lines).style(theme::base()), net_inner);
@@ -534,7 +537,7 @@ fn render_processes(frame: &mut Frame, area: Rect, app: &mut App) {
             " Processes — live (read-only from /proc) ",
             theme::accent(),
         ));
-    let inner = block.inner(area);
+    let inner = padded_inner(&block, area);
     frame.render_widget(block, area);
     let width = inner.width.saturating_sub(1).max(1) as usize;
     let height = inner.height as usize;
@@ -543,7 +546,7 @@ fn render_processes(frame: &mut Frame, area: Rect, app: &mut App) {
         if app.system_state.processes.is_empty() {
             " Collecting process list…"
         } else {
-            " PID    USER       CPU%  MEM%  RSS      COMMAND"
+            "PID    USER       CPU%  MEM%  RSS      COMMAND"
         },
         theme::bold(),
     )));
@@ -564,7 +567,7 @@ fn render_processes(frame: &mut Frame, area: Rect, app: &mut App) {
     {
         let cmd_w = width.saturating_sub(42).max(4);
         let line = format!(
-            " {:<6} {:<10} {:>5.1} {:>5.1} {:>8} {}",
+            "{:<6} {:<10} {:>5.1} {:>5.1} {:>8} {}",
             proc.pid,
             trunc(&proc.user, 10),
             proc.cpu_pct,

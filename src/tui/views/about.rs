@@ -4,6 +4,7 @@ use crate::config;
 use crate::tui::app::App;
 use crate::tui::hitmap::ScrollArea;
 use crate::tui::theme;
+use crate::tui::widgets::padded_inner;
 use ratatui::layout::Rect;
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Paragraph, Wrap};
@@ -15,7 +16,7 @@ pub fn render(frame: &mut Frame, area: Rect, app: &mut App) {
         .border_style(app.content_border())
         .style(theme::base())
         .title(Span::styled(" About ", theme::accent()));
-    let inner = block.inner(area);
+    let inner = padded_inner(&block, area);
     frame.render_widget(block, area);
     app.hitmap.add_scroll(inner, ScrollArea::ToolsBody);
     app.scroll_max.insert(ScrollArea::ToolsBody, 0);
@@ -40,7 +41,7 @@ pub fn render(frame: &mut Frame, area: Rect, app: &mut App) {
     let width = inner.width.saturating_sub(1) as usize;
     let lines = vec![
         Line::from(Span::styled(
-            format!(" {} temper v{}", app.glyphs.flame(), version),
+            format!("temper v{}", version),
             theme::accent(),
         )),
         Line::from(""),
@@ -52,7 +53,7 @@ pub fn render(frame: &mut Frame, area: Rect, app: &mut App) {
             width,
         ),
         Line::from(""),
-        Line::from(Span::styled(" Active paths", theme::accent())),
+        Line::from(Span::styled("Active paths", theme::accent())),
         kv(
             "Saved config",
             &config::default_state_path().display().to_string(),

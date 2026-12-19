@@ -6,6 +6,7 @@ use crate::tui::hitmap::{HitAction, ScrollArea};
 use crate::tui::meta::{self, SettingKind, SettingMeta, TreeRow};
 use crate::tui::theme;
 use crate::tui::widgets::display_width;
+use crate::tui::widgets::padded_inner;
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::Style;
 use ratatui::text::{Line, Span};
@@ -55,12 +56,8 @@ fn module_row_spans(app: &App, module: &'static str) -> Vec<Span<'static>> {
     };
     let mut spans = vec![
         Span::styled(
-            format!(" {} ", check),
+            format!("{} ", check),
             fg(if selected { theme::OK } else { theme::MUTED }),
-        ),
-        Span::styled(
-            format!("{} ", g.module_emoji(module).trim_end()),
-            fg(theme::TEXT),
         ),
         Span::styled(
             format!("{:<12}", info.map(|i| i.short).unwrap_or(module)),
@@ -73,7 +70,7 @@ fn module_row_spans(app: &App, module: &'static str) -> Vec<Span<'static>> {
     ];
     if modified > 0 {
         spans.push(Span::styled(
-            format!(" {}{}", g.modified_dot(), modified),
+            format!("{}{}", g.modified_dot(), modified),
             fg(theme::WARN).add_modifier(ratatui::style::Modifier::BOLD),
         ));
     }
@@ -92,7 +89,7 @@ fn render_modules(frame: &mut Frame, area: Rect, app: &mut App) {
         })
         .style(theme::base())
         .title(Span::styled(title, theme::bold()));
-    let inner = block.inner(area);
+    let inner = padded_inner(&block, area);
     frame.render_widget(block, area);
     if inner.height == 0 || inner.width == 0 {
         return;
@@ -188,9 +185,9 @@ fn render_modules(frame: &mut Frame, area: Rect, app: &mut App) {
     if filter_extra > 0 {
         let y = inner.y + inner.height.saturating_sub(action_row + 1);
         let line = if app.setup.filter_editing {
-            format!(" /{}▏", app.setup.filter)
+            format!("/{}▏", app.setup.filter)
         } else {
-            format!(" Filter: {} (Esc clear)", app.setup.filter)
+            format!("Filter: {} (Esc clear)", app.setup.filter)
         };
         let style = if app.setup.filter_editing {
             theme::accent()
@@ -216,7 +213,7 @@ fn render_modules(frame: &mut Frame, area: Rect, app: &mut App) {
         let mut spans: Vec<Span<'static>> = Vec::new();
         let mut col = 0u16;
         for (label, action) in items {
-            let piece = format!(" {} ", label);
+            let piece = format!("{} ", label);
             let w = display_width(&piece) as u16;
             if col + w > inner.width {
                 break;
@@ -269,7 +266,7 @@ fn tree_row_line(app: &App, row: &TreeRow, width: usize) -> (Vec<Span<'static>>,
             };
             let mut spans = vec![
                 Span::styled(
-                    format!(" {} ", arrow),
+                    format!("{} ", arrow),
                     fg(if *dimmed { theme::MUTED } else { theme::ACCENT }),
                 ),
                 Span::styled(
@@ -290,7 +287,7 @@ fn tree_row_line(app: &App, row: &TreeRow, width: usize) -> (Vec<Span<'static>>,
             }
             if *modified_count > 0 {
                 spans.push(Span::styled(
-                    format!(" {}{}", g.modified_dot(), modified_count),
+                    format!("{}{}", g.modified_dot(), modified_count),
                     fg(theme::WARN).add_modifier(ratatui::style::Modifier::BOLD),
                 ));
             }
@@ -306,13 +303,13 @@ fn tree_row_line(app: &App, row: &TreeRow, width: usize) -> (Vec<Span<'static>>,
             ..
         } => {
             let prefix = if *leaf {
-                format!(" {} ", g.bullet())
+                format!("{} ", g.bullet())
             } else if *depth == 0 {
-                "  ".to_string()
+                String::new()
             } else if *last_child {
-                format!(" {} ", g.branch_last())
+                format!("{} ", g.branch_last())
             } else {
-                format!(" {} ", g.branch_mid())
+                format!("{} ", g.branch_mid())
             };
             let prefix_w = display_width(&prefix);
             let marker = if *modified {
@@ -369,12 +366,7 @@ fn render_tree(frame: &mut Frame, area: Rect, app: &mut App) {
     let focused = app.setup.focus == Focus::Tree && app.content_focused();
     let module = app.current_module();
     let info = meta::module_info(module);
-    let emoji = app.glyphs.module_emoji(module);
-    let title = format!(
-        " {}{} settings ",
-        emoji,
-        info.map(|i| i.name).unwrap_or(module)
-    );
+    let title = format!(" {} settings ", info.map(|i| i.name).unwrap_or(module));
     let block = Block::default()
         .borders(Borders::ALL)
         .border_style(if focused {
@@ -384,7 +376,7 @@ fn render_tree(frame: &mut Frame, area: Rect, app: &mut App) {
         })
         .style(theme::base())
         .title(Span::styled(title, theme::bold()));
-    let inner = block.inner(area);
+    let inner = padded_inner(&block, area);
     frame.render_widget(block, area);
     if inner.height == 0 || inner.width == 0 {
         return;

@@ -5,6 +5,7 @@ use crate::tui::app::App;
 use crate::tui::hitmap::{HitAction, ScrollArea};
 use crate::tui::meta;
 use crate::tui::theme;
+use crate::tui::widgets::padded_inner;
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Paragraph};
@@ -17,7 +18,7 @@ pub fn render(frame: &mut Frame, area: Rect, app: &mut App) {
         .border_style(app.content_border())
         .style(theme::base())
         .title(Span::styled(" Revert / Uninstall ", theme::accent()));
-    let inner = block.inner(chunks[0]);
+    let inner = padded_inner(&block, chunks[0]);
     frame.render_widget(block, chunks[0]);
     app.hitmap.add_scroll(inner, ScrollArea::ToolsBody);
     app.scroll_max.insert(ScrollArea::ToolsBody, 0);
@@ -42,12 +43,7 @@ pub fn render(frame: &mut Frame, area: Rect, app: &mut App) {
         } else {
             "no managed files detected".to_string()
         };
-        let label = format!(
-            "{} {}{}",
-            mark,
-            g.module_emoji(module),
-            info.map(|i| i.short).unwrap_or(module)
-        );
+        let label = format!("{} {}", mark, info.map(|i| i.short).unwrap_or(module));
         let base = crate::tui::widgets::value_line(&label, &state, inner.width as usize);
         let line = if focused { highlight(base) } else { base };
         if lines.len() < inner.height as usize {
@@ -95,7 +91,7 @@ pub fn render(frame: &mut Frame, area: Rect, app: &mut App) {
         .border_style(theme::border())
         .style(theme::panel())
         .title(Span::styled(" Actions ", theme::bold()));
-    let action_inner = action_block.inner(chunks[1]);
+    let action_inner = padded_inner(&action_block, chunks[1]);
     frame.render_widget(action_block, chunks[1]);
     for (line_idx, key) in [(0u16, "Space"), (1, "r"), (2, "u"), (3, "p")] {
         let y = action_inner.y + line_idx;
@@ -109,11 +105,11 @@ pub fn render(frame: &mut Frame, area: Rect, app: &mut App) {
     let selected_count = app.revert.selected.iter().filter(|b| **b).count();
     let actions = vec![
         Line::from(vec![
-            Span::styled(" [Space] ", theme::accent()),
+            Span::styled("[Space] ", theme::accent()),
             Span::styled("Toggle the highlighted module or package purge option", theme::base()),
         ]),
         Line::from(vec![
-            Span::styled(" [r]     ", theme::accent()),
+            Span::styled("[r]     ", theme::accent()),
             Span::styled(
                 format!(
                     "Review & Confirm Revert Plan ({} module(s) selected)",
@@ -123,14 +119,14 @@ pub fn render(frame: &mut Frame, area: Rect, app: &mut App) {
             ),
         ]),
         Line::from(vec![
-            Span::styled(" [u]     ", theme::accent()),
+            Span::styled("[u]     ", theme::accent()),
             Span::styled(
                 "Full Uninstall — revert everything and remove temper",
                 theme::warn(),
             ),
         ]),
         Line::from(vec![
-            Span::styled(" [p]     ", theme::accent()),
+            Span::styled("[p]     ", theme::accent()),
             Span::styled(
                 format!(
                     "Purge packages installed by temper: {}",
@@ -144,7 +140,7 @@ pub fn render(frame: &mut Frame, area: Rect, app: &mut App) {
             ),
         ]),
         Line::from(Span::styled(
-            " Reverting restores files from the earliest manifest backup and removes temper-created files.",
+            "Reverting restores files from the earliest manifest backup and removes temper-created files.",
             theme::dim(),
         )),
     ];

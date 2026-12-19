@@ -80,7 +80,6 @@ pub enum Section {
     Revert,
     Config,
     Audit,
-    Tools,
     About,
 }
 
@@ -122,7 +121,7 @@ pub fn sidebar_sections() -> Vec<Section> {
 
 impl Section {
     #[allow(dead_code)]
-    pub const ALL: [Section; 18] = [
+    pub const ALL: [Section; 17] = [
         Section::Dashboard,
         Section::Health,
         Section::Processes,
@@ -139,7 +138,6 @@ impl Section {
         Section::Revert,
         Section::Config,
         Section::Audit,
-        Section::Tools,
         Section::About,
     ];
 
@@ -161,7 +159,6 @@ impl Section {
             Section::Vps => "VPS Diagnostics",
             Section::Config => "Config & Manifest",
             Section::Audit => "Audit Trail",
-            Section::Tools => "Tools",
             Section::About => "About",
         }
     }
@@ -172,9 +169,7 @@ impl Section {
                 return title;
             }
         }
-        if self == Section::Tools {
-            "TOOLS"
-        } else if self == Section::About {
+        if self == Section::About {
             "ABOUT"
         } else {
             "MONITOR"
@@ -191,7 +186,6 @@ impl Section {
             Section::HostTime
             | Section::CronJobs
             | Section::Revert
-            | Section::Tools
             | Section::Cleanup
             | Section::Vps
             | Section::Config
@@ -200,32 +194,27 @@ impl Section {
         }
     }
 
-    /// Uniform single-cell glyph. Wide color emoji are deliberately avoided:
-    /// they render at different widths across terminal fonts and break
-    /// alignment in the sidebar and lists.
-    pub fn icon(self, utf8: bool) -> &'static str {
-        if !utf8 {
-            return "";
-        }
+    /// Compact labels for the collapsed sidebar. Plain text only: terminals
+    /// cannot render custom icon fonts consistently.
+    pub fn short(self) -> &'static str {
         match self {
-            Section::Dashboard => "▦",
-            Section::Health => "♥",
-            Section::Processes => "▥",
-            Section::Setup => "✦",
-            Section::HostTime => "◷",
-            Section::Services => "▶",
-            Section::CronJobs => "↻",
-            Section::Network => "⇄",
-            Section::Firewall => "▣",
-            Section::Ssh => "⌁",
-            Section::Logs => "≡",
-            Section::Cleanup => "⌫",
-            Section::Vps => "▤",
-            Section::Revert => "↺",
-            Section::Config => "⚙",
-            Section::Audit => "≣",
-            Section::Tools => "⌘",
-            Section::About => "ℹ",
+            Section::Dashboard => "Da",
+            Section::Health => "He",
+            Section::Processes => "Pr",
+            Section::Setup => "Se",
+            Section::HostTime => "HT",
+            Section::Services => "Sv",
+            Section::CronJobs => "CJ",
+            Section::Network => "Nw",
+            Section::Firewall => "Fw",
+            Section::Ssh => "SS",
+            Section::Logs => "Lg",
+            Section::Cleanup => "Cl",
+            Section::Vps => "VP",
+            Section::Revert => "Rv",
+            Section::Config => "Cf",
+            Section::Audit => "Au",
+            Section::About => "Ab",
         }
     }
 }
@@ -948,44 +937,6 @@ pub enum ToolKind {
     Audit,
 }
 
-pub const TOOL_ITEMS: &[(ToolKind, &str, &str)] = &[
-    (
-        ToolKind::Quick,
-        "Host & Time",
-        "Hostname, DNS, /etc/hosts, timezone, NTP and admin password",
-    ),
-    (
-        ToolKind::Cron,
-        "Cron Jobs",
-        "Inspect user and system cron schedules in plain English (read-only)",
-    ),
-    (
-        ToolKind::Cleanup,
-        "Disk Cleanup",
-        "Reclaim package caches, old logs, temp files and old backups safely",
-    ),
-    (
-        ToolKind::Vps,
-        "VPS Diagnostics",
-        "CPU, virtualization, disks, kernel command line and init system",
-    ),
-    (
-        ToolKind::Revert,
-        "Revert / Uninstall",
-        "Restore modified files from backups and optionally purge packages",
-    ),
-    (
-        ToolKind::Config,
-        "Config & Manifest",
-        "Inspect config.toml and manifest.toml; reset saved config",
-    ),
-    (
-        ToolKind::Audit,
-        "Audit Trail",
-        "Timestamped record of every change temper performed",
-    ),
-];
-
 #[derive(Debug, Clone, Default)]
 pub struct QuickState {
     pub selected: usize,
@@ -1079,7 +1030,6 @@ pub struct UpdateState {
 
 #[derive(Debug, Default)]
 pub struct ToolsState {
-    pub selected: usize,
     pub active: Option<ToolKind>,
     pub quick: QuickState,
     pub cron: CronState,
@@ -1351,6 +1301,9 @@ impl App {
         app.refresh_dashboard();
         app.refresh_health();
         app.refresh_processes();
+        // Keyboard-first: the sidebar owns the keys from the first frame so
+        // ↑/↓ work immediately on the read-only dashboard.
+        app.focus_sidebar();
         app
     }
 
@@ -1420,6 +1373,17 @@ impl App {
         self.nav_focus == NavFocus::Content
     }
 
+    /// Whether a plain ← would leave the content area instead of moving
+    /// inside it. Used to make ← walk back to the sidebar at the left edge.
+    fn content_left_boundary(&self) -> bool {
+        match self.active_tab {
+            Tab::Setup => self.setup.focus == Focus::Modules,
+            Tab::Network => !(self.section == Section::Network && self.network.subview > 0),
+            Tab::Logs => self.logs.source_idx == 0,
+            _ => true,
+        }
+    }
+
     /// Border style for content panes: bright while content owns the keys,
     /// dim while the sidebar does.
     pub fn content_border(&self) -> ratatui::style::Style {
@@ -1481,8 +1445,10 @@ impl App {
         self.sidebar_cursor = self.sidebar_cursor.min(rows.len() - 1);
         let current_is_group = rows[self.sidebar_cursor].0;
         match key.code {
-            KeyCode::Up => self.sidebar_cursor = self.sidebar_cursor.saturating_sub(1),
-            KeyCode::Down => {
+            KeyCode::Up | KeyCode::Char('k') => {
+                self.sidebar_cursor = self.sidebar_cursor.saturating_sub(1)
+            }
+            KeyCode::Down | KeyCode::Char('j') => {
                 if self.sidebar_cursor + 1 < rows.len() {
                     self.sidebar_cursor += 1;
                 }
@@ -1521,7 +1487,7 @@ impl App {
                     }
                 }
             }
-            KeyCode::Left => {
+            KeyCode::Left | KeyCode::Char('h') => {
                 if current_is_group {
                     self.collapse_sidebar_group(rows[self.sidebar_cursor].1);
                 } else if let Some(label) = Self::sidebar_parent_group(&rows, self.sidebar_cursor) {
@@ -1533,7 +1499,7 @@ impl App {
                 }
                 self.ensure_sidebar_cursor_visible();
             }
-            KeyCode::Right => {
+            KeyCode::Right | KeyCode::Char('l') => {
                 if current_is_group {
                     self.expand_sidebar_group(rows[self.sidebar_cursor].1);
                 } else if let (false, _, Some(section)) = rows[self.sidebar_cursor] {
@@ -2046,10 +2012,6 @@ impl App {
                 self.tools.audit.selected = 0;
                 self.tools.audit.scroll = 0;
             }
-            Section::Tools => {
-                self.tools.active = None;
-                self.tools.audit.records = crate::audit::read(500);
-            }
             Section::About => {}
         }
     }
@@ -2061,7 +2023,7 @@ impl App {
             Tab::Services => Section::Services,
             Tab::Network => Section::Network,
             Tab::Logs => Section::Logs,
-            Tab::Tools => Section::Tools,
+            Tab::Tools => Section::Cleanup,
             Tab::About => Section::About,
         };
         self.switch_section(section);
@@ -2434,6 +2396,43 @@ impl App {
                 _ => {}
             }
         }
+        // Quit from anywhere except while typing into a filter.
+        if key.code == KeyCode::Char('q') && !editing_filter {
+            self.should_quit = true;
+            self.aborted = self.last_run.is_none();
+            return;
+        }
+        // Esc always walks one level out: filter -> tree -> modules -> sidebar,
+        // or straight back to the sidebar from any other content view.
+        if key.code == KeyCode::Esc {
+            if self.nav_focus == NavFocus::Sidebar {
+                self.nav_focus = NavFocus::Content;
+                return;
+            }
+            if self.active_tab == Tab::Setup {
+                if self.setup.filter_editing || !self.setup.filter.is_empty() {
+                    self.key_setup(key);
+                    return;
+                }
+                if self.setup.focus == Focus::Tree {
+                    self.setup.focus = Focus::Modules;
+                    return;
+                }
+            }
+            self.focus_sidebar();
+            return;
+        }
+        // ← at the left edge of content returns to the sidebar. Inner panes
+        // (Setup tree, Network ports/connections, later log sources) keep it.
+        if key.code == KeyCode::Left
+            && !is_ctrl
+            && !is_alt
+            && self.nav_focus == NavFocus::Content
+            && self.content_left_boundary()
+        {
+            self.focus_sidebar();
+            return;
+        }
         // Keyboard-only pane switching: Sidebar <-> Content.
         if key.code == KeyCode::F(2)
             || key.code == KeyCode::BackTab
@@ -2539,17 +2538,6 @@ impl App {
             ScrollArea::Logs => {
                 let next = self.scroll_clamped(self.logs.scroll, delta, area);
                 self.logs.scroll = next;
-            }
-            ScrollArea::ToolsMenu => {
-                let len = TOOL_ITEMS.len();
-                if len > 0 {
-                    let next = if delta >= 0 {
-                        (self.tools.selected + delta as usize).min(len - 1)
-                    } else {
-                        self.tools.selected.saturating_sub(delta.unsigned_abs())
-                    };
-                    self.tools.selected = next;
-                }
             }
             ScrollArea::ToolsBody => match self.tools.active {
                 Some(ToolKind::Vps) => {
@@ -2737,10 +2725,8 @@ impl App {
         // the content pane; sidebar destinations keep their own routing.
         if matches!(
             &action,
-            HitAction::SystemSubview(_)
-                | HitAction::NetworkSubview(_)
+            HitAction::NetworkSubview(_)
                 | HitAction::LogsSource(_)
-                | HitAction::SetupSubtab(_)
                 | HitAction::SetupModule(_)
                 | HitAction::SetupModuleToggle(_)
                 | HitAction::SetupRow(_)
@@ -2749,7 +2735,6 @@ impl App {
                 | HitAction::QuickRow(_)
                 | HitAction::CronRow(_)
                 | HitAction::AuditRow(_)
-                | HitAction::ToolsItem(_)
                 | HitAction::CleanupRow(_)
                 | HitAction::RevertRow(_)
                 | HitAction::PackageRow(_)
@@ -2762,7 +2747,6 @@ impl App {
                 | HitAction::OpenProxyTargets
                 | HitAction::OpenPackages
                 | HitAction::OpenPresets
-                | HitAction::OpenHelp
                 | HitAction::FooterKey(_)
         ) {
             self.nav_focus = NavFocus::Content;
@@ -2787,14 +2771,6 @@ impl App {
             HitAction::SidebarCollapse => {
                 self.sidebar_collapsed = !self.sidebar_collapsed;
             }
-            HitAction::SystemSubview(idx) => {
-                let section = match idx {
-                    0 => Section::Dashboard,
-                    1 => Section::Health,
-                    _ => Section::Processes,
-                };
-                self.switch_section(section);
-            }
             HitAction::NetworkSubview(idx) => {
                 let section = match idx {
                     0 => Section::Network,
@@ -2816,13 +2792,6 @@ impl App {
                     self.logs.rx = None;
                     self.refresh_logs();
                 }
-            }
-            HitAction::SetupSubtab(idx) => {
-                self.setup.focus = if idx == 0 {
-                    Focus::Modules
-                } else {
-                    Focus::Tree
-                };
             }
             HitAction::FooterKey(key) => self.activate_footer_key(&key),
             HitAction::SelectOption(_) | HitAction::PresetOption(_) => {
@@ -2881,7 +2850,6 @@ impl App {
             HitAction::OpenProxyTargets => self.open_checklist(ChecklistKind::ProxyTargets),
             HitAction::OpenPackages => self.open_packages(),
             HitAction::OpenPresets => self.open_presets(),
-            HitAction::OpenHelp => self.open_help(),
             HitAction::SetupModule(idx) => {
                 // `idx` is a real module index (the renderer walks
                 // MODULE_ORDER), never a position in the filtered list.
@@ -2900,20 +2868,12 @@ impl App {
             }
             HitAction::SetupRow(idx) => {
                 if idx < self.current_tree_rows().len() {
-                    let was_selected = self.setup.selected_row == idx;
                     self.setup.selected_row = idx;
                     self.setup.focus = Focus::Tree;
-                    if let Some(row) = self.current_tree_rows().get(idx).cloned() {
-                        let activate = match &row {
-                            TreeRow::Group { .. } => true,
-                            TreeRow::Setting { meta, .. } => {
-                                matches!(meta.kind, SettingKind::Bool) || was_selected
-                            }
-                        };
-                        if activate {
-                            self.activate_tree_row();
-                        }
-                    }
+                    self.nav_focus = NavFocus::Content;
+                    // First click activates: toggle/expand groups and booleans,
+                    // open the picker or editor for everything else.
+                    self.activate_tree_row();
                 }
             }
             HitAction::ServiceRow(idx) => {
@@ -2944,20 +2904,6 @@ impl App {
                         .len();
                 if idx < len {
                     self.tools.audit.selected = idx;
-                }
-            }
-            HitAction::ToolsItem(idx) => {
-                if let Some((kind, _, _)) = TOOL_ITEMS.get(idx) {
-                    self.open_tool(*kind);
-                    self.section = match kind {
-                        ToolKind::Quick => Section::HostTime,
-                        ToolKind::Cron => Section::CronJobs,
-                        ToolKind::Cleanup => Section::Cleanup,
-                        ToolKind::Vps => Section::Vps,
-                        ToolKind::Revert => Section::Revert,
-                        ToolKind::Config => Section::Config,
-                        ToolKind::Audit => Section::Audit,
-                    };
                 }
             }
         }
@@ -3623,16 +3569,6 @@ impl App {
 
     fn key_system(&mut self, key: KeyEvent) {
         match key.code {
-            KeyCode::Left => {
-                self.system_state.subview = (self.system_state.subview + 2) % 3;
-                self.system_state.scroll = 0;
-                self.refresh_system_subview();
-            }
-            KeyCode::Right | KeyCode::Tab => {
-                self.system_state.subview = (self.system_state.subview + 1) % 3;
-                self.system_state.scroll = 0;
-                self.refresh_system_subview();
-            }
             KeyCode::Char('r') => {
                 self.refresh_system_force();
                 self.set_status("System metrics refreshed", StatusKind::Ok);
@@ -3642,10 +3578,6 @@ impl App {
             KeyCode::PageUp => self.scroll_system(-10),
             KeyCode::PageDown => self.scroll_system(10),
             KeyCode::Home => self.scroll_system_to(0),
-            KeyCode::Char('q') | KeyCode::Esc => {
-                self.should_quit = true;
-                self.aborted = self.last_run.is_none();
-            }
             _ => {}
         }
     }
@@ -3669,26 +3601,6 @@ impl App {
             self.health.scroll = value;
         } else {
             self.system_state.scroll = value;
-        }
-    }
-
-    fn refresh_system_subview(&mut self) {
-        match self.system_state.subview {
-            0 => {
-                if self.system_state.dashboard.is_none() {
-                    self.refresh_dashboard();
-                }
-            }
-            1 => {
-                if self.health.report.is_none() {
-                    self.refresh_health();
-                }
-            }
-            _ => {
-                if self.system_state.processes.is_empty() {
-                    self.refresh_processes();
-                }
-            }
         }
     }
 
@@ -3816,15 +3728,11 @@ impl App {
 
     fn key_network(&mut self, key: KeyEvent) {
         match key.code {
-            KeyCode::Left => {
-                self.network.subview = (self.network.subview + 4) % 5;
-                self.network.selected = 0;
-                self.network.scroll = 0;
-                self.sync_network_section();
-                self.ensure_network();
-            }
-            KeyCode::Right | KeyCode::Tab => {
-                self.network.subview = (self.network.subview + 1) % 5;
+            // Only the Network item owns internal sub-views; Firewall and SSH
+            // Access are separate sidebar destinations and do not cycle.
+            KeyCode::Left | KeyCode::Right | KeyCode::Tab if self.section == Section::Network => {
+                let dir: isize = if key.code == KeyCode::Left { -1 } else { 1 };
+                self.network.subview = (self.network.subview as isize + dir).rem_euclid(3) as usize;
                 self.network.selected = 0;
                 self.network.scroll = 0;
                 self.sync_network_section();
@@ -3844,10 +3752,6 @@ impl App {
                 self.network.rx = None;
                 self.refresh_network();
                 self.set_status("Refreshing network data…", StatusKind::Info);
-            }
-            KeyCode::Char('q') | KeyCode::Esc => {
-                self.should_quit = true;
-                self.aborted = self.last_run.is_none();
             }
             _ => {}
         }
@@ -4036,37 +3940,7 @@ impl App {
     }
 
     fn key_tools(&mut self, key: KeyEvent) {
-        if key.code == KeyCode::Char('q') {
-            self.should_quit = true;
-            self.aborted = self.last_run.is_none();
-            return;
-        }
-        if key.code == KeyCode::Esc {
-            if self.tools.active.is_some() {
-                self.tools.active = None;
-                self.section = Section::Tools;
-                self.status = None;
-            } else {
-                self.should_quit = true;
-                self.aborted = self.last_run.is_none();
-            }
-            return;
-        }
         let Some(kind) = self.tools.active else {
-            match key.code {
-                KeyCode::Up => self.tools.selected = self.tools.selected.saturating_sub(1),
-                KeyCode::Down => {
-                    if self.tools.selected + 1 < TOOL_ITEMS.len() {
-                        self.tools.selected += 1;
-                    }
-                }
-                KeyCode::Enter | KeyCode::Char(' ') => {
-                    if let Some((kind, _, _)) = TOOL_ITEMS.get(self.tools.selected) {
-                        self.open_tool(*kind);
-                    }
-                }
-                _ => {}
-            }
             return;
         };
         match kind {

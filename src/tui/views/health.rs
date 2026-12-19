@@ -4,6 +4,7 @@ use crate::health::Status;
 use crate::tui::app::App;
 use crate::tui::hitmap::ScrollArea;
 use crate::tui::theme;
+use crate::tui::widgets::padded_inner;
 use crate::tui::widgets::wrap_text;
 use ratatui::layout::Rect;
 use ratatui::style::Style;
@@ -23,7 +24,7 @@ pub fn render(frame: &mut Frame, area: Rect, app: &mut App) {
         .border_style(app.content_border())
         .style(theme::base())
         .title(Span::styled(" Health ", theme::accent()));
-    let inner = block.inner(area);
+    let inner = padded_inner(&block, area);
     frame.render_widget(block, area);
     let width = inner.width.saturating_sub(1).max(1) as usize;
     let mut lines: Vec<Line<'static>> = Vec::new();
@@ -53,7 +54,7 @@ pub fn render(frame: &mut Frame, area: Rect, app: &mut App) {
     if app.health.report.is_none() {
         push_wrapped(
             &mut lines,
-            " Collecting health report in the background…",
+            "Collecting health report in the background…",
             theme::muted(),
             width,
         );
@@ -72,7 +73,7 @@ pub fn render(frame: &mut Frame, area: Rect, app: &mut App) {
         );
         push_wrapped(
             &mut lines,
-            &format!("  {:<6} {:<26} {}", "STATUS", "CHECK", "LIVE STATE"),
+            &format!("{:<6} {:<26} {}", "STATUS", "CHECK", "LIVE STATE"),
             theme::bold(),
             width,
         );
@@ -84,7 +85,7 @@ pub fn render(frame: &mut Frame, area: Rect, app: &mut App) {
                 Status::Fail => theme::err(),
             };
             let text = format!(
-                "  [{:<4}] {:<26} {}",
+                "[{:<4}] {:<26} {}",
                 row.status.label(),
                 row.check,
                 row.detail

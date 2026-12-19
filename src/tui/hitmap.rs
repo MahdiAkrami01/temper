@@ -17,7 +17,6 @@ pub enum ScrollArea {
     Services,
     Network,
     Logs,
-    ToolsMenu,
     ToolsBody,
     Runner,
     Modal,
@@ -34,10 +33,8 @@ pub enum HitAction {
     Section(Section),
     SidebarGroup(&'static str),
     SidebarCollapse,
-    SystemSubview(usize),
     NetworkSubview(usize),
     LogsSource(usize),
-    SetupSubtab(usize),
     FooterKey(String),
     SelectOption(usize),
     PresetOption(usize),
@@ -55,12 +52,10 @@ pub enum HitAction {
     QuickRow(usize),
     CronRow(usize),
     AuditRow(usize),
-    ToolsItem(usize),
     OpenFirewallPresets,
     OpenProxyTargets,
     OpenPackages,
     OpenPresets,
-    OpenHelp,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

@@ -32,14 +32,10 @@ pub struct SystemMetrics {
 }
 
 /// Format a gauge heading as `Title  used / total  (XX%)`.
-pub fn gauge_title(label: &str, used: &str, total: &str, pct: f32) -> String {
-    format!(
-        "{}  {} / {}  ({:.0}%)",
-        label,
-        used,
-        total,
-        pct.clamp(0.0, 100.0)
-    )
+pub fn gauge_title(label: &str, used: &str, total: &str) -> String {
+    // The Gauge widget renders the percentage itself; repeating it here would
+    // print it twice.
+    format!("{}  {} / {}", label, used, total)
 }
 
 impl SystemMetrics {
@@ -52,7 +48,6 @@ impl SystemMetrics {
             "RAM",
             &crate::sys::format_mb(self.ram_used_mb),
             &crate::sys::format_mb(self.ram_total_mb),
-            self.ram_pct,
         )
     }
 
@@ -64,7 +59,6 @@ impl SystemMetrics {
             "Swap / ZRAM",
             &crate::sys::format_mb(self.swap_used_mb),
             &crate::sys::format_mb(self.swap_total_mb),
-            self.swap_pct,
         )
     }
 
@@ -73,7 +67,6 @@ impl SystemMetrics {
             "Disk /",
             &format!("{:.1} GiB", self.disk_used_gb),
             &format!("{:.1} GiB", self.disk_total_gb),
-            self.disk_pct,
         )
     }
 }
@@ -215,11 +208,17 @@ pub fn format_rate(bps: f64) -> String {
 /// Render a compact unicode bar, e.g. `[██░░░░]`.
 pub fn bar(pct: f32, width: usize) -> String {
     let width = width.max(1);
-    let filled = ((pct.clamp(0.0, 100.0) / 100.0) * width as f32).round() as usize;
-    let filled = filled.min(width);
+    let pct = pct.clamp(0.0, 100.0);
+    let filled = (((pct / 100.0) * width as f32).round() as usize).min(width);
     let mut out = String::from("[");
-    out.push_str(&"█".repeat(filled));
-    out.push_str(&"░".repeat(width - filled));
+    if filled == 0 && pct > 0.0 {
+        // Any non-zero load gets a visible thin mark instead of a blank box.
+        out.push('▏');
+        out.push_str(&"·".repeat(width - 1));
+    } else {
+        out.push_str(&"█".repeat(filled));
+        out.push_str(&"·".repeat(width - filled));
+    }
     out.push(']');
     out
 }
@@ -386,7 +385,7 @@ pub fn snapshot() -> SystemMetrics {
 pub fn level(pct: f32) -> u8 {
     if pct > 85.0 {
         2
-    } else if pct >= 60.0 {
+    } else if pct >= 70.0 {
         1
     } else {
         0
@@ -471,7 +470,11 @@ Inter-|   Receive                                                |  Transmit
         assert_eq!(format_rate(0.0), "0 B/s");
         assert_eq!(format_rate(2048.0), "2.0 KB/s");
         assert_eq!(format_rate(3.0 * 1024.0 * 1024.0), "3.0 MB/s");
-        assert_eq!(bar(50.0, 6), "[███░░░]");
+        assert_eq!(bar(50.0, 6), "[███···]");
+        assert_eq!(bar(0.0, 6), "[······]");
+        let tiny = bar(1.0, 6);
+        assert!(tiny.starts_with("[▏"), "{tiny}");
+        assert_eq!(tiny.chars().filter(|c| *c == '·').count(), 5);
         assert_eq!(level(10.0), 0);
         assert_eq!(level(70.0), 1);
         assert_eq!(level(95.0), 2);
@@ -490,11 +493,11 @@ Inter-|   Receive                                                |  Transmit
             ..SystemMetrics::default()
         };
         assert!(snap.ram_title().contains("2.0 GiB / 4.0 GiB"));
-        assert!(snap.ram_title().contains("(50%)"));
+        assert!(!snap.ram_title().contains('%'));
         assert!(!snap.swap_configured());
         assert_eq!(snap.swap_title(), "Swap / ZRAM — Not configured");
         assert!(snap.disk_title().contains("12.5 GiB / 50.0 GiB"));
-        assert!(snap.disk_title().contains("(25%)"));
+        assert!(!snap.disk_title().contains('%'));
 
         let configured = SystemMetrics {
             swap_used_mb: 512,
@@ -504,9 +507,9 @@ Inter-|   Receive                                                |  Transmit
         };
         assert!(configured.swap_configured());
         assert!(configured.swap_title().contains("512 MiB / 2.0 GiB"));
-        assert!(configured.swap_title().contains("(25%)"));
+        assert!(!configured.swap_title().contains('%'));
         assert_eq!(
-            gauge_title("Disk /", "12.5 GiB", "50.0 GiB", 25.0),
+            gauge_title("Disk /", "12.5 GiB", "50.0 GiB"),
             configured.disk_title()
         );
     }

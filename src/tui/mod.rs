@@ -84,12 +84,12 @@ fn draw(frame: &mut ratatui::Frame, app: &mut App) {
     let chunks = Layout::vertical([
         Constraint::Length(3),
         Constraint::Min(0),
-        Constraint::Length(5),
+        Constraint::Length(3),
     ])
     .split(area);
     widgets::render_header(frame, chunks[0], app);
     let sidebar_width = if app.sidebar_collapsed {
-        5
+        7
     } else if area.width < 72 {
         0
     } else {
@@ -98,7 +98,9 @@ fn draw(frame: &mut ratatui::Frame, app: &mut App) {
     let body = if sidebar_width == 0 {
         Layout::horizontal([Constraint::Min(0)]).split(chunks[1])
     } else {
-        Layout::horizontal([Constraint::Length(sidebar_width), Constraint::Min(0)]).split(chunks[1])
+        Layout::horizontal([Constraint::Length(sidebar_width), Constraint::Min(0)])
+            .spacing(1)
+            .split(chunks[1])
     };
     let content_area = if sidebar_width == 0 {
         body[0]
@@ -180,4 +182,41 @@ pub fn run_tui(ctx: crate::sys::Ctx, opts: TuiOptions) -> Result<TuiOutcome> {
     drop(terminal);
     drop(guard);
     Ok(app.take_outcome())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn full_frame_renders_keyboard_first_layout() {
+        let ctx = crate::sys::Ctx::new(crate::config::Settings::default(), false, true, false);
+        let mut app = App::new(
+            ctx,
+            TuiOptions {
+                dry_run: true,
+                verbose: false,
+                no_state: true,
+                state_loaded: false,
+                config_set_proxy_url: false,
+            },
+        );
+        let backend = ratatui::backend::TestBackend::new(100, 30);
+        let mut terminal = ratatui::Terminal::new(backend).unwrap();
+        terminal.draw(|f| draw(f, &mut app)).unwrap();
+        let text: String = terminal
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|c| c.symbol())
+            .collect();
+        assert!(text.contains("temper v"), "{text}");
+        assert!(text.contains("MONITOR"), "{text}");
+        assert!(text.contains("├─ Dashboard"), "{text}");
+        assert!(text.contains("[i] About"), "{text}");
+        assert!(text.contains("CPU ["), "{text}");
+        // The dashboard is a single sidebar item: no sub-tab bar.
+        assert!(!text.contains(" View "), "{text}");
+    }
 }

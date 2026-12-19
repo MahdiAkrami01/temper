@@ -3,6 +3,7 @@
 use crate::tui::app::{App, ConfigFile};
 use crate::tui::hitmap::ScrollArea;
 use crate::tui::theme;
+use crate::tui::widgets::padded_inner;
 use crate::tui::widgets::wrap_text;
 use ratatui::layout::Rect;
 use ratatui::text::{Line, Span};
@@ -18,7 +19,7 @@ pub fn render(frame: &mut Frame, area: Rect, app: &mut App) {
         .border_style(app.content_border())
         .style(theme::base())
         .title(Span::styled(title, theme::accent()));
-    let inner = block.inner(area);
+    let inner = padded_inner(&block, area);
     frame.render_widget(block, area);
     let width = inner.width.saturating_sub(1).max(1) as usize;
     let mut lines: Vec<Line> = Vec::new();
