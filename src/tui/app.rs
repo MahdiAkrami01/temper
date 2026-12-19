@@ -2406,7 +2406,7 @@ impl App {
         if !editing_filter {
             if key.code == KeyCode::F(1) || (key.code == KeyCode::Char('i') && !is_ctrl && !is_alt)
             {
-                self.switch_section(Section::About);
+                self.toggle_about();
                 return;
             }
             if matches!(key.code, KeyCode::Char('?')) {

@@ -40,7 +40,9 @@ pub fn wrap_text(text: &str, width: usize) -> Vec<String> {
                     current = rest;
                     current_w = UnicodeWidthStr::width(current.as_str());
                     last_space = current.rfind(' ');
-                } else {
+                }
+                // A wide glyph after a space can still overflow the remainder.
+                if current_w + ch_w > width && !current.is_empty() {
                     out.push(std::mem::take(&mut current));
                     current_w = 0;
                     last_space = None;
@@ -1117,11 +1119,12 @@ fn render_help(frame: &mut Frame, area: Rect, app: &mut App, modal: &crate::tui:
         "  Ctrl+K          Open the command palette",
         "  Ctrl+B          Collapse / expand the sidebar",
         "  F2 / Shift+Tab  Focus the sidebar (Enter / → / Tab returns to content)",
-        "  F1 / i          Open About (version, paths, update check)",
+        "  F1 / i          Toggle About (version, paths, update) and return to the page",
         "  1..7            Switch top-level views (System, Setup, Services, Network, Logs, Tools, About)",
         "  [ / ]           Previous / next top-level view",
         "  ?               Open this help overlay",
-        "  q / Esc         Quit (while not editing a field or filter)",
+        "  q               Quit cleanly (never while typing in a field or filter)",
+        "  Esc             Return focus to the sidebar (never quits)",
         "  Mouse           Click sidebar sections, sub-tabs, checkboxes, keycap hints; wheel scrolls the pane under the cursor",
         "",
         "SETUP — MODULE LIST",
@@ -1156,16 +1159,16 @@ fn render_help(frame: &mut Frame, area: Rect, app: &mut App, modal: &crate::tui:
         "  Paste           Bracketed paste is supported (multiline keys kept)",
         "",
         "SYSTEM / SERVICES / NETWORK / LOGS",
-        "  System: ←/→ cycle Overview / Health / Processes, r refresh",
+        "  System: Dashboard / Health / Processes are separate sidebar items; r refreshes",
         "  Services: ↑↓ select, s start/stop, e enable/disable, R restart, r refresh",
-        "  Network: ←/→ cycle Interfaces / Ports / Connections / Firewall / SSH",
+        "  Network: ←/→ cycle Interfaces / Ports / Connections only",
         "           d delete selected firewall rule, b ban selected remote IP",
-        "           p firewall presets checklist (Firewall sub-view)",
+        "           Firewall and SSH Access are separate sidebar items",
         "  Logs: ←/→ source, f severity filter, r refresh, ↑↓ scroll",
         "",
         "TOOLS / ABOUT",
         "  Sidebar: F2 focuses it; ↑↓ move, Space/←/→ collapse or expand, Enter opens",
-        "  Host & Time: ↑↓ select, Enter edit, r refresh values",
+        "  Host & Time: ↑↓ select, Space/Enter edit, s sync clock, r refresh values",
         "  Cron Jobs: ↑↓ select, r refresh (read-only)",
         "  Disk Cleanup: Space toggle, a/n all/none, Enter review, r rescan",
         "  VPS Diagnostics: ↑↓ scroll, r refresh (read-only)",
@@ -2228,5 +2231,29 @@ mod tests {
         app.handle_hit(HitAction::FooterKey("Esc".to_string()));
         assert!(app.overlay.is_none());
         assert_eq!(app.nav_focus, NavFocus::Sidebar);
+    }
+    #[test]
+    fn about_keyboard_toggle_restores_logs_and_focus() {
+        for key in [KeyCode::Char('i'), KeyCode::F(1)] {
+            let mut app = test_app();
+            app.switch_section(Section::Logs);
+            app.handle_key(KeyEvent::new(key, KeyModifiers::NONE));
+            assert_eq!(app.section, Section::About);
+            app.handle_key(KeyEvent::new(key, KeyModifiers::NONE));
+            assert_eq!(app.section, Section::Logs);
+            assert_eq!(app.nav_focus, NavFocus::Content);
+        }
+        // Focus on the sidebar is restored just the same.
+        let mut app = test_app();
+        app.focus_sidebar();
+        app.handle_key(KeyEvent::new(KeyCode::Char('i'), KeyModifiers::NONE));
+        app.handle_key(KeyEvent::new(KeyCode::Char('i'), KeyModifiers::NONE));
+        assert_eq!(app.nav_focus, NavFocus::Sidebar);
+    }
+    #[test]
+    fn wrap_text_keeps_wide_glyphs_within_width_after_space() {
+        let lines = wrap_text(" 漢漢", 3);
+        assert!(lines.iter().all(|l| display_width(l) <= 3), "{lines:?}");
+        assert_eq!(lines.concat(), " 漢漢");
     }
 }

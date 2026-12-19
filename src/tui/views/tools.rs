@@ -403,10 +403,7 @@ fn render_audit(frame: &mut Frame, area: Rect, app: &mut App) {
     content.push((
         None,
         Line::from(Span::styled(
-            format!(
-                "{:<19} {:<14} {:<22} {:<22} {:<8} {}",
-                "TIME", "CATEGORY", "ACTION", "TARGET", "STATUS", "DETAIL"
-            ),
+            "TIME  STATUS  CATEGORY  ACTION  TARGET  DETAIL".to_string(),
             theme::bold(),
         )),
     ));
@@ -429,8 +426,8 @@ fn render_audit(frame: &mut Frame, area: Rect, app: &mut App) {
                 theme::err()
             };
             let text = format!(
-                "{:<19} {:<14} {:<22} {:<22} {:<8} {}",
-                rec.timestamp, rec.category, rec.action, rec.target, rec.status, rec.detail,
+                "{}  {}  {}  {}  {}  {}",
+                rec.timestamp, rec.status, rec.category, rec.action, rec.target, rec.detail,
             );
             for (i, part) in crate::tui::widgets::wrap_text(&text, width.saturating_sub(2).max(1))
                 .into_iter()

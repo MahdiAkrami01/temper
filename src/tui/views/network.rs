@@ -58,28 +58,25 @@ pub fn render(frame: &mut Frame, area: Rect, app: &mut App) {
             let mut rows = Vec::new();
             for (idx, iface) in snap.interfaces.iter().enumerate() {
                 let state = if iface.up { "UP" } else { "DOWN" };
-                let v4 = if iface.ipv4.is_empty() {
-                    "-".to_string()
-                } else {
-                    iface.ipv4.join(",")
-                };
-                let v6 = if iface.ipv6.is_empty() {
-                    "-".to_string()
-                } else {
-                    iface.ipv6.join(",")
-                };
-                let name_w = 14usize;
-                let text = format!(
-                    "{:<name_w$} {:<4} {:<17} {:>5} {:<24} {:<24} {:>10} {:>10}",
-                    iface.name,
-                    state,
-                    iface.mac,
-                    iface.mtu,
-                    v4,
-                    v6,
+                let mut parts = vec![
+                    iface.name.clone(),
+                    state.to_string(),
+                    format!("mtu {}", iface.mtu),
+                ];
+                if !iface.mac.is_empty() {
+                    parts.push(iface.mac.clone());
+                }
+                if !iface.ipv4.is_empty() {
+                    parts.push(format!("v4 {}", iface.ipv4.join(",")));
+                }
+                if !iface.ipv6.is_empty() {
+                    parts.push(format!("v6 {}", iface.ipv6.join(",")));
+                }
+                parts.push(format!(
+                    "rx {}  tx {}",
                     crate::netinfo::format_bytes(iface.rx_bytes),
-                    crate::netinfo::format_bytes(iface.tx_bytes),
-                );
+                    crate::netinfo::format_bytes(iface.tx_bytes)
+                ));
                 let style = if idx == selected {
                     theme::selected()
                 } else if iface.up {
@@ -87,13 +84,10 @@ pub fn render(frame: &mut Frame, area: Rect, app: &mut App) {
                 } else {
                     theme::muted()
                 };
-                rows.push((text, style));
+                rows.push((parts.join("  "), style));
             }
             TableShell {
-                header: format!(
-                    "{:<14} {:<4} {:<17} {:>5} {:<24} {:<24} {:>10} {:>10}",
-                    "IFACE", "UP", "MAC", "MTU", "IPV4", "IPV6", "RX", "TX"
-                ),
+                header: "IFACE  STATE  MTU  MAC  ADDRESSES  RX/TX".to_string(),
                 lines: rows,
             }
         }
@@ -101,8 +95,8 @@ pub fn render(frame: &mut Frame, area: Rect, app: &mut App) {
             let mut rows = Vec::new();
             for (idx, port) in snap.ports.iter().enumerate() {
                 let text = format!(
-                    "{:<6} {:<6} {:<40} {}",
-                    port.port, port.proto, port.bind, port.process,
+                    "{}  {}  {}  {}",
+                    port.port, port.proto, port.bind, port.process
                 );
                 let style = if idx == selected {
                     theme::selected()
@@ -112,10 +106,7 @@ pub fn render(frame: &mut Frame, area: Rect, app: &mut App) {
                 rows.push((text, style));
             }
             TableShell {
-                header: format!(
-                    "{:<6} {:<6} {:<40} {}",
-                    "PORT", "PROTO", "BIND ADDRESS", "PROCESS"
-                ),
+                header: "PORT  PROTO  BIND ADDRESS  PROCESS".to_string(),
                 lines: rows,
             }
         }
@@ -123,13 +114,13 @@ pub fn render(frame: &mut Frame, area: Rect, app: &mut App) {
             let mut rows = Vec::new();
             for (idx, remote) in snap.remotes.iter().enumerate() {
                 let text = format!(
-                    "{:<40} {:>6} {:>5} {:>8} {:>9}  {}",
+                    "{}  total {}  estab {}  syn {}  tw {}  {}",
                     remote.ip,
                     remote.total,
                     remote.established,
                     remote.syn_recv,
                     remote.time_wait,
-                    remote.level.label(),
+                    remote.level.label()
                 );
                 let style = if idx == selected {
                     theme::selected()
@@ -143,25 +134,20 @@ pub fn render(frame: &mut Frame, area: Rect, app: &mut App) {
                 rows.push((text, style));
             }
             TableShell {
-                header: format!(
-                    "{:<40} {:>6} {:>5} {:>8} {:>9}  {}",
-                    "REMOTE IP", "TOTAL", "ESTAB", "SYN_RECV", "TIME_WAIT", "STATUS"
-                ),
+                header: "REMOTE IP  TOTAL  ESTAB  SYN_RECV  TIME_WAIT  STATUS".to_string(),
                 lines: rows,
             }
         }
         3 => {
             let mut rows = Vec::new();
             for (idx, rule) in snap.firewall.iter().enumerate() {
+                let note = rule
+                    .port()
+                    .map(|p| format!("port {}", p))
+                    .unwrap_or_default();
                 let text = format!(
-                    "{:<4} {:<8} {:<34} {:<34} {}",
-                    rule.num,
-                    rule.action,
-                    rule.to,
-                    rule.from,
-                    rule.port()
-                        .map(|p| format!("port {}", p))
-                        .unwrap_or_default(),
+                    "#{}  {}  {} → {}  {}",
+                    rule.num, rule.action, rule.to, rule.from, note
                 );
                 let style = if idx == selected {
                     theme::selected()
@@ -173,14 +159,9 @@ pub fn render(frame: &mut Frame, area: Rect, app: &mut App) {
                 rows.push((text, style));
             }
             let header = format!(
-                "Firewall: {}   ({} rule(s))\n{:<4} {:<8} {:<34} {:<34} {}",
+                "Firewall: {}  ({} rule(s))\n#  ACTION  TO → FROM  NOTE",
                 snap.firewall_status,
-                snap.firewall.len(),
-                "#",
-                "ACTION",
-                "TO",
-                "FROM",
-                "NOTE"
+                snap.firewall.len()
             );
             TableShell {
                 header,
@@ -192,8 +173,8 @@ pub fn render(frame: &mut Frame, area: Rect, app: &mut App) {
             for (idx, login) in snap.logins.iter().enumerate() {
                 let result = if login.accepted { "OK" } else { "FAIL" };
                 let text = format!(
-                    "{:<4} {:<19} {:<16} {:<39} {}",
-                    result, login.time, login.user, login.source_ip, login.method,
+                    "{}  {}  {}  {}  {}",
+                    result, login.time, login.user, login.source_ip, login.method
                 );
                 let style = if idx == selected {
                     theme::selected()
@@ -205,10 +186,7 @@ pub fn render(frame: &mut Frame, area: Rect, app: &mut App) {
                 rows.push((text, style));
             }
             TableShell {
-                header: format!(
-                    "{:<4} {:<19} {:<16} {:<39} {}",
-                    "RES", "TIME", "USER", "SOURCE IP", "METHOD"
-                ),
+                header: "RES  TIME  USER  SOURCE IP  METHOD".to_string(),
                 lines: rows,
             }
         }
