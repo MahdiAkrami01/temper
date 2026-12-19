@@ -76,6 +76,7 @@ pub enum Section {
     Firewall,
     Ssh,
     Logs,
+    Stacks,
     Cleanup,
     Vps,
     Revert,
@@ -106,7 +107,12 @@ pub const SIDEBAR_GROUPS: &[(&str, &[Section])] = &[
     ),
     (
         "OPERATIONS",
-        &[Section::Logs, Section::Cleanup, Section::Vps],
+        &[
+            Section::Logs,
+            Section::Stacks,
+            Section::Cleanup,
+            Section::Vps,
+        ],
     ),
     (
         "CONFIG",
@@ -129,7 +135,7 @@ pub fn sidebar_sections() -> Vec<Section> {
 
 impl Section {
     #[allow(dead_code)]
-    pub const ALL: [Section; 19] = [
+    pub const ALL: [Section; 20] = [
         Section::Dashboard,
         Section::Health,
         Section::Processes,
@@ -142,6 +148,7 @@ impl Section {
         Section::Firewall,
         Section::Ssh,
         Section::Logs,
+        Section::Stacks,
         Section::Cleanup,
         Section::Vps,
         Section::Revert,
@@ -164,6 +171,7 @@ impl Section {
             Section::Network => "Network",
             Section::Firewall => "Firewall",
             Section::Logs => "Logs",
+            Section::Stacks => "Compose Stacks",
             Section::Ssh => "SSH Access",
             Section::Revert => "Revert / Uninstall",
             Section::Sync => "Export / Import",
@@ -198,6 +206,7 @@ impl Section {
             Section::HostTime
             | Section::Users
             | Section::CronJobs
+            | Section::Stacks
             | Section::Sync
             | Section::Revert
             | Section::Cleanup
@@ -224,6 +233,7 @@ impl Section {
             Section::Firewall => "Fw",
             Section::Ssh => "SS",
             Section::Logs => "Lg",
+            Section::Stacks => "St",
             Section::Cleanup => "Cl",
             Section::Vps => "VP",
             Section::Revert => "Rv",
@@ -700,6 +710,7 @@ impl Command {
         Command::Section(Section::Firewall),
         Command::Section(Section::Ssh),
         Command::Section(Section::Logs),
+        Command::Section(Section::Stacks),
         Command::Section(Section::Cleanup),
         Command::Section(Section::Vps),
         Command::Section(Section::Revert),
@@ -805,6 +816,12 @@ pub enum ConfirmAction {
     UserLock { idx: usize, lock: bool, force: bool },
     UserDelete { idx: usize },
     UserKeyRemove { account_idx: usize, key_idx: usize },
+    PortAllow,
+    PortBlock,
+    PortRemoveRule,
+    PortKill,
+    StackDown { idx: usize },
+    TogglePing,
 }
 
 #[derive(Debug, Clone)]
@@ -1005,6 +1022,7 @@ pub enum ToolKind {
     Cleanup,
     Vps,
     Users,
+    Stacks,
     Revert,
     Sync,
     Config,
@@ -1071,6 +1089,27 @@ pub struct UsersState {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum StacksFocus {
+    #[default]
+    List,
+    Details,
+}
+
+#[derive(Debug, Default)]
+pub struct StacksState {
+    pub stacks: Vec<crate::stacks::Stack>,
+    pub rx: Option<Receiver<Vec<crate::stacks::Stack>>>,
+    pub selected: usize,
+    pub focus: StacksFocus,
+    pub action: usize,
+    pub detail_scroll: usize,
+    pub logs: Option<String>,
+    pub message: Option<String>,
+    pub action_rx: Option<Receiver<Result<String, String>>>,
+    pub pending_logs: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum SyncFormat {
     #[default]
     Json,
@@ -1111,6 +1150,7 @@ pub struct CleanupState {
     pub rx: Option<Receiver<crate::cleanup::CleanupPlan>>,
     pub cursor: usize,
     pub scroll: usize,
+    pub last_cursor: usize,
     pub message: Option<String>,
 }
 
@@ -1284,6 +1324,7 @@ pub struct App {
     pub tools: ToolsState,
     pub revert: RevertState,
     pub users: UsersState,
+    pub stacks: StacksState,
     pub sync_view: SyncState,
     pub delete_home: bool,
     pub config_view: ConfigState,
@@ -1414,6 +1455,7 @@ impl App {
             tools: ToolsState::default(),
             revert: RevertState::default(),
             users: UsersState::default(),
+            stacks: StacksState::default(),
             sync_view: SyncState::default(),
             delete_home: false,
             config_view: ConfigState::default(),
@@ -1523,8 +1565,10 @@ impl App {
             Tab::Network => !(self.section == Section::Network && self.network.subview > 0),
             Tab::Logs => self.logs.focus == LogsFocus::Sources,
             Tab::Tools => {
-                !(self.tools.active == Some(ToolKind::Users)
+                !((self.tools.active == Some(ToolKind::Users)
                     && self.users.focus == UsersFocus::Details)
+                    || (self.tools.active == Some(ToolKind::Stacks)
+                        && self.stacks.focus == StacksFocus::Details))
             }
             _ => true,
         }
@@ -2197,6 +2241,146 @@ impl App {
         }
     }
 
+    pub fn stack_actions() -> [&'static str; 7] {
+        [
+            "Up (start)",
+            "Stop",
+            "Restart",
+            "Pull images",
+            "Down (keep volumes)",
+            "Logs",
+            "Edit .env",
+        ]
+    }
+
+    fn refresh_stacks(&mut self) {
+        if self.stacks.rx.is_some() {
+            return;
+        }
+        let admin = if !self.settings.admin_user.trim().is_empty() {
+            self.settings.admin_user.clone()
+        } else {
+            crate::users::current_user()
+        };
+        let (tx, rx) = channel::<Vec<crate::stacks::Stack>>();
+        self.stacks.rx = Some(rx);
+        std::thread::spawn(move || {
+            let _ = tx.send(crate::stacks::discover_stacks(&admin));
+        });
+    }
+
+    fn spawn_stack_action(&mut self, action: crate::stacks::StackAction, idx: usize) {
+        if self.stacks.action_rx.is_some() {
+            self.set_status("Another stack action is still running", StatusKind::Warn);
+            return;
+        }
+        let Some(stack) = self.stacks.stacks.get(idx).cloned() else {
+            return;
+        };
+        let mut ctx = self.make_action_ctx();
+        let (tx, rx) = channel::<Result<String, String>>();
+        self.stacks.action_rx = Some(rx);
+        self.stacks.pending_logs = action == crate::stacks::StackAction::Logs;
+        std::thread::spawn(move || {
+            let result = match action {
+                crate::stacks::StackAction::Logs => {
+                    crate::stacks::capture_logs(&mut ctx, &stack).map_err(|e| e.to_string())
+                }
+                _ => crate::stacks::run_action(&mut ctx, &stack, action).map_err(|e| e.to_string()),
+            };
+            let _ = tx.send(result);
+        });
+    }
+
+    fn key_stacks(&mut self, key: KeyEvent) {
+        if self.stacks.stacks.is_empty() {
+            if key.code == KeyCode::Char('r') {
+                self.refresh_stacks();
+            }
+            return;
+        }
+        self.stacks.selected = self.stacks.selected.min(self.stacks.stacks.len() - 1);
+        match self.stacks.focus {
+            StacksFocus::List => match key.code {
+                KeyCode::Up | KeyCode::Char('k') => {
+                    self.stacks.selected = self.stacks.selected.saturating_sub(1)
+                }
+                KeyCode::Down | KeyCode::Char('j') => {
+                    if self.stacks.selected + 1 < self.stacks.stacks.len() {
+                        self.stacks.selected += 1;
+                    }
+                }
+                KeyCode::PageUp => self.stacks.selected = self.stacks.selected.saturating_sub(10),
+                KeyCode::PageDown => {
+                    self.stacks.selected =
+                        (self.stacks.selected + 10).min(self.stacks.stacks.len() - 1)
+                }
+                KeyCode::Home => self.stacks.selected = 0,
+                KeyCode::End => self.stacks.selected = self.stacks.stacks.len() - 1,
+                KeyCode::Enter | KeyCode::Right | KeyCode::Tab | KeyCode::Char('l') => {
+                    self.stacks.focus = StacksFocus::Details;
+                }
+                KeyCode::Char('r') => self.refresh_stacks(),
+                _ => {}
+            },
+            StacksFocus::Details => match key.code {
+                KeyCode::Up | KeyCode::Char('k') => {
+                    self.stacks.action = self.stacks.action.saturating_sub(1)
+                }
+                KeyCode::Down | KeyCode::Char('j') => {
+                    if self.stacks.action + 1 < Self::stack_actions().len() {
+                        self.stacks.action += 1;
+                    }
+                }
+                KeyCode::Enter | KeyCode::Char(' ') => self.activate_stack_action(),
+                KeyCode::Left | KeyCode::Tab | KeyCode::Char('h') => {
+                    self.stacks.focus = StacksFocus::List
+                }
+                KeyCode::Char('r') => self.refresh_stacks(),
+                _ => {}
+            },
+        }
+    }
+
+    fn activate_stack_action(&mut self) {
+        let idx = self.stacks.selected;
+        match self.stacks.action {
+            0 => self.spawn_stack_action(crate::stacks::StackAction::Up, idx),
+            1 => self.spawn_stack_action(crate::stacks::StackAction::Stop, idx),
+            2 => self.spawn_stack_action(crate::stacks::StackAction::Restart, idx),
+            3 => self.spawn_stack_action(crate::stacks::StackAction::Pull, idx),
+            4 => {
+                self.overlay = Some(Overlay::Confirm(ConfirmModal {
+                    title: "Compose down".into(),
+                    lines: vec![
+                        "Stop and remove this stack's containers and networks?".into(),
+                        "Named volumes are NEVER removed (no -v/--volumes).".into(),
+                    ],
+                    action: ConfirmAction::StackDown { idx },
+                    scroll: 0,
+                }));
+            }
+            5 => self.spawn_stack_action(crate::stacks::StackAction::Logs, idx),
+            _ => {
+                let Some(stack) = self.stacks.stacks.get(idx) else {
+                    return;
+                };
+                let env = crate::stacks::read_env(stack);
+                self.overlay = Some(Overlay::Input(InputModal {
+                    title: format!("Edit .env for {}", stack.name),
+                    prompt: "Saved atomically with mode 0600. Contents are never logged.".into(),
+                    input: TextInput::multiline(&env),
+                    masked: false,
+                    multiline: true,
+                    key: format!("stack-env:{}", idx),
+                    env: None,
+                    default: None,
+                    hint: Some("Enter saves • Esc cancels".into()),
+                }));
+            }
+        }
+    }
+
     fn key_sync(&mut self, key: KeyEvent) {
         let max = self
             .scroll_max
@@ -2416,6 +2600,45 @@ impl App {
                 Err(TryRecvError::Empty) => {}
             }
         }
+        if let Some(rx) = &self.stacks.rx {
+            match rx.try_recv() {
+                Ok(stacks) => {
+                    self.stacks.stacks = stacks;
+                    self.stacks.selected = self
+                        .stacks
+                        .selected
+                        .min(self.stacks.stacks.len().saturating_sub(1));
+                    self.stacks.rx = None;
+                }
+                Err(TryRecvError::Disconnected) => self.stacks.rx = None,
+                Err(TryRecvError::Empty) => {}
+            }
+        }
+        let mut stack_done: Option<Result<String, String>> = None;
+        if let Some(rx) = &self.stacks.action_rx {
+            match rx.try_recv() {
+                Ok(res) => {
+                    stack_done = Some(res);
+                    self.stacks.action_rx = None;
+                }
+                Err(TryRecvError::Disconnected) => self.stacks.action_rx = None,
+                Err(TryRecvError::Empty) => {}
+            }
+        }
+        if let Some(res) = stack_done {
+            match res {
+                Ok(text) => {
+                    if self.stacks.pending_logs {
+                        self.stacks.logs = Some(text);
+                    } else {
+                        self.stacks.message = Some(text);
+                        self.stacks.rx = None;
+                        self.refresh_stacks();
+                    }
+                }
+                Err(e) => self.stacks.message = Some(format!("Stack action failed: {}", e)),
+            }
+        }
         if let Some(rx) = &self.users.rx {
             match rx.try_recv() {
                 Ok(accounts) => {
@@ -2544,6 +2767,7 @@ impl App {
                     self.tools.cleanup.rx = None;
                     self.tools.cleanup.cursor = 0;
                     self.tools.cleanup.scroll = 0;
+                    self.tools.cleanup.last_cursor = usize::MAX;
                 }
                 Err(TryRecvError::Disconnected) => self.tools.cleanup.rx = None,
                 Err(TryRecvError::Empty) => {}
@@ -2746,6 +2970,7 @@ impl App {
                     self.refresh_logs();
                 }
             }
+            Section::Stacks => self.open_tool(ToolKind::Stacks),
             Section::Cleanup => self.open_tool(ToolKind::Cleanup),
             Section::Vps => self.open_tool(ToolKind::Vps),
             Section::Revert => {
@@ -3202,6 +3427,13 @@ impl App {
                 self.users.focus = UsersFocus::Accounts;
                 return;
             }
+            if self.active_tab == Tab::Tools
+                && self.tools.active == Some(ToolKind::Stacks)
+                && self.stacks.focus == StacksFocus::Details
+            {
+                self.stacks.focus = StacksFocus::List;
+                return;
+            }
             if self.active_tab == Tab::Logs {
                 if self.logs.search_editing || !self.logs.search.value().is_empty() {
                     self.logs.search = TextInput::new("");
@@ -3299,6 +3531,17 @@ impl App {
                 let next = self.scroll_clamped(self.system_state.scroll, delta, area);
                 self.system_state.scroll = next;
             }
+            ScrollArea::StacksList => {
+                let len = self.stacks.stacks.len();
+                if len > 0 {
+                    let next = if delta >= 0 {
+                        (self.stacks.selected + delta as usize).min(len - 1)
+                    } else {
+                        self.stacks.selected.saturating_sub(delta.unsigned_abs())
+                    };
+                    self.stacks.selected = next;
+                }
+            }
             ScrollArea::SyncControls => {
                 let next = self.scroll_clamped(self.sync_view.controls_scroll, delta, area);
                 self.sync_view.controls_scroll = next;
@@ -3380,24 +3623,8 @@ impl App {
                     self.config_view.scroll = next;
                 }
                 Some(ToolKind::Cleanup) => {
-                    let len = self
-                        .tools
-                        .cleanup
-                        .plan
-                        .as_ref()
-                        .map(|p| p.candidates.len())
-                        .unwrap_or(0);
-                    if len > 0 {
-                        let next = if delta >= 0 {
-                            (self.tools.cleanup.cursor + delta as usize).min(len - 1)
-                        } else {
-                            self.tools
-                                .cleanup
-                                .cursor
-                                .saturating_sub(delta.unsigned_abs())
-                        };
-                        self.tools.cleanup.cursor = next;
-                    }
+                    let next = self.scroll_clamped(self.tools.cleanup.scroll, delta, area);
+                    self.tools.cleanup.scroll = next;
                 }
                 Some(ToolKind::Cron) => {
                     let len = self.tools.cron.entries.len();
@@ -3577,6 +3804,8 @@ impl App {
                     | HitAction::RevertRow(_)
                     | HitAction::AccountRow(_)
                     | HitAction::UserAction(_)
+                    | HitAction::StackRow(_)
+                    | HitAction::StackActionRow(_)
                     | HitAction::PackageRow(_)
                     | HitAction::PackageAddCustom
                     | HitAction::ChecklistRow(_)
@@ -3652,6 +3881,18 @@ impl App {
                     self.users.selected = idx;
                     self.users.focus = UsersFocus::Details;
                     self.users.action = 0;
+                }
+            }
+            HitAction::StackRow(idx) => {
+                if idx < self.stacks.stacks.len() {
+                    self.stacks.selected = idx;
+                    self.stacks.focus = StacksFocus::Details;
+                }
+            }
+            HitAction::StackActionRow(idx) => {
+                if idx < Self::stack_actions().len() {
+                    self.stacks.action = idx;
+                    self.activate_stack_action();
                 }
             }
             HitAction::UserAction(idx) => {
@@ -3959,6 +4200,29 @@ impl App {
                             ),
                         }
                         self.refresh_users();
+                    } else if let Some(idx) = modal
+                        .key
+                        .strip_prefix("stack-env:")
+                        .and_then(|v| v.parse::<usize>().ok())
+                    {
+                        if let Some(stack) = self.stacks.stacks.get(idx).cloned() {
+                            let body = if raw.is_empty() {
+                                String::new()
+                            } else {
+                                format!("{}\n", raw)
+                            };
+                            let mut ctx = self.make_action_ctx();
+                            match crate::stacks::write_env(&mut ctx, &stack, &body) {
+                                Ok(()) => self.set_status(
+                                    format!("Saved .env for {}", stack.name),
+                                    StatusKind::Ok,
+                                ),
+                                Err(e) => self.set_status(
+                                    format!("Could not save .env: {}", e),
+                                    StatusKind::Error,
+                                ),
+                            }
+                        }
                     } else if modal.key == "sync-import" {
                         let payload = if !raw.starts_with('{')
                             && !raw.contains("TEMPER_")
@@ -4506,6 +4770,97 @@ impl App {
                 }
                 self.refresh_users();
             }
+            ConfirmAction::TogglePing => {
+                let disable = self
+                    .network
+                    .snapshot
+                    .as_ref()
+                    .map(|s| !s.ping_disabled)
+                    .unwrap_or(true);
+                let mut ctx = self.make_action_ctx();
+                match crate::firewall::set_ping_disabled(&mut ctx, disable) {
+                    Ok(()) => {
+                        self.set_status(
+                            if disable {
+                                "ICMP echo replies disabled"
+                            } else {
+                                "ICMP echo replies enabled"
+                            },
+                            StatusKind::Ok,
+                        );
+                        self.network.snapshot = None;
+                        self.network.rx = None;
+                        self.refresh_network();
+                    }
+                    Err(e) => {
+                        self.set_status(format!("ICMP change failed: {}", e), StatusKind::Error)
+                    }
+                }
+            }
+            ConfirmAction::StackDown { idx } => {
+                self.spawn_stack_action(crate::stacks::StackAction::Down, idx);
+            }
+            ConfirmAction::PortAllow => {
+                if let Some(port) = self.selected_listen_port() {
+                    let mut ctx = self.make_action_ctx();
+                    let result = crate::firewall::add_rule(
+                        &mut ctx,
+                        &port.port.to_string(),
+                        &port.proto,
+                        None,
+                    );
+                    self.report_port_action("Allow", &port, result);
+                }
+            }
+            ConfirmAction::PortBlock => {
+                if let Some(port) = self.selected_listen_port() {
+                    let mut ctx = self.make_action_ctx();
+                    let result = crate::firewall::block_port(&mut ctx, port.port, &port.proto);
+                    self.report_port_action("Block", &port, result);
+                }
+            }
+            ConfirmAction::PortRemoveRule => {
+                if let Some(port) = self.selected_listen_port() {
+                    let rule = self
+                        .network
+                        .snapshot
+                        .as_ref()
+                        .and_then(|snap| {
+                            snap.firewall.iter().find(|r| {
+                                r.allows()
+                                    && r.port() == Some(port.port)
+                                    && (r.proto() == port.proto || r.proto() == "any")
+                            })
+                        })
+                        .cloned();
+                    if let Some(rule) = rule {
+                        let mut ctx = self.make_action_ctx();
+                        let result = crate::firewall::delete_rule(&mut ctx, &rule);
+                        self.report_port_action("Remove rule", &port, result);
+                    }
+                }
+            }
+            ConfirmAction::PortKill => {
+                if let Some(port) = self.selected_listen_port() {
+                    if let Err(e) = crate::procs::guard_kill(port.pid, &port.process) {
+                        self.set_status(e, StatusKind::Warn);
+                        return;
+                    }
+                    match crate::procs::send_signal(port.pid, libc::SIGTERM) {
+                        Ok(()) => self.set_status(
+                            format!("Sent SIGTERM to {} ({})", port.process, port.pid),
+                            StatusKind::Ok,
+                        ),
+                        Err(e) => self.set_status(
+                            format!("Could not signal {}: {}", port.pid, e),
+                            StatusKind::Error,
+                        ),
+                    }
+                    self.network.snapshot = None;
+                    self.network.rx = None;
+                    self.refresh_network();
+                }
+            }
             ConfirmAction::ApplyImport => {
                 if let Some(preset) = self.sync_view.pending_import.take() {
                     preset.apply(&mut self.settings);
@@ -4869,8 +5224,58 @@ impl App {
             KeyCode::Home => self.network.selected = 0,
             KeyCode::Char('d') => self.network_delete_selected(),
             KeyCode::Char('b') => self.network_ban_selected(),
+            KeyCode::Char('a') if self.network.subview == 1 => self.confirm_port_allow(),
+            KeyCode::Char('x') if self.network.subview == 1 => self.confirm_port_block(),
+            KeyCode::Char('k') if self.network.subview == 1 => self.confirm_port_kill(),
             KeyCode::Char('p') if self.network.subview == 3 => {
                 self.open_checklist(ChecklistKind::FirewallPresets);
+            }
+            KeyCode::Char('s') if self.network.subview == 3 => {
+                let disable = self
+                    .network
+                    .snapshot
+                    .as_ref()
+                    .map(|s| !s.ping_disabled)
+                    .unwrap_or(true);
+                self.overlay = Some(Overlay::Confirm(ConfirmModal {
+                    title: if disable {
+                        "Disable ICMP ping".into()
+                    } else {
+                        "Enable ICMP ping".into()
+                    },
+                    lines: vec![
+                        if disable {
+                            "Block ICMP echo requests (ping) system-wide?".to_string()
+                        } else {
+                            "Allow ICMP echo requests (ping) again?".to_string()
+                        },
+                        "This is audited and honours --dry-run.".to_string(),
+                    ],
+                    action: ConfirmAction::TogglePing,
+                    scroll: 0,
+                }));
+            }
+            KeyCode::Char('g') if self.network.subview == 3 => {
+                let mut ctx = self.make_action_ctx();
+                if crate::firewall::docker_guard_status().contains("not installed") {
+                    self.set_status("Container port guard is not installed", StatusKind::Info);
+                } else {
+                    match ctx.run_cmd(
+                        "Restart the container port guard",
+                        &["systemctl", "restart", "temper-docker-firewall.service"],
+                    ) {
+                        Ok(()) => {
+                            self.set_status("Container port guard restarted", StatusKind::Ok);
+                            self.network.snapshot = None;
+                            self.network.rx = None;
+                            self.refresh_network();
+                        }
+                        Err(e) => self.set_status(
+                            format!("Could not restart the guard: {}", e),
+                            StatusKind::Error,
+                        ),
+                    }
+                }
             }
             KeyCode::Char('r') => {
                 self.network.rx = None;
@@ -4897,6 +5302,129 @@ impl App {
         };
         self.active_tab = Tab::Network;
         self.nav_focus = NavFocus::Content;
+    }
+
+    fn selected_listen_port(&self) -> Option<crate::netinfo::ListenPort> {
+        self.network
+            .snapshot
+            .as_ref()
+            .and_then(|snap| snap.ports.get(self.network.selected))
+            .cloned()
+    }
+
+    fn report_port_action(
+        &mut self,
+        verb: &str,
+        port: &crate::netinfo::ListenPort,
+        result: anyhow::Result<()>,
+    ) {
+        match result {
+            Ok(()) => {
+                self.set_status(
+                    format!("{} ok: {}/{}", verb, port.port, port.proto),
+                    StatusKind::Ok,
+                );
+                self.network.snapshot = None;
+                self.network.rx = None;
+                self.refresh_network();
+            }
+            Err(e) => self.set_status(format!("{} failed: {}", verb, e), StatusKind::Error),
+        }
+    }
+
+    fn confirm_port_allow(&mut self) {
+        let Some(port) = self.selected_listen_port() else {
+            self.set_status("No listening port selected", StatusKind::Warn);
+            return;
+        };
+        self.overlay = Some(Overlay::Confirm(ConfirmModal {
+            title: format!("Allow {}/{}", port.port, port.proto),
+            lines: vec![
+                format!(
+                    "Add a firewall allow rule for {}/{}?",
+                    port.port, port.proto
+                ),
+                format!("Process: {}", port.process),
+            ],
+            action: ConfirmAction::PortAllow,
+            scroll: 0,
+        }));
+    }
+
+    fn confirm_port_block(&mut self) {
+        let Some(port) = self.selected_listen_port() else {
+            self.set_status("No listening port selected", StatusKind::Warn);
+            return;
+        };
+        let ssh_port = if self.settings.ssh_port.trim().is_empty() {
+            "22".to_string()
+        } else {
+            self.settings.ssh_port.trim().to_string()
+        };
+        if port.port.to_string() == ssh_port {
+            self.set_status(
+                format!(
+                    "Refusing to block port {}: it carries your SSH session",
+                    port.port
+                ),
+                StatusKind::Error,
+            );
+            return;
+        }
+        let existing_allow = self.network.snapshot.as_ref().and_then(|snap| {
+            snap.firewall.iter().find(|r| {
+                r.allows()
+                    && r.port() == Some(port.port)
+                    && (r.proto() == port.proto || r.proto() == "any")
+            })
+        });
+        if existing_allow.is_some() {
+            self.overlay = Some(Overlay::Confirm(ConfirmModal {
+                title: format!("Remove allow rule for {}/{}", port.port, port.proto),
+                lines: vec![
+                    format!(
+                        "Remove the firewall allow rule for {}/{}?",
+                        port.port, port.proto
+                    ),
+                    "The port will stop being reachable until another rule allows it.".into(),
+                ],
+                action: ConfirmAction::PortRemoveRule,
+                scroll: 0,
+            }));
+        } else {
+            self.overlay = Some(Overlay::Confirm(ConfirmModal {
+                title: format!("Block {}/{}", port.port, port.proto),
+                lines: vec![
+                    format!(
+                        "Add a firewall block rule for {}/{}?",
+                        port.port, port.proto
+                    ),
+                    "Existing connections may keep running until they close.".into(),
+                ],
+                action: ConfirmAction::PortBlock,
+                scroll: 0,
+            }));
+        }
+    }
+
+    fn confirm_port_kill(&mut self) {
+        let Some(port) = self.selected_listen_port() else {
+            self.set_status("No listening port selected", StatusKind::Warn);
+            return;
+        };
+        if let Err(e) = crate::procs::guard_kill(port.pid, &port.process) {
+            self.set_status(e, StatusKind::Warn);
+            return;
+        }
+        self.overlay = Some(Overlay::Confirm(ConfirmModal {
+            title: format!("Kill process on port {}", port.port),
+            lines: vec![
+                format!("Send SIGTERM to {} (PID {})?", port.process, port.pid),
+                "Only the selected listening process is signalled.".into(),
+            ],
+            action: ConfirmAction::PortKill,
+            scroll: 0,
+        }));
     }
 
     fn network_len(&self) -> usize {
@@ -5133,6 +5661,7 @@ impl App {
             ToolKind::Cleanup => self.key_cleanup(key),
             ToolKind::Vps => self.key_vps(key),
             ToolKind::Users => self.key_users(key),
+            ToolKind::Stacks => self.key_stacks(key),
             ToolKind::Revert => self.key_revert(key),
             ToolKind::Sync => self.key_sync(key),
             ToolKind::Config => self.key_config(key),
@@ -5160,6 +5689,7 @@ impl App {
                 self.tools.cleanup.rx = None;
                 self.tools.cleanup.cursor = 0;
                 self.tools.cleanup.scroll = 0;
+                self.tools.cleanup.last_cursor = usize::MAX;
                 self.refresh_cleanup();
             }
             ToolKind::Vps => {
@@ -5174,6 +5704,7 @@ impl App {
                 self.tools.audit.scroll = 0;
             }
             ToolKind::Users => self.refresh_users(),
+            ToolKind::Stacks => self.refresh_stacks(),
             ToolKind::Revert => self.refresh_revert_state(),
             ToolKind::Sync => {
                 self.sync_view.message = None;

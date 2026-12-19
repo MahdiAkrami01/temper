@@ -95,8 +95,21 @@ pub fn render(frame: &mut Frame, area: Rect, app: &mut App) {
             let mut rows = Vec::new();
             for (idx, port) in snap.ports.iter().enumerate() {
                 let text = format!(
-                    "{}  {}  {}  {}",
-                    port.port, port.proto, port.bind, port.process
+                    "{}  {}  {}  {}  {}  {}",
+                    port.port,
+                    port.proto,
+                    port.bind,
+                    if port.process.is_empty() {
+                        "-"
+                    } else {
+                        &port.process
+                    },
+                    if port.container.is_empty() {
+                        "-"
+                    } else {
+                        &port.container
+                    },
+                    port.firewall
                 );
                 let style = if idx == selected {
                     theme::selected()
@@ -106,7 +119,7 @@ pub fn render(frame: &mut Frame, area: Rect, app: &mut App) {
                 rows.push((text, style));
             }
             TableShell {
-                header: "PORT  PROTO  BIND ADDRESS  PROCESS".to_string(),
+                header: "PORT  PROTO  BIND  PROCESS (PID)  CONTAINER  FIREWALL".to_string(),
                 lines: rows,
             }
         }
@@ -145,9 +158,10 @@ pub fn render(frame: &mut Frame, area: Rect, app: &mut App) {
                     .port()
                     .map(|p| format!("port {}", p))
                     .unwrap_or_default();
+                let used = crate::netinfo::usage_for_rule(rule, &snap.ports);
                 let text = format!(
-                    "#{}  {}  {} → {}  {}",
-                    rule.num, rule.action, rule.to, rule.from, note
+                    "#{}  {}  {} → {}  {}  USED: {}",
+                    rule.num, rule.action, rule.to, rule.from, note, used
                 );
                 let style = if idx == selected {
                     theme::selected()
@@ -159,8 +173,12 @@ pub fn render(frame: &mut Frame, area: Rect, app: &mut App) {
                 rows.push((text, style));
             }
             let header = format!(
-                "Firewall: {}  ({} rule(s))\n#  ACTION  TO → FROM  NOTE",
+                "Firewall: {}  [{}]  IPv6: {}  Ping: {}  {}  ({} rule(s))\n#  ACTION  TO → FROM  NOTE  USED",
                 snap.firewall_status,
+                snap.firewall_backend,
+                if snap.ipv6_enabled { "on" } else { "off" },
+                if snap.ping_disabled { "blocked" } else { "allowed" },
+                snap.docker_guard,
                 snap.firewall.len()
             );
             TableShell {
@@ -200,7 +218,8 @@ pub fn render(frame: &mut Frame, area: Rect, app: &mut App) {
         }
     }
     let presets_row = subview == 3 && inner_h > header.len() + 2;
-    let reserved = header.len() + usize::from(presets_row);
+    let ports_actions = subview == 1 && inner_h > header.len() + 2;
+    let reserved = header.len() + usize::from(presets_row) + usize::from(ports_actions);
     let view_rows = inner_h.saturating_sub(reserved).max(1);
     // Every entry becomes one or more visual lines; hit rects span them all.
     let mut visual: Vec<(usize, Line)> = Vec::new();
@@ -266,6 +285,29 @@ pub fn render(frame: &mut Frame, area: Rect, app: &mut App) {
                 .skip(offset)
                 .take(view_rows)
                 .map(|(_, l)| l),
+        );
+    }
+    if ports_actions {
+        let y = inner.y + inner.height.saturating_sub(1);
+        let items = [("[a] Allow", "a"), ("[x] Block", "x"), ("[k] Kill", "k")];
+        let mut spans: Vec<Span> = Vec::new();
+        let mut col = 0u16;
+        for (label, key) in items {
+            let piece = format!("{} ", label);
+            let w = crate::tui::widgets::display_width(&piece) as u16;
+            if col + w > inner.width {
+                break;
+            }
+            app.hitmap.add(
+                Rect::new(inner.x + col, y, w, 1),
+                HitAction::FooterKey(key.to_string()),
+            );
+            spans.push(Span::styled(piece, theme::accent()));
+            col += w;
+        }
+        frame.render_widget(
+            Paragraph::new(Line::from(spans)).style(theme::base()),
+            Rect::new(inner.x, y, inner.width, 1),
         );
     }
     if presets_row {

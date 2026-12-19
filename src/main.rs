@@ -18,6 +18,7 @@ mod procs;
 mod quick;
 mod selfupdate;
 mod services;
+mod stacks;
 mod sync;
 mod sys;
 mod tui;

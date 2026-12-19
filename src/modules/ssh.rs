@@ -733,8 +733,114 @@ fn ensure_main_include(ctx: &mut Ctx) {
     ctx.write_config_file(main, 0o600, &content);
 }
 
-fn hardening_content(settings: &Settings, port: &str, pw_auth: &str, root_login: &str) -> String {
-    format!(
+pub fn valid_ip_or_cidr(text: &str) -> bool {
+    match text.split_once('/') {
+        Some((ip, prefix)) => match (ip.parse::<std::net::IpAddr>(), prefix.parse::<u8>()) {
+            (Ok(std::net::IpAddr::V4(_)), Ok(p)) => p <= 32,
+            (Ok(std::net::IpAddr::V6(_)), Ok(p)) => p <= 128,
+            _ => false,
+        },
+        None => text.parse::<std::net::IpAddr>().is_ok(),
+    }
+}
+
+/// Resolve `TEMPER_SSH_PENALTY_EXEMPT`: `none` clears it, `auto` uses the
+/// current SSH client address, and anything else is a validated IP/CIDR list.
+pub fn resolve_penalty_exempt(raw: &str, ssh_client: Option<&str>) -> Result<Vec<String>> {
+    let raw = raw.trim();
+    if raw.is_empty() || raw.eq_ignore_ascii_case("none") {
+        return Ok(Vec::new());
+    }
+    if raw.eq_ignore_ascii_case("auto") {
+        return Ok(ssh_client.map(str::to_string).into_iter().collect());
+    }
+    let mut out = Vec::new();
+    for token in raw.split(|c: char| c == ',' || c.is_whitespace()) {
+        let token = token.trim();
+        if token.is_empty() {
+            continue;
+        }
+        if !valid_ip_or_cidr(token) {
+            anyhow::bail!("invalid IP/CIDR in TEMPER_SSH_PENALTY_EXEMPT: '{}'", token);
+        }
+        if !out.iter().any(|t: &String| t == token) {
+            out.push(token.to_string());
+        }
+    }
+    Ok(out)
+}
+
+pub fn sshd_version_supports_penalty(text: &str) -> bool {
+    for token in text.split_whitespace() {
+        if let Some(rest) = token.strip_prefix("OpenSSH_") {
+            let nums: Vec<u32> = rest
+                .split(|c: char| !c.is_ascii_digit())
+                .filter(|s| !s.is_empty())
+                .take(2)
+                .filter_map(|s| s.parse().ok())
+                .collect();
+            if nums.len() == 2 {
+                return (nums[0], nums[1]) >= (9, 8);
+            }
+        }
+    }
+    false
+}
+
+/// Probe the installed sshd: `sshd -T` names the option on modern builds,
+/// otherwise fall back to the version string (older configs fail `sshd -t`).
+pub fn sshd_supports_penalty_exempt(sshd: &str) -> bool {
+    if sshd.is_empty() {
+        return false;
+    }
+    if let Ok(out) = Command::new(sshd).arg("-T").output() {
+        if String::from_utf8_lossy(&out.stdout).lines().any(|l| {
+            l.trim_start()
+                .to_ascii_lowercase()
+                .starts_with("persourcepenaltyexemptlist")
+        }) {
+            return true;
+        }
+    }
+    if let Ok(out) = Command::new(sshd).arg("-V").output() {
+        let text = format!(
+            "{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        return sshd_version_supports_penalty(&text);
+    }
+    false
+}
+
+fn penalty_exempt_line(ctx: &Ctx) -> Result<Option<String>> {
+    let entries = resolve_penalty_exempt(
+        &ctx.settings.ssh_penalty_exempt,
+        crate::sys::current_ssh_client_ip().as_deref(),
+    )?;
+    if entries.is_empty() {
+        return Ok(None);
+    }
+    let sshd = ssh_detect_binary();
+    if !sshd_supports_penalty_exempt(&sshd) {
+        ctx.log
+            .debug("OpenSSH does not support PerSourcePenaltyExemptList; skipping the exemption");
+        return Ok(None);
+    }
+    Ok(Some(format!(
+        "PerSourcePenaltyExemptList {}\n",
+        entries.join(" ")
+    )))
+}
+
+fn hardening_content(
+    settings: &Settings,
+    port: &str,
+    pw_auth: &str,
+    root_login: &str,
+    penalty: Option<&str>,
+) -> String {
+    let mut out = format!(
         "# Managed by temper - SSH hardening\nPort {}\nPermitRootLogin {}\nPasswordAuthentication {}\nPubkeyAuthentication yes\nKbdInteractiveAuthentication no\nPermitEmptyPasswords {}\nAllowTcpForwarding {}\nAllowAgentForwarding {}\nX11Forwarding {}\nMaxAuthTries {}\nLoginGraceTime {}\nClientAliveInterval {}\nClientAliveCountMax {}\n",
         port,
         root_login,
@@ -747,7 +853,11 @@ fn hardening_content(settings: &Settings, port: &str, pw_auth: &str, root_login:
         settings.ssh_login_grace_time,
         settings.ssh_client_alive_interval,
         settings.ssh_client_alive_count_max
-    )
+    );
+    if let Some(line) = penalty {
+        out.push_str(line);
+    }
+    out
 }
 
 fn listen_dropin_content(port: &str) -> String {
@@ -757,15 +867,17 @@ fn listen_dropin_content(port: &str) -> String {
     )
 }
 
-fn write_dropin(ctx: &mut Ctx, pw_auth: &str, root_login: &str) {
+fn write_dropin(ctx: &mut Ctx, pw_auth: &str, root_login: &str) -> Result<()> {
     let s = ctx.settings.clone();
     let port = ctx.ssh_port_effective.clone();
-    let content = hardening_content(&s, &port, pw_auth, root_login);
+    let penalty = penalty_exempt_line(ctx)?;
+    let content = hardening_content(&s, &port, pw_auth, root_login, penalty.as_deref());
     ctx.write_config_file(
         "/etc/ssh/sshd_config.d/99-temper-hardening.conf",
         0o644,
         &content,
     );
+    Ok(())
 }
 
 pub const SSH_GUARD_DIR: &str = "/var/lib/temper/ssh-guard";
@@ -1233,7 +1345,8 @@ fn extend_guard_deadline(ctx: &mut Ctx) -> Result<()> {
 
 fn harden_will_modify_config(ctx: &Ctx, pw_auth: &str, root_login: &str, port: &str) -> bool {
     let s = &ctx.settings;
-    let expected = hardening_content(s, port, pw_auth, root_login);
+    let penalty = penalty_exempt_line(ctx).ok().flatten();
+    let expected = hardening_content(s, port, pw_auth, root_login, penalty.as_deref());
     let dropin_same = fs::read_to_string("/etc/ssh/sshd_config.d/99-temper-hardening.conf")
         .map(|c| c == expected)
         .unwrap_or(false);
@@ -1709,7 +1822,7 @@ fn harden(ctx: &mut Ctx) -> Result<()> {
     let _ = fs::set_permissions("/run/sshd", fs::Permissions::from_mode(0o755));
     let _ = crate::sys::files::selinux_relabel(Path::new("/run/sshd"));
 
-    write_dropin(ctx, &eff_pw, &eff_root);
+    write_dropin(ctx, &eff_pw, &eff_root)?;
     ensure_main_include(ctx);
 
     let test_ok = match Command::new(&sshd).arg("-t").output() {
@@ -2100,5 +2213,48 @@ mod tests {
             extract_ssh_candidate(line2).as_deref(),
             Some("ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAA")
         );
+    }
+    #[test]
+    fn penalty_exempt_resolution_is_strict() {
+        assert_eq!(
+            resolve_penalty_exempt("none", Some("1.2.3.4")).unwrap(),
+            Vec::<String>::new()
+        );
+        assert_eq!(
+            resolve_penalty_exempt("auto", Some("1.2.3.4")).unwrap(),
+            vec!["1.2.3.4".to_string()]
+        );
+        assert!(resolve_penalty_exempt("auto", None).unwrap().is_empty());
+        assert_eq!(
+            resolve_penalty_exempt("10.0.0.0/8, 203.0.113.5", None).unwrap(),
+            vec!["10.0.0.0/8".to_string(), "203.0.113.5".to_string()]
+        );
+        assert!(resolve_penalty_exempt("10.0.0.0/33", None).is_err());
+        assert!(resolve_penalty_exempt("::1/129", None).is_err());
+        assert!(resolve_penalty_exempt("not-an-ip", None).is_err());
+        assert!(valid_ip_or_cidr("2001:db8::/32"));
+        assert!(!valid_ip_or_cidr("2001:db8::/129"));
+    }
+
+    #[test]
+    fn penalty_directive_is_version_gated() {
+        assert!(sshd_version_supports_penalty("OpenSSH_9.8p1, OpenSSL 3.0"));
+        assert!(sshd_version_supports_penalty("OpenSSH_10.0p1"));
+        assert!(!sshd_version_supports_penalty("OpenSSH_9.2p1 Debian-2"));
+        assert!(!sshd_version_supports_penalty("OpenSSH_8.7p1"));
+        assert!(!sshd_version_supports_penalty("no version here"));
+        let settings = Settings::default();
+        assert!(
+            !hardening_content(&settings, "22", "yes", "prohibit-password", None)
+                .contains("PerSourcePenaltyExemptList")
+        );
+        assert!(hardening_content(
+            &settings,
+            "22",
+            "yes",
+            "prohibit-password",
+            Some("PerSourcePenaltyExemptList 1.2.3.4\n")
+        )
+        .contains("PerSourcePenaltyExemptList 1.2.3.4"));
     }
 }

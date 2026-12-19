@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
-use crate::logs::{LogCategory, SeverityFilter};
+use crate::logs::{LogCategory, LogPriority, SeverityFilter};
 use crate::tui::app::{App, LogsFocus};
 use crate::tui::hitmap::{HitAction, ScrollArea};
 use crate::tui::theme;
@@ -133,17 +133,21 @@ fn render_sources(frame: &mut Frame, area: Rect, app: &mut App) {
     frame.render_widget(Paragraph::new(lines).style(theme::base()), inner);
 }
 
-fn severity_style(line: &str) -> Style {
-    let lower = line.to_ascii_lowercase();
-    if ["error", "fail", "panic", "crit", "emerg", "alert"]
-        .iter()
-        .any(|n| lower.contains(n))
-    {
-        theme::err()
-    } else if lower.contains("warn") {
-        theme::warn()
-    } else {
-        theme::base()
+fn priority_style(priority: LogPriority) -> Style {
+    match priority {
+        LogPriority::Crit | LogPriority::Error => theme::err(),
+        LogPriority::Warn => theme::warn(),
+        LogPriority::Notice => theme::accent(),
+        LogPriority::Info => theme::muted(),
+        LogPriority::Debug => theme::dim(),
+    }
+}
+
+fn message_style(priority: LogPriority) -> Style {
+    match priority {
+        LogPriority::Crit | LogPriority::Error => theme::err(),
+        LogPriority::Warn => theme::warn(),
+        _ => theme::base(),
     }
 }
 
@@ -235,23 +239,72 @@ fn render_viewer(frame: &mut Frame, area: Rect, app: &mut App) {
         parts[0],
     );
 
+    let body = Layout::vertical([Constraint::Length(1), Constraint::Min(0)]).split(parts[1]);
+    let header = if width >= 43 {
+        format!(
+            "{:<19} {:<7} {:<14} {}",
+            "DATE", "PRIO", "SERVICE", "MESSAGE"
+        )
+    } else {
+        "PRIO  SERVICE  MESSAGE".to_string()
+    };
+    frame.render_widget(
+        Paragraph::new(Line::from(Span::styled(header, theme::bold()))).style(theme::base()),
+        body[0],
+    );
+
     let query = app.logs.search.value().to_ascii_lowercase();
+    let entries = crate::logs::entries_from_lines(&app.logs.lines);
     let mut visual: Vec<Line> = Vec::new();
     if app.logs.lines.is_empty() && app.logs.rx.is_some() {
         visual.push(Line::from(Span::styled("Loading logs…", theme::muted())));
     }
-    for raw in &app.logs.lines {
-        if !query.is_empty() && !raw.to_ascii_lowercase().contains(&query) {
+    for entry in entries {
+        if !query.is_empty()
+            && !entry.message.to_ascii_lowercase().contains(&query)
+            && !entry.service.to_ascii_lowercase().contains(&query)
+        {
             continue;
         }
-        let style = severity_style(raw);
-        for part in wrap_text(raw, width) {
-            visual.push(Line::from(Span::styled(part, style)));
+        let prio_style = priority_style(entry.priority);
+        let msg_style = message_style(entry.priority);
+        let prio = format!("[{:<5}]", entry.priority.label());
+        let prefix = format!("{:<19} {} {:<14} ", entry.timestamp, prio, entry.service);
+        let prefix_w = crate::tui::widgets::display_width(&prefix);
+        if prefix_w + 8 <= width {
+            for (i, chunk) in wrap_text(&entry.message, width - prefix_w)
+                .into_iter()
+                .enumerate()
+            {
+                if i == 0 {
+                    visual.push(Line::from(vec![
+                        Span::styled(format!("{:<19} ", entry.timestamp), theme::muted()),
+                        Span::styled(format!("{} ", prio), prio_style),
+                        Span::styled(format!("{:<14} ", entry.service), theme::accent()),
+                        Span::styled(chunk, msg_style),
+                    ]));
+                } else {
+                    visual.push(Line::from(Span::styled(
+                        format!("{}{}", " ".repeat(prefix_w), chunk),
+                        msg_style,
+                    )));
+                }
+            }
+        } else {
+            for part in wrap_text(
+                &format!("{} {} {}", entry.timestamp, prio, entry.service),
+                width,
+            ) {
+                visual.push(Line::from(Span::styled(part, theme::muted())));
+            }
+            for part in wrap_text(&entry.message, width.saturating_sub(2)) {
+                visual.push(Line::from(Span::styled(format!("  {}", part), msg_style)));
+            }
         }
     }
-    let max_scroll = visual.len().saturating_sub(parts[1].height as usize);
+    let max_scroll = visual.len().saturating_sub(body[1].height as usize);
     app.scroll_max.insert(ScrollArea::Logs, max_scroll);
-    app.hitmap.add_scroll(parts[1], ScrollArea::Logs);
+    app.hitmap.add_scroll(body[1], ScrollArea::Logs);
     if app.logs.auto_scroll {
         app.logs.scroll = max_scroll;
     } else {
@@ -259,7 +312,7 @@ fn render_viewer(frame: &mut Frame, area: Rect, app: &mut App) {
     }
     let scroll = app.logs.scroll;
     let lines: Vec<Line> = visual.into_iter().skip(scroll).collect();
-    frame.render_widget(Paragraph::new(lines).style(theme::base()), parts[1]);
+    frame.render_widget(Paragraph::new(lines).style(theme::base()), body[1]);
 }
 
 pub fn render(frame: &mut Frame, area: Rect, app: &mut App) {

@@ -27,6 +27,72 @@ fn toml_effective(raw: &str) -> String {
     }
 }
 
+/// Podman's TOML wants a bare `host[:port]`, never a URL or a trailing slash.
+pub fn bare_registry_host(raw: &str) -> String {
+    let text = raw.trim();
+    let text = text
+        .strip_prefix("http://")
+        .or_else(|| text.strip_prefix("https://"))
+        .unwrap_or(text);
+    text.trim_end_matches('/').to_string()
+}
+
+/// Docker's daemon.json wants a full URL; default to https.
+pub fn docker_registry_mirror_url(raw: &str) -> String {
+    let text = raw.trim().trim_end_matches('/');
+    if text.is_empty() {
+        String::new()
+    } else if text.starts_with("http://") || text.starts_with("https://") {
+        text.to_string()
+    } else {
+        format!("https://{}", text)
+    }
+}
+
+pub fn podman_registries_conf(mirror: &str, insecure: bool) -> String {
+    let host = bare_registry_host(mirror);
+    let mut out = String::from(
+        "unqualified-search-registries = [\"docker.io\"]\nshort-name-mode = \"disabled\"\n",
+    );
+    if !host.is_empty() {
+        out.push_str(&format!(
+            "\n[[registry]]\nlocation = \"docker.io\"\n[[registry.mirror]]\nlocation = \"{}\"\ninsecure = {}\n",
+            host, insecure
+        ));
+    }
+    out
+}
+
+pub fn pasta_enabled(settings: &Settings, pasta_available: bool) -> bool {
+    if !pasta_available {
+        return false;
+    }
+    !matches!(
+        settings.podman_pasta.trim().to_ascii_lowercase().as_str(),
+        "no" | "0" | "false" | "off"
+    )
+}
+
+pub fn podman_ports_sysctl() -> &'static str {
+    "net.ipv4.ip_unprivileged_port_start=80\n"
+}
+
+pub fn merge_registry_mirrors(root: &mut Map<String, Value>, raw: &str) {
+    let url = docker_registry_mirror_url(raw);
+    if url.is_empty() {
+        return;
+    }
+    let mut list = root
+        .get("registry-mirrors")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    if !list.iter().any(|v| v.as_str() == Some(url.as_str())) {
+        list.insert(0, Value::String(url));
+    }
+    root.insert("registry-mirrors".into(), Value::Array(list));
+}
+
 fn docker_repo_distro_id(ctx: &Ctx) -> &'static str {
     if ctx.env.os_family == "debian" {
         if ctx.env.os_id == "debian" {
@@ -364,6 +430,7 @@ fn docker_write_daemon_json(ctx: &mut Ctx) -> Result<()> {
     root.insert("log-opts".into(), Value::Object(log_opts));
     root.insert("live-restore".into(), Value::Bool(lr));
     root.insert("userland-proxy".into(), Value::Bool(up));
+    merge_registry_mirrors(&mut root, &s.registry_mirror);
 
     let rendered = serde_json::to_string_pretty(&Value::Object(root))? + "\n";
     ctx.write_config_file(path, 0o644, &rendered);
@@ -482,12 +549,13 @@ fn docker_configure(ctx: &mut Ctx) -> Result<()> {
     Ok(())
 }
 
-fn toml_engine_set(ctx: &mut Ctx, file: &str, pairs: &[(String, String)]) {
+fn toml_section_set(ctx: &mut Ctx, file: &str, section: &str, pairs: &[(String, String)]) {
+    let header = format!("[{}]", section);
     let mut out = String::new();
     if Path::new(file).is_file() {
         let existing = fs::read_to_string(file).unwrap_or_default();
         let keys: Vec<&str> = pairs.iter().map(|(k, _)| k.as_str()).collect();
-        let mut ineng = false;
+        let mut in_section = false;
         let mut seen = false;
         let mut done = false;
         let emit = |out: &mut String| {
@@ -498,19 +566,19 @@ fn toml_engine_set(ctx: &mut Ctx, file: &str, pairs: &[(String, String)]) {
         for line in existing.lines() {
             let trimmed = line.trim();
             if trimmed.starts_with('[') && trimmed.ends_with(']') {
-                if ineng && !done {
+                if in_section && !done {
                     emit(&mut out);
                     done = true;
                 }
-                ineng = trimmed == "[engine]";
-                if ineng {
+                in_section = trimmed == header;
+                if in_section {
                     seen = true;
                 }
                 out.push_str(line);
                 out.push('\n');
                 continue;
             }
-            if ineng {
+            if in_section {
                 if let Some(eq) = line.find('=') {
                     let lhs = line[..eq].trim();
                     if !lhs.is_empty()
@@ -526,20 +594,26 @@ fn toml_engine_set(ctx: &mut Ctx, file: &str, pairs: &[(String, String)]) {
             out.push_str(line);
             out.push('\n');
         }
-        if ineng && !done {
+        if in_section && !done {
             emit(&mut out);
         }
         if !seen {
-            out.push_str("[engine]\n");
+            out.push_str(&header);
+            out.push('\n');
             emit(&mut out);
         }
     } else {
-        out.push_str("[engine]\n");
+        out.push_str(&header);
+        out.push('\n');
         for (k, v) in pairs {
             out.push_str(&format!("{} = {}\n", k, v));
         }
     }
     ctx.write_config_file(file, 0o644, &out);
+}
+
+fn toml_engine_set(ctx: &mut Ctx, file: &str, pairs: &[(String, String)]) {
+    toml_section_set(ctx, file, "engine", pairs);
 }
 
 fn toml_top_set(ctx: &mut Ctx, file: &str, key: &str, value: &str) {
@@ -629,21 +703,20 @@ fn podman_install_packages(ctx: &mut Ctx) -> Result<()> {
     }
     if ctx.dry_run {
         ctx.log.info(&format!(
-            "[dry-run] would install podman, slirp4netns, fuse-overlayfs and optional passt (never podman-compose), repo={}",
+            "[dry-run] would install podman, netavark, aardvark-dns and passt (plus fuse-overlayfs/uidmap on Debian, optional slirp4netns fallback; never podman-compose), repo={}",
             repo_mode
         ));
         return Ok(());
     }
-    if have("podman") && have("slirp4netns") {
-        ctx.log.debug("Podman and slirp4netns already installed");
+    if have("podman") && (have("pasta") || have("slirp4netns")) {
+        ctx.log
+            .debug("Podman and a rootless port forwarder are already installed");
     } else {
         pm_refresh_once(ctx)?;
-        let mut podman_pkgs: Vec<String> = vec![
-            "podman".into(),
-            "slirp4netns".into(),
-            "fuse-overlayfs".into(),
-        ];
+        let mut podman_pkgs: Vec<String> =
+            vec!["podman".into(), "netavark".into(), "aardvark-dns".into()];
         if ctx.env.os_family == "debian" {
+            podman_pkgs.push("fuse-overlayfs".into());
             podman_pkgs.push("uidmap".into());
         }
         let mut suite = String::new();
@@ -678,6 +751,7 @@ fn podman_install_packages(ctx: &mut Ctx) -> Result<()> {
             pm_install(ctx, &podman_pkgs)?;
         }
         let _ = pkg_install_optional(ctx, &["passt".into()]);
+        let _ = pkg_install_optional(ctx, &["slirp4netns".into()]);
     }
     if !have("podman") {
         ctx.log
@@ -1012,7 +1086,7 @@ fn podman_configure_socket_and_user(ctx: &mut Ctx) -> Result<()> {
     };
     if ctx.dry_run {
         ctx.log.info(&format!(
-            "[dry-run] would enable podman.socket (system), configure linger and user podman.socket for {}, and create docker.sock compatibility",
+            "[dry-run] would enable podman.socket (system), configure linger and user podman.socket + podman-restart for {}, and create docker.sock compatibility",
             if linger_user.is_empty() {
                 "<no admin user>"
             } else {
@@ -1076,26 +1150,32 @@ fn podman_configure_socket_and_user(ctx: &mut Ctx) -> Result<()> {
                 let _ = attempt;
                 let xdg = format!("/run/user/{}", uid);
                 let dbus = format!("unix:path=/run/user/{}/bus", uid);
-                if ctx
-                    .run_cmd(
-                        &format!("Enable user-level podman.socket for {}", linger_user),
-                        &[
-                            "runuser",
-                            "-u",
-                            &linger_user,
-                            "--",
-                            "env",
-                            &format!("XDG_RUNTIME_DIR={}", xdg),
-                            &format!("DBUS_SESSION_BUS_ADDRESS={}", dbus),
-                            "systemctl",
-                            "--user",
-                            "enable",
-                            "--now",
-                            "podman.socket",
-                        ],
-                    )
-                    .is_ok()
-                {
+                let mut args: Vec<String> = vec![
+                    "runuser".into(),
+                    "-u".into(),
+                    linger_user.clone(),
+                    "--".into(),
+                    "env".into(),
+                    format!("XDG_RUNTIME_DIR={}", xdg),
+                    format!("DBUS_SESSION_BUS_ADDRESS={}", dbus),
+                    "systemctl".into(),
+                    "--user".into(),
+                    "enable".into(),
+                    "--now".into(),
+                    "podman.socket".into(),
+                ];
+                let desc = format!(
+                    "Enable user-level podman.socket + podman-restart for {}",
+                    linger_user
+                );
+                if ctx.run_cmd(&desc, &args).is_ok() {
+                    ok = true;
+                    break;
+                }
+                // podman-restart.service is missing on some versions; the
+                // socket alone is still useful.
+                args.pop();
+                if ctx.run_cmd(&desc, &args).is_ok() {
                     ok = true;
                     break;
                 }
@@ -1252,15 +1332,109 @@ fn podman_compose_verify(ctx: &mut Ctx) {
     ));
 }
 
+fn podman_configure_unprivileged_ports(ctx: &mut Ctx) -> Result<()> {
+    let path = "/etc/sysctl.d/99-temper-podman-ports.conf";
+    if is_truthy(&ctx.settings.podman_unprivileged_ports) {
+        ctx.write_config_file(path, 0o644, podman_ports_sysctl());
+        let _ = ctx.run_cmd(
+            "Allow rootless containers to bind ports >= 80",
+            &["sysctl", "-p", path],
+        );
+    } else {
+        ctx.remove_file(path);
+    }
+    Ok(())
+}
+
+fn podman_configure_user_files(
+    ctx: &mut Ctx,
+    providers: &str,
+    pasta: bool,
+    mirror: &str,
+    insecure: bool,
+) {
+    let user = if !ctx.admin_user_effective.is_empty() {
+        ctx.admin_user_effective.clone()
+    } else {
+        ctx.settings.admin_user.clone()
+    };
+    if user.is_empty() || !user_exists(&user) {
+        return;
+    }
+    let passwd = fs::read_to_string("/etc/passwd").unwrap_or_default();
+    let Some(entry) = crate::users::parse_passwd(&passwd)
+        .into_iter()
+        .find(|e| e.name == user)
+    else {
+        return;
+    };
+    let dir = Path::new(&entry.home).join(".config/containers");
+    if !ctx.dry_run {
+        let _ = fs::create_dir_all(&dir);
+    }
+    let dir_s = dir.to_string_lossy().to_string();
+    let containers = dir.join("containers.conf").to_string_lossy().to_string();
+    let registries = dir.join("registries.conf").to_string_lossy().to_string();
+    let nodocker = dir.join("nodocker").to_string_lossy().to_string();
+    toml_engine_set(
+        ctx,
+        &containers,
+        &[
+            ("compose_providers".into(), providers.to_string()),
+            ("compose_warning_logs".into(), "false".into()),
+        ],
+    );
+    if pasta {
+        toml_section_set(
+            ctx,
+            &containers,
+            "network",
+            &[("rootless_port_forwarder".into(), "\"pasta\"".into())],
+        );
+    }
+    ctx.write_config_file(
+        &registries,
+        0o644,
+        &podman_registries_conf(mirror, insecure),
+    );
+    ctx.write_config_file(&nodocker, 0o644, "");
+    if !ctx.dry_run {
+        for path in [&dir_s, &containers, &registries, &nodocker] {
+            let _ = Command::new("chown")
+                .arg(format!("{}:{}", entry.uid, entry.gid))
+                .arg(path)
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status();
+        }
+    }
+}
+
 fn podman_configure(ctx: &mut Ctx) -> Result<()> {
     podman_install_packages(ctx)?;
     podman_install_docker_compat(ctx)?;
     compose_install_binary(ctx)?;
     let providers = podman_compose_providers_toml(&ctx.compose_bin_effective);
+    let mirror = ctx.settings.registry_mirror.clone();
+    let insecure = is_truthy(&ctx.settings.registry_mirror_insecure);
+    let pasta_available = have("pasta");
+    let pasta = pasta_enabled(&ctx.settings, pasta_available);
+    if ctx.settings.podman_pasta.trim().eq_ignore_ascii_case("yes") && !pasta_available {
+        ctx.log.warn(
+            "TEMPER_PODMAN_PASTA=yes but pasta is not installed; leaving the port forwarder at its default",
+        );
+    }
     if ctx.dry_run {
         ctx.log.info(&format!(
-            "[dry-run] would set [engine] compose_providers={} and compose_warning_logs=false in /etc/containers/containers.conf, set unqualified-search-registries=[\"docker.io\"] in /etc/containers/registries.conf",
-            providers
+            "[dry-run] would set [engine] compose_providers={} and compose_warning_logs=false in /etc/containers/containers.conf{}, mirror {:?}, unprivileged ports {}, and user-scoped container files for the admin user",
+            providers,
+            if pasta {
+                " with [network] rootless_port_forwarder=\"pasta\""
+            } else {
+                ""
+            },
+            mirror,
+            is_truthy(&ctx.settings.podman_unprivileged_ports)
         ));
         let _ = podman_configure_socket_and_user(ctx);
         return Ok(());
@@ -1273,14 +1447,40 @@ fn podman_configure(ctx: &mut Ctx) -> Result<()> {
             ("compose_warning_logs".into(), "false".into()),
         ],
     );
+    if pasta {
+        toml_section_set(
+            ctx,
+            "/etc/containers/containers.conf",
+            "network",
+            &[("rootless_port_forwarder".into(), "\"pasta\"".into())],
+        );
+    }
     toml_top_set(
         ctx,
         "/etc/containers/registries.conf",
         "unqualified-search-registries",
         "[\"docker.io\"]",
     );
+    toml_top_set(
+        ctx,
+        "/etc/containers/registries.conf",
+        "short-name-mode",
+        "\"disabled\"",
+    );
+    let mirror_dropin = "/etc/containers/registries.conf.d/99-temper-mirror.conf";
+    if mirror.trim().is_empty() {
+        ctx.remove_file(mirror_dropin);
+    } else {
+        ctx.write_config_file(
+            mirror_dropin,
+            0o644,
+            &podman_registries_conf(&mirror, insecure),
+        );
+    }
+    podman_configure_unprivileged_ports(ctx)?;
+    podman_configure_user_files(ctx, &providers, pasta, &mirror, insecure);
     ctx.log.ok(&format!(
-        "Configured Podman compose providers ({}) and registries.conf",
+        "Configured Podman compose providers ({}), registry settings and rootless networking",
         providers
     ));
     if podman_configure_socket_and_user(ctx).is_err() {
@@ -1338,6 +1538,16 @@ pub fn summary(settings: &Settings, compose_effective: &str) -> String {
                 state_label(&settings.podman_linger),
                 state_label(&settings.podman_docker_socket)
             ));
+            out.push_str(&format!(
+                "  registry mirror: {} | pasta: {} | unprivileged ports: {}\n",
+                if settings.registry_mirror.trim().is_empty() {
+                    "none"
+                } else {
+                    settings.registry_mirror.trim()
+                },
+                settings.podman_pasta,
+                state_label(&settings.podman_unprivileged_ports)
+            ));
         }
         _ => out.push_str("  No container runtime will be installed\n"),
     }
@@ -1384,6 +1594,8 @@ pub fn uninstall(ctx: &mut Ctx, purge_packages: bool) -> Result<()> {
     );
     for path in [
         "/etc/containers/nodocker",
+        "/etc/containers/registries.conf.d/99-temper-mirror.conf",
+        "/etc/sysctl.d/99-temper-podman-ports.conf",
         "/etc/tmpfiles.d/temper-podman-docker.conf",
         "/etc/profile.d/99-temper-podman-docker.sh",
         "/usr/libexec/docker/cli-plugins/docker-compose",
@@ -1466,6 +1678,58 @@ mod tests {
         assert_eq!(
             podman_compose_providers_toml(""),
             "[\"/usr/local/bin/docker-compose\", \"/usr/bin/docker-compose\"]"
+        );
+    }
+    #[test]
+    fn podman_registry_mirror_is_a_bare_host() {
+        let text = podman_registries_conf("https://docker.arvancloud.ir/", false);
+        assert!(text.contains("short-name-mode = \"disabled\""));
+        assert!(text.contains("unqualified-search-registries = [\"docker.io\"]"));
+        assert!(text.contains("location = \"docker.arvancloud.ir\""));
+        assert!(!text.contains("https://"));
+        assert!(text.contains("insecure = false"));
+        assert!(
+            podman_registries_conf("http://mirror.example.com:5000/", true)
+                .contains("insecure = true")
+        );
+        assert_eq!(bare_registry_host("https://x/"), "x");
+    }
+
+    #[test]
+    fn docker_mirror_url_defaults_to_https_and_merges() {
+        assert_eq!(
+            docker_registry_mirror_url("docker.arvancloud.ir"),
+            "https://docker.arvancloud.ir"
+        );
+        assert_eq!(
+            docker_registry_mirror_url("http://mirror.local/"),
+            "http://mirror.local"
+        );
+        let mut root = serde_json::Map::new();
+        root.insert("log-driver".into(), Value::String("json-file".into()));
+        root.insert(
+            "registry-mirrors".into(),
+            Value::Array(vec![Value::String("https://keep.example".into())]),
+        );
+        merge_registry_mirrors(&mut root, "docker.arvancloud.ir");
+        assert_eq!(root.get("log-driver").unwrap(), "json-file");
+        let mirrors = root.get("registry-mirrors").unwrap().as_array().unwrap();
+        assert_eq!(mirrors[0], "https://docker.arvancloud.ir");
+        assert_eq!(mirrors[1], "https://keep.example");
+    }
+
+    #[test]
+    fn pasta_and_unprivileged_ports_logic() {
+        let mut settings = Settings::default();
+        assert!(pasta_enabled(&settings, true));
+        assert!(!pasta_enabled(&settings, false));
+        settings.podman_pasta = "no".into();
+        assert!(!pasta_enabled(&settings, true));
+        settings.podman_pasta = "yes".into();
+        assert!(pasta_enabled(&settings, true));
+        assert_eq!(
+            podman_ports_sysctl(),
+            "net.ipv4.ip_unprivileged_port_start=80\n"
         );
     }
 }

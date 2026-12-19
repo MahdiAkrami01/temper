@@ -24,6 +24,9 @@ pub struct ListenPort {
     pub proto: String,
     pub bind: String,
     pub process: String,
+    pub pid: u32,
+    pub container: String,
+    pub firewall: String,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -178,16 +181,21 @@ pub fn parse_listening(text: &str) -> Vec<ListenPort> {
         if port == 0 {
             continue;
         }
-        let process = cols
-            .iter()
-            .find(|c| c.contains("users:"))
-            .map(|c| parse_process(c))
-            .unwrap_or_default();
+        let users = cols.iter().find(|c| c.contains("users:"));
+        let process = users.map(|c| parse_process(c)).unwrap_or_default();
+        let pid = users
+            .and_then(|c| c.split("pid=").nth(1))
+            .and_then(|rest| rest.split(|ch: char| !ch.is_ascii_digit()).next())
+            .and_then(|raw| raw.parse().ok())
+            .unwrap_or(0);
         out.push(ListenPort {
             port,
             proto,
             bind,
             process,
+            pid,
+            container: String::new(),
+            firewall: String::new(),
         });
     }
     out.sort_by_key(|p| p.port);
@@ -270,19 +278,128 @@ pub struct NetworkSnapshot {
     pub firewall_active: bool,
     pub logins: Vec<crate::logs::LoginEvent>,
     pub ssh_client: Option<String>,
+    pub firewall_backend: String,
+    pub ping_disabled: bool,
+    pub docker_guard: String,
+    pub ipv6_enabled: bool,
 }
 
 pub fn collect_snapshot() -> NetworkSnapshot {
     let firewall_status = crate::firewall::status_text();
+    let firewall = crate::firewall::rules();
+    let containers = container_port_map();
+    let fw_map = firewall_port_map(&firewall);
+    let mut ports = listening_ports();
+    for port in &mut ports {
+        let key = (port.port, port.proto.clone());
+        port.container = containers.get(&key).cloned().unwrap_or_default();
+        port.firewall = fw_map.get(&key).cloned().unwrap_or_else(|| "none".into());
+    }
     NetworkSnapshot {
         interfaces: interfaces(),
-        ports: listening_ports(),
+        ports,
         remotes: remote_activity(),
-        firewall: crate::firewall::rules(),
+        firewall,
         firewall_active: firewall_status.contains("Status: active"),
         firewall_status,
         logins: crate::logs::read_ssh_logs(),
         ssh_client: crate::sys::current_ssh_client_ip(),
+        firewall_backend: crate::firewall::backend_label().to_string(),
+        ping_disabled: crate::firewall::ping_disabled(),
+        docker_guard: crate::firewall::docker_guard_status(),
+        ipv6_enabled: crate::firewall::ipv6_enabled(),
+    }
+}
+
+/// Map published host ports from `docker/podman ps` output to container names.
+pub fn parse_published_ports(text: &str) -> BTreeMap<(u16, String), String> {
+    let mut map = BTreeMap::new();
+    for line in text.lines() {
+        let Some((name, ports)) = line.split_once('\t') else {
+            continue;
+        };
+        let name = name.trim();
+        if name.is_empty() {
+            continue;
+        }
+        for mapping in ports.split(',') {
+            let Some((host, guest)) = mapping.split_once("->") else {
+                continue;
+            };
+            let proto = guest.split('/').nth(1).unwrap_or("tcp").trim().to_string();
+            let host_port = host
+                .trim()
+                .rsplit(':')
+                .next()
+                .and_then(|p| p.parse::<u16>().ok());
+            if let Some(port) = host_port {
+                map.insert((port, proto), name.to_string());
+            }
+        }
+    }
+    map
+}
+
+fn container_port_map() -> BTreeMap<(u16, String), String> {
+    for runtime in ["docker", "podman"] {
+        if let Some(out) = run(runtime, &["ps", "--format", "{{.Names}}\t{{.Ports}}"]) {
+            let map = parse_published_ports(&out);
+            if !map.is_empty() {
+                return map;
+            }
+        }
+    }
+    BTreeMap::new()
+}
+
+/// Map `(port, proto)` to the strongest firewall verdict found.
+pub fn firewall_port_map(rules: &[crate::firewall::Rule]) -> BTreeMap<(u16, String), String> {
+    let mut map: BTreeMap<(u16, String), String> = BTreeMap::new();
+    for rule in rules {
+        let Some(port) = rule.port() else { continue };
+        let upper = rule.action.to_ascii_uppercase();
+        let verdict =
+            if upper.contains("DENY") || upper.contains("DROP") || upper.contains("REJECT") {
+                "DENY"
+            } else if rule.allows() {
+                "ALLOW"
+            } else {
+                "OTHER"
+            };
+        let protos = [rule.proto().to_string(), "any".to_string()];
+        for proto in protos {
+            let entry = map
+                .entry((port, proto))
+                .or_insert_with(|| verdict.to_string());
+            if verdict == "DENY" {
+                *entry = "DENY".to_string();
+            }
+        }
+    }
+    map
+}
+
+/// Human badge for a firewall rule: which process/container owns the port, if any.
+pub fn usage_for_rule(rule: &crate::firewall::Rule, ports: &[ListenPort]) -> String {
+    if rule.to.contains("(service)") {
+        return "service".to_string();
+    }
+    let Some(port) = rule.port() else {
+        return "Unused".to_string();
+    };
+    let proto = rule.proto();
+    let found = ports
+        .iter()
+        .find(|p| p.port == port && (proto == "any" || p.proto == proto || p.proto.is_empty()));
+    match found {
+        Some(listen) if !listen.container.is_empty() => {
+            format!("ctr:{} ({})", listen.container, port)
+        }
+        Some(listen) if !listen.process.is_empty() => {
+            let name = listen.process.split(" (").next().unwrap_or(&listen.process);
+            format!("{} ({})", name, port)
+        }
+        _ => "Unused".to_string(),
     }
 }
 
@@ -316,6 +433,7 @@ udp   UNCONN 0      0      [::]:68            [::]:*       users:((\"dhclient\",
         assert_eq!(rows.len(), 2);
         assert_eq!(rows[0].port, 22);
         assert_eq!(rows[0].process, "sshd (812)");
+        assert_eq!(rows[0].pid, 812);
         assert_eq!(rows[1].port, 68);
         assert_eq!(rows[1].bind, "::");
     }
@@ -366,5 +484,47 @@ Netid State  Recv-Q Send-Q Local Peer
         let (v4, v6) = map.get("eth0").unwrap();
         assert_eq!(v4, &vec!["10.0.0.5".to_string()]);
         assert_eq!(v6, &vec!["fe80::1".to_string()]);
+    }
+    #[test]
+    fn port_container_firewall_correlation() {
+        let containers = parse_published_ports(
+            "web\t0.0.0.0:8080->80/tcp, :::8080->80/tcp\napi\t0.0.0.0:9000->9000/udp\n",
+        );
+        assert_eq!(
+            containers.get(&(8080, "tcp".into())).map(String::as_str),
+            Some("web")
+        );
+        assert_eq!(
+            containers.get(&(9000, "udp".into())).map(String::as_str),
+            Some("api")
+        );
+        let rules = vec![crate::firewall::Rule {
+            num: 1,
+            to: "8080/tcp".into(),
+            action: "ALLOW IN".into(),
+            from: "Anywhere".into(),
+            kind: crate::firewall::RuleKind::Ufw,
+        }];
+        let fw = firewall_port_map(&rules);
+        assert_eq!(
+            fw.get(&(8080, "tcp".into())).map(String::as_str),
+            Some("ALLOW")
+        );
+        let listening = vec![ListenPort {
+            port: 8080,
+            proto: "tcp".into(),
+            bind: "0.0.0.0".into(),
+            process: "nginx (42)".into(),
+            pid: 42,
+            container: "web".into(),
+            firewall: "ALLOW".into(),
+        }];
+        assert_eq!(usage_for_rule(&rules[0], &listening), "ctr:web (8080)");
+        let plain = vec![ListenPort {
+            container: String::new(),
+            ..listening[0].clone()
+        }];
+        assert_eq!(usage_for_rule(&rules[0], &plain), "nginx (8080)");
+        assert_eq!(usage_for_rule(&rules[0], &[]), "Unused");
     }
 }

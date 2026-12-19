@@ -183,6 +183,7 @@ define_settings! {
     ssh_rollback => "TEMPER_SSH_ROLLBACK": "auto",
     ssh_rollback_timeout => "TEMPER_SSH_ROLLBACK_TIMEOUT": "120",
     ssh_rollback_auto_disarm => "TEMPER_SSH_ROLLBACK_AUTO_DISARM": "1",
+    ssh_penalty_exempt => "TEMPER_SSH_PENALTY_EXEMPT": "auto",
 
     firewall => "TEMPER_FIREWALL": "1",
     firewall_ports => "TEMPER_FIREWALL_PORTS": "",
@@ -211,6 +212,10 @@ define_settings! {
     docker_userland_proxy => "TEMPER_DOCKER_USERLAND_PROXY": "false",
     compose_version => "TEMPER_COMPOSE_VERSION": "latest",
     podman_linger => "TEMPER_PODMAN_LINGER": "1",
+    podman_unprivileged_ports => "TEMPER_PODMAN_UNPRIVILEGED_PORTS": "1",
+    podman_pasta => "TEMPER_PODMAN_PASTA": "auto",
+    registry_mirror => "TEMPER_REGISTRY_MIRROR": "",
+    registry_mirror_insecure => "TEMPER_REGISTRY_MIRROR_INSECURE": "0",
     podman_docker_socket => "TEMPER_PODMAN_DOCKER_SOCKET": "1",
 }
 
@@ -695,6 +700,7 @@ mod tests {
         "TEMPER_SSH_ROLLBACK",
         "TEMPER_SSH_ROLLBACK_TIMEOUT",
         "TEMPER_SSH_ROLLBACK_AUTO_DISARM",
+        "TEMPER_SSH_PENALTY_EXEMPT",
         "TEMPER_FIREWALL",
         "TEMPER_FIREWALL_PORTS",
         "TEMPER_FIREWALL_DOCKER_PROTECT",
@@ -722,6 +728,10 @@ mod tests {
         "TEMPER_COMPOSE_VERSION",
         "TEMPER_PODMAN_LINGER",
         "TEMPER_PODMAN_DOCKER_SOCKET",
+        "TEMPER_PODMAN_UNPRIVILEGED_PORTS",
+        "TEMPER_PODMAN_PASTA",
+        "TEMPER_REGISTRY_MIRROR",
+        "TEMPER_REGISTRY_MIRROR_INSECURE",
     ];
 
     #[test]

@@ -114,15 +114,23 @@ Views:
   sudo policy, delete and create.
 - `Services`: `↑/↓`/`PgUp`/`PgDn`/`Home`/`End` select; `s` starts or stops,
   `e` enables or disables, `R` restarts, `r` refreshes.
+- `Compose Stacks`: two panes; `Tab`/`←`/`→` switch, `↑/↓` select,
+  `Enter` runs the highlighted action (`up`, `stop`, `restart`, `pull`,
+  `down` without volumes, logs or `.env` editing), `r` rediscovers.
 - `Network` / `Firewall` / `SSH Access`: Network owns three internal sub-tabs
   (`Interfaces | Ports | Connections`) cycled with `←/→`; Firewall and SSH
   Access are separate sidebar items and do not cycle. `d` deletes a firewall
-  rule (guarded), `b` bans a remote IP (guarded), `r` refreshes.
+  rule (guarded), `b` bans a remote IP (guarded), `s` toggles ICMP ping and `g`
+  restarts the container port guard in the Firewall view, `r` refreshes.
+  Ports shows `PORT PROTO BIND PROCESS CONTAINER FIREWALL` with `a` allow,
+  `x` block/remove and `k` kill (all guarded). Firewall rules show a `USED`
+  badge with the owning process/container or `Unused`.
 - `Logs`: two-column browser. Priority sources (SSH/auth, kernel/OOM,
   firewall/fail2ban, temper/audit) are pinned above discovered services,
   containers and the full journal. `↑/↓` chooses a source, `Tab`/`→` enters the
   viewer, `s`/`f` cycle severity, `/` searches, `L` toggles Live Follow, `r`
-  reloads. Live Follow kills and reaps its child on every exit path.
+  reloads. Journal entries render as `DATE PRIO SERVICE MESSAGE` columns with
+  wrapped messages. Live Follow kills and reaps its child on every exit path.
 - `Disk Cleanup`: `Space` toggles, `a`/`n` select all/none, `Enter` reviews and
   applies, `r` rescans.
 - `VPS Diagnostics`: read-only host details; `↑/↓` scroll, `r` refreshes.
@@ -331,6 +339,7 @@ are never deleted automatically.
 | `TEMPER_SSH_ROLLBACK` | `auto` | Temporary SSH rollback guard mode: `auto` (on in interactive, off in unattended), `yes`, or `no`. |
 | `TEMPER_SSH_ROLLBACK_TIMEOUT` | `120` | Seconds before an unverified SSH change is automatically rolled back (10-3600). |
 | `TEMPER_SSH_ROLLBACK_AUTO_DISARM` | `1` | Automatically disarm the guard when a new successful SSH login is detected. |
+| `TEMPER_SSH_PENALTY_EXEMPT` | `auto` | `PerSourcePenaltyExemptList` (OpenSSH 9.8+ only): `auto` adds the current SSH client, `none` clears it, or give comma/space-separated IPs/CIDRs. Older OpenSSH skips the directive automatically. |
 
 ### Firewall, fail2ban & automatic updates (module 8 / `security`)
 
@@ -368,6 +377,10 @@ are never deleted automatically.
 | `TEMPER_COMPOSE_VERSION` | `latest` | `latest` or pinned `vX.Y.Z` for official Docker Compose. |
 | `TEMPER_PODMAN_LINGER` | `1` | Enable `loginctl enable-linger` and user-level `podman.socket` for the admin user. |
 | `TEMPER_PODMAN_DOCKER_SOCKET` | `1` | Install `podman-docker` and persist `/run/docker.sock`, plus per-user `DOCKER_HOST` profile script. |
+| `TEMPER_PODMAN_UNPRIVILEGED_PORTS` | `1` | Allow rootless containers to bind ports >= 80 (`net.ipv4.ip_unprivileged_port_start=80`). |
+| `TEMPER_PODMAN_PASTA` | `auto` | `auto`/`yes`/`no`: set `[network] rootless_port_forwarder = "pasta"` when pasta is installed. |
+| `TEMPER_REGISTRY_MIRROR` | *(empty)* | Optional Docker Hub mirror host or URL. Podman gets the bare host, Docker gets an `https://` URL. |
+| `TEMPER_REGISTRY_MIRROR_INSECURE` | `0` | Allow an HTTP/insecure registry mirror in Podman. |
 
 ## Launcher environment
 

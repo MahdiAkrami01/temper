@@ -210,13 +210,12 @@ fn render_cleanup(frame: &mut Frame, area: Rect, app: &mut App) {
     let inner = padded_inner(&block, area);
     frame.render_widget(block, area);
     app.hitmap.add_scroll(inner, ScrollArea::ToolsBody);
-    app.scroll_max.insert(ScrollArea::ToolsBody, 0);
-    let width = inner.width.saturating_sub(1).max(1) as usize;
+    let width = inner.width as usize;
     let height = inner.height as usize;
     let Some(plan) = &app.tools.cleanup.plan else {
         frame.render_widget(
             Paragraph::new(Line::from(Span::styled(
-                "Scanning package caches, old logs, temp files, dangling images and old backups…",
+                "Scanning package caches, old logs, temp files, container garbage and old backups…",
                 theme::muted(),
             )))
             .style(theme::base()),
@@ -224,8 +223,8 @@ fn render_cleanup(frame: &mut Frame, area: Rect, app: &mut App) {
         );
         return;
     };
-    let mut lines: Vec<Line> = Vec::new();
-    lines.push(Line::from(vec![
+    let mut header: Vec<Line> = Vec::new();
+    header.push(Line::from(vec![
         Span::styled("Selected: ", theme::muted()),
         Span::styled(
             crate::cleanup::format_size(plan.total_bytes()),
@@ -233,74 +232,118 @@ fn render_cleanup(frame: &mut Frame, area: Rect, app: &mut App) {
         ),
         Span::styled(
             format!(
-                "   ({} item(s); running containers, named volumes and the earliest backup are never touched)",
+                "  ({} item(s); running containers, named volumes and the earliest backup are never touched)",
                 plan.candidates.iter().filter(|c| c.selected).count()
             ),
             theme::muted(),
         ),
     ]));
     if let Some(msg) = &app.tools.cleanup.message {
-        lines.push(Line::from(Span::styled(msg.clone(), theme::ok())));
+        header.push(Line::from(Span::styled(msg.clone(), theme::ok())));
     }
-    lines.push(Line::from(Span::styled(
-        "  Space toggle • a all • n none • Enter review & apply • r rescan",
+    header.push(Line::from(Span::styled(
+        "Space toggle • a all • n none • Enter review & apply • r rescan",
         theme::dim(),
     )));
-    let header_rows = lines.len();
+    let header_rows = header.len();
+    let mut content: Vec<(Option<usize>, Line)> = Vec::new();
     if plan.candidates.is_empty() {
-        lines.push(Line::from(Span::styled(
-            "  Nothing to clean — everything already tidy.",
-            theme::muted(),
-        )));
-    } else {
-        let view_rows = height.saturating_sub(header_rows).max(1);
-        let selected = app.tools.cleanup.cursor.min(plan.candidates.len() - 1);
-        let rendered: Vec<(usize, Vec<Line>)> = plan
-            .candidates
-            .iter()
-            .enumerate()
-            .map(|(idx, cand)| {
-                let mark = if cand.selected {
-                    app.glyphs.box_checked()
-                } else {
-                    app.glyphs.box_unchecked()
-                };
-                let size = crate::cleanup::format_size(cand.size_bytes);
-                let label = format!("{} {}", mark, cand.category.label());
-                let value = format!("{}  {}  {}", size, cand.target, cand.detail);
-                let row = if idx == selected {
-                    crate::tui::widgets::value_lines_selected(&label, &value, width)
-                } else {
-                    crate::tui::widgets::value_lines(&label, &value, width)
-                };
-                (idx, row)
-            })
-            .collect();
-        // Walk back from the selected entry until the wrapped rows fill the pane.
-        let mut start = selected.min(rendered.len().saturating_sub(1));
-        let mut used = rendered[start].1.len();
-        while start > 0 && used + rendered[start - 1].1.len() <= view_rows {
-            start -= 1;
-            used += rendered[start].1.len();
-        }
-        for (idx, row_lines) in rendered.into_iter().skip(start) {
-            if lines.len() >= height {
-                break;
-            }
-            let y = inner.y + lines.len() as u16;
-            let h = row_lines.len().min(height - lines.len()) as u16;
-            app.hitmap.add(
-                Rect::new(inner.x, y, inner.width, h),
-                HitAction::CleanupRow(idx),
+        content.push((
+            None,
+            Line::from(Span::styled(
+                "Nothing to clean — everything already tidy.",
+                theme::muted(),
+            )),
+        ));
+    }
+    for (section, items) in crate::cleanup::grouped(plan) {
+        content.push((
+            None,
+            Line::from(Span::styled(
+                format!("{} {}", app.glyphs.tree_open(), section.label()),
+                theme::accent(),
+            )),
+        ));
+        for idx in items {
+            let cand = &plan.candidates[idx];
+            let mark = if cand.selected {
+                app.glyphs.box_checked()
+            } else {
+                app.glyphs.box_unchecked()
+            };
+            let size = crate::cleanup::format_size(cand.size_bytes);
+            let label = format!("{} {}", mark, cand.category.label());
+            let value = format!(
+                "{}  {}  {}  [{}]",
+                size,
+                cand.target,
+                cand.detail,
+                cand.recommendation.label()
             );
-            lines.extend(row_lines);
+            let row = if idx == app.tools.cleanup.cursor {
+                crate::tui::widgets::value_lines_selected(&label, &value, width)
+            } else {
+                crate::tui::widgets::value_lines(&label, &value, width)
+            };
+            content.extend(row.into_iter().map(|line| (Some(idx), line)));
         }
     }
     for skip in &plan.skipped {
         for part in crate::tui::widgets::wrap_text(&format!("skipped: {}", skip), width) {
-            lines.push(Line::from(Span::styled(part, theme::dim())));
+            content.push((None, Line::from(Span::styled(part, theme::dim()))));
         }
     }
+    let view_rows = height.saturating_sub(header_rows).max(1);
+    let max_scroll = content.len().saturating_sub(view_rows);
+    app.scroll_max.insert(ScrollArea::ToolsBody, max_scroll);
+    let mut spans_by_entry: Vec<(usize, usize, usize)> = Vec::new();
+    for (pos, (idx, _)) in content.iter().enumerate() {
+        let Some(idx) = idx else { continue };
+        match spans_by_entry.last_mut() {
+            Some(last) if last.0 == *idx => last.2 += 1,
+            _ => spans_by_entry.push((*idx, pos, 1)),
+        }
+    }
+    if app.tools.cleanup.last_cursor != app.tools.cleanup.cursor {
+        if let Some((_, start, h)) = spans_by_entry
+            .iter()
+            .find(|(idx, _, _)| *idx == app.tools.cleanup.cursor)
+        {
+            if *start < app.tools.cleanup.scroll {
+                app.tools.cleanup.scroll = *start;
+            } else if start + h > app.tools.cleanup.scroll + view_rows {
+                app.tools.cleanup.scroll = (start + h).saturating_sub(view_rows);
+            }
+        }
+        app.tools.cleanup.last_cursor = app.tools.cleanup.cursor;
+    }
+    app.tools.cleanup.scroll = app.tools.cleanup.scroll.min(max_scroll);
+    let start = app.tools.cleanup.scroll;
+    for (idx, entry_start, h) in spans_by_entry {
+        let from = entry_start.max(start);
+        let to = (entry_start + h).min(start + view_rows);
+        if from < to {
+            app.hitmap.add(
+                Rect::new(
+                    inner.x,
+                    inner.y + header_rows as u16 + (from - start) as u16,
+                    inner.width,
+                    (to - from) as u16,
+                ),
+                HitAction::CleanupRow(idx),
+            );
+        }
+    }
+    let lines: Vec<Line> = header
+        .into_iter()
+        .chain(
+            content
+                .into_iter()
+                .skip(start)
+                .take(view_rows)
+                .map(|(_, line)| line),
+        )
+        .collect();
     frame.render_widget(Paragraph::new(lines).style(theme::base()), inner);
 }
 
@@ -501,6 +544,7 @@ pub fn render(frame: &mut Frame, area: Rect, app: &mut App) {
         Some(ToolKind::Cleanup) => render_cleanup(frame, area, app),
         Some(ToolKind::Vps) => render_vps(frame, area, app),
         Some(ToolKind::Users) => crate::tui::views::users::render(frame, area, app),
+        Some(ToolKind::Stacks) => crate::tui::views::stacks::render(frame, area, app),
         Some(ToolKind::Revert) => crate::tui::views::revert::render(frame, area, app),
         Some(ToolKind::Sync) => crate::tui::views::sync::render(frame, area, app),
         Some(ToolKind::Config) => crate::tui::views::config::render(frame, area, app),

@@ -14,11 +14,20 @@ use anyhow::{anyhow, Result};
 use std::process::Command;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RuleKind {
+    Ufw,
+    FirewalldPort(String),
+    FirewalldService(String),
+    FirewalldRich(String),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Rule {
     pub num: u32,
     pub to: String,
     pub action: String,
     pub from: String,
+    pub kind: RuleKind,
 }
 
 impl Rule {
@@ -91,6 +100,7 @@ pub fn parse_numbered(text: &str) -> Vec<Rule> {
             to,
             action,
             from,
+            kind: RuleKind::Ufw,
         });
     }
     out
@@ -115,19 +125,26 @@ pub fn is_blanket(from: &str) -> bool {
     )
 }
 
-/// Guard a deletion. `ssh_port` is the port SSH listens on; `client_ip` is the
-/// address currently connected over SSH, if any.
+/// True when deleting this rule would cut the active SSH access path.
+pub fn is_ssh_rule(rule: &Rule, ssh_port: &str) -> bool {
+    if !rule.allows() {
+        return false;
+    }
+    if rule.port().map(|p| p.to_string()).as_deref() == Some(ssh_port.trim()) {
+        return true;
+    }
+    // firewalld's `ssh` service is port 22 unless overridden elsewhere.
+    ssh_port.trim() == "22" && rule.to.trim().to_ascii_lowercase().starts_with("ssh")
+}
+
+/// Guard a deletion. Specific non-SSH port rules may be deleted; the SSH allow
+/// rule, loopback sources, the current SSH client and blanket-to-blanket rules
+/// never may.
 pub fn guard_delete(rule: &Rule, ssh_port: &str, client_ip: Option<&str>) -> Result<()> {
-    if rule.port().map(|p| p.to_string()).as_deref() == Some(ssh_port.trim()) && rule.allows() {
+    if is_ssh_rule(rule, ssh_port) {
         return Err(anyhow!(
             "refusing to delete the SSH allow rule ({}) — you would lose remote access",
             rule.to
-        ));
-    }
-    if is_blanket(&rule.from) {
-        return Err(anyhow!(
-            "refusing to delete rule #{} because it applies to every source",
-            rule.num
         ));
     }
     let from = normalise_ip(&rule.from);
@@ -146,6 +163,14 @@ pub fn guard_delete(rule: &Rule, ssh_port: &str, client_ip: Option<&str>) -> Res
                 from
             ));
         }
+    }
+    let to = rule.to.trim().to_ascii_lowercase();
+    let to_blanket = matches!(to.as_str(), "anywhere" | "any" | "" | "0.0.0.0/0" | "::/0");
+    if to_blanket && is_blanket(&rule.from) {
+        return Err(anyhow!(
+            "refusing to delete rule #{} because both its target and source are blanketed",
+            rule.num
+        ));
     }
     Ok(())
 }
@@ -221,7 +246,17 @@ pub fn find_same_rule(fresh: &[Rule], stale: &Rule) -> Option<Rule> {
 }
 
 pub fn available() -> bool {
-    have("ufw")
+    have("ufw") || have("firewall-cmd")
+}
+
+pub fn backend_label() -> &'static str {
+    if have("ufw") {
+        "ufw"
+    } else if have("firewall-cmd") {
+        "firewalld"
+    } else {
+        "none"
+    }
 }
 
 fn firewall_cmd(args: &[&str]) -> Result<String> {
@@ -238,9 +273,47 @@ fn firewall_cmd(args: &[&str]) -> Result<String> {
     Ok(String::from_utf8_lossy(&out.stdout).to_string())
 }
 
-/// firewalld has no numbered rule table like ufw: expose its ports and
-/// services as read-only pseudo-rules for the UI.
-pub fn parse_firewalld(ports: &str, services: &str) -> Vec<Rule> {
+fn quoted_attr(rule: &str, key: &str) -> Option<String> {
+    let needle = format!("{}=\"", key);
+    let start = rule.find(&needle)? + needle.len();
+    let rest = &rule[start..];
+    Some(rest.split('"').next().unwrap_or("").to_string())
+}
+
+pub fn parse_firewalld_rich(rule: &str, num: u32) -> Rule {
+    let source = quoted_attr(rule, "source address").unwrap_or_default();
+    let port = quoted_attr(rule, "port port").unwrap_or_default();
+    let proto = quoted_attr(rule, "protocol").unwrap_or_else(|| "tcp".into());
+    let lower = rule.to_ascii_lowercase();
+    let action = if lower.contains("drop") {
+        "DROP"
+    } else if lower.contains("reject") {
+        "REJECT"
+    } else if lower.contains("accept") {
+        "ACCEPT"
+    } else {
+        "RULE"
+    };
+    Rule {
+        num,
+        to: if port.is_empty() {
+            "Anywhere".into()
+        } else {
+            format!("{}/{}", port, proto)
+        },
+        action: format!("{} (firewalld)", action),
+        from: if source.is_empty() {
+            "Anywhere".into()
+        } else {
+            source
+        },
+        kind: RuleKind::FirewalldRich(rule.to_string()),
+    }
+}
+
+/// firewalld has no numbered rule table like ufw: expose ports, services and
+/// rich rules (bans/drops included) as pseudo-rules for the UI.
+pub fn parse_firewalld(ports: &str, services: &str, rich: &str) -> Vec<Rule> {
     let mut out = Vec::new();
     let mut num = 1u32;
     for port in ports.split_whitespace() {
@@ -249,6 +322,7 @@ pub fn parse_firewalld(ports: &str, services: &str) -> Vec<Rule> {
             to: port.to_string(),
             action: "ALLOW (firewalld)".into(),
             from: "anywhere".into(),
+            kind: RuleKind::FirewalldPort(port.to_string()),
         });
         num += 1;
     }
@@ -258,7 +332,12 @@ pub fn parse_firewalld(ports: &str, services: &str) -> Vec<Rule> {
             to: format!("{} (service)", service),
             action: "ALLOW (firewalld)".into(),
             from: "anywhere".into(),
+            kind: RuleKind::FirewalldService(service.to_string()),
         });
+        num += 1;
+    }
+    for rule in rich.lines().map(str::trim).filter(|l| !l.is_empty()) {
+        out.push(parse_firewalld_rich(rule, num));
         num += 1;
     }
     out
@@ -272,13 +351,10 @@ pub fn firewalld_status(state: &str) -> String {
     }
 }
 
-/// Explain why firewall edits are unavailable, if they are. ufw is the only
-/// backend temper can write safely; firewalld is exposed read-only.
+/// Explain why firewall edits are unavailable, if they are.
 pub fn manage_note() -> Option<&'static str> {
-    if have("ufw") {
+    if available() {
         None
-    } else if have("firewall-cmd") {
-        Some("firewalld is read-only here: manage rules with firewall-cmd")
     } else {
         Some("no supported firewall frontend found")
     }
@@ -308,7 +384,8 @@ pub fn rules() -> Vec<Rule> {
     if have("firewall-cmd") {
         let ports = firewall_cmd(&["--list-ports"]).unwrap_or_default();
         let services = firewall_cmd(&["--list-services"]).unwrap_or_default();
-        return parse_firewalld(&ports, &services);
+        let rich = firewall_cmd(&["--list-rich-rules"]).unwrap_or_default();
+        return parse_firewalld(&ports, &services, &rich);
     }
     Vec::new()
 }
@@ -326,28 +403,54 @@ pub fn add_rule(ctx: &mut Ctx, port: &str, proto: &str, from: Option<&str>) -> R
             proto
         ));
     }
-    let mut args: Vec<String> = vec!["allow".into()];
     if let Some(from) = from.map(str::trim).filter(|f| !f.is_empty()) {
         if !valid_ip(from) {
             return Err(anyhow!("'{}' is not a valid source address", from));
         }
-        args.push("from".into());
-        args.push(from.to_string());
-        args.push("to".into());
-        args.push("any".into());
-        args.push("port".into());
-        args.push(port.to_string());
-        args.push("proto".into());
-        args.push(proto.to_string());
-    } else {
-        args.push(format!("{}/{}", port, proto));
     }
-    let mut full: Vec<String> = vec!["ufw".to_string()];
-    full.extend(args);
-    let result = ctx.run_cmd(
-        &format!("Allow {} {}/{}", from.unwrap_or("any"), port, proto),
-        &full,
-    );
+    let result: Result<()> = if have("ufw") {
+        let mut args: Vec<String> = vec!["allow".into()];
+        if let Some(from) = from.map(str::trim).filter(|f| !f.is_empty()) {
+            args.extend([
+                "from".into(),
+                from.to_string(),
+                "to".into(),
+                "any".into(),
+                "port".into(),
+                port.to_string(),
+                "proto".into(),
+                proto.to_string(),
+            ]);
+        } else {
+            args.push(format!("{}/{}", port, proto));
+        }
+        let mut full: Vec<String> = vec!["ufw".to_string()];
+        full.extend(args);
+        ctx.run_cmd(
+            &format!("Allow {} {}/{}", from.unwrap_or("any"), port, proto),
+            &full,
+        )
+    } else if have("firewall-cmd") {
+        let mut args: Vec<String> = vec!["firewall-cmd".into(), "--permanent".into()];
+        if let Some(from) = from.map(str::trim).filter(|f| !f.is_empty()) {
+            args.push(format!(
+                "--add-rich-rule=rule family=\"{}\" source address=\"{}\" port port=\"{}\" protocol=\"{}\" accept",
+                firewalld_family(from),
+                from,
+                port,
+                proto
+            ));
+        } else {
+            args.push(format!("--add-port={}/{}", port, proto));
+        }
+        ctx.run_cmd(&format!("Allow {}/{} in firewalld", port, proto), &args)
+            .and_then(|_| {
+                ctx.run_cmd("Reload firewalld", &["firewall-cmd", "--reload"])
+                    .map(|_| ())
+            })
+    } else {
+        Err(anyhow!("no supported firewall frontend found"))
+    };
     audit::append(
         "firewall",
         "add-rule",
@@ -362,42 +465,87 @@ pub fn add_rule(ctx: &mut Ctx, port: &str, proto: &str, from: Option<&str>) -> R
     result
 }
 
-pub fn delete_rule(ctx: &mut Ctx, rule: &Rule) -> Result<()> {
-    if !have("ufw") {
-        return Err(anyhow!(
-            "firewalld is read-only here: manage rules with firewall-cmd (or install ufw)"
-        ));
+pub fn firewalld_family(ip: &str) -> &'static str {
+    if ip
+        .parse::<std::net::IpAddr>()
+        .map(|a| a.is_ipv6())
+        .unwrap_or(false)
+    {
+        "ipv6"
+    } else {
+        "ipv4"
     }
+}
+
+pub fn firewalld_ban_rule(ip: &str) -> Result<String> {
+    let ip = normalise_ip(ip);
+    if !valid_ip(&ip) {
+        return Err(anyhow!("'{}' is not a valid IP address", ip));
+    }
+    Ok(format!(
+        "rule family=\"{}\" source address=\"{}\" drop",
+        firewalld_family(&ip),
+        ip
+    ))
+}
+
+pub fn delete_rule(ctx: &mut Ctx, rule: &Rule) -> Result<()> {
     let ssh_port = ctx.ssh_port_effective.clone();
     let client = crate::sys::current_ssh_client_ip();
     guard_delete(rule, &ssh_port, client.as_deref())?;
-    // Re-read the live table: if anything was added or removed since the UI
-    // snapshot, rule #N may now be a different (possibly SSH) rule.
-    let fresh = match run(&["status", "numbered"]) {
-        Ok(text) => parse_numbered(&text),
-        Err(e) => {
-            return Err(anyhow!(
-                "cannot re-read firewall rules before deleting ({}); nothing was deleted",
-                e
-            ))
+    let result: Result<()> = match &rule.kind {
+        RuleKind::Ufw => {
+            // Re-read the live table: if anything was added or removed since
+            // the UI snapshot, rule #N may now be a different (possibly SSH)
+            // rule.
+            let fresh = match run(&["status", "numbered"]) {
+                Ok(text) => parse_numbered(&text),
+                Err(e) => {
+                    return Err(anyhow!(
+                        "cannot re-read firewall rules before deleting ({}); nothing was deleted",
+                        e
+                    ))
+                }
+            };
+            let Some(confirmed) = find_same_rule(&fresh, rule) else {
+                return Err(anyhow!(
+                    "firewall rule #{} changed since the list was loaded; refresh and retry",
+                    rule.num
+                ));
+            };
+            guard_delete(&confirmed, &ssh_port, client.as_deref())?;
+            let num = confirmed.num.to_string();
+            ctx.run_cmd(
+                &format!("Delete firewall rule #{}", confirmed.num),
+                &["ufw", "--force", "delete", &num],
+            )
+        }
+        _ => {
+            if !rules().iter().any(|r| r.kind == rule.kind) {
+                return Err(anyhow!(
+                    "firewall rule changed since the list was loaded; refresh and retry"
+                ));
+            }
+            let spec = match &rule.kind {
+                RuleKind::FirewalldPort(p) => format!("--remove-port={}", p),
+                RuleKind::FirewalldService(svc) => format!("--remove-service={}", svc),
+                RuleKind::FirewalldRich(r) => format!("--remove-rich-rule={}", r),
+                RuleKind::Ufw => unreachable!(),
+            };
+            ctx.run_cmd(
+                &format!("Delete firewalld rule {}", spec),
+                &["firewall-cmd", "--permanent", &spec],
+            )
+            .and_then(|_| {
+                ctx.run_cmd("Reload firewalld", &["firewall-cmd", "--reload"])
+                    .map(|_| ())
+            })
         }
     };
-    let Some(confirmed) = find_same_rule(&fresh, rule) else {
-        return Err(anyhow!(
-            "firewall rule #{} changed since the list was loaded; refresh and retry",
-            rule.num
-        ));
-    };
-    guard_delete(&confirmed, &ssh_port, client.as_deref())?;
-    let num = confirmed.num.to_string();
-    let result = ctx.run_cmd(
-        &format!("Delete firewall rule #{}", confirmed.num),
-        &["ufw", "--force", "delete", &num],
-    );
     audit::append(
         "firewall",
         "delete-rule",
-        format!("#{} {}", confirmed.num, confirmed.to),
+        format!("#{} {}", rule.num, rule.to),
         result.is_ok(),
         result
             .as_ref()
@@ -409,16 +557,29 @@ pub fn delete_rule(ctx: &mut Ctx, rule: &Rule) -> Result<()> {
 }
 
 pub fn ban_ip(ctx: &mut Ctx, ip: &str) -> Result<()> {
-    if !have("ufw") {
-        return Err(anyhow!(
-            "firewalld is read-only here: add a deny rule with firewall-cmd (or install ufw)"
-        ));
-    }
     guard_ban(ip, crate::sys::current_ssh_client_ip().as_deref())?;
-    let result = ctx.run_cmd(
-        &format!("Ban {}", ip),
-        &["ufw", "insert", "1", "deny", "from", ip],
-    );
+    let result: Result<()> = if have("ufw") {
+        ctx.run_cmd(
+            &format!("Ban {}", ip),
+            &["ufw", "insert", "1", "deny", "from", ip],
+        )
+    } else if have("firewall-cmd") {
+        let rich = firewalld_ban_rule(ip)?;
+        ctx.run_cmd(
+            &format!("Ban {} in firewalld", ip),
+            &[
+                "firewall-cmd",
+                "--permanent",
+                &format!("--add-rich-rule={}", rich),
+            ],
+        )
+        .and_then(|_| {
+            ctx.run_cmd("Reload firewalld", &["firewall-cmd", "--reload"])
+                .map(|_| ())
+        })
+    } else {
+        Err(anyhow!("no supported firewall frontend found"))
+    };
     audit::append(
         "firewall",
         "ban",
@@ -431,6 +592,129 @@ pub fn ban_ip(ctx: &mut Ctx, ip: &str) -> Result<()> {
             .unwrap_or_else(|| "banned".into()),
     );
     result
+}
+
+pub fn block_port(ctx: &mut Ctx, port: u16, proto: &str) -> Result<()> {
+    let ssh = ctx.ssh_port_effective.trim();
+    if !ssh.is_empty() && port.to_string() == ssh {
+        return Err(anyhow!(
+            "refusing to block port {}: it carries the active SSH session",
+            port
+        ));
+    }
+    let result: Result<()> = if have("ufw") {
+        ctx.run_cmd(
+            &format!("Block {}/{}", port, proto),
+            &["ufw", "deny", &format!("{}/{}", port, proto)],
+        )
+    } else if have("firewall-cmd") {
+        let rich = format!(
+            "rule family=\"ipv4\" port port=\"{}\" protocol=\"{}\" drop",
+            port, proto
+        );
+        ctx.run_cmd(
+            &format!("Block {}/{} in firewalld", port, proto),
+            &[
+                "firewall-cmd",
+                "--permanent",
+                &format!("--add-rich-rule={}", rich),
+            ],
+        )
+        .and_then(|_| {
+            ctx.run_cmd("Reload firewalld", &["firewall-cmd", "--reload"])
+                .map(|_| ())
+        })
+    } else {
+        Err(anyhow!("no supported firewall frontend found"))
+    };
+    audit::append(
+        "firewall",
+        "block-port",
+        format!("{}/{}", port, proto),
+        result.is_ok(),
+        result
+            .as_ref()
+            .err()
+            .map(|e| e.to_string())
+            .unwrap_or_else(|| "blocked".into()),
+    );
+    result
+}
+
+pub fn ping_disabled() -> bool {
+    std::fs::read_to_string("/proc/sys/net/ipv4/icmp_echo_ignore_all")
+        .map(|t| t.trim() == "1")
+        .unwrap_or(false)
+}
+
+pub fn ipv6_enabled() -> bool {
+    std::fs::read_to_string("/proc/sys/net/ipv6/conf/all/disable_ipv6")
+        .map(|t| t.trim() != "1")
+        .unwrap_or(false)
+}
+
+pub fn set_ping_disabled(ctx: &mut Ctx, disable: bool) -> Result<()> {
+    let path = "/etc/sysctl.d/99-temper-icmp.conf";
+    let value = if disable { "1" } else { "0" };
+    let result = (|| -> Result<()> {
+        if disable {
+            ctx.write_config_file(path, 0o644, "net.ipv4.icmp_echo_ignore_all=1\n");
+        } else {
+            ctx.remove_file(path);
+        }
+        ctx.run_cmd(
+            if disable {
+                "Disable ICMP echo replies"
+            } else {
+                "Enable ICMP echo replies"
+            },
+            &[
+                "sysctl",
+                "-w",
+                &format!("net.ipv4.icmp_echo_ignore_all={}", value),
+            ],
+        )?;
+        if have("firewall-cmd") {
+            let arg = if disable {
+                "--add-icmp-block=echo-request"
+            } else {
+                "--remove-icmp-block=echo-request"
+            };
+            let _ = ctx.run_cmd("Update firewalld ICMP block", &["firewall-cmd", arg]);
+            let _ = ctx.run_cmd("Reload firewalld", &["firewall-cmd", "--reload"]);
+        }
+        Ok(())
+    })();
+    audit::append(
+        "firewall",
+        "icmp-echo",
+        if disable { "disabled" } else { "enabled" },
+        result.is_ok(),
+        result
+            .as_ref()
+            .err()
+            .map(|e| e.to_string())
+            .unwrap_or_else(|| "updated".into()),
+    );
+    result
+}
+
+pub fn docker_guard_status() -> String {
+    if !have("systemctl") {
+        return "n/a".to_string();
+    }
+    let out = Command::new("systemctl")
+        .args(["is-active", "temper-docker-firewall.service"])
+        .output();
+    match out {
+        Ok(o) if String::from_utf8_lossy(&o.stdout).trim() == "active" => {
+            "guard active".to_string()
+        }
+        Ok(o) if String::from_utf8_lossy(&o.stdout).trim() == "inactive" => {
+            "guard inactive".to_string()
+        }
+        _ => "guard not installed".to_string(),
+    }
 }
 
 #[cfg(test)]
@@ -463,13 +747,21 @@ Status: active
     }
 
     #[test]
-    fn parses_firewalld_ports_and_services() {
-        let rows = parse_firewalld("80/tcp 443/tcp 1025-65535/udp", "ssh dhcpv6-client");
-        assert_eq!(rows.len(), 5);
+    fn parses_firewalld_ports_services_and_rich_rules() {
+        let rows = parse_firewalld(
+            "80/tcp 443/tcp 1025-65535/udp",
+            "ssh dhcpv6-client",
+            "rule family=\"ipv4\" source address=\"203.0.113.9\" drop\nrule family=\"ipv4\" source address=\"198.51.100.7\" port port=\"8080\" protocol=\"tcp\" accept",
+        );
+        assert_eq!(rows.len(), 7);
         assert_eq!(rows[0].to, "80/tcp");
         assert!(rows[0].allows());
         assert_eq!(rows[0].port(), Some(80));
         assert_eq!(rows[3].to, "ssh (service)");
+        assert_eq!(rows[5].action, "DROP (firewalld)");
+        assert_eq!(rows[5].from, "203.0.113.9");
+        assert_eq!(rows[6].to, "8080/tcp");
+        assert_eq!(rows[6].from, "198.51.100.7");
         assert_eq!(firewalld_status("running"), "Status: active (firewalld)");
         assert_eq!(
             firewalld_status("not running"),
@@ -515,12 +807,30 @@ Status: active
     #[test]
     fn blanket_and_loopback_rules_are_refused() {
         let rows = parse_numbered(STATUS);
-        assert!(guard_delete(&rows[1], "2222", None).is_err());
+        // A specific non-SSH port rule may be deleted even from Anywhere.
+        assert!(guard_delete(&rows[1], "2222", None).is_ok());
+        let blanket = Rule {
+            num: 20,
+            to: "Anywhere".into(),
+            action: "ALLOW IN".into(),
+            from: "Anywhere".into(),
+            kind: RuleKind::Ufw,
+        };
+        assert!(guard_delete(&blanket, "2222", None).is_err());
+        let ssh_service = Rule {
+            num: 21,
+            to: "ssh (service)".into(),
+            action: "ALLOW (firewalld)".into(),
+            from: "anywhere".into(),
+            kind: RuleKind::FirewalldService("ssh".into()),
+        };
+        assert!(guard_delete(&ssh_service, "22", None).is_err());
         let loopback = Rule {
             num: 9,
             to: "8080/tcp".into(),
             action: "DENY IN".into(),
             from: "127.0.0.1".into(),
+            kind: RuleKind::Ufw,
         };
         assert!(guard_delete(&loopback, "22", None).is_err());
         let client = Rule {
@@ -528,6 +838,7 @@ Status: active
             to: "9000/tcp".into(),
             action: "DENY IN".into(),
             from: "192.0.2.10".into(),
+            kind: RuleKind::Ufw,
         };
         assert!(guard_delete(&client, "22", Some("192.0.2.10")).is_err());
         // A normal, non-blanket rule for another port is deletable.
@@ -536,6 +847,7 @@ Status: active
             to: "8443/tcp".into(),
             action: "ALLOW IN".into(),
             from: "203.0.113.5".into(),
+            kind: RuleKind::Ufw,
         };
         assert!(guard_delete(&ok, "22", None).is_ok());
     }
@@ -561,7 +873,21 @@ Status: active
             to: "9000/tcp".into(),
             action: "ALLOW IN".into(),
             from: "::ffff:192.0.2.10".into(),
+            kind: RuleKind::Ufw,
         };
         assert!(guard_delete(&rule, "22", Some("192.0.2.10")).is_err());
+    }
+
+    #[test]
+    fn firewalld_ban_rules_are_family_aware() {
+        assert_eq!(
+            firewalld_ban_rule("203.0.113.9").unwrap(),
+            "rule family=\"ipv4\" source address=\"203.0.113.9\" drop"
+        );
+        assert_eq!(
+            firewalld_ban_rule("2001:db8::1").unwrap(),
+            "rule family=\"ipv6\" source address=\"2001:db8::1\" drop"
+        );
+        assert!(firewalld_ban_rule("not-an-ip").is_err());
     }
 }

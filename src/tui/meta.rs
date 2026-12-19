@@ -273,6 +273,19 @@ const DOCKER_REPO_OPTS: &[EnumOption] = &[
         "Use the distribution's Docker packages.",
     ),
 ];
+const PASTA_OPTS: &[EnumOption] = &[
+    opt(
+        "auto",
+        "auto",
+        "Enable pasta when it is installed (recommended).",
+    ),
+    opt("yes", "yes", "Require pasta for rootless port forwarding."),
+    opt(
+        "no",
+        "no",
+        "Keep the rootless port forwarder at its default.",
+    ),
+];
 const PODMAN_REPO_OPTS: &[EnumOption] = &[
     opt(
         "distro",
@@ -1605,6 +1618,16 @@ pub const METAS: &[SettingMeta] = &[
         "10-3600 (default 120)",
     ),
     m(
+        "ssh_penalty_exempt",
+        "TEMPER_SSH_PENALTY_EXEMPT",
+        "ssh",
+        "ssh_rollback",
+        "Penalty exempt list",
+        "PerSourcePenaltyExemptList: auto, none, or IP/CIDR list (OpenSSH 9.9+ only).",
+        TEXT,
+        "auto | none | 203.0.113.5,10.0.0.0/8",
+    ),
+    m(
         "ssh_rollback_auto_disarm",
         "TEMPER_SSH_ROLLBACK_AUTO_DISARM",
         "ssh",
@@ -1873,6 +1896,46 @@ pub const METAS: &[SettingMeta] = &[
         "containers_podman",
         "Rootless linger",
         "Enable linger and user podman.socket for admin.",
+        BOOL,
+        "1/0",
+    ),
+    m(
+        "podman_unprivileged_ports",
+        "TEMPER_PODMAN_UNPRIVILEGED_PORTS",
+        "containers",
+        "containers_podman",
+        "Unprivileged ports",
+        "Allow rootless containers to bind ports >= 80.",
+        BOOL,
+        "1/0",
+    ),
+    m(
+        "podman_pasta",
+        "TEMPER_PODMAN_PASTA",
+        "containers",
+        "containers_podman",
+        "Pasta networking",
+        "Preserve real client source IPs with pasta when installed.",
+        SettingKind::Enum(PASTA_OPTS),
+        "auto | yes | no",
+    ),
+    m(
+        "registry_mirror",
+        "TEMPER_REGISTRY_MIRROR",
+        "containers",
+        "containers_main",
+        "Registry mirror",
+        "Optional Docker Hub mirror host or URL.",
+        TEXT,
+        "docker.arvancloud.ir or https://mirror.example.com",
+    ),
+    m(
+        "registry_mirror_insecure",
+        "TEMPER_REGISTRY_MIRROR_INSECURE",
+        "containers",
+        "containers_main",
+        "Insecure mirror",
+        "Allow an HTTP/insecure registry mirror in Podman.",
         BOOL,
         "1/0",
     ),

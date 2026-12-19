@@ -14,26 +14,84 @@ use std::process::Command;
 use std::time::{Duration, SystemTime};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CleanupSection {
+    SystemJunk,
+    ContainerGarbage,
+    LogFiles,
+}
+
+impl CleanupSection {
+    pub fn label(self) -> &'static str {
+        match self {
+            CleanupSection::SystemJunk => "System Junk",
+            CleanupSection::ContainerGarbage => "Container Garbage",
+            CleanupSection::LogFiles => "Log Files",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Recommendation {
+    Recommended,
+    Caution,
+}
+
+impl Recommendation {
+    pub fn label(self) -> &'static str {
+        match self {
+            Recommendation::Recommended => "Recommended",
+            Recommendation::Caution => "Caution",
+        }
+    }
+    pub fn default_selected(self) -> bool {
+        matches!(self, Recommendation::Recommended)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Category {
     AptCache,
     DnfCache,
+    TmpFiles,
+    Backups,
+    DanglingImages,
+    StoppedContainers,
+    BuildCache,
     Journal,
     RotatedLogs,
-    TmpFiles,
-    DanglingImages,
-    Backups,
 }
 
 impl Category {
     pub fn label(self) -> &'static str {
         match self {
-            Category::AptCache => "Package cache",
-            Category::DnfCache => "Package cache",
+            Category::AptCache => "APT cache",
+            Category::DnfCache => "DNF cache",
+            Category::TmpFiles => "Temp files",
+            Category::Backups => "Backup snapshots",
+            Category::DanglingImages => "Dangling images",
+            Category::StoppedContainers => "Stopped containers",
+            Category::BuildCache => "Build cache",
             Category::Journal => "Journal",
             Category::RotatedLogs => "Rotated logs",
-            Category::TmpFiles => "Temp files",
-            Category::DanglingImages => "Dangling images",
-            Category::Backups => "Backup snapshots",
+        }
+    }
+
+    pub fn section(self) -> CleanupSection {
+        match self {
+            Category::AptCache | Category::DnfCache | Category::TmpFiles | Category::Backups => {
+                CleanupSection::SystemJunk
+            }
+            Category::DanglingImages | Category::StoppedContainers | Category::BuildCache => {
+                CleanupSection::ContainerGarbage
+            }
+            Category::Journal | Category::RotatedLogs => CleanupSection::LogFiles,
+        }
+    }
+
+    pub fn recommendation(self) -> Recommendation {
+        match self {
+            Category::StoppedContainers | Category::Backups => Recommendation::Caution,
+            _ => Recommendation::Recommended,
         }
     }
 }
@@ -45,6 +103,7 @@ pub struct Candidate {
     pub size_bytes: u64,
     pub detail: String,
     pub selected: bool,
+    pub recommendation: Recommendation,
     /// Age floor the scanner used for this candidate. The apply step reuses
     /// it so scanning and deletion can never disagree (e.g. /tmp at 7 days
     /// but /var/tmp at 14).
@@ -143,7 +202,8 @@ pub fn scan_apt_cache(root: &Path) -> Option<Candidate> {
         target: root.to_string_lossy().to_string(),
         size_bytes: size,
         detail: format!("{} archived .deb package(s)", count),
-        selected: true,
+        recommendation: Category::AptCache.recommendation(),
+        selected: Category::AptCache.recommendation().default_selected(),
         min_age_days: 0,
     })
 }
@@ -162,7 +222,8 @@ pub fn scan_dnf_cache(root: &Path) -> Option<Candidate> {
         target: root.to_string_lossy().to_string(),
         size_bytes: size,
         detail: format!("{} archived .rpm package(s)", count),
-        selected: true,
+        recommendation: Category::DnfCache.recommendation(),
+        selected: Category::DnfCache.recommendation().default_selected(),
         min_age_days: 0,
     })
 }
@@ -206,7 +267,8 @@ pub fn scan_rotated_logs(root: &Path, days: u64) -> Option<Candidate> {
         target: root.to_string_lossy().to_string(),
         size_bytes: size,
         detail: format!("{} rotated file(s) older than {} days", count, days),
-        selected: true,
+        recommendation: Category::RotatedLogs.recommendation(),
+        selected: Category::RotatedLogs.recommendation().default_selected(),
         min_age_days: days,
     })
 }
@@ -240,7 +302,8 @@ pub fn scan_tmp(root: &Path, days: u64) -> Option<Candidate> {
         target: root.to_string_lossy().to_string(),
         size_bytes: size,
         detail: format!("{} stale file(s) older than {} days", count, days),
-        selected: true,
+        recommendation: Category::TmpFiles.recommendation(),
+        selected: Category::TmpFiles.recommendation().default_selected(),
         min_age_days: days,
     })
 }
@@ -280,9 +343,142 @@ pub fn scan_dangling_images() -> Option<Candidate> {
         target: program.to_string(),
         size_bytes: size,
         detail: format!("{} dangling image(s) (no volumes touched)", count),
-        selected: true,
+        recommendation: Category::DanglingImages.recommendation(),
+        selected: Category::DanglingImages.recommendation().default_selected(),
         min_age_days: 0,
     })
+}
+
+/// Stopped/created containers only; running containers are never listed.
+pub fn scan_stopped_containers() -> Option<Candidate> {
+    let program = if have("docker") {
+        "docker"
+    } else if have("podman") {
+        "podman"
+    } else {
+        return None;
+    };
+    let ids = output(
+        program,
+        &[
+            "ps",
+            "-a",
+            "--filter",
+            "status=exited",
+            "--filter",
+            "status=created",
+            "-q",
+        ],
+    );
+    let count = ids.lines().filter(|l| !l.trim().is_empty()).count();
+    if count == 0 {
+        return None;
+    }
+    let sizes = output(
+        program,
+        &[
+            "ps",
+            "-a",
+            "--filter",
+            "status=exited",
+            "--filter",
+            "status=created",
+            "--format",
+            "{{.Size}}",
+        ],
+    );
+    let size = sizes
+        .lines()
+        .filter_map(|l| l.split_whitespace().next())
+        .filter_map(parse_size)
+        .sum::<u64>();
+    Some(Candidate {
+        category: Category::StoppedContainers,
+        target: program.to_string(),
+        size_bytes: size,
+        detail: format!("{} stopped container(s) (running ones untouched)", count),
+        recommendation: Category::StoppedContainers.recommendation(),
+        selected: Category::StoppedContainers
+            .recommendation()
+            .default_selected(),
+        min_age_days: 0,
+    })
+}
+
+/// Reclaimable container build cache (never images, containers or volumes).
+pub fn scan_build_cache() -> Option<Candidate> {
+    let program = if have("docker") {
+        "docker"
+    } else if have("podman") {
+        "podman"
+    } else {
+        return None;
+    };
+    let out = output(
+        program,
+        &["system", "df", "--format", "{{.Type}}	{{.Reclaimable}}"],
+    );
+    let mut size = 0u64;
+    for line in out.lines() {
+        if !line.to_ascii_lowercase().starts_with("build cache") {
+            continue;
+        }
+        size += line
+            .split_whitespace()
+            .skip(1)
+            .find_map(parse_size)
+            .unwrap_or(0);
+    }
+    if size == 0 {
+        // Older Podman: plain `system df` table.
+        let out = output(program, &["system", "df"]);
+        for line in out.lines() {
+            if !line.to_ascii_lowercase().starts_with("build cache") {
+                continue;
+            }
+            size += line
+                .split_whitespace()
+                .filter_map(parse_size)
+                .max()
+                .unwrap_or(0);
+        }
+    }
+    if size == 0 {
+        return None;
+    }
+    Some(Candidate {
+        category: Category::BuildCache,
+        target: program.to_string(),
+        size_bytes: size,
+        detail: "reclaimable build cache".to_string(),
+        recommendation: Category::BuildCache.recommendation(),
+        selected: Category::BuildCache.recommendation().default_selected(),
+        min_age_days: 0,
+    })
+}
+
+pub fn grouped(plan: &CleanupPlan) -> Vec<(CleanupSection, Vec<usize>)> {
+    [
+        CleanupSection::SystemJunk,
+        CleanupSection::ContainerGarbage,
+        CleanupSection::LogFiles,
+    ]
+    .into_iter()
+    .filter_map(|section| {
+        let items: Vec<usize> = plan
+            .candidates
+            .iter()
+            .enumerate()
+            .filter(|(_, c)| c.category.section() == section)
+            .map(|(idx, _)| idx)
+            .collect();
+        if items.is_empty() {
+            None
+        } else {
+            Some((section, items))
+        }
+    })
+    .collect()
 }
 
 fn parse_size(text: &str) -> Option<u64> {
@@ -384,7 +580,8 @@ pub fn scan_backups(base: &Path, keep_extra: usize) -> Option<Candidate> {
             removable.len(),
             keep_extra
         ),
-        selected: true,
+        recommendation: Category::Backups.recommendation(),
+        selected: Category::Backups.recommendation().default_selected(),
         min_age_days: 0,
     })
 }
@@ -408,7 +605,8 @@ pub fn scan(backup_base: &Path) -> CleanupPlan {
                     target: "journalctl --vacuum-time=7d".to_string(),
                     size_bytes: bytes,
                     detail: "journal entries older than 7 days".to_string(),
-                    selected: true,
+                    recommendation: Category::Journal.recommendation(),
+                    selected: Category::Journal.recommendation().default_selected(),
                     min_age_days: 7,
                 });
             }
@@ -424,6 +622,12 @@ pub fn scan(backup_base: &Path) -> CleanupPlan {
         plan.candidates.push(c);
     }
     if let Some(c) = scan_dangling_images() {
+        plan.candidates.push(c);
+    }
+    if let Some(c) = scan_stopped_containers() {
+        plan.candidates.push(c);
+    }
+    if let Some(c) = scan_build_cache() {
         plan.candidates.push(c);
     }
     if let Some(c) = scan_backups(backup_base, 2) {
@@ -523,6 +727,22 @@ pub fn apply(ctx: &mut Ctx, plan: &CleanupPlan) -> Result<usize> {
                 ctx.run_cmd(
                     "Prune dangling container images",
                     &[program, "image", "prune", "-f"],
+                )?;
+                done += 1;
+            }
+            Category::StoppedContainers => {
+                let program = if have("docker") { "docker" } else { "podman" };
+                ctx.run_cmd(
+                    "Prune stopped containers (running ones untouched)",
+                    &[program, "container", "prune", "-f"],
+                )?;
+                done += 1;
+            }
+            Category::BuildCache => {
+                let program = if have("docker") { "docker" } else { "podman" };
+                ctx.run_cmd(
+                    "Prune container build cache",
+                    &[program, "builder", "prune", "-f"],
                 )?;
                 done += 1;
             }
@@ -826,6 +1046,7 @@ mod tests {
                     target: "/var/cache/apt/archives".into(),
                     size_bytes: 100,
                     detail: String::new(),
+                    recommendation: Recommendation::Recommended,
                     selected: true,
                     min_age_days: 0,
                 },
@@ -834,6 +1055,7 @@ mod tests {
                     target: "/tmp".into(),
                     size_bytes: 50,
                     detail: String::new(),
+                    recommendation: Recommendation::Caution,
                     selected: false,
                     min_age_days: 7,
                 },
@@ -843,5 +1065,43 @@ mod tests {
         assert_eq!(plan.total_bytes(), 100);
         plan.select_all(true);
         assert_eq!(plan.total_bytes(), 150);
+    }
+    fn cand(cat: Category) -> Candidate {
+        Candidate {
+            category: cat,
+            target: "x".into(),
+            size_bytes: 1,
+            detail: String::new(),
+            recommendation: cat.recommendation(),
+            selected: cat.recommendation().default_selected(),
+            min_age_days: 0,
+        }
+    }
+
+    #[test]
+    fn categories_group_and_default_by_recommendation() {
+        assert_eq!(Category::AptCache.section(), CleanupSection::SystemJunk);
+        assert_eq!(
+            Category::DanglingImages.section(),
+            CleanupSection::ContainerGarbage
+        );
+        assert_eq!(Category::Journal.section(), CleanupSection::LogFiles);
+        assert!(Recommendation::Recommended.default_selected());
+        assert!(!Recommendation::Caution.default_selected());
+        assert!(!cand(Category::StoppedContainers).selected);
+        assert!(cand(Category::BuildCache).selected);
+        let plan = CleanupPlan {
+            candidates: vec![
+                cand(Category::Journal),
+                cand(Category::AptCache),
+                cand(Category::StoppedContainers),
+            ],
+            skipped: Vec::new(),
+        };
+        let groups = grouped(&plan);
+        assert_eq!(groups.len(), 3);
+        assert_eq!(groups[0].0, CleanupSection::SystemJunk);
+        assert_eq!(groups[1].0, CleanupSection::ContainerGarbage);
+        assert_eq!(groups[2].0, CleanupSection::LogFiles);
     }
 }

@@ -454,4 +454,113 @@ mod tests {
         assert!(app.users.detail_scroll > 0, "action row auto-scrolled");
         assert_eq!(app.users.last_action, 7);
     }
+    #[test]
+    fn phase3a_views_render_cleanly() {
+        let mut app = test_app();
+
+        // Columnar Logs.
+        app.switch_section(app::Section::Logs);
+        app.logs.sources = vec![crate::logs::LogSource {
+            id: "ssh-auth".into(),
+            title: "SSH & Auth".into(),
+            category: crate::logs::LogCategory::Priority,
+            target: crate::logs::LogTarget::Journal {
+                units: Vec::new(),
+                kernel: false,
+            },
+            failed: false,
+            detail: String::new(),
+        }];
+        let long = "a very long journal message ".repeat(8);
+        app.logs.lines = vec![format!(
+            r#"{{"__REALTIME_TIMESTAMP":"1700000000000000","PRIORITY":"3","_SYSTEMD_UNIT":"nginx.service","MESSAGE":"{}"}}"#,
+            long
+        )];
+        let text = frame_text(&mut app, 110, 30);
+        assert!(text.contains("PRIO"), "{text}");
+        assert!(text.contains("nginx.service"), "{text}");
+        assert!(text.contains("[Error]"), "{text}");
+        assert!(!text.contains('…'), "{text}");
+
+        // Compose stacks.
+        app.switch_section(app::Section::Stacks);
+        app.stacks.stacks = vec![crate::stacks::Stack {
+            name: "web".into(),
+            dir: "/opt/stacks/web".into(),
+            compose_file: "/opt/stacks/web/compose.yaml".into(),
+            runtime: "docker".into(),
+            status: "running".into(),
+            services: vec!["web (running)".into()],
+            env_exists: true,
+        }];
+        let text = frame_text(&mut app, 110, 30);
+        assert!(text.contains("Stacks (1)"), "{text}");
+        assert!(text.contains("web"), "{text}");
+        assert!(text.contains("Up (start)"), "{text}");
+        assert!(!text.contains('…'), "{text}");
+
+        // Firewall USED column + unified Ports columns.
+        let snapshot = crate::netinfo::NetworkSnapshot {
+            firewall: vec![crate::firewall::Rule {
+                num: 1,
+                to: "8080/tcp".into(),
+                action: "ALLOW IN".into(),
+                from: "Anywhere".into(),
+                kind: crate::firewall::RuleKind::Ufw,
+            }],
+            ports: vec![crate::netinfo::ListenPort {
+                port: 8080,
+                proto: "tcp".into(),
+                bind: "0.0.0.0".into(),
+                process: "nginx (42)".into(),
+                pid: 42,
+                container: "web".into(),
+                firewall: "ALLOW".into(),
+            }],
+            firewall_status: "Status: active".into(),
+            firewall_backend: "ufw".into(),
+            ..Default::default()
+        };
+        app.switch_section(app::Section::Firewall);
+        app.network.snapshot = Some(snapshot.clone());
+        let text = frame_text(&mut app, 110, 30);
+        assert!(text.contains("USED:"), "{text}");
+        assert!(text.contains("ctr:web (8080)"), "{text}");
+        assert!(!text.contains('…'), "{text}");
+
+        app.switch_section(app::Section::Network);
+        app.network.subview = 1;
+        app.network.snapshot = Some(snapshot);
+        let text = frame_text(&mut app, 110, 30);
+        assert!(text.contains("CONTAINER"), "{text}");
+        assert!(text.contains("FIREWALL"), "{text}");
+        assert!(text.contains("web"), "{text}");
+        assert!(!text.contains('…'), "{text}");
+
+        // Categorized cleanup.
+        let cand = |cat: crate::cleanup::Category| crate::cleanup::Candidate {
+            category: cat,
+            target: "/x".into(),
+            size_bytes: 1024,
+            detail: "detail".into(),
+            recommendation: cat.recommendation(),
+            selected: cat.recommendation().default_selected(),
+            min_age_days: 0,
+        };
+        app.switch_section(app::Section::Cleanup);
+        app.tools.cleanup.plan = Some(crate::cleanup::CleanupPlan {
+            candidates: vec![
+                cand(crate::cleanup::Category::AptCache),
+                cand(crate::cleanup::Category::BuildCache),
+                cand(crate::cleanup::Category::Journal),
+            ],
+            skipped: Vec::new(),
+        });
+        let text = frame_text(&mut app, 110, 30);
+        assert!(text.contains("System Junk"), "{text}");
+        assert!(text.contains("Container Garbage"), "{text}");
+        assert!(text.contains("Log Files"), "{text}");
+        assert!(text.contains("Recommended"), "{text}");
+        assert!(!text.contains('…'), "{text}");
+    }
 }

@@ -124,6 +124,132 @@ pub fn read_ssh_logs() -> Vec<LoginEvent> {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LogPriority {
+    Crit,
+    Error,
+    Warn,
+    Notice,
+    Info,
+    Debug,
+}
+
+impl LogPriority {
+    pub fn from_priority(value: &str) -> Self {
+        match value.trim().parse::<u8>().unwrap_or(6) {
+            0..=2 => LogPriority::Crit,
+            3 => LogPriority::Error,
+            4 => LogPriority::Warn,
+            5 => LogPriority::Notice,
+            6 => LogPriority::Info,
+            _ => LogPriority::Debug,
+        }
+    }
+    pub fn label(self) -> &'static str {
+        match self {
+            LogPriority::Crit => "Crit",
+            LogPriority::Error => "Error",
+            LogPriority::Warn => "Warn",
+            LogPriority::Notice => "Notice",
+            LogPriority::Info => "Info",
+            LogPriority::Debug => "Debug",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LogEntry {
+    pub timestamp: String,
+    pub priority: LogPriority,
+    pub service: String,
+    pub message: String,
+}
+
+fn journal_timestamp(micros: i64) -> String {
+    use chrono::TimeZone;
+    let secs = micros.div_euclid(1_000_000);
+    chrono::Local
+        .timestamp_opt(secs, 0)
+        .single()
+        .map(|dt| dt.format("%Y-%m-%d %H:%M:%S").to_string())
+        .unwrap_or_default()
+}
+
+fn journal_message(value: &serde_json::Value) -> Option<String> {
+    match value {
+        serde_json::Value::String(text) => Some(text.clone()),
+        serde_json::Value::Array(items) => {
+            let bytes: Vec<u8> = items
+                .iter()
+                .filter_map(|v| v.as_u64().map(|n| n as u8))
+                .collect();
+            Some(String::from_utf8_lossy(&bytes).to_string())
+        }
+        _ => None,
+    }
+}
+
+/// Parse one `journalctl -o json` line. Returns None for anything that is not
+/// a journal record so callers can fall back to plain text.
+pub fn parse_journal_json(line: &str) -> Option<LogEntry> {
+    let value: serde_json::Value = serde_json::from_str(line.trim()).ok()?;
+    let message = journal_message(value.get("MESSAGE")?)?;
+    let priority = LogPriority::from_priority(
+        &value
+            .get("PRIORITY")
+            .map(|p| match p {
+                serde_json::Value::String(s) => s.clone(),
+                other => other.to_string(),
+            })
+            .unwrap_or_default(),
+    );
+    let service = value
+        .get("_SYSTEMD_UNIT")
+        .or_else(|| value.get("SYSLOG_IDENTIFIER"))
+        .or_else(|| value.get("CONTAINER_NAME"))
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    let timestamp = value
+        .get("__REALTIME_TIMESTAMP")
+        .and_then(|t| match t {
+            serde_json::Value::String(s) => s.parse::<i64>().ok(),
+            serde_json::Value::Number(n) => n.as_i64(),
+            _ => None,
+        })
+        .map(journal_timestamp)
+        .unwrap_or_default();
+    Some(LogEntry {
+        timestamp,
+        priority,
+        service,
+        message,
+    })
+}
+
+pub fn parse_plain_entry(line: &str) -> LogEntry {
+    let priority = if severity_matches(line, SeverityFilter::Error) {
+        LogPriority::Error
+    } else if severity_matches(line, SeverityFilter::Warn) {
+        LogPriority::Warn
+    } else {
+        LogPriority::Info
+    };
+    LogEntry {
+        timestamp: String::new(),
+        priority,
+        service: String::new(),
+        message: line.to_string(),
+    }
+}
+
+pub fn entries_from_lines(lines: &[String]) -> Vec<LogEntry> {
+    lines
+        .iter()
+        .map(|line| parse_journal_json(line).unwrap_or_else(|| parse_plain_entry(line)))
+        .collect()
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SeverityFilter {
     All,
     Warn,
@@ -452,7 +578,7 @@ fn journal_args(
     } else {
         args.extend(["-n".into(), "300".into()]);
     }
-    args.extend(["--no-pager".into(), "-o".into(), "short".into()]);
+    args.extend(["--no-pager".into(), "-o".into(), "json".into()]);
     if kernel {
         args.push("-k".into());
     }
@@ -758,5 +884,30 @@ mod tests {
         assert_eq!(rx.recv_timeout(Duration::from_secs(2)).unwrap(), "one");
         assert_eq!(rx.recv_timeout(Duration::from_secs(2)).unwrap(), "two");
         drop(guard);
+    }
+    #[test]
+    fn journal_json_parses_priority_service_and_messages() {
+        let line = r#"{"__REALTIME_TIMESTAMP":"1700000000000000","PRIORITY":"3","_SYSTEMD_UNIT":"nginx.service","MESSAGE":"boom"}"#;
+        let entry = parse_journal_json(line).unwrap();
+        assert_eq!(entry.priority, LogPriority::Error);
+        assert_eq!(entry.service, "nginx.service");
+        assert_eq!(entry.message, "boom");
+        assert_eq!(entry.timestamp.len(), 19);
+        let bytes = r#"{"PRIORITY":"6","MESSAGE":[104,105],"SYSLOG_IDENTIFIER":"x"}"#;
+        let entry = parse_journal_json(bytes).unwrap();
+        assert_eq!(entry.message, "hi");
+        assert_eq!(entry.service, "x");
+        assert!(parse_journal_json("plain line").is_none());
+    }
+
+    #[test]
+    fn priority_mapping_covers_zero_to_seven() {
+        let labels: Vec<&str> = (0..=7)
+            .map(|p| LogPriority::from_priority(&p.to_string()).label())
+            .collect();
+        assert_eq!(
+            labels,
+            vec!["Crit", "Crit", "Crit", "Error", "Warn", "Notice", "Info", "Debug"]
+        );
     }
 }
