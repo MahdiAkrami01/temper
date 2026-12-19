@@ -195,6 +195,18 @@ fn render_details(frame: &mut Frame, area: Rect, app: &mut App) {
         }
     }
     let max_scroll = lines.len().saturating_sub(inner.height as usize);
+    if focused && app.users.last_action != app.users.action {
+        if let Some((_, row)) = action_rows.iter().find(|(idx, _)| *idx == app.users.action) {
+            let height = inner.height as usize;
+            if *row < app.users.detail_scroll {
+                app.users.detail_scroll = *row;
+            } else if row + 1 > app.users.detail_scroll + height {
+                app.users.detail_scroll = row + 1 - height;
+            }
+            app.users.last_action = app.users.action;
+        }
+    }
+    app.users.detail_scroll = app.users.detail_scroll.min(max_scroll);
     app.scroll_max.insert(ScrollArea::ToolsBody, max_scroll);
     app.hitmap.add_scroll(inner, ScrollArea::ToolsBody);
     app.users.detail_scroll = app.users.detail_scroll.min(max_scroll);

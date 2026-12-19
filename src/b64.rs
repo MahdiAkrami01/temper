@@ -5,7 +5,6 @@
 use anyhow::{anyhow, Result};
 
 const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-const URL_ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
 
 fn encode_with(data: &[u8], alphabet: &[u8; 64], pad: bool) -> String {
     let mut out = String::with_capacity(data.len().div_ceil(3) * 4);
@@ -36,8 +35,8 @@ pub fn encode(data: &[u8]) -> String {
     encode_with(data, ALPHABET, true)
 }
 
-pub fn encode_url_nopad(data: &[u8]) -> String {
-    encode_with(data, URL_ALPHABET, false)
+pub fn encode_nopad(data: &[u8]) -> String {
+    encode_with(data, ALPHABET, false)
 }
 
 pub fn decode(text: &str) -> Result<Vec<u8>> {
@@ -92,12 +91,14 @@ mod tests {
         ] {
             let enc = encode(raw);
             assert_eq!(decode(&enc).unwrap(), raw);
-            let url = encode_url_nopad(raw);
-            assert!(!url.contains('='));
-            assert_eq!(decode(&url).unwrap(), raw);
+            assert_eq!(decode(enc.trim_end_matches('=')).unwrap(), raw);
         }
         assert_eq!(encode(b"hi"), "aGk=");
-        assert_eq!(encode_url_nopad(b"hi"), "aGk");
+        assert_eq!(encode_nopad(b"hi"), "aGk");
+        // The decoder accepts URL-safe input too (imports may carry it).
+        assert_eq!(decode("-_8").unwrap(), decode("+/8").unwrap());
+        // Standard alphabet (not URL-safe) for OpenSSH fingerprints.
+        assert_eq!(encode_nopad(&[0xfb, 0xff]), "+/8");
         assert_eq!(encode(b"hello world"), "aGVsbG8gd29ybGQ=");
     }
 

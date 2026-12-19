@@ -131,7 +131,7 @@ Views:
   uninstall.
 - `Export / Import`: `n` edits the preset name, `1`/`2`/`3` or `f` switch
   JSON / curl+env / curl+base64, `t` opts into secrets, `c` copies via OSC 52,
-  `w` saves a file and `i` imports (with a diff preview before applying).
+  `w` saves a file and `p` imports (with a diff preview before applying).
 - `Config & Manifest`: `Tab` switches `config.toml`/`manifest.toml`, `d`
   resets saved config.
 - `Audit Trail`: `↑/↓` select, `f` cycles the status filter, `r` refreshes.

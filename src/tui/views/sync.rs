@@ -80,7 +80,7 @@ fn render_controls(frame: &mut Frame, area: Rect, app: &mut App) {
     for (key, label) in [
         ("c", "Copy (OSC 52)"),
         ("w", "Save file"),
-        ("i", "Import / paste"),
+        ("p", "Import / paste"),
         ("f", "Next format"),
     ] {
         actions.push((lines.len(), key));

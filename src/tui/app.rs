@@ -110,7 +110,12 @@ pub const SIDEBAR_GROUPS: &[(&str, &[Section])] = &[
     ),
     (
         "CONFIG",
-        &[Section::Revert, Section::Config, Section::Audit],
+        &[
+            Section::Revert,
+            Section::Sync,
+            Section::Config,
+            Section::Audit,
+        ],
     ),
 ];
 
@@ -965,6 +970,8 @@ pub struct LogsState {
     pub live_guard: Option<crate::logs::LiveFollowGuard>,
     pub auto_scroll: bool,
     pub scroll: usize,
+    pub sources_scroll: usize,
+    pub last_source_idx: usize,
     pub focus: LogsFocus,
 }
 
@@ -984,6 +991,8 @@ impl Default for LogsState {
             live_guard: None,
             auto_scroll: true,
             scroll: 0,
+            sources_scroll: 0,
+            last_source_idx: usize::MAX,
             focus: LogsFocus::Sources,
         }
     }
@@ -1057,6 +1066,7 @@ pub struct UsersState {
     pub action: usize,
     pub show_system: bool,
     pub detail_scroll: usize,
+    pub last_action: usize,
     pub message: Option<String>,
 }
 
@@ -1774,6 +1784,10 @@ impl App {
         };
         match crate::logs::start_live(&source, self.logs.severity) {
             Ok((guard, rx)) => {
+                // The followed command re-sends the last 100 lines; drop the
+                // snapshot so they are not shown twice.
+                self.logs.lines.clear();
+                self.logs.scroll = 0;
                 self.logs.live = true;
                 self.logs.live_guard = Some(guard);
                 self.logs.live_rx = Some(rx);
@@ -1899,7 +1913,8 @@ impl App {
                 KeyCode::Home => self.users.selected = 0,
                 KeyCode::End => self.users.selected = self.users.accounts.len() - 1,
                 KeyCode::Enter | KeyCode::Right | KeyCode::Tab | KeyCode::Char('l') => {
-                    self.users.focus = UsersFocus::Details
+                    self.users.focus = UsersFocus::Details;
+                    self.users.last_action = usize::MAX;
                 }
                 KeyCode::Char('s') => {
                     self.users.show_system = !self.users.show_system;
@@ -2263,7 +2278,7 @@ impl App {
                     }
                 }
             }
-            KeyCode::Char('i') => {
+            KeyCode::Char('p') => {
                 self.overlay = Some(Overlay::Input(InputModal {
                     title: "Import preset".into(),
                     prompt: "Paste JSON, a base64 --config-b64 payload or TEMPER_*=... lines."
@@ -3056,6 +3071,10 @@ impl App {
     }
 
     pub fn handle_paste(&mut self, text: &str) {
+        if self.overlay.is_none() && self.active_tab == Tab::Logs && self.logs.search_editing {
+            self.logs.search.handle_paste(text);
+            return;
+        }
         match self.overlay.as_mut() {
             Some(Overlay::Input(modal)) => modal.input.handle_paste(text),
             Some(Overlay::Commands(modal)) => modal.query.handle_paste(text),
@@ -3095,6 +3114,19 @@ impl App {
         }
         let is_ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         let is_alt = key.modifiers.contains(KeyModifiers::ALT);
+        // While a text field is being edited (Setup filter or Logs search),
+        // every key except Ctrl+C belongs to that field: q, i, ?, digits,
+        // brackets and focus keys must never leak into global shortcuts.
+        let editing_text = (self.active_tab == Tab::Setup && self.setup.filter_editing)
+            || (self.active_tab == Tab::Logs && self.logs.search_editing);
+        if editing_text {
+            match self.active_tab {
+                Tab::Setup => self.key_setup(key),
+                Tab::Logs => self.key_logs(key),
+                _ => {}
+            }
+            return;
+        }
         if is_ctrl && matches!(key.code, KeyCode::Char('k') | KeyCode::Char('K')) {
             self.open_commands();
             return;
@@ -3105,19 +3137,19 @@ impl App {
             self.sidebar_cursor = self.sidebar_cursor.min(rows.len().saturating_sub(1));
             return;
         }
-        // While editing the Setup filter every printable key belongs to the
-        // filter: `1`-`7`, `[`, `]` and `?` must not switch tabs or open help.
-        let editing_filter = self.active_tab == Tab::Setup && self.setup.filter_editing;
-        if !editing_filter {
-            if key.code == KeyCode::F(1) || (key.code == KeyCode::Char('i') && !is_ctrl && !is_alt)
-            {
-                self.toggle_about();
-                return;
-            }
-            if matches!(key.code, KeyCode::Char('?')) {
-                self.open_help();
-                return;
-            }
+        if key.code == KeyCode::F(1) || (key.code == KeyCode::Char('i') && !is_ctrl && !is_alt) {
+            self.toggle_about();
+            return;
+        }
+        if matches!(key.code, KeyCode::Char('?')) {
+            self.open_help();
+            return;
+        }
+        // Sync and the Logs viewer own the 1/2/3 keys (format and severity
+        // pills), so the legacy tab switcher must not steal them.
+        let owns_digits = self.section == Section::Sync
+            || (self.section == Section::Logs && self.logs.focus == LogsFocus::Viewer);
+        if !owns_digits {
             match key.code {
                 KeyCode::Char(c @ '1'..='7') if !is_ctrl => {
                     let idx = (c as u8 - b'1') as usize;
@@ -3137,8 +3169,7 @@ impl App {
                 _ => {}
             }
         }
-        // Quit from anywhere except while typing into a filter.
-        if key.code == KeyCode::Char('q') && !editing_filter {
+        if key.code == KeyCode::Char('q') {
             self.should_quit = true;
             self.aborted = self.last_run.is_none();
             return;
@@ -3331,15 +3362,13 @@ impl App {
                 self.logs.auto_scroll = false;
             }
             ScrollArea::LogSources => {
-                let len = self.logs.sources.len();
-                if len > 0 {
-                    let next = if delta >= 0 {
-                        (self.logs.source_idx + delta as usize).min(len - 1)
-                    } else {
-                        self.logs.source_idx.saturating_sub(delta.unsigned_abs())
-                    };
-                    self.select_log_source(next);
-                }
+                let max = self
+                    .scroll_max
+                    .get(&ScrollArea::LogSources)
+                    .copied()
+                    .unwrap_or(0);
+                self.logs.sources_scroll =
+                    HitMap::scroll_delta(self.logs.sources_scroll, delta, max);
             }
             ScrollArea::ToolsBody => match self.tools.active {
                 Some(ToolKind::Vps) => {

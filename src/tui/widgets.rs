@@ -1158,14 +1158,17 @@ fn render_help(frame: &mut Frame, area: Rect, app: &mut App, modal: &crate::tui:
         "           Firewall and SSH Access are separate sidebar items",
         "  Logs: ←/→ source, f severity filter, r refresh, ↑↓ scroll",
         "",
-        "TOOLS / ABOUT",
+        "SIDEBAR VIEWS / ABOUT",
         "  Sidebar: F2 focuses it; ↑↓ move, Space/←/→ collapse or expand, Enter opens",
         "  Host & Time: ↑↓ select, Space/Enter edit, s sync clock, r refresh values",
+        "  Users & Access: Tab/←/→ panes, ↑↓ select, Enter action, s system accounts",
         "  Cron Jobs: ↑↓ select, r refresh (read-only)",
         "  Disk Cleanup: Space toggle, a/n all/none, Enter review, r rescan",
         "  VPS Diagnostics: ↑↓ scroll, r refresh (read-only)",
+        "  Logs: ↑↓ source, Tab/→ viewer, s/f severity, / search, L live follow, Esc back",
         "  Revert: ↑↓ item, Space toggle, p purge packages, r review, u full uninstall",
-        "  Config & Manifest: Tab switch file, d reset saved config",
+        "  Export / Import: n name, 1/2/3 or f format, t secrets, c copy, w save, p import",
+        "  Config & Manifest: Tab switch file, n edit preset name, d reset saved config",
         "  Audit Trail: ↑↓ select, f filter, r refresh",
         "  About: u check for updates, U install available update",
         "",
@@ -1759,19 +1762,15 @@ fn render_picker(frame: &mut Frame, area: Rect, app: &mut App, modal: &PickerMod
         .max(9);
     let modal_rect = centered_rect(area, width.min(area.width), height.min(area.height));
     let inner = draw_modal_block(frame, modal_rect, &modal.title, theme::border_focus(), app);
-    let visible = inner.height.saturating_sub(1) as usize;
-    let max_scroll = modal.items.len().saturating_sub(visible);
-    app.scroll_max.insert(ScrollArea::Modal, max_scroll);
-    app.scroll_max.insert(ScrollArea::PickerList, max_scroll);
-    let offset = if modal.selected >= visible {
-        modal.selected + 1 - visible
-    } else {
-        0
+    if inner.height == 0 || inner.width == 0 {
+        return;
     }
-    .min(max_scroll);
+    let width = inner.width as usize;
+    let view = inner.height.saturating_sub(1) as usize;
     let g = app.glyphs;
-    let mut lines: Vec<Line> = Vec::new();
-    for (idx, item) in modal.items.iter().enumerate().skip(offset).take(visible) {
+    let mut all: Vec<Line> = Vec::new();
+    let mut spans_meta: Vec<(usize, usize, usize)> = Vec::new();
+    for (idx, item) in modal.items.iter().enumerate() {
         let focused = idx == modal.selected;
         let mark = match modal.action {
             PickerAction::Groups => {
@@ -1796,22 +1795,29 @@ fn render_picker(frame: &mut Frame, area: Rect, app: &mut App, modal: &PickerMod
                 }
             }
         };
+        let prefix = format!("{} ", mark);
+        let prefix_w = crate::tui::widgets::display_width(&prefix);
         let style = if focused {
             theme::selected()
         } else {
             theme::base()
         };
-        lines.push(Line::from(Span::styled(
-            format!("{} {}", mark, item),
-            style,
-        )));
-        app.hitmap.add(
-            Rect::new(inner.x, inner.y + (idx - offset) as u16, inner.width, 1),
-            HitAction::PickerRow(idx),
-        );
+        let start = all.len();
+        for (i, chunk) in wrap_text(item, width.saturating_sub(prefix_w).max(1))
+            .into_iter()
+            .enumerate()
+        {
+            let text = if i == 0 {
+                format!("{}{}", prefix, chunk)
+            } else {
+                format!("{}{}", " ".repeat(prefix_w), chunk)
+            };
+            all.push(Line::from(Span::styled(text, style)));
+        }
+        spans_meta.push((idx, start, all.len() - start));
     }
     if modal.items.is_empty() {
-        lines.push(Line::from(Span::styled(
+        all.push(Line::from(Span::styled(
             match modal.action {
                 PickerAction::Keys => "No keys yet. Press a to add one.",
                 _ => "No entries available.",
@@ -1819,16 +1825,70 @@ fn render_picker(frame: &mut Frame, area: Rect, app: &mut App, modal: &PickerMod
             theme::muted(),
         )));
     }
+    let max_scroll = all.len().saturating_sub(view);
+    app.scroll_max.insert(ScrollArea::Modal, max_scroll);
+    app.scroll_max.insert(ScrollArea::PickerList, max_scroll);
+    let (sel_start, sel_h) = spans_meta
+        .iter()
+        .find(|(idx, _, _)| *idx == modal.selected)
+        .map(|(_, start, h)| (*start, *h))
+        .unwrap_or((0, 1));
+    let start = if sel_h >= view {
+        sel_start
+    } else {
+        (sel_start + sel_h).saturating_sub(view).min(max_scroll)
+    };
+    for (idx, entry_start, h) in spans_meta {
+        let from = entry_start.max(start);
+        let to = (entry_start + h).min(start + view);
+        if from < to {
+            app.hitmap.add(
+                Rect::new(
+                    inner.x,
+                    inner.y + (from - start) as u16,
+                    inner.width,
+                    (to - from) as u16,
+                ),
+                HitAction::PickerRow(idx),
+            );
+        }
+    }
+    let visible: Vec<Line> = all.into_iter().skip(start).take(view).collect();
+    frame.render_widget(
+        Paragraph::new(on_panel_lines(visible)).style(theme::panel()),
+        Rect::new(inner.x, inner.y, inner.width, view as u16),
+    );
     let hint = match modal.action {
         PickerAction::Groups => "Space toggle • a all • n none • Enter apply • Esc cancel",
         PickerAction::Keys => "a add key • d remove selected • Esc close",
         _ => "↑↓ choose • Enter apply • Esc cancel",
     };
-    lines.push(Line::from(Span::styled(hint, theme::dim())));
-    app.hitmap.add_scroll(inner, ScrollArea::PickerList);
-    frame.render_widget(
-        Paragraph::new(on_panel_lines(lines)).style(theme::panel()),
+    register_hint_buttons(
+        app,
         inner,
+        inner.height as usize - 1,
+        hint,
+        match modal.action {
+            PickerAction::Groups => &[
+                ("Space toggle", "Space"),
+                ("Enter apply", "Enter"),
+                ("Esc cancel", "Esc"),
+            ],
+            PickerAction::Keys => &[
+                ("a add key", "a"),
+                ("d remove selected", "d"),
+                ("Esc close", "Esc"),
+            ],
+            _ => &[("Enter apply", "Enter"), ("Esc cancel", "Esc")],
+        },
+    );
+    frame.render_widget(
+        Paragraph::new(Line::from(Span::styled(
+            hint,
+            theme::on_panel(theme::dim()),
+        )))
+        .style(theme::panel()),
+        Rect::new(inner.x, inner.y + inner.height - 1, inner.width, 1),
     );
 }
 

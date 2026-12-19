@@ -67,9 +67,18 @@ fn render_sources(frame: &mut Frame, area: Rect, app: &mut App) {
         .iter()
         .position(|r| matches!(r, Row::Source(idx) if *idx == app.logs.source_idx))
         .unwrap_or(0);
-    let start = (selected + 1)
-        .saturating_sub(height)
-        .min(rows.len().saturating_sub(height));
+    let max_scroll = rows.len().saturating_sub(height);
+    app.scroll_max.insert(ScrollArea::LogSources, max_scroll);
+    if app.logs.last_source_idx != app.logs.source_idx {
+        if selected < app.logs.sources_scroll {
+            app.logs.sources_scroll = selected;
+        } else if selected >= app.logs.sources_scroll + height {
+            app.logs.sources_scroll = selected + 1 - height;
+        }
+        app.logs.last_source_idx = app.logs.source_idx;
+    }
+    app.logs.sources_scroll = app.logs.sources_scroll.min(max_scroll);
+    let start = app.logs.sources_scroll;
     let g = app.glyphs;
     let mut lines: Vec<Line> = Vec::new();
     for (pos, row) in rows.iter().enumerate().skip(start).take(height) {
@@ -228,6 +237,9 @@ fn render_viewer(frame: &mut Frame, area: Rect, app: &mut App) {
 
     let query = app.logs.search.value().to_ascii_lowercase();
     let mut visual: Vec<Line> = Vec::new();
+    if app.logs.lines.is_empty() && app.logs.rx.is_some() {
+        visual.push(Line::from(Span::styled("Loading logs…", theme::muted())));
+    }
     for raw in &app.logs.lines {
         if !query.is_empty() && !raw.to_ascii_lowercase().contains(&query) {
             continue;

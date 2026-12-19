@@ -107,7 +107,7 @@ pub fn key_fingerprint(blob_b64: &str) -> Option<String> {
         return None;
     }
     let digest = Sha256::digest(&raw);
-    Some(format!("SHA256:{}", b64::encode_url_nopad(&digest)))
+    Some(format!("SHA256:{}", b64::encode_nopad(&digest)))
 }
 
 pub fn parse_authorized_key(line: &str) -> Option<SshKey> {
@@ -124,11 +124,60 @@ pub fn parse_authorized_key(line: &str) -> Option<SshKey> {
     let comment = parts.collect::<Vec<_>>().join(" ");
     let fingerprint = key_fingerprint(blob)?;
     Some(SshKey {
-        raw: format!("{} {}", kind, blob),
+        raw: line.to_string(),
         kind: kind.to_string(),
         comment,
         fingerprint,
     })
+}
+
+pub fn same_key(a: &SshKey, b: &SshKey) -> bool {
+    a.kind == b.kind && a.fingerprint == b.fingerprint
+}
+
+/// Append a key unless the same key material is already present. Returns the
+/// new file text and whether anything changed.
+pub fn merge_authorized_key(existing: &str, key: &SshKey) -> (String, bool) {
+    if existing
+        .lines()
+        .filter_map(parse_authorized_key)
+        .any(|k| same_key(&k, key))
+    {
+        return (existing.to_string(), false);
+    }
+    let mut out = existing.to_string();
+    if !out.is_empty() && !out.ends_with('\n') {
+        out.push('\n');
+    }
+    out.push_str(&key.raw);
+    out.push('\n');
+    (out, true)
+}
+
+/// Remove a key by key material (fingerprint), falling back to an exact
+/// trimmed line match for non-key content.
+pub fn remove_authorized_key(existing: &str, raw: &str) -> (String, bool) {
+    let target = parse_authorized_key(raw);
+    let mut removed = false;
+    let kept: Vec<&str> = existing
+        .lines()
+        .filter(|line| {
+            let hit = match (parse_authorized_key(line), target.as_ref()) {
+                (Some(k), Some(t)) => same_key(&k, t),
+                _ => !line.trim().is_empty() && line.trim() == raw.trim(),
+            };
+            if hit {
+                removed = true;
+            }
+            !hit
+        })
+        .collect();
+    let out = if kept.is_empty() {
+        String::new()
+    } else {
+        format!("{}\n", kept.join("\n"))
+    };
+    (out, removed)
 }
 
 pub fn validate_public_key(text: &str) -> Result<SshKey> {
@@ -234,12 +283,19 @@ fn read_keys(home: &str) -> Vec<SshKey> {
         .collect()
 }
 
-fn detect_sudo(user: &str) -> SudoPolicy {
-    match fs::read_to_string(sudoers_file(user)) {
-        Ok(text) if text.contains("NOPASSWD") => SudoPolicy::Nopasswd,
-        Ok(_) => SudoPolicy::Password,
-        Err(_) => SudoPolicy::None,
+fn sudo_policy_from(file: Option<&str>, admin_group: bool) -> SudoPolicy {
+    match file {
+        Some(text) if text.contains("NOPASSWD") => SudoPolicy::Nopasswd,
+        Some(_) => SudoPolicy::Password,
+        None if admin_group => SudoPolicy::Password,
+        None => SudoPolicy::None,
     }
+}
+
+fn detect_sudo(user: &str, groups: &[String]) -> SudoPolicy {
+    let file = fs::read_to_string(sudoers_file(user)).ok();
+    let admin_group = groups.iter().any(|g| g == "sudo" || g == "wheel");
+    sudo_policy_from(file.as_deref(), admin_group)
 }
 
 /// Read every account from the local system. This does I/O and must run on a
@@ -264,11 +320,12 @@ pub fn collect_accounts(show_system: bool) -> Vec<UserAccount> {
             .and_then(|s| parse_shadow_locked(s, &entry.name))
             .or_else(|| passwd_status_locked(&entry.name))
             .unwrap_or(false);
+        let user_groups = groups_for(&entry.name, entry.gid, &groups);
         out.push(UserAccount {
-            groups: groups_for(&entry.name, entry.gid, &groups),
             locked,
-            sudo: detect_sudo(&entry.name),
+            sudo: detect_sudo(&entry.name, &user_groups),
             keys: read_keys(&entry.home),
+            groups: user_groups,
             is_root,
             is_current: entry.name == current,
             shell: entry.shell,
@@ -600,11 +657,8 @@ pub fn add_ssh_key(ctx: &mut Ctx, user: &str, key_text: &str) -> Result<()> {
     let key = validate_public_key(key_text)?;
     let (sshdir, auth, uid, gid) = ssh_paths(user);
     let existing = fs::read_to_string(&auth).unwrap_or_default();
-    if existing
-        .lines()
-        .filter_map(parse_authorized_key)
-        .any(|k| k.raw == key.raw)
-    {
+    let (content, changed) = merge_authorized_key(&existing, &key);
+    if !changed {
         ctx.log.info(&format!("Key already present for {}", user));
         return Ok(());
     }
@@ -621,12 +675,6 @@ pub fn add_ssh_key(ctx: &mut Ctx, user: &str, key_text: &str) -> Result<()> {
     use std::os::unix::fs::PermissionsExt;
     fs::set_permissions(&sshdir, fs::Permissions::from_mode(0o700))?;
     chown(&sshdir, uid, gid);
-    let mut content = existing;
-    if !content.is_empty() && !content.ends_with('\n') {
-        content.push('\n');
-    }
-    content.push_str(&key.raw);
-    content.push('\n');
     ctx.write_config_file(auth.to_string_lossy().as_ref(), 0o600, &content);
     chown(&auth, uid, gid);
     let _ = crate::sys::files::selinux_relabel(&auth);
@@ -637,15 +685,10 @@ pub fn add_ssh_key(ctx: &mut Ctx, user: &str, key_text: &str) -> Result<()> {
 pub fn remove_ssh_key(ctx: &mut Ctx, user: &str, raw: &str) -> Result<()> {
     let (_, auth, uid, gid) = ssh_paths(user);
     let existing = fs::read_to_string(&auth).unwrap_or_default();
-    let kept: Vec<&str> = existing.lines().filter(|l| l.trim() != raw).collect();
-    if kept.len() == existing.lines().count() {
+    let (content, removed) = remove_authorized_key(&existing, raw);
+    if !removed {
         return Ok(());
     }
-    let content = if kept.is_empty() {
-        String::new()
-    } else {
-        format!("{}\n", kept.join("\n"))
-    };
     ctx.write_config_file(auth.to_string_lossy().as_ref(), 0o600, &content);
     if !ctx.dry_run {
         chown(&auth, uid, gid);
@@ -728,6 +771,53 @@ mod tests {
         assert!(!key.fingerprint.contains('='));
         assert!(parse_authorized_key("not a key").is_none());
         assert!(validate_public_key("ssh-rsa !!! bad").is_err());
+    }
+
+    #[test]
+    fn key_fingerprints_use_the_standard_alphabet() {
+        let raw = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl deploy@host";
+        let fp = parse_authorized_key(raw).unwrap().fingerprint;
+        assert!(fp.starts_with("SHA256:"));
+        assert!(!fp.contains('-'), "{fp}");
+        assert!(!fp.contains('_'), "{fp}");
+        assert!(!fp.contains('='), "{fp}");
+    }
+
+    #[test]
+    fn commented_keys_merge_and_remove_by_material() {
+        let key_line = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl deploy@host";
+        let key = parse_authorized_key(key_line).unwrap();
+        assert_eq!(key.raw, key_line);
+        assert_eq!(key.comment, "deploy@host");
+        let (merged, changed) = merge_authorized_key("# keep me\n", &key);
+        assert!(changed);
+        assert!(merged.contains(key_line));
+        assert!(merged.contains("# keep me"));
+        // Same key material with a different comment is not duplicated.
+        let other_comment = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl another@host";
+        let (again, changed) =
+            merge_authorized_key(&merged, &parse_authorized_key(other_comment).unwrap());
+        assert!(!changed);
+        assert_eq!(again, merged);
+        // Removing with the commented line removes the stored key.
+        let (removed, hit) = remove_authorized_key(&merged, key_line);
+        assert!(hit);
+        assert!(!removed.contains("AAAAC3NzaC1lZDI1NTE5"));
+        assert!(removed.contains("# keep me"));
+    }
+
+    #[test]
+    fn sudo_detection_covers_group_membership() {
+        assert_eq!(sudo_policy_from(None, false), SudoPolicy::None);
+        assert_eq!(sudo_policy_from(None, true), SudoPolicy::Password);
+        assert_eq!(
+            sudo_policy_from(Some("u ALL=(ALL) ALL\n"), false),
+            SudoPolicy::Password
+        );
+        assert_eq!(
+            sudo_policy_from(Some("u ALL=(ALL) NOPASSWD: ALL\n"), false),
+            SudoPolicy::Nopasswd
+        );
     }
 
     #[test]

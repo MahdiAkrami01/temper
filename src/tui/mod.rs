@@ -334,4 +334,120 @@ mod tests {
         ));
         assert_eq!(app.nav_focus, app::NavFocus::Sidebar);
     }
+    #[test]
+    fn sync_lives_under_config_and_owns_its_digit_keys() {
+        let mut app = test_app();
+        let rows = app.sidebar_rows();
+        let config_at = rows
+            .iter()
+            .position(|(group, label, _)| *group && *label == "CONFIG")
+            .expect("CONFIG group");
+        let next_group = rows[config_at + 1..]
+            .iter()
+            .position(|(group, _, _)| *group)
+            .map(|pos| config_at + 1 + pos)
+            .unwrap_or(rows.len());
+        assert!(rows[config_at + 1..next_group]
+            .iter()
+            .any(|(group, _, section)| !*group && *section == Some(app::Section::Sync)));
+        assert_eq!(app::Section::Sync.group(), "CONFIG");
+
+        app.switch_section(app::Section::Sync);
+        assert_eq!(app.sync_view.format, app::SyncFormat::Json);
+        for (key, expected) in [
+            (crossterm::event::KeyCode::Char('2'), app::SyncFormat::Env),
+            (crossterm::event::KeyCode::Char('3'), app::SyncFormat::B64),
+            (crossterm::event::KeyCode::Char('1'), app::SyncFormat::Json),
+        ] {
+            app.handle_key(crossterm::event::KeyEvent::new(
+                key,
+                crossterm::event::KeyModifiers::NONE,
+            ));
+            assert_eq!(app.sync_view.format, expected);
+            assert_eq!(app.section, app::Section::Sync);
+        }
+        app.handle_key(crossterm::event::KeyEvent::new(
+            crossterm::event::KeyCode::Char('p'),
+            crossterm::event::KeyModifiers::NONE,
+        ));
+        assert!(matches!(app.overlay, Some(app::Overlay::Input(_))));
+        app.handle_key(crossterm::event::KeyEvent::new(
+            crossterm::event::KeyCode::Esc,
+            crossterm::event::KeyModifiers::NONE,
+        ));
+        app.handle_key(crossterm::event::KeyEvent::new(
+            crossterm::event::KeyCode::Char('i'),
+            crossterm::event::KeyModifiers::NONE,
+        ));
+        assert_eq!(app.section, app::Section::About);
+    }
+
+    #[test]
+    fn logs_search_editing_swallows_global_hotkeys() {
+        let mut app = test_app();
+        app.switch_section(app::Section::Logs);
+        app.logs.focus = app::LogsFocus::Viewer;
+        app.logs.search_editing = true;
+        for c in ['q', 'i', '1', '?'] {
+            app.handle_key(crossterm::event::KeyEvent::new(
+                crossterm::event::KeyCode::Char(c),
+                crossterm::event::KeyModifiers::NONE,
+            ));
+        }
+        assert_eq!(app.logs.search.value(), "qi1?");
+        assert!(!app.should_quit);
+        assert_eq!(app.section, app::Section::Logs);
+        app.handle_paste(" pasted");
+        assert_eq!(app.logs.search.value(), "qi1? pasted");
+    }
+
+    #[test]
+    fn picker_wraps_long_keys_and_user_details_follow_the_action() {
+        let long = format!(
+            "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl {} tail-marker",
+            "x".repeat(90)
+        );
+        let mut app = test_app();
+        app.switch_section(app::Section::Users);
+        let keys: Vec<crate::users::SshKey> = (0..20)
+            .map(|i| crate::users::SshKey {
+                raw: long.clone(),
+                kind: "ssh-ed25519".into(),
+                comment: format!("k{}", i),
+                fingerprint: format!("SHA256:{}", i),
+            })
+            .collect();
+        app.users.accounts = vec![crate::users::UserAccount {
+            name: "deploy".into(),
+            uid: 1000,
+            gid: 1000,
+            gecos: "Deploy".into(),
+            home: "/home/deploy".into(),
+            shell: "/bin/bash".into(),
+            groups: vec!["sudo".into()],
+            locked: false,
+            sudo: crate::users::SudoPolicy::Password,
+            keys,
+            is_root: false,
+            is_current: false,
+        }];
+        app.users.focus = app::UsersFocus::Details;
+        app.users.action = 7;
+        app.users.last_action = usize::MAX;
+        app.overlay = Some(app::Overlay::Picker(app::PickerModal {
+            title: "SSH keys".into(),
+            user: "deploy".into(),
+            items: vec![long.clone()],
+            checked: Vec::new(),
+            selected: 0,
+            action: app::PickerAction::Keys,
+        }));
+        let text = frame_text(&mut app, 100, 20);
+        assert!(text.contains("tail-marker"), "{text}");
+        assert!(!text.contains('…'), "{text}");
+        app.overlay = None;
+        let _ = frame_text(&mut app, 100, 16);
+        assert!(app.users.detail_scroll > 0, "action row auto-scrolled");
+        assert_eq!(app.users.last_action, 7);
+    }
 }
