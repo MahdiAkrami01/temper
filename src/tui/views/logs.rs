@@ -45,12 +45,10 @@ pub fn render(frame: &mut Frame, area: Rect, app: &mut App) {
         return;
     }
 
-    let max_scroll = app.logs.lines.len().saturating_sub(height);
-    app.scroll_max.insert(ScrollArea::Logs, max_scroll);
-    app.hitmap.add_scroll(inner, ScrollArea::Logs);
-    let scroll = app.logs.scroll.min(max_scroll);
-    let mut lines: Vec<Line> = Vec::new();
-    for raw in app.logs.lines.iter().skip(scroll).take(height) {
+    // Every log entry becomes as many visual lines as it needs, keeping its
+    // severity style, so no line is ever cut off.
+    let mut visual: Vec<Line> = Vec::new();
+    for raw in &app.logs.lines {
         let lower = raw.to_ascii_lowercase();
         let style = if lower.contains("error") || lower.contains("fail") || lower.contains("panic")
         {
@@ -60,12 +58,14 @@ pub fn render(frame: &mut Frame, area: Rect, app: &mut App) {
         } else {
             theme::base()
         };
-        // Trim to the visible width so long lines stay one row each.
-        let shown: String = raw.chars().take(width).collect();
-        lines.push(Line::from(Span::styled(shown, style)));
+        for part in crate::tui::widgets::wrap_text(raw, width) {
+            visual.push(Line::from(Span::styled(part, style)));
+        }
     }
-    frame.render_widget(
-        Paragraph::new(lines).style(theme::base()).scroll((0, 0)),
-        inner,
-    );
+    let max_scroll = visual.len().saturating_sub(height);
+    app.scroll_max.insert(ScrollArea::Logs, max_scroll);
+    app.hitmap.add_scroll(inner, ScrollArea::Logs);
+    let scroll = app.logs.scroll.min(max_scroll);
+    let lines: Vec<Line> = visual.into_iter().skip(scroll).take(height).collect();
+    frame.render_widget(Paragraph::new(lines).style(theme::base()), inner);
 }

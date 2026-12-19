@@ -78,3 +78,9 @@ pub fn selected() -> Style {
         .bg(SELECT_BG)
         .add_modifier(Modifier::BOLD)
 }
+
+/// Force a style onto the modal panel surface. The highlighted row and the
+/// text cursor keep their own background.
+pub fn on_panel(style: Style) -> Style {
+    style.bg(PANEL_BG)
+}

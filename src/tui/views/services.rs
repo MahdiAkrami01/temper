@@ -9,21 +9,6 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Paragraph};
 use ratatui::Frame;
 
-fn trunc(text: &str, max: usize) -> String {
-    if max == 0 {
-        return String::new();
-    }
-    if text.chars().count() <= max {
-        text.to_string()
-    } else if max == 1 {
-        "…".into()
-    } else {
-        let mut out: String = text.chars().take(max - 1).collect();
-        out.push('…');
-        out
-    }
-}
-
 pub fn render(frame: &mut Frame, area: Rect, app: &mut App) {
     let block = Block::default()
         .borders(Borders::ALL)
@@ -40,7 +25,7 @@ pub fn render(frame: &mut Frame, area: Rect, app: &mut App) {
     if app.services.rows.is_empty() {
         frame.render_widget(
             Paragraph::new(Line::from(Span::styled(
-                " Collecting service units from systemd…",
+                "Collecting service units from systemd…",
                 theme::muted(),
             )))
             .style(theme::base()),
@@ -48,6 +33,7 @@ pub fn render(frame: &mut Frame, area: Rect, app: &mut App) {
         );
         return;
     }
+    let width = inner.width as usize;
     lines.push(Line::from(Span::styled(
         format!(
             "{:<30} {:<11} {:<9} {:<9}",
@@ -57,51 +43,68 @@ pub fn render(frame: &mut Frame, area: Rect, app: &mut App) {
     )));
     let view_rows = height.saturating_sub(1).max(1);
     let selected = app.services.selected.min(app.services.rows.len() - 1);
-    let offset = selected
-        .saturating_sub(view_rows.saturating_sub(1))
-        .max(app.services.scroll.min(selected));
-    let max_scroll = app.services.rows.len().saturating_sub(view_rows);
-    app.scroll_max.insert(ScrollArea::Services, max_scroll);
-    app.hitmap.add_scroll(inner, ScrollArea::Services);
-    let visible_rows = app
-        .services
-        .rows
-        .len()
-        .saturating_sub(offset)
-        .min(view_rows);
-    let enabled_w = 9usize;
-    let unit_w = 30usize;
-    for (idx, row) in app
+    let rendered: Vec<(usize, Vec<Line>)> = app
         .services
         .rows
         .iter()
         .enumerate()
-        .skip(offset)
+        .map(|(idx, row)| {
+            let text = format!(
+                "{:<30} {:<11} {:<9} {:<9}",
+                row.unit, row.active, row.sub, row.enabled
+            );
+            let style = if idx == selected {
+                theme::selected()
+            } else if row.is_active() {
+                theme::ok()
+            } else if row.enabled == "enabled" {
+                theme::base()
+            } else {
+                theme::muted()
+            };
+            let lines = crate::tui::widgets::wrap_text(&text, width)
+                .into_iter()
+                .map(|part| Line::from(Span::styled(part, style)))
+                .collect();
+            (idx, lines)
+        })
+        .collect();
+    let heights: Vec<usize> = rendered.iter().map(|(_, ls)| ls.len()).collect();
+    let total: usize = heights.iter().sum();
+    let max_scroll = total.saturating_sub(view_rows);
+    let sel_start: usize = heights.iter().take(selected).sum();
+    let sel_h = heights.get(selected).copied().unwrap_or(1);
+    let start = (sel_start + sel_h)
+        .saturating_sub(view_rows)
+        .min(max_scroll);
+    app.services.scroll = start;
+    app.scroll_max.insert(ScrollArea::Services, max_scroll);
+    app.hitmap.add_scroll(inner, ScrollArea::Services);
+    // Hit rects span every visual line of an entry.
+    let mut entry_start = 0usize;
+    for (idx, h) in heights.iter().enumerate() {
+        let entry_end = entry_start + h;
+        let from = entry_start.max(start);
+        let to = entry_end.min(start + view_rows);
+        if from < to {
+            app.hitmap.add(
+                Rect::new(
+                    inner.x,
+                    inner.y + 1 + (from - start) as u16,
+                    inner.width,
+                    (to - from) as u16,
+                ),
+                HitAction::ServiceRow(idx),
+            );
+        }
+        entry_start = entry_end;
+    }
+    let flat: Vec<Line> = rendered
+        .into_iter()
+        .flat_map(|(_, ls)| ls)
+        .skip(start)
         .take(view_rows)
-    {
-        let text = format!(
-            "{:<unit_w$} {:<11} {:<9} {:<enabled_w$}",
-            trunc(&row.unit, unit_w),
-            trunc(&row.active, 11),
-            trunc(&row.sub, 9),
-            trunc(&row.enabled, enabled_w),
-        );
-        let style = if idx == selected {
-            theme::selected()
-        } else if row.is_active() {
-            theme::ok()
-        } else if row.enabled == "enabled" {
-            theme::base()
-        } else {
-            theme::muted()
-        };
-        lines.push(Line::from(Span::styled(text, style)));
-    }
-    for rel in 0..visible_rows {
-        app.hitmap.add(
-            Rect::new(inner.x, inner.y + 1 + rel as u16, inner.width, 1),
-            HitAction::ServiceRow(offset + rel),
-        );
-    }
+        .collect();
+    lines.extend(flat);
     frame.render_widget(Paragraph::new(lines).style(theme::base()), inner);
 }

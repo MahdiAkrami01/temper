@@ -197,11 +197,11 @@ pub fn format_rate(bps: f64) -> String {
         0.0
     };
     if bps >= 1024.0 * 1024.0 {
-        format!("{:.1} MB/s", bps / (1024.0 * 1024.0))
+        format!("{:.1}M", bps / (1024.0 * 1024.0))
     } else if bps >= 1024.0 {
-        format!("{:.1} KB/s", bps / 1024.0)
+        format!("{:.1}K", bps / 1024.0)
     } else {
-        format!("{:.0} B/s", bps)
+        format!("{:.0}B", bps)
     }
 }
 
@@ -467,9 +467,10 @@ Inter-|   Receive                                                |  Transmit
 
     #[test]
     fn formatting_is_stable() {
-        assert_eq!(format_rate(0.0), "0 B/s");
-        assert_eq!(format_rate(2048.0), "2.0 KB/s");
-        assert_eq!(format_rate(3.0 * 1024.0 * 1024.0), "3.0 MB/s");
+        assert_eq!(format_rate(0.0), "0B");
+        assert_eq!(format_rate(148.0), "148B");
+        assert_eq!(format_rate(2048.0), "2.0K");
+        assert_eq!(format_rate(3.0 * 1024.0 * 1024.0), "3.0M");
         assert_eq!(bar(50.0, 6), "[███···]");
         assert_eq!(bar(0.0, 6), "[······]");
         let tiny = bar(1.0, 6);

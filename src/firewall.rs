@@ -224,14 +224,93 @@ pub fn available() -> bool {
     have("ufw")
 }
 
+fn firewall_cmd(args: &[&str]) -> Result<String> {
+    let out = Command::new("firewall-cmd")
+        .args(args)
+        .output()
+        .map_err(|e| anyhow!("could not run firewall-cmd: {}", e))?;
+    if !out.status.success() {
+        return Err(anyhow!(
+            "firewall-cmd failed: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        ));
+    }
+    Ok(String::from_utf8_lossy(&out.stdout).to_string())
+}
+
+/// firewalld has no numbered rule table like ufw: expose its ports and
+/// services as read-only pseudo-rules for the UI.
+pub fn parse_firewalld(ports: &str, services: &str) -> Vec<Rule> {
+    let mut out = Vec::new();
+    let mut num = 1u32;
+    for port in ports.split_whitespace() {
+        out.push(Rule {
+            num,
+            to: port.to_string(),
+            action: "ALLOW (firewalld)".into(),
+            from: "anywhere".into(),
+        });
+        num += 1;
+    }
+    for service in services.split_whitespace() {
+        out.push(Rule {
+            num,
+            to: format!("{} (service)", service),
+            action: "ALLOW (firewalld)".into(),
+            from: "anywhere".into(),
+        });
+        num += 1;
+    }
+    out
+}
+
+pub fn firewalld_status(state: &str) -> String {
+    if state.trim() == "running" {
+        "Status: active (firewalld)".to_string()
+    } else {
+        "Status: inactive (firewalld)".to_string()
+    }
+}
+
+/// Explain why firewall edits are unavailable, if they are. ufw is the only
+/// backend temper can write safely; firewalld is exposed read-only.
+pub fn manage_note() -> Option<&'static str> {
+    if have("ufw") {
+        None
+    } else if have("firewall-cmd") {
+        Some("firewalld is read-only here: manage rules with firewall-cmd")
+    } else {
+        Some("no supported firewall frontend found")
+    }
+}
+
 pub fn status_text() -> String {
-    run(&["status"]).unwrap_or_else(|e| format!("(ufw unavailable: {})", e))
+    if have("ufw") {
+        return run(&["status"]).unwrap_or_else(|e| format!("(ufw unavailable: {})", e));
+    }
+    if have("firewall-cmd") {
+        let state = Command::new("firewall-cmd")
+            .arg("--state")
+            .output()
+            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+            .unwrap_or_default();
+        return firewalld_status(&state);
+    }
+    "(no supported firewall frontend found)".to_string()
 }
 
 pub fn rules() -> Vec<Rule> {
-    run(&["status", "numbered"])
-        .map(|t| parse_numbered(&t))
-        .unwrap_or_default()
+    if have("ufw") {
+        return run(&["status", "numbered"])
+            .map(|t| parse_numbered(&t))
+            .unwrap_or_default();
+    }
+    if have("firewall-cmd") {
+        let ports = firewall_cmd(&["--list-ports"]).unwrap_or_default();
+        let services = firewall_cmd(&["--list-services"]).unwrap_or_default();
+        return parse_firewalld(&ports, &services);
+    }
+    Vec::new()
 }
 
 pub fn is_active() -> bool {
@@ -284,6 +363,11 @@ pub fn add_rule(ctx: &mut Ctx, port: &str, proto: &str, from: Option<&str>) -> R
 }
 
 pub fn delete_rule(ctx: &mut Ctx, rule: &Rule) -> Result<()> {
+    if !have("ufw") {
+        return Err(anyhow!(
+            "firewalld is read-only here: manage rules with firewall-cmd (or install ufw)"
+        ));
+    }
     let ssh_port = ctx.ssh_port_effective.clone();
     let client = crate::sys::current_ssh_client_ip();
     guard_delete(rule, &ssh_port, client.as_deref())?;
@@ -325,6 +409,11 @@ pub fn delete_rule(ctx: &mut Ctx, rule: &Rule) -> Result<()> {
 }
 
 pub fn ban_ip(ctx: &mut Ctx, ip: &str) -> Result<()> {
+    if !have("ufw") {
+        return Err(anyhow!(
+            "firewalld is read-only here: add a deny rule with firewall-cmd (or install ufw)"
+        ));
+    }
     guard_ban(ip, crate::sys::current_ssh_client_ip().as_deref())?;
     let result = ctx.run_cmd(
         &format!("Ban {}", ip),
@@ -371,6 +460,21 @@ Status: active
         assert!(!rows[2].allows());
         assert_eq!(rows[2].from, "203.0.113.9");
         assert_eq!(rows[3].to, "Anywhere");
+    }
+
+    #[test]
+    fn parses_firewalld_ports_and_services() {
+        let rows = parse_firewalld("80/tcp 443/tcp 1025-65535/udp", "ssh dhcpv6-client");
+        assert_eq!(rows.len(), 5);
+        assert_eq!(rows[0].to, "80/tcp");
+        assert!(rows[0].allows());
+        assert_eq!(rows[0].port(), Some(80));
+        assert_eq!(rows[3].to, "ssh (service)");
+        assert_eq!(firewalld_status("running"), "Status: active (firewalld)");
+        assert_eq!(
+            firewalld_status("not running"),
+            "Status: inactive (firewalld)"
+        );
     }
 
     #[test]

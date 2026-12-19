@@ -28,17 +28,6 @@ fn truncate(text: &str, max: usize) -> String {
     }
 }
 
-fn pad_trunc(text: &str, max: usize) -> String {
-    if max == 0 {
-        return String::new();
-    }
-    let count = display_width(text);
-    if count > max {
-        return truncate(text, max);
-    }
-    format!("{}{}", text, " ".repeat(max - count))
-}
-
 fn fg(color: ratatui::style::Color) -> Style {
     Style::default().fg(color)
 }
@@ -229,26 +218,30 @@ fn render_modules(frame: &mut Frame, area: Rect, app: &mut App) {
     }
 }
 
-fn value_spans(app: &App, meta: &'static SettingMeta, room: usize) -> Vec<Span<'static>> {
-    let raw = meta::formatted_value(&app.settings, meta);
+fn tree_value_text(app: &App, meta: &SettingMeta) -> String {
     match meta.kind {
         SettingKind::Bool => {
-            let on = crate::config::is_truthy(app.settings.get(meta.key));
-            let mark = if on {
-                app.glyphs.box_checked()
+            if crate::config::is_truthy(app.settings.get(meta.key)) {
+                app.glyphs.box_checked().to_string()
             } else {
-                app.glyphs.box_unchecked()
-            };
-            vec![Span::styled(
-                truncate(mark, room),
-                fg(if on { theme::OK } else { theme::MUTED }),
-            )]
+                app.glyphs.box_unchecked().to_string()
+            }
         }
-        _ => vec![Span::styled(truncate(&raw, room), fg(theme::TEXT))],
+        _ => meta::formatted_value(&app.settings, meta),
     }
 }
 
-fn tree_row_line(app: &App, row: &TreeRow, width: usize) -> (Vec<Span<'static>>, bool) {
+fn dim_lines(lines: Vec<Line<'static>>) -> Vec<Line<'static>> {
+    lines
+        .into_iter()
+        .map(|line| {
+            let text: String = line.spans.iter().map(|s| s.content.as_ref()).collect();
+            Line::from(Span::styled(text, theme::dim()))
+        })
+        .collect()
+}
+
+fn tree_row_lines(app: &App, row: &TreeRow, width: usize, selected: bool) -> Vec<Line<'static>> {
     let g = app.glyphs;
     match row {
         TreeRow::Group {
@@ -264,34 +257,31 @@ fn tree_row_line(app: &App, row: &TreeRow, width: usize) -> (Vec<Span<'static>>,
             } else {
                 g.tree_closed()
             };
-            let mut spans = vec![
-                Span::styled(
-                    format!("{} ", arrow),
-                    fg(if *dimmed { theme::MUTED } else { theme::ACCENT }),
-                ),
-                Span::styled(
-                    group.title.to_string(),
-                    fg(if *dimmed { theme::MUTED } else { theme::TEXT })
-                        .add_modifier(ratatui::style::Modifier::BOLD),
-                ),
-            ];
-            if let Some(meta) = toggle {
-                let used = 2 + display_width(group.title);
-                let sep_len = width.saturating_sub(used + 2).clamp(1, 8);
-                spans.push(Span::styled(
-                    format!(" {} ", "─".repeat(sep_len)),
-                    fg(theme::ACCENT_DIM),
-                ));
-                let room = width.saturating_sub(used + sep_len + 4).max(2);
-                spans.extend(value_spans(app, meta, room));
-            }
+            let mut label = format!("{} {}", arrow, group.title);
             if *modified_count > 0 {
-                spans.push(Span::styled(
-                    format!("{}{}", g.modified_dot(), modified_count),
-                    fg(theme::WARN).add_modifier(ratatui::style::Modifier::BOLD),
-                ));
+                label.push_str(&format!(" {}{}", g.modified_dot(), modified_count));
             }
-            (spans, *dimmed)
+            let value = toggle.map(|m| tree_value_text(app, m)).unwrap_or_default();
+            let lines = if value.is_empty() {
+                let style = if selected {
+                    theme::selected()
+                } else {
+                    theme::accent()
+                };
+                crate::tui::widgets::wrap_text(&label, width)
+                    .into_iter()
+                    .map(|t| Line::from(Span::styled(t, style)))
+                    .collect()
+            } else if selected {
+                crate::tui::widgets::value_lines_selected(&label, &value, width)
+            } else {
+                crate::tui::widgets::value_lines(&label, &value, width)
+            };
+            if *dimmed && !selected {
+                dim_lines(lines)
+            } else {
+                lines
+            }
         }
         TreeRow::Setting {
             meta,
@@ -311,53 +301,33 @@ fn tree_row_line(app: &App, row: &TreeRow, width: usize) -> (Vec<Span<'static>>,
             } else {
                 format!("{} ", g.branch_mid())
             };
-            let prefix_w = display_width(&prefix);
             let marker = if *modified {
                 format!("{} ", g.modified_dot())
             } else {
                 String::new()
             };
-            let marker_w = display_width(&marker);
-            let avail = width.saturating_sub(prefix_w + marker_w);
-            let label_w = if avail <= 12 {
-                avail
-            } else {
-                (avail * 2 / 5).clamp(8, 24)
-            };
-            let sep_len = if avail >= label_w + 8 { 4 } else { 0 };
-            let value_room = avail
-                .saturating_sub(label_w + sep_len + if sep_len > 0 { 2 } else { 0 })
-                .max(2);
-            let mut spans = vec![Span::styled(
-                prefix,
-                fg(if *dimmed {
-                    theme::MUTED
+            let label = format!("{}{}{}", prefix, marker, meta.label);
+            let value = tree_value_text(app, meta);
+            let lines = if value.is_empty() {
+                let style = if selected {
+                    theme::selected()
                 } else {
-                    theme::ACCENT_DIM
-                }),
-            )];
-            if !marker.is_empty() {
-                spans.push(Span::styled(
-                    marker,
-                    fg(theme::WARN).add_modifier(ratatui::style::Modifier::BOLD),
-                ));
-            }
-            let label_style = if *dimmed {
-                fg(theme::MUTED)
-            } else if *modified {
-                fg(theme::TEXT).add_modifier(ratatui::style::Modifier::BOLD)
+                    theme::base()
+                };
+                crate::tui::widgets::wrap_text(&label, width)
+                    .into_iter()
+                    .map(|t| Line::from(Span::styled(t, style)))
+                    .collect()
+            } else if selected {
+                crate::tui::widgets::value_lines_selected(&label, &value, width)
             } else {
-                fg(theme::TEXT)
+                crate::tui::widgets::value_lines(&label, &value, width)
             };
-            spans.push(Span::styled(pad_trunc(meta.label, label_w), label_style));
-            if sep_len > 0 {
-                spans.push(Span::styled(
-                    format!(" {} ", "─".repeat(sep_len)),
-                    fg(theme::ACCENT_DIM),
-                ));
+            if *dimmed && !selected {
+                dim_lines(lines)
+            } else {
+                lines
             }
-            spans.extend(value_spans(app, meta, value_room));
-            (spans, *dimmed)
         }
     }
 }
@@ -384,58 +354,79 @@ fn render_tree(frame: &mut Frame, area: Rect, app: &mut App) {
     let rows_area = inner;
     let rows = app.current_tree_rows();
     let row_h = rows_area.height as usize;
-    let max_scroll = rows.len().saturating_sub(row_h);
+    let main_w = rows_area.width.saturating_sub(1).max(1);
+    let main_area = Rect::new(rows_area.x, rows_area.y, main_w, rows_area.height);
+    let scroll_area = Rect::new(
+        rows_area.x + main_w,
+        rows_area.y,
+        1.min(rows_area.width),
+        rows_area.height,
+    );
+    let selected_row = app.setup.selected_row;
+    let rendered: Vec<(usize, Vec<Line>)> = rows
+        .iter()
+        .enumerate()
+        .map(|(idx, row)| {
+            (
+                idx,
+                tree_row_lines(app, row, main_w as usize, idx == selected_row),
+            )
+        })
+        .collect();
+    let heights: Vec<usize> = rendered.iter().map(|(_, ls)| ls.len()).collect();
+    let total: usize = heights.iter().sum();
+    let max_scroll = total.saturating_sub(row_h);
     app.scroll_max.insert(ScrollArea::SetupTree, max_scroll);
     if row_h > 0 {
         // Follow the selection only when it moved; wheel scrolling changes
         // tree_scroll alone and must persist across frames.
-        if app.setup.last_tree_row != app.setup.selected_row {
-            if app.setup.selected_row < app.setup.tree_scroll {
-                app.setup.tree_scroll = app.setup.selected_row;
-            } else if app.setup.selected_row >= app.setup.tree_scroll + row_h {
-                app.setup.tree_scroll = app.setup.selected_row + 1 - row_h;
+        if app.setup.last_tree_row != selected_row {
+            let start: usize = heights.iter().take(selected_row).sum();
+            let h = heights.get(selected_row).copied().unwrap_or(1);
+            if start < app.setup.tree_scroll {
+                app.setup.tree_scroll = start;
+            } else if start + h > app.setup.tree_scroll + row_h {
+                app.setup.tree_scroll = start + h - row_h;
             }
-            app.setup.last_tree_row = app.setup.selected_row;
+            app.setup.last_tree_row = selected_row;
         }
         app.setup.tree_scroll = app.setup.tree_scroll.min(max_scroll);
-        let main_w = rows_area.width.saturating_sub(1).max(1);
-        let main_area = Rect::new(rows_area.x, rows_area.y, main_w, rows_area.height);
-        let scroll_area = Rect::new(
-            rows_area.x + main_w,
-            rows_area.y,
-            1.min(rows_area.width),
-            rows_area.height,
-        );
         app.hitmap.add_scroll(rows_area, ScrollArea::SetupTree);
+        let flat: Vec<(usize, Line)> = rendered
+            .into_iter()
+            .flat_map(|(idx, ls)| ls.into_iter().map(move |l| (idx, l)))
+            .collect();
         let mut lines: Vec<Line> = Vec::new();
-        let start = app.setup.tree_scroll;
-        for (rel, (idx, row)) in rows.iter().enumerate().skip(start).take(row_h).enumerate() {
-            let selected = idx == app.setup.selected_row;
-            let (spans, dimmed) = tree_row_line(app, row, main_w.saturating_sub(1) as usize);
-            let line_style = if selected {
-                theme::selected()
-            } else if dimmed {
-                theme::dim()
-            } else {
-                theme::base()
-            };
-            lines.push(Line::from(spans).style(line_style));
+        let mut runs: Vec<(usize, u16, u16)> = Vec::new();
+        for (rel, (idx, line)) in flat
+            .iter()
+            .skip(app.setup.tree_scroll)
+            .take(row_h)
+            .enumerate()
+        {
+            lines.push(line.clone());
+            match runs.last_mut() {
+                Some(last) if last.0 == *idx => last.2 += 1,
+                _ => runs.push((*idx, rel as u16, 1)),
+            }
+        }
+        for (idx, y, h) in runs {
             app.hitmap.add(
-                Rect::new(rows_area.x, rows_area.y + rel as u16, main_w, 1),
+                Rect::new(rows_area.x, rows_area.y + y, main_w, h),
                 HitAction::SetupRow(idx),
             );
         }
         if rows.is_empty() {
             lines.push(Line::from(Span::styled(
-                " No matching settings in this module",
+                "No matching settings in this module",
                 theme::muted(),
             )));
         }
         frame.render_widget(Paragraph::new(lines).style(theme::base()), main_area);
-        if rows.len() > row_h {
-            let bar =
-                app.glyphs
-                    .scrollbar(app.setup.tree_scroll, rows.len(), rows_area.height as usize);
+        if total > row_h {
+            let bar = app
+                .glyphs
+                .scrollbar(app.setup.tree_scroll, total, rows_area.height as usize);
             frame.render_widget(Paragraph::new(bar).style(theme::border()), scroll_area);
         }
     }

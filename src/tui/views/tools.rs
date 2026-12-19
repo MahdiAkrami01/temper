@@ -9,21 +9,6 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Paragraph};
 use ratatui::Frame;
 
-fn trunc(text: &str, max: usize) -> String {
-    if max == 0 {
-        return String::new();
-    }
-    if text.chars().count() <= max {
-        text.to_string()
-    } else if max == 1 {
-        "…".into()
-    } else {
-        let mut out: String = text.chars().take(max - 1).collect();
-        out.push('…');
-        out
-    }
-}
-
 fn frame_block(title: &str, app: &App) -> Block<'static> {
     Block::default()
         .borders(Borders::ALL)
@@ -39,45 +24,71 @@ fn render_quick(frame: &mut Frame, area: Rect, app: &mut App) {
     let block = frame_block("Host & Time", app);
     let inner = padded_inner(&block, area);
     frame.render_widget(block, area);
-    app.scroll_max.insert(ScrollArea::ToolsBody, 0);
     app.hitmap.add_scroll(inner, ScrollArea::ToolsBody);
-    let width = inner.width.saturating_sub(1).max(1) as usize;
-    let mut lines: Vec<Line> = Vec::new();
-    let row = |label: &str, value: &str, selected: bool| -> Line<'static> {
-        let base = crate::tui::widgets::value_line(label, value, width.saturating_sub(2));
-        if selected {
-            let text: String = base.spans.iter().map(|s| s.content.as_ref()).collect();
-            Line::from(vec![
-                Span::styled("▸ ", theme::selected()),
-                Span::styled(text, theme::selected()),
-            ])
-        } else {
-            let mut spans = vec![Span::styled("  ", theme::base())];
-            spans.extend(base.spans);
-            Line::from(spans)
-        }
-    };
+    let width = inner.width as usize;
+    let mut content: Vec<(usize, Line)> = Vec::new();
     for (idx, (_, label, _)) in QUICK_FIELDS.iter().enumerate() {
         let selected = idx == app.tools.quick.selected;
         let val = app.tools.quick.values.get(idx).cloned().unwrap_or_default();
-        let line_idx = lines.len();
-        if (line_idx as u16) < inner.height {
+        let row = if selected {
+            crate::tui::widgets::value_lines_selected(label, &val, width)
+        } else {
+            crate::tui::widgets::value_lines(label, &val, width)
+        };
+        content.extend(row.into_iter().map(|line| (idx, line)));
+    }
+    let sync_idx = QUICK_FIELDS.len();
+    let sync_selected = app.tools.quick.selected == sync_idx;
+    let sync_row = if sync_selected {
+        crate::tui::widgets::value_lines_selected("Sync clock", "run now", width)
+    } else {
+        crate::tui::widgets::value_lines("Sync clock", "run now", width)
+    };
+    content.extend(sync_row.into_iter().map(|line| (sync_idx, line)));
+    let max_scroll = content.len().saturating_sub(inner.height as usize);
+    app.scroll_max.insert(ScrollArea::ToolsBody, max_scroll);
+    let mut spans_by_entry: Vec<(usize, usize, usize)> = Vec::new();
+    for (pos, (idx, _)) in content.iter().enumerate() {
+        match spans_by_entry.last_mut() {
+            Some(last) if last.0 == *idx => last.2 += 1,
+            _ => spans_by_entry.push((*idx, pos, 1)),
+        }
+    }
+    let selected = app.tools.quick.selected;
+    if app.tools.quick.last_selected != Some(selected) {
+        if let Some((_, start, h)) = spans_by_entry.iter().find(|(idx, _, _)| *idx == selected) {
+            let view = inner.height as usize;
+            if *start < app.tools.quick.scroll {
+                app.tools.quick.scroll = *start;
+            } else if start + h > app.tools.quick.scroll + view {
+                app.tools.quick.scroll = (start + h).saturating_sub(view);
+            }
+        }
+        app.tools.quick.last_selected = Some(selected);
+    }
+    app.tools.quick.scroll = app.tools.quick.scroll.min(max_scroll);
+    let start = app.tools.quick.scroll;
+    for (idx, entry_start, h) in spans_by_entry {
+        let from = entry_start.max(start);
+        let to = (entry_start + h).min(start + inner.height as usize);
+        if from < to {
             app.hitmap.add(
-                Rect::new(inner.x, inner.y + line_idx as u16, inner.width, 1),
+                Rect::new(
+                    inner.x,
+                    inner.y + (from - start) as u16,
+                    inner.width,
+                    (to - from) as u16,
+                ),
                 HitAction::QuickRow(idx),
             );
         }
-        lines.push(row(label, &val, selected));
     }
-    let sync_selected = app.tools.quick.selected == QUICK_FIELDS.len();
-    let line_idx = lines.len();
-    if (line_idx as u16) < inner.height {
-        app.hitmap.add(
-            Rect::new(inner.x, inner.y + line_idx as u16, inner.width, 1),
-            HitAction::QuickRow(QUICK_FIELDS.len()),
-        );
-    }
-    lines.push(row("Sync clock", "run now", sync_selected));
+    let lines: Vec<Line> = content
+        .into_iter()
+        .skip(start)
+        .take(inner.height as usize)
+        .map(|(_, line)| line)
+        .collect();
     frame.render_widget(Paragraph::new(lines).style(theme::base()), inner);
 }
 
@@ -107,19 +118,9 @@ fn render_cron(frame: &mut Frame, area: Rect, app: &mut App) {
         frame.render_widget(Paragraph::new(lines).style(theme::base()), inner);
         return;
     }
-    let view_rows = height.saturating_sub(1).max(1);
     let selected = app.tools.cron.selected.min(entries.len() - 1);
-    let offset = if selected >= app.tools.cron.scroll + view_rows {
-        selected + 1 - view_rows
-    } else {
-        app.tools.cron.scroll.min(selected)
-    };
-    app.scroll_max.insert(
-        ScrollArea::ToolsBody,
-        entries.len().saturating_sub(view_rows),
-    );
-    let cmd_w = width.saturating_sub(12 + 1 + 30 + 1 + 24 + 1).max(6);
-    for (idx, entry) in entries.iter().enumerate().skip(offset).take(view_rows) {
+    let mut content: Vec<(Option<usize>, Line)> = Vec::new();
+    for (idx, entry) in entries.iter().enumerate() {
         let style = if idx == selected {
             theme::selected()
         } else if entry.enabled {
@@ -127,32 +128,75 @@ fn render_cron(frame: &mut Frame, area: Rect, app: &mut App) {
         } else {
             theme::muted()
         };
-        app.hitmap.add(
-            Rect::new(inner.x, inner.y + (lines.len() as u16), inner.width, 1),
-            HitAction::CronRow(idx),
-        );
-        let status = if entry.enabled {
-            "enabled "
-        } else {
-            "disabled"
-        };
+        let status = if entry.enabled { "enabled" } else { "disabled" };
         let summary = crate::cronjobs::humanize(&entry.schedule);
         let text = format!(
-            "{} {:<8} {:<30} {:<24} {}",
+            "{} {:<8} {}  [{}]  {}",
             if idx == selected { "›" } else { " " },
             status,
-            trunc(&summary, 30),
-            trunc(entry.raw.trim(), 24),
-            trunc(&entry.command, cmd_w),
+            summary,
+            entry.raw.trim(),
+            entry.command,
         );
-        lines.push(Line::from(Span::styled(text, style)));
+        for (i, part) in crate::tui::widgets::wrap_text(&text, width.saturating_sub(2).max(1))
+            .into_iter()
+            .enumerate()
+        {
+            let text = if i == 0 { part } else { format!("  {}", part) };
+            content.push((Some(idx), Line::from(Span::styled(text, style))));
+        }
     }
     if let Some(entry) = entries.get(selected) {
-        lines.push(Line::from(Span::styled(
-            format!("Source: {}", entry.source),
-            theme::dim(),
-        )));
+        for part in crate::tui::widgets::wrap_text(&format!("Source: {}", entry.source), width) {
+            content.push((None, Line::from(Span::styled(part, theme::dim()))));
+        }
     }
+    let view_rows = height;
+    let max_scroll = content.len().saturating_sub(view_rows);
+    let mut spans_by_entry: Vec<(usize, usize, usize)> = Vec::new();
+    for (pos, (idx, _)) in content.iter().enumerate() {
+        let Some(idx) = idx else { continue };
+        match spans_by_entry.last_mut() {
+            Some(last) if last.0 == *idx => last.2 += 1,
+            _ => spans_by_entry.push((*idx, pos, 1)),
+        }
+    }
+    let (sel_start, sel_h) = spans_by_entry
+        .iter()
+        .find(|(idx, _, _)| *idx == selected)
+        .map(|(_, start, h)| (*start, *h))
+        .unwrap_or((0, 1));
+    let start = if sel_h >= view_rows {
+        sel_start
+    } else {
+        (sel_start + sel_h)
+            .saturating_sub(view_rows)
+            .min(max_scroll)
+    };
+    app.tools.cron.scroll = start;
+    app.scroll_max.insert(ScrollArea::ToolsBody, max_scroll);
+    for (idx, entry_start, h) in spans_by_entry {
+        let from = entry_start.max(start);
+        let to = (entry_start + h).min(start + view_rows);
+        if from < to {
+            app.hitmap.add(
+                Rect::new(
+                    inner.x,
+                    inner.y + (from - start) as u16,
+                    inner.width,
+                    (to - from) as u16,
+                ),
+                HitAction::CronRow(idx),
+            );
+        }
+    }
+    lines.extend(
+        content
+            .into_iter()
+            .skip(start)
+            .take(view_rows)
+            .map(|(_, l)| l),
+    );
     frame.render_widget(Paragraph::new(lines).style(theme::base()), inner);
 }
 
@@ -211,48 +255,51 @@ fn render_cleanup(frame: &mut Frame, area: Rect, app: &mut App) {
     } else {
         let view_rows = height.saturating_sub(header_rows).max(1);
         let selected = app.tools.cleanup.cursor.min(plan.candidates.len() - 1);
-        let offset = if selected >= view_rows {
-            selected + 1 - view_rows
-        } else {
-            0
-        };
-        for (idx, cand) in plan
+        let rendered: Vec<(usize, Vec<Line>)> = plan
             .candidates
             .iter()
             .enumerate()
-            .skip(offset)
-            .take(view_rows)
-        {
-            let mark = if cand.selected {
-                app.glyphs.box_checked()
-            } else {
-                app.glyphs.box_unchecked()
-            };
-            let size = crate::cleanup::format_size(cand.size_bytes);
-            let label = format!("{} {}", mark, cand.category.label());
-            let value = format!("{}  {}  {}", size, cand.target, cand.detail);
-            let base = crate::tui::widgets::value_line(&label, &value, width);
-            let line = if idx == selected {
-                let text: String = base.spans.iter().map(|s| s.content.as_ref()).collect();
-                Line::from(Span::styled(text, theme::selected()))
-            } else {
-                base
-            };
-            let line_y = inner.y + lines.len() as u16;
-            if lines.len() < height {
-                app.hitmap.add(
-                    Rect::new(inner.x, line_y, inner.width, 1),
-                    HitAction::CleanupRow(idx),
-                );
+            .map(|(idx, cand)| {
+                let mark = if cand.selected {
+                    app.glyphs.box_checked()
+                } else {
+                    app.glyphs.box_unchecked()
+                };
+                let size = crate::cleanup::format_size(cand.size_bytes);
+                let label = format!("{} {}", mark, cand.category.label());
+                let value = format!("{}  {}  {}", size, cand.target, cand.detail);
+                let row = if idx == selected {
+                    crate::tui::widgets::value_lines_selected(&label, &value, width)
+                } else {
+                    crate::tui::widgets::value_lines(&label, &value, width)
+                };
+                (idx, row)
+            })
+            .collect();
+        // Walk back from the selected entry until the wrapped rows fill the pane.
+        let mut start = selected.min(rendered.len().saturating_sub(1));
+        let mut used = rendered[start].1.len();
+        while start > 0 && used + rendered[start - 1].1.len() <= view_rows {
+            start -= 1;
+            used += rendered[start].1.len();
+        }
+        for (idx, row_lines) in rendered.into_iter().skip(start) {
+            if lines.len() >= height {
+                break;
             }
-            lines.push(line);
+            let y = inner.y + lines.len() as u16;
+            let h = row_lines.len().min(height - lines.len()) as u16;
+            app.hitmap.add(
+                Rect::new(inner.x, y, inner.width, h),
+                HitAction::CleanupRow(idx),
+            );
+            lines.extend(row_lines);
         }
     }
-    for skip in plan.skipped.iter().take(3) {
-        lines.push(Line::from(Span::styled(
-            format!("skipped: {}", trunc(skip, width.saturating_sub(12))),
-            theme::dim(),
-        )));
+    for skip in &plan.skipped {
+        for part in crate::tui::widgets::wrap_text(&format!("skipped: {}", skip), width) {
+            lines.push(Line::from(Span::styled(part, theme::dim())));
+        }
     }
     frame.render_widget(Paragraph::new(lines).style(theme::base()), inner);
 }
@@ -323,7 +370,7 @@ fn render_vps(frame: &mut Frame, area: Rect, app: &mut App) {
     }
     let mut lines: Vec<Line> = Vec::new();
     for (label, value) in rows {
-        lines.push(crate::tui::widgets::value_line(&label, &value, width));
+        lines.extend(crate::tui::widgets::value_lines(&label, &value, width));
     }
     let max_scroll = lines.len().saturating_sub(height);
     app.scroll_max.insert(ScrollArea::ToolsBody, max_scroll);
@@ -352,41 +399,28 @@ fn render_audit(frame: &mut Frame, area: Rect, app: &mut App) {
     app.hitmap.add_scroll(inner, ScrollArea::ToolsBody);
     let width = inner.width.saturating_sub(1).max(1) as usize;
     let height = inner.height as usize;
-    let mut lines: Vec<Line> = Vec::new();
-    lines.push(Line::from(Span::styled(
-        format!(
-            "{:<19} {:<14} {:<22} {:<22} {:<8} {}",
-            "TIME", "CATEGORY", "ACTION", "TARGET", "STATUS", "DETAIL"
-        ),
-        theme::bold(),
-    )));
+    let mut content: Vec<(Option<usize>, Line)> = Vec::new();
+    content.push((
+        None,
+        Line::from(Span::styled(
+            format!(
+                "{:<19} {:<14} {:<22} {:<22} {:<8} {}",
+                "TIME", "CATEGORY", "ACTION", "TARGET", "STATUS", "DETAIL"
+            ),
+            theme::bold(),
+        )),
+    ));
     if records.is_empty() {
-        app.scroll_max.insert(ScrollArea::ToolsBody, 0);
-        lines.push(Line::from(Span::styled(
-            "  No audit records yet. Changes made by temper are appended here.",
-            theme::muted(),
-        )));
+        content.push((
+            None,
+            Line::from(Span::styled(
+                "No audit records yet. Changes made by temper are appended here.",
+                theme::muted(),
+            )),
+        ));
     } else {
-        let view_rows = height.saturating_sub(1).max(1);
-        let max_scroll = records.len().saturating_sub(view_rows);
-        app.scroll_max.insert(ScrollArea::ToolsBody, max_scroll);
         let selected = app.tools.audit.selected.min(records.len() - 1);
-        if app.tools.audit.scroll > max_scroll {
-            app.tools.audit.scroll = max_scroll;
-        }
-        let offset = app.tools.audit.scroll.min(selected);
-        let start = if selected >= offset + view_rows {
-            selected + 1 - view_rows
-        } else {
-            offset
-        };
-        // Keep the stored offset in sync with what is drawn so the next wheel
-        // tick starts from the same place instead of snapping back.
-        app.tools.audit.scroll = start;
-        let detail_w = width
-            .saturating_sub(19 + 1 + 14 + 1 + 22 + 1 + 22 + 1 + 8 + 1)
-            .max(4);
-        for (idx, rec) in records.iter().enumerate().skip(start).take(view_rows) {
+        for (idx, rec) in records.iter().enumerate() {
             let style = if idx == selected {
                 theme::selected()
             } else if rec.status.eq_ignore_ascii_case("success") {
@@ -396,22 +430,69 @@ fn render_audit(frame: &mut Frame, area: Rect, app: &mut App) {
             };
             let text = format!(
                 "{:<19} {:<14} {:<22} {:<22} {:<8} {}",
-                trunc(&rec.timestamp, 19),
-                trunc(&rec.category, 14),
-                trunc(&rec.action, 22),
-                trunc(&rec.target, 22),
-                trunc(&rec.status, 8),
-                trunc(&rec.detail, detail_w),
+                rec.timestamp, rec.category, rec.action, rec.target, rec.status, rec.detail,
             );
-            if lines.len() < height {
-                app.hitmap.add(
-                    Rect::new(inner.x, inner.y + lines.len() as u16, inner.width, 1),
-                    HitAction::AuditRow(idx),
-                );
+            for (i, part) in crate::tui::widgets::wrap_text(&text, width.saturating_sub(2).max(1))
+                .into_iter()
+                .enumerate()
+            {
+                let text = if i == 0 { part } else { format!("  {}", part) };
+                content.push((Some(idx), Line::from(Span::styled(text, style))));
             }
-            lines.push(Line::from(Span::styled(text, style)));
         }
     }
+    let view_rows = height;
+    let max_scroll = content.len().saturating_sub(view_rows);
+    app.scroll_max.insert(ScrollArea::ToolsBody, max_scroll);
+    let mut spans_by_entry: Vec<(usize, usize, usize)> = Vec::new();
+    for (pos, (idx, _)) in content.iter().enumerate() {
+        let Some(idx) = idx else { continue };
+        match spans_by_entry.last_mut() {
+            Some(last) if last.0 == *idx => last.2 += 1,
+            _ => spans_by_entry.push((*idx, pos, 1)),
+        }
+    }
+    if !records.is_empty() {
+        let selected = app.tools.audit.selected.min(records.len() - 1);
+        let (sel_start, sel_h) = spans_by_entry
+            .iter()
+            .find(|(idx, _, _)| *idx == selected)
+            .map(|(_, start, h)| (*start, *h))
+            .unwrap_or((0, 1));
+        let start = if sel_h >= view_rows {
+            sel_start
+        } else {
+            (sel_start + sel_h)
+                .saturating_sub(view_rows)
+                .min(max_scroll)
+        };
+        if app.tools.audit.scroll > max_scroll {
+            app.tools.audit.scroll = max_scroll;
+        }
+        app.tools.audit.scroll = start;
+    }
+    let start = app.tools.audit.scroll.min(max_scroll);
+    for (idx, entry_start, h) in spans_by_entry {
+        let from = entry_start.max(start);
+        let to = (entry_start + h).min(start + view_rows);
+        if from < to {
+            app.hitmap.add(
+                Rect::new(
+                    inner.x,
+                    inner.y + (from - start) as u16,
+                    inner.width,
+                    (to - from) as u16,
+                ),
+                HitAction::AuditRow(idx),
+            );
+        }
+    }
+    let lines: Vec<Line> = content
+        .into_iter()
+        .skip(start)
+        .take(view_rows)
+        .map(|(_, l)| l)
+        .collect();
     frame.render_widget(Paragraph::new(lines).style(theme::base()), inner);
 }
 

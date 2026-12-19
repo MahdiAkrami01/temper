@@ -874,6 +874,10 @@ pub struct SystemState {
     /// 0 Overview, 1 Health, 2 Processes
     pub subview: usize,
     pub scroll: usize,
+    /// Independent scroll offsets for the dashboard cards so wrapped values
+    /// stay readable when a card is taller than its pane.
+    pub hw_scroll: usize,
+    pub net_scroll: usize,
     pub dashboard: Option<SystemDashboard>,
     pub dashboard_rx: Option<Receiver<SystemDashboard>>,
     pub processes: Vec<crate::procs::ProcInfo>,
@@ -943,6 +947,8 @@ pub struct QuickState {
     /// Current values of `QUICK_FIELDS`, refreshed on enter and after each
     /// change so rendering never re-reads the disk every frame.
     pub values: Vec<String>,
+    pub scroll: usize,
+    pub last_selected: Option<usize>,
 }
 
 pub const QUICK_FIELDS: &[(&str, &str, &str)] = &[
@@ -1171,6 +1177,9 @@ pub struct App {
     pub sidebar_groups_collapsed: BTreeSet<&'static str>,
     pub nav_focus: NavFocus,
     pub sidebar_cursor: usize,
+    /// Where About returns to when it was opened as a toggle.
+    pub about_return: Option<(Section, NavFocus)>,
+    pub about_scroll: usize,
     /// Unit and verb awaiting confirmation before a dangerous service action.
     pending_service: Option<(String, String)>,
 }
@@ -1295,6 +1304,8 @@ impl App {
             sidebar_groups_collapsed: BTreeSet::new(),
             nav_focus: NavFocus::Content,
             sidebar_cursor: 0,
+            about_return: None,
+            about_scroll: 0,
             pending_service: None,
         };
         crate::sys::metrics::start();
@@ -1939,7 +1950,28 @@ impl App {
         }
     }
 
+    /// Open About as a toggle: leaving it restores the exact section and pane
+    /// focus the user came from, without resetting that view's scroll state.
+    pub fn toggle_about(&mut self) {
+        if self.section != Section::About {
+            self.about_return = Some((self.section, self.nav_focus));
+            self.switch_section(Section::About);
+            return;
+        }
+        let (section, focus) = self
+            .about_return
+            .take()
+            .unwrap_or((Section::Dashboard, NavFocus::Sidebar));
+        self.section = section;
+        self.active_tab = section.tab();
+        self.nav_focus = focus;
+        self.status = None;
+    }
+
     pub fn switch_section(&mut self, section: Section) {
+        if section != Section::About {
+            self.about_return = None;
+        }
         self.section = section;
         self.active_tab = section.tab();
         self.nav_focus = NavFocus::Content;
@@ -2026,7 +2058,11 @@ impl App {
             Tab::Tools => Section::Cleanup,
             Tab::About => Section::About,
         };
-        self.switch_section(section);
+        if section == Section::About {
+            self.toggle_about();
+        } else {
+            self.switch_section(section);
+        }
     }
 
     fn open_help(&mut self) {
@@ -2405,6 +2441,10 @@ impl App {
         // Esc always walks one level out: filter -> tree -> modules -> sidebar,
         // or straight back to the sidebar from any other content view.
         if key.code == KeyCode::Esc {
+            if self.section == Section::About {
+                self.toggle_about();
+                return;
+            }
             if self.nav_focus == NavFocus::Sidebar {
                 self.nav_focus = NavFocus::Content;
                 return;
@@ -2505,9 +2545,21 @@ impl App {
                 let next = self.scroll_clamped(self.system_state.scroll, delta, area);
                 self.system_state.scroll = next;
             }
+            ScrollArea::DashboardHw => {
+                let next = self.scroll_clamped(self.system_state.hw_scroll, delta, area);
+                self.system_state.hw_scroll = next;
+            }
+            ScrollArea::DashboardNet => {
+                let next = self.scroll_clamped(self.system_state.net_scroll, delta, area);
+                self.system_state.net_scroll = next;
+            }
             ScrollArea::Health => {
                 let next = self.scroll_clamped(self.health.scroll, delta, area);
                 self.health.scroll = next;
+            }
+            ScrollArea::About => {
+                let next = self.scroll_clamped(self.about_scroll, delta, area);
+                self.about_scroll = next;
             }
             ScrollArea::SetupTree => {
                 let next = self.scroll_clamped(self.setup.tree_scroll, delta, area);
@@ -2611,16 +2663,8 @@ impl App {
                     self.revert.index = next;
                 }
                 Some(ToolKind::Quick) => {
-                    let len = QUICK_FIELDS.len() + 1;
-                    let next = if delta >= 0 {
-                        (self.tools.quick.selected + delta as usize).min(len - 1)
-                    } else {
-                        self.tools
-                            .quick
-                            .selected
-                            .saturating_sub(delta.unsigned_abs())
-                    };
-                    self.tools.quick.selected = next;
+                    let next = self.scroll_clamped(self.tools.quick.scroll, delta, area);
+                    self.tools.quick.scroll = next;
                 }
                 _ => {}
             },
@@ -2722,33 +2766,37 @@ impl App {
 
     pub fn handle_hit(&mut self, action: HitAction) {
         // Any click on content or a footer key hands keyboard focus back to
-        // the content pane; sidebar destinations keep their own routing.
-        if matches!(
-            &action,
-            HitAction::NetworkSubview(_)
-                | HitAction::LogsSource(_)
-                | HitAction::SetupModule(_)
-                | HitAction::SetupModuleToggle(_)
-                | HitAction::SetupRow(_)
-                | HitAction::ServiceRow(_)
-                | HitAction::NetworkRow(_)
-                | HitAction::QuickRow(_)
-                | HitAction::CronRow(_)
-                | HitAction::AuditRow(_)
-                | HitAction::CleanupRow(_)
-                | HitAction::RevertRow(_)
-                | HitAction::PackageRow(_)
-                | HitAction::PackageAddCustom
-                | HitAction::ChecklistRow(_)
-                | HitAction::CommandRow(_)
-                | HitAction::SelectOption(_)
-                | HitAction::PresetOption(_)
-                | HitAction::OpenFirewallPresets
-                | HitAction::OpenProxyTargets
-                | HitAction::OpenPackages
-                | HitAction::OpenPresets
-                | HitAction::FooterKey(_)
-        ) {
+        // the content pane; sidebar destinations keep their own routing. While
+        // a modal is open, dismissing it must not steal focus from where the
+        // user came from.
+        if self.overlay.is_none()
+            && matches!(
+                &action,
+                HitAction::NetworkSubview(_)
+                    | HitAction::LogsSource(_)
+                    | HitAction::SetupModule(_)
+                    | HitAction::SetupModuleToggle(_)
+                    | HitAction::SetupRow(_)
+                    | HitAction::ServiceRow(_)
+                    | HitAction::NetworkRow(_)
+                    | HitAction::QuickRow(_)
+                    | HitAction::CronRow(_)
+                    | HitAction::AuditRow(_)
+                    | HitAction::CleanupRow(_)
+                    | HitAction::RevertRow(_)
+                    | HitAction::PackageRow(_)
+                    | HitAction::PackageAddCustom
+                    | HitAction::ChecklistRow(_)
+                    | HitAction::CommandRow(_)
+                    | HitAction::SelectOption(_)
+                    | HitAction::PresetOption(_)
+                    | HitAction::OpenFirewallPresets
+                    | HitAction::OpenProxyTargets
+                    | HitAction::OpenPackages
+                    | HitAction::OpenPresets
+                    | HitAction::FooterKey(_)
+            )
+        {
             self.nav_focus = NavFocus::Content;
         }
         match action {
@@ -2849,6 +2897,7 @@ impl App {
             HitAction::OpenFirewallPresets => self.open_checklist(ChecklistKind::FirewallPresets),
             HitAction::OpenProxyTargets => self.open_checklist(ChecklistKind::ProxyTargets),
             HitAction::OpenPackages => self.open_packages(),
+            HitAction::ToggleAbout => self.toggle_about(),
             HitAction::OpenPresets => self.open_presets(),
             HitAction::SetupModule(idx) => {
                 // `idx` is a real module index (the renderer walks
@@ -2962,7 +3011,13 @@ impl App {
 
     fn execute_command(&mut self, cmd: Command) {
         match cmd {
-            Command::Section(section) => self.switch_section(section),
+            Command::Section(section) => {
+                if section == Section::About {
+                    self.toggle_about();
+                } else {
+                    self.switch_section(section);
+                }
+            }
             Command::Refresh => match self.active_tab {
                 Tab::System => self.refresh_system_force(),
                 Tab::Services => {
@@ -3820,6 +3875,10 @@ impl App {
             self.set_status("No firewall rule selected", StatusKind::Warn);
             return;
         };
+        if let Some(note) = crate::firewall::manage_note() {
+            self.set_status(note, StatusKind::Info);
+            return;
+        }
         let port = if self.settings.ssh_port.trim().is_empty() {
             "22".to_string()
         } else {
@@ -3876,6 +3935,10 @@ impl App {
             self.set_status("No remote IP selected", StatusKind::Warn);
             return;
         };
+        if let Some(note) = crate::firewall::manage_note() {
+            self.set_status(note, StatusKind::Info);
+            return;
+        }
         let client = self
             .network
             .snapshot
@@ -3961,6 +4024,7 @@ impl App {
             ToolKind::Quick => {
                 self.quick_prefill_selected();
                 self.refresh_quick_values();
+                self.tools.quick.last_selected = None;
             }
             ToolKind::Cron => {
                 self.tools.cron.selected = 0;
@@ -4005,7 +4069,7 @@ impl App {
             KeyCode::Enter => {
                 self.quick_activate_selected();
             }
-            KeyCode::Char(' ') => self.quick_sync_now(),
+            KeyCode::Char(' ') => self.quick_activate_selected(),
             KeyCode::Char('s') => self.quick_sync_now(),
             KeyCode::Char('r') => {
                 self.refresh_quick_values();
@@ -4478,6 +4542,11 @@ impl App {
 
     fn key_about(&mut self, key: KeyEvent) {
         match key.code {
+            KeyCode::Up => self.about_scroll = self.about_scroll.saturating_sub(1),
+            KeyCode::Down => self.about_scroll = self.about_scroll.saturating_add(1),
+            KeyCode::PageUp => self.about_scroll = self.about_scroll.saturating_sub(10),
+            KeyCode::PageDown => self.about_scroll = self.about_scroll.saturating_add(10),
+            KeyCode::Home => self.about_scroll = 0,
             KeyCode::Char('u') => self.refresh_update_check(),
             KeyCode::Char('U') => {
                 if let Some(version) = self.tools.update.latest.clone() {
@@ -4498,12 +4567,19 @@ impl App {
     }
 
     fn key_runner(&mut self, key: KeyEvent) {
+        let max_scroll = self
+            .scroll_max
+            .get(&ScrollArea::Runner)
+            .copied()
+            .unwrap_or(0);
         let Some(r) = self.runner.as_mut() else {
             return;
         };
-        let max_scroll = r.logs.len().saturating_sub(1);
         match key.code {
             KeyCode::Up => {
+                if r.auto_scroll {
+                    r.log_scroll = max_scroll;
+                }
                 r.auto_scroll = false;
                 r.log_scroll = r.log_scroll.saturating_sub(1);
             }

@@ -10,21 +10,6 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Paragraph};
 use ratatui::Frame;
 
-fn trunc(text: &str, max: usize) -> String {
-    if max == 0 {
-        return String::new();
-    }
-    if text.chars().count() <= max {
-        text.to_string()
-    } else if max == 1 {
-        "…".into()
-    } else {
-        let mut out: String = text.chars().take(max - 1).collect();
-        out.push('…');
-        out
-    }
-}
-
 fn subview_label(idx: usize) -> &'static str {
     match idx {
         0 => "Interfaces",
@@ -64,7 +49,7 @@ pub fn render(frame: &mut Frame, area: Rect, app: &mut App) {
         );
         return;
     };
-    let width = inner.width.saturating_sub(1).max(1) as usize;
+    let width = inner.width as usize;
     let selected = app.network.selected;
     let mut lines: Vec<Line> = Vec::new();
 
@@ -86,12 +71,12 @@ pub fn render(frame: &mut Frame, area: Rect, app: &mut App) {
                 let name_w = 14usize;
                 let text = format!(
                     "{:<name_w$} {:<4} {:<17} {:>5} {:<24} {:<24} {:>10} {:>10}",
-                    trunc(&iface.name, name_w),
+                    iface.name,
                     state,
-                    trunc(&iface.mac, 17),
+                    iface.mac,
                     iface.mtu,
-                    trunc(&v4, 24),
-                    trunc(&v6, 24),
+                    v4,
+                    v6,
                     crate::netinfo::format_bytes(iface.rx_bytes),
                     crate::netinfo::format_bytes(iface.tx_bytes),
                 );
@@ -117,10 +102,7 @@ pub fn render(frame: &mut Frame, area: Rect, app: &mut App) {
             for (idx, port) in snap.ports.iter().enumerate() {
                 let text = format!(
                     "{:<6} {:<6} {:<40} {}",
-                    port.port,
-                    trunc(&port.proto, 6),
-                    trunc(&port.bind, 40),
-                    trunc(&port.process, width.saturating_sub(58)),
+                    port.port, port.proto, port.bind, port.process,
                 );
                 let style = if idx == selected {
                     theme::selected()
@@ -142,7 +124,7 @@ pub fn render(frame: &mut Frame, area: Rect, app: &mut App) {
             for (idx, remote) in snap.remotes.iter().enumerate() {
                 let text = format!(
                     "{:<40} {:>6} {:>5} {:>8} {:>9}  {}",
-                    trunc(&remote.ip, 40),
+                    remote.ip,
                     remote.total,
                     remote.established,
                     remote.syn_recv,
@@ -174,9 +156,9 @@ pub fn render(frame: &mut Frame, area: Rect, app: &mut App) {
                 let text = format!(
                     "{:<4} {:<8} {:<34} {:<34} {}",
                     rule.num,
-                    trunc(&rule.action, 8),
-                    trunc(&rule.to, 34),
-                    trunc(&rule.from, 34),
+                    rule.action,
+                    rule.to,
+                    rule.from,
                     rule.port()
                         .map(|p| format!("port {}", p))
                         .unwrap_or_default(),
@@ -211,11 +193,7 @@ pub fn render(frame: &mut Frame, area: Rect, app: &mut App) {
                 let result = if login.accepted { "OK" } else { "FAIL" };
                 let text = format!(
                     "{:<4} {:<19} {:<16} {:<39} {}",
-                    result,
-                    trunc(&login.time, 19),
-                    trunc(&login.user, 16),
-                    trunc(&login.source_ip, 39),
-                    trunc(&login.method, width.saturating_sub(82)),
+                    result, login.time, login.user, login.source_ip, login.method,
                 );
                 let style = if idx == selected {
                     theme::selected()
@@ -237,22 +215,46 @@ pub fn render(frame: &mut Frame, area: Rect, app: &mut App) {
     };
 
     let inner_h = inner.height as usize;
-    let header_lines: Vec<&str> = table.header.lines().collect();
-    for h in &header_lines {
-        lines.push(Line::from(Span::styled(h.to_string(), theme::bold())));
+    let mut header: Vec<Line> = Vec::new();
+    for h in table.header.lines() {
+        for part in crate::tui::widgets::wrap_text(h, width) {
+            header.push(Line::from(Span::styled(part, theme::bold())));
+        }
     }
-    let presets_row = subview == 3 && inner_h > header_lines.len() + 2;
-    let reserved = header_lines.len() + usize::from(presets_row);
+    let presets_row = subview == 3 && inner_h > header.len() + 2;
+    let reserved = header.len() + usize::from(presets_row);
     let view_rows = inner_h.saturating_sub(reserved).max(1);
-    let body_len = table.lines.len();
-    let max_scroll = body_len.saturating_sub(view_rows);
+    // Every entry becomes one or more visual lines; hit rects span them all.
+    let mut visual: Vec<(usize, Line)> = Vec::new();
+    for (idx, (text, style)) in table.lines.iter().enumerate() {
+        for (i, part) in crate::tui::widgets::wrap_text(text, width.saturating_sub(2).max(1))
+            .into_iter()
+            .enumerate()
+        {
+            let text = if i == 0 { part } else { format!("  {}", part) };
+            visual.push((idx, Line::from(Span::styled(text, *style))));
+        }
+    }
+    let max_scroll = visual.len().saturating_sub(view_rows);
+    let mut spans_by_entry: Vec<(usize, usize, usize)> = Vec::new();
+    for (pos, (idx, _)) in visual.iter().enumerate() {
+        match spans_by_entry.last_mut() {
+            Some(last) if last.0 == *idx => last.2 += 1,
+            _ => spans_by_entry.push((*idx, pos, 1)),
+        }
+    }
     // Keep the viewport where the user scrolled it unless the selection moved.
     if app.network.last_selected != selected {
+        let (sel_start, sel_h) = spans_by_entry
+            .iter()
+            .find(|(idx, _, _)| *idx == selected)
+            .map(|(_, start, h)| (*start, *h))
+            .unwrap_or((0, 1));
         let mut s = app.network.scroll;
-        if selected < s {
-            s = selected;
-        } else if selected >= s + view_rows {
-            s = selected + 1 - view_rows;
+        if sel_start < s {
+            s = sel_start;
+        } else if sel_start + sel_h > s + view_rows {
+            s = (sel_start + sel_h).saturating_sub(view_rows);
         }
         app.network.scroll = s.min(max_scroll);
         app.network.last_selected = selected;
@@ -261,31 +263,32 @@ pub fn render(frame: &mut Frame, area: Rect, app: &mut App) {
     let offset = app.network.scroll;
     app.scroll_max.insert(ScrollArea::Network, max_scroll);
     app.hitmap.add_scroll(inner, ScrollArea::Network);
-    if body_len == 0 {
+    for (idx, entry_start, h) in spans_by_entry {
+        let from = entry_start.max(offset);
+        let to = (entry_start + h).min(offset + view_rows);
+        if from < to {
+            app.hitmap.add(
+                Rect::new(
+                    inner.x,
+                    inner.y + header.len() as u16 + (from - offset) as u16,
+                    inner.width,
+                    (to - from) as u16,
+                ),
+                HitAction::NetworkRow(idx),
+            );
+        }
+    }
+    lines.extend(header);
+    if visual.is_empty() {
         lines.push(Line::from(Span::styled("(no entries)", theme::muted())));
     } else {
-        let mut rel = 0u16;
-        for (idx, (text, style)) in table
-            .lines
-            .into_iter()
-            .enumerate()
-            .skip(offset)
-            .take(view_rows)
-        {
-            lines.push(Line::from(Span::styled(text, style)));
-            if idx < body_len {
-                app.hitmap.add(
-                    Rect::new(
-                        inner.x,
-                        inner.y + header_lines.len() as u16 + rel,
-                        inner.width,
-                        1,
-                    ),
-                    HitAction::NetworkRow(idx),
-                );
-            }
-            rel = rel.saturating_add(1);
-        }
+        lines.extend(
+            visual
+                .into_iter()
+                .skip(offset)
+                .take(view_rows)
+                .map(|(_, l)| l),
+        );
     }
     if presets_row {
         let y = inner.y + inner.height.saturating_sub(1);

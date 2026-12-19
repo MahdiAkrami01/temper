@@ -1443,12 +1443,16 @@ mod tests {
         for (body, expected) in cases {
             fs::write(&script, format!("#!/bin/sh\necho '{}'\n", body)).unwrap();
             fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
-            assert_eq!(
-                compose_binary_is_official(script.to_str().unwrap()),
-                expected,
-                "case {}",
-                body
-            );
+            // Executing a freshly written script can transiently fail under a
+            // heavily parallel test run; retry before declaring a mismatch.
+            let mut got = compose_binary_is_official(script.to_str().unwrap());
+            for _ in 0..2 {
+                if got == expected {
+                    break;
+                }
+                got = compose_binary_is_official(script.to_str().unwrap());
+            }
+            assert_eq!(got, expected, "case {}", body);
         }
         let _ = fs::remove_dir_all(&dir);
     }

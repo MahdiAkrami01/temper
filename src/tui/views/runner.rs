@@ -143,7 +143,29 @@ pub fn render(frame: &mut Frame, area: Rect, app: &mut App) {
     if view_h == 0 {
         return;
     }
-    let max_start = r.logs.len().saturating_sub(view_h);
+    let mut visual: Vec<Line> = Vec::new();
+    if r.logs.is_empty() {
+        visual.push(Line::from(Span::styled(
+            "Waiting for module output...",
+            theme::muted(),
+        )));
+    } else {
+        for (level, text) in &r.logs {
+            let prefix = match level {
+                LogLevel::Debug => "  · ",
+                LogLevel::Section => "── ",
+                _ => "  ",
+            };
+            let style = log_style(*level);
+            for part in crate::tui::widgets::wrap_text(
+                &format!("{}{}", prefix, text),
+                log_inner.width as usize,
+            ) {
+                visual.push(Line::from(Span::styled(part, style)));
+            }
+        }
+    }
+    let max_start = visual.len().saturating_sub(view_h);
     app.scroll_max.insert(ScrollArea::Runner, max_start);
     app.hitmap.add_scroll(log_inner, ScrollArea::Runner);
     let start = if r.auto_scroll {
@@ -151,24 +173,6 @@ pub fn render(frame: &mut Frame, area: Rect, app: &mut App) {
     } else {
         r.log_scroll.min(max_start)
     };
-    let mut lines: Vec<Line> = Vec::new();
-    if r.logs.is_empty() {
-        lines.push(Line::from(Span::styled(
-            " Waiting for module output...",
-            theme::muted(),
-        )));
-    } else {
-        for (level, text) in r.logs.iter().skip(start).take(view_h) {
-            let prefix = match level {
-                LogLevel::Debug => "  · ",
-                LogLevel::Section => "── ",
-                _ => "  ",
-            };
-            lines.push(Line::from(Span::styled(
-                format!("{}{}", prefix, text),
-                log_style(*level),
-            )));
-        }
-    }
+    let lines: Vec<Line> = visual.into_iter().skip(start).take(view_h).collect();
     frame.render_widget(Paragraph::new(lines).style(theme::base()), log_inner);
 }

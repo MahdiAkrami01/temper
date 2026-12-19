@@ -196,14 +196,7 @@ impl SystemDashboard {
         let os = env.os_label();
         let kernel = crate::sys::kernel_release();
         let arch = format!("{} ({})", env.arch, env.arch_raw);
-        let cpu_full = crate::sys::cpu_model();
-        let cpu: String = if cpu_full.chars().count() > 24 {
-            let mut s: String = cpu_full.chars().take(23).collect();
-            s.push('…');
-            s
-        } else {
-            cpu_full
-        };
+        let cpu = crate::sys::cpu_model();
         let hostname = crate::sys::hostname();
         let uptime = fs::read_to_string("/proc/uptime")
             .ok()
@@ -273,18 +266,6 @@ fn card_block(title: &str, color: Style, border: Style) -> Block<'static> {
         .border_style(border)
         .style(theme::base())
         .title(Span::styled(format!(" {} ", title), color))
-}
-
-fn trunc(text: &str, max: usize) -> String {
-    if text.chars().count() <= max {
-        text.to_string()
-    } else if max <= 1 {
-        "…".into()
-    } else {
-        let mut s: String = text.chars().take(max - 1).collect();
-        s.push('…');
-        s
-    }
 }
 
 fn status_style(color: ratatui::style::Color) -> Style {
@@ -362,11 +343,11 @@ fn render_overview(frame: &mut Frame, area: Rect, app: &mut App) {
             ("Firewall", data.firewall.clone()),
         ];
         for (label, value) in rows {
-            let max = inner.width.saturating_sub(label.len() as u16 + 3) as usize;
-            lines.push(Line::from(vec![
-                Span::styled(format!("{:<14} ", label), theme::accent()),
-                Span::styled(trunc(&value, max), theme::base()),
-            ]));
+            lines.extend(crate::tui::widgets::value_lines(
+                &format!("{:<14}", label),
+                &value,
+                inner.width as usize,
+            ));
         }
         let max_scroll = lines.len().saturating_sub(inner.height as usize);
         app.scroll_max.insert(ScrollArea::System, max_scroll);
@@ -391,7 +372,7 @@ fn render_overview(frame: &mut Frame, area: Rect, app: &mut App) {
     let hw_block = card_block("OS & Hardware", theme::accent(), app.content_border());
     let hw_inner = padded_inner(&hw_block, top[0]);
     frame.render_widget(hw_block, top[0]);
-    let w = hw_inner.width.saturating_sub(1) as usize;
+    let hw_width = hw_inner.width as usize;
     let hw_rows = [
         (
             "Distro",
@@ -409,23 +390,30 @@ fn render_overview(frame: &mut Frame, area: Rect, app: &mut App) {
             format!("{}  |  NTP: {}", data.timezone, data.ntp),
         ),
     ];
-    let mut hw_lines = Vec::new();
+    let mut hw_lines: Vec<Line> = Vec::new();
     for (label, value) in hw_rows {
-        let label_w = 15usize;
-        let value_w = w.saturating_sub(label_w + 2).max(4);
-        hw_lines.push(Line::from(vec![
-            Span::styled(format!("{:<label_w$}", label), theme::muted()),
-            Span::styled(trunc(&value, value_w), theme::base()),
-        ]));
+        hw_lines.extend(crate::tui::widgets::value_lines(
+            &format!("{:<15}", label),
+            &value,
+            hw_width,
+        ));
     }
-    frame.render_widget(Paragraph::new(hw_lines).style(theme::base()), hw_inner);
+    let hw_max = hw_lines.len().saturating_sub(hw_inner.height as usize);
+    app.scroll_max.insert(ScrollArea::DashboardHw, hw_max);
+    app.hitmap.add_scroll(hw_inner, ScrollArea::DashboardHw);
+    app.system_state.hw_scroll = app.system_state.hw_scroll.min(hw_max);
+    frame.render_widget(
+        Paragraph::new(hw_lines)
+            .style(theme::base())
+            .scroll((app.system_state.hw_scroll.min(u16::MAX as usize) as u16, 0)),
+        hw_inner,
+    );
 
     // Resources card with gauges — the same snapshot that feeds the telemetry
     // bar so both always show identical numbers.
     let res_block = card_block("Resources", theme::ok(), app.content_border());
     let res_inner = padded_inner(&res_block, top[1]);
     frame.render_widget(res_block, top[1]);
-    let res_w = res_inner.width as usize;
     let mem_pct = live.ram_pct.round().clamp(0.0, 100.0) as u16;
     let swap_pct = live.swap_pct.round().clamp(0.0, 100.0) as u16;
     let disk_pct = live.disk_pct.round().clamp(0.0, 100.0) as u16;
@@ -441,7 +429,7 @@ fn render_overview(frame: &mut Frame, area: Rect, app: &mut App) {
         Constraint::Min(0),
     ])
     .split(res_inner);
-    let ram_title = trunc(&live.ram_title(), res_w);
+    let ram_title = live.ram_title();
     frame.render_widget(
         Paragraph::new(Line::from(Span::styled(ram_title, theme::bold()))).style(theme::base()),
         rows[0],
@@ -457,7 +445,7 @@ fn render_overview(frame: &mut Frame, area: Rect, app: &mut App) {
             .style(theme::panel()),
         rows[1],
     );
-    let swap_title = trunc(&live.swap_title(), res_w);
+    let swap_title = live.swap_title();
     frame.render_widget(
         Paragraph::new(Line::from(Span::styled(
             swap_title,
@@ -483,7 +471,7 @@ fn render_overview(frame: &mut Frame, area: Rect, app: &mut App) {
             rows[4],
         );
     }
-    let disk_title = trunc(&live.disk_title(), res_w);
+    let disk_title = live.disk_title();
     frame.render_widget(
         Paragraph::new(Line::from(Span::styled(disk_title, theme::bold()))).style(theme::base()),
         rows[6],
@@ -504,28 +492,40 @@ fn render_overview(frame: &mut Frame, area: Rect, app: &mut App) {
     let net_block = card_block("Network & Access", theme::accent(), app.content_border());
     let net_inner = padded_inner(&net_block, outer[1]);
     frame.render_widget(net_block, outer[1]);
-    let nw = net_inner.width.saturating_sub(1) as usize;
-    let mut lines = Vec::new();
+    let nw = net_inner.width as usize;
+    let mut lines: Vec<Line> = Vec::new();
     let iface_text = if data.interfaces.is_empty() {
         "none detected".to_string()
     } else {
         data.interfaces.join("  |  ")
     };
-    lines.push(Line::from(vec![
-        Span::styled("Interfaces   ", theme::muted()),
-        Span::styled(trunc(&iface_text, nw.saturating_sub(14)), theme::base()),
-    ]));
-    lines.push(Line::from(vec![
-        Span::styled("SSH client   ", theme::muted()),
-        Span::styled(data.ssh_client_ip.clone(), theme::base()),
-        Span::styled("    Listening port: ", theme::muted()),
-        Span::styled(data.ssh_port.clone(), theme::bold()),
-    ]));
-    lines.push(Line::from(vec![
-        Span::styled("Firewall     ", theme::muted()),
-        Span::styled(trunc(&data.firewall, nw.saturating_sub(14)), theme::base()),
-    ]));
-    frame.render_widget(Paragraph::new(lines).style(theme::base()), net_inner);
+    for (label, value) in [
+        ("Interfaces", iface_text),
+        (
+            "SSH",
+            format!(
+                "client {}   listening port {}",
+                data.ssh_client_ip, data.ssh_port
+            ),
+        ),
+        ("Firewall", data.firewall.clone()),
+    ] {
+        lines.extend(crate::tui::widgets::value_lines(
+            &format!("{:<11}", label),
+            &value,
+            nw,
+        ));
+    }
+    let net_max = lines.len().saturating_sub(net_inner.height as usize);
+    app.scroll_max.insert(ScrollArea::DashboardNet, net_max);
+    app.hitmap.add_scroll(net_inner, ScrollArea::DashboardNet);
+    app.system_state.net_scroll = app.system_state.net_scroll.min(net_max);
+    frame.render_widget(
+        Paragraph::new(lines)
+            .style(theme::base())
+            .scroll((app.system_state.net_scroll.min(u16::MAX as usize) as u16, 0)),
+        net_inner,
+    );
 }
 
 fn render_processes(frame: &mut Frame, area: Rect, app: &mut App) {
@@ -539,42 +539,17 @@ fn render_processes(frame: &mut Frame, area: Rect, app: &mut App) {
         ));
     let inner = padded_inner(&block, area);
     frame.render_widget(block, area);
-    let width = inner.width.saturating_sub(1).max(1) as usize;
+    let width = inner.width as usize;
     let height = inner.height as usize;
-    let mut lines: Vec<Line> = Vec::new();
-    lines.push(Line::from(Span::styled(
+    let mut visual: Vec<Line> = vec![Line::from(Span::styled(
         if app.system_state.processes.is_empty() {
-            " Collecting process list…"
+            "Collecting process list…"
         } else {
             "PID    USER       CPU%  MEM%  RSS      COMMAND"
         },
         theme::bold(),
-    )));
-    let max_scroll = app
-        .system_state
-        .processes
-        .len()
-        .saturating_sub(height.saturating_sub(1));
-    app.scroll_max.insert(ScrollArea::Processes, max_scroll);
-    app.hitmap.add_scroll(inner, ScrollArea::Processes);
-    let scroll = app.system_state.scroll.min(max_scroll);
-    for proc in app
-        .system_state
-        .processes
-        .iter()
-        .skip(scroll)
-        .take(height.saturating_sub(1))
-    {
-        let cmd_w = width.saturating_sub(42).max(4);
-        let line = format!(
-            "{:<6} {:<10} {:>5.1} {:>5.1} {:>8} {}",
-            proc.pid,
-            trunc(&proc.user, 10),
-            proc.cpu_pct,
-            proc.mem_pct,
-            format_rss(proc.rss_kb),
-            trunc(&proc.command, cmd_w),
-        );
+    ))];
+    for proc in &app.system_state.processes {
         let style = if proc.cpu_pct >= 50.0 {
             theme::err()
         } else if proc.cpu_pct >= 15.0 {
@@ -582,8 +557,28 @@ fn render_processes(frame: &mut Frame, area: Rect, app: &mut App) {
         } else {
             theme::base()
         };
-        lines.push(Line::from(Span::styled(line, style)));
+        let text = format!(
+            "{:<6} {:<10} {:>5.1} {:>5.1} {:>8} {}",
+            proc.pid,
+            proc.user,
+            proc.cpu_pct,
+            proc.mem_pct,
+            format_rss(proc.rss_kb),
+            proc.command,
+        );
+        for (i, part) in crate::tui::widgets::wrap_text(&text, width.saturating_sub(2).max(1))
+            .into_iter()
+            .enumerate()
+        {
+            let text = if i == 0 { part } else { format!("  {}", part) };
+            visual.push(Line::from(Span::styled(text, style)));
+        }
     }
+    let max_scroll = visual.len().saturating_sub(height);
+    app.scroll_max.insert(ScrollArea::Processes, max_scroll);
+    app.hitmap.add_scroll(inner, ScrollArea::Processes);
+    let scroll = app.system_state.scroll.min(max_scroll);
+    let lines: Vec<Line> = visual.into_iter().skip(scroll).take(height).collect();
     frame.render_widget(Paragraph::new(lines).style(theme::base()), inner);
 }
 

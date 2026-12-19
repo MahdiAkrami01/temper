@@ -13,8 +13,11 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Clear, Paragraph, Wrap};
 use ratatui::Frame;
 use std::time::{SystemTime, UNIX_EPOCH};
-use unicode_width::UnicodeWidthStr;
+use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
+/// Wrap text to a terminal display width. Breaks on word boundaries when
+/// possible and falls back to character boundaries for long tokens (URLs,
+/// paths, hashes) so no content is ever dropped.
 pub fn wrap_text(text: &str, width: usize) -> Vec<String> {
     let width = width.max(1);
     let mut out = Vec::new();
@@ -24,16 +27,34 @@ pub fn wrap_text(text: &str, width: usize) -> Vec<String> {
             continue;
         }
         let mut current = String::new();
-        let mut count = 0usize;
+        let mut current_w = 0usize;
+        let mut last_space: Option<usize> = None;
         for ch in raw.chars() {
-            if count >= width {
-                out.push(std::mem::take(&mut current));
-                count = 0;
+            let ch_w = UnicodeWidthChar::width(ch).unwrap_or(0);
+            if current_w + ch_w > width && !current.is_empty() {
+                if let Some(pos) = last_space {
+                    let rest = current.split_off(pos);
+                    if !current.is_empty() {
+                        out.push(current);
+                    }
+                    current = rest;
+                    current_w = UnicodeWidthStr::width(current.as_str());
+                    last_space = current.rfind(' ');
+                } else {
+                    out.push(std::mem::take(&mut current));
+                    current_w = 0;
+                    last_space = None;
+                }
             }
             current.push(ch);
-            count += 1;
+            current_w += ch_w;
+            if ch.is_whitespace() {
+                last_space = Some(current.len());
+            }
         }
-        out.push(current);
+        if !current.is_empty() {
+            out.push(current);
+        }
     }
     if out.is_empty() {
         out.push(String::new());
@@ -104,6 +125,71 @@ pub fn value_line(label: &str, value: &str, width: usize) -> Line<'static> {
     ])
 }
 
+fn highlight_line(line: Line<'static>) -> Line<'static> {
+    let text: String = line.spans.iter().map(|s| s.content.as_ref()).collect();
+    Line::from(Span::styled(text, theme::selected()))
+}
+
+fn value_lines_inner(label: &str, value: &str, width: usize, selected: bool) -> Vec<Line<'static>> {
+    let width = width.max(1);
+    let label_w = display_width(label);
+    if label_w + 3 + display_width(value) <= width {
+        let line = value_line(label, value, width);
+        return vec![if selected { highlight_line(line) } else { line }];
+    }
+    // Very narrow (or a label that eats the row): show the label, then the
+    // value wrapped with a two-space hanging indent.
+    if width < 8 || label_w + 8 > width {
+        let mut lines: Vec<Line<'static>> = Vec::new();
+        for part in wrap_text(label, width) {
+            lines.push(Line::from(Span::styled(part, theme::muted())));
+        }
+        for part in wrap_text(value, width.saturating_sub(2).max(1)) {
+            lines.push(Line::from(Span::styled(
+                format!("  {}", part),
+                theme::base(),
+            )));
+        }
+        return lines
+            .into_iter()
+            .map(|l| if selected { highlight_line(l) } else { l })
+            .collect();
+    }
+    // Hanging layout: `Label ── first chunk`, continuation aligned to the
+    // value column so nothing is lost or ambiguously indented.
+    let value_col = label_w + 4;
+    let avail = width.saturating_sub(value_col).max(1);
+    let chunks = wrap_text(value, avail);
+    let mut lines = Vec::new();
+    for (idx, chunk) in chunks.into_iter().enumerate() {
+        let line = if idx == 0 {
+            Line::from(vec![
+                Span::styled(label.to_string(), theme::muted()),
+                Span::styled(" ── ", theme::border()),
+                Span::styled(chunk, theme::base()),
+            ])
+        } else {
+            Line::from(Span::styled(
+                format!("{}{}", " ".repeat(value_col), chunk),
+                theme::base(),
+            ))
+        };
+        lines.push(if selected { highlight_line(line) } else { line });
+    }
+    lines
+}
+
+/// `Label ──── Value` that wraps onto continuation lines instead of
+/// truncating the value with `…`.
+pub fn value_lines(label: &str, value: &str, width: usize) -> Vec<Line<'static>> {
+    value_lines_inner(label, value, width, false)
+}
+
+/// Selected/highlighted variant of [`value_lines`].
+pub fn value_lines_selected(label: &str, value: &str, width: usize) -> Vec<Line<'static>> {
+    value_lines_inner(label, value, width, true)
+}
+
 pub fn render_header(frame: &mut Frame, area: Rect, app: &mut App) {
     if area.width == 0 || area.height == 0 {
         return;
@@ -168,7 +254,15 @@ pub fn render_header(frame: &mut Frame, area: Rect, app: &mut App) {
         ));
         spans.push(Span::styled(" ", theme::base()));
     }
-    spans.push(Span::styled(about, theme::accent()));
+    let about_style = if app.section == Section::About {
+        Style::default()
+            .fg(theme::BG)
+            .bg(theme::ACCENT)
+            .add_modifier(Modifier::BOLD)
+    } else {
+        theme::accent()
+    };
+    spans.push(Span::styled(about, about_style));
     app.hitmap.add(
         Rect::new(
             inner.x + inner.width.saturating_sub(about_w as u16),
@@ -176,7 +270,7 @@ pub fn render_header(frame: &mut Frame, area: Rect, app: &mut App) {
             about_w as u16,
             1,
         ),
-        HitAction::Section(Section::About),
+        HitAction::ToggleAbout,
     );
     frame.render_widget(
         Paragraph::new(Line::from(spans)).style(theme::base()),
@@ -184,13 +278,13 @@ pub fn render_header(frame: &mut Frame, area: Rect, app: &mut App) {
     );
 }
 
-fn sidebar_child_text(g: crate::tui::glyphs::Glyphs, section: Section, last: bool) -> String {
+fn sidebar_child_prefix(g: crate::tui::glyphs::Glyphs, last: bool) -> String {
     let connector = if last {
         g.branch_last()
     } else {
         g.branch_mid()
     };
-    format!("  {} {}", connector, section.title())
+    format!("  {} ", connector)
 }
 
 pub fn render_sidebar(frame: &mut Frame, area: Rect, app: &mut App) {
@@ -291,21 +385,32 @@ pub fn render_sidebar(frame: &mut Frame, area: Rect, app: &mut App) {
                 .get(row_idx + 1)
                 .map(|(is_group, _, _)| *is_group)
                 .unwrap_or(true);
-            let text = sidebar_child_text(g, *section, last_child);
-            let text = truncate_width(&text, width);
             let active = *section == app.section;
-            let style = if cursor {
+            let title_style = if cursor {
                 theme::selected()
             } else if active {
                 if app.content_focused() {
-                    theme::selected()
-                } else {
                     theme::accent()
+                } else {
+                    theme::base()
                 }
             } else {
                 theme::base()
             };
-            lines.push(Line::from(Span::styled(text, style)));
+            let connector_style = if cursor {
+                theme::selected()
+            } else {
+                Style::default().fg(theme::ACCENT_DIM).bg(theme::BG)
+            };
+            let prefix = sidebar_child_prefix(g, last_child);
+            let title = truncate_width(
+                section.title(),
+                width.saturating_sub(display_width(&prefix)),
+            );
+            lines.push(Line::from(vec![
+                Span::styled(prefix, connector_style),
+                Span::styled(title, title_style),
+            ]));
             app.hitmap.add(
                 Rect::new(inner.x, y, inner.width, 1),
                 HitAction::Section(*section),
@@ -545,8 +650,14 @@ pub fn render_telemetry(frame: &mut Frame, area: Rect, app: &App) {
     push(cpu, level_style(snap.cpu_pct), &mut spans, &mut used);
     push(ram, level_style(snap.ram_pct), &mut spans, &mut used);
     push(disk, level_style(snap.disk_pct), &mut spans, &mut used);
-    push(load, theme::muted(), &mut spans, &mut used);
-    push(net, theme::muted(), &mut spans, &mut used);
+    // Prefer throughput over load when only one of the two fits.
+    let net_w = display_width(&net);
+    if used + sep_w + display_width(&load) + sep_w + net_w <= budget {
+        push(load, theme::muted(), &mut spans, &mut used);
+        push(net, theme::muted(), &mut spans, &mut used);
+    } else if !push(net, theme::muted(), &mut spans, &mut used) {
+        push(load, theme::muted(), &mut spans, &mut used);
+    }
 
     // One background color for every span plus the filler: no two-tone tail.
     if right_w > 0 && used < width {
@@ -607,10 +718,36 @@ fn draw_modal_block(
     inner
 }
 
-fn modal_shell(_frame: &mut Frame, area: Rect, app: &mut App) -> Rect {
+fn modal_shell(frame: &mut Frame, area: Rect, app: &mut App) -> Rect {
+    // Wipe whatever was behind the popup: only the modal card should remain.
+    frame.render_widget(Clear, area);
+    frame.render_widget(Block::default().style(theme::base()), area);
     app.hitmap
         .add(area, HitAction::FooterKey("Esc".to_string()));
     area
+}
+
+fn on_panel_line(line: Line<'static>) -> Line<'static> {
+    let spans: Vec<Span<'static>> = line
+        .spans
+        .into_iter()
+        .map(|span| {
+            let keep = matches!(
+                span.style.bg,
+                Some(bg) if bg == theme::SELECT_BG || bg == theme::ACCENT
+            );
+            if keep {
+                span
+            } else {
+                Span::styled(span.content, theme::on_panel(span.style))
+            }
+        })
+        .collect();
+    Line::from(spans).style(theme::on_panel(line.style))
+}
+
+fn on_panel_lines(lines: Vec<Line<'static>>) -> Vec<Line<'static>> {
+    lines.into_iter().map(on_panel_line).collect()
 }
 
 /// Make labelled fragments of a modal's hint line clickable. `buttons` maps
@@ -725,7 +862,7 @@ fn render_input(frame: &mut Frame, area: Rect, app: &mut App, modal: &crate::tui
         &[("Enter save", "Enter"), ("Esc cancel", "Esc")],
     );
     frame.render_widget(
-        Paragraph::new(lines)
+        Paragraph::new(on_panel_lines(lines))
             .style(theme::panel())
             .wrap(Wrap { trim: false }),
         inner,
@@ -825,7 +962,7 @@ fn render_select(
         }
     }
     frame.render_widget(
-        Paragraph::new(shown)
+        Paragraph::new(on_panel_lines(shown))
             .style(theme::panel())
             .wrap(Wrap { trim: false }),
         inner,
@@ -897,7 +1034,7 @@ fn render_presets(
         }
     }
     frame.render_widget(
-        Paragraph::new(lines)
+        Paragraph::new(on_panel_lines(lines))
             .style(theme::panel())
             .wrap(Wrap { trim: false }),
         inner,
@@ -954,7 +1091,7 @@ fn render_plan(frame: &mut Frame, area: Rect, app: &mut App, modal: &crate::tui:
         &[("Enter/y Run", "Enter"), ("Esc/b Back", "Esc")],
     );
     frame.render_widget(
-        Paragraph::new(lines)
+        Paragraph::new(on_panel_lines(lines))
             .style(theme::panel())
             .scroll((scroll, 0)),
         inner,
@@ -1074,7 +1211,7 @@ fn render_help(frame: &mut Frame, area: Rect, app: &mut App, modal: &crate::tui:
         &[("Esc / ? close help", "Esc")],
     );
     frame.render_widget(
-        Paragraph::new(lines)
+        Paragraph::new(on_panel_lines(lines))
             .style(theme::panel())
             .scroll((scroll, 0))
             .wrap(Wrap { trim: false }),
@@ -1121,7 +1258,7 @@ fn render_confirm(
         ],
     );
     frame.render_widget(
-        Paragraph::new(lines)
+        Paragraph::new(on_panel_lines(lines))
             .style(theme::panel())
             .scroll((scroll, 0)),
         inner,
@@ -1246,7 +1383,7 @@ fn render_ssh_guard(
         }
     }
     frame.render_widget(
-        Paragraph::new(lines)
+        Paragraph::new(on_panel_lines(lines))
             .style(theme::panel())
             .wrap(Wrap { trim: false }),
         inner,
@@ -1259,11 +1396,14 @@ fn render_packages(
     app: &mut App,
     modal: &crate::tui::app::PackagesModal,
 ) {
+    let rows = modal.rows();
     let width = area
         .width
         .saturating_sub(8)
         .clamp(area.width.min(54), area.width.min(92));
-    let height = area.height.saturating_sub(2).max(12);
+    let height = (rows.len() as u16 + 5)
+        .min(area.height.saturating_sub(4))
+        .max(10);
     let modal_rect = centered_rect(area, width.min(area.width), height.min(area.height));
     let inner = draw_modal_block(
         frame,
@@ -1273,7 +1413,6 @@ fn render_packages(
         app,
     );
     let inner_w = inner.width.saturating_sub(1).max(1) as usize;
-    let rows = modal.rows();
     let visible = inner.height.saturating_sub(3) as usize;
     let max_scroll = rows.len().saturating_sub(visible);
     app.scroll_max.insert(ScrollArea::Modal, max_scroll);
@@ -1442,7 +1581,10 @@ fn render_packages(
             );
         }
     }
-    frame.render_widget(Paragraph::new(lines).style(theme::panel()), body);
+    frame.render_widget(
+        Paragraph::new(on_panel_lines(lines)).style(theme::panel()),
+        body,
+    );
     let hint = Rect::new(
         inner.x,
         inner.y + inner.height.saturating_sub(2),
@@ -1466,9 +1608,12 @@ fn render_packages(
         },
     );
     frame.render_widget(
-        Paragraph::new(Line::from(Span::styled(hint_text, theme::dim())))
-            .style(theme::panel())
-            .wrap(Wrap { trim: false }),
+        Paragraph::new(Line::from(Span::styled(
+            hint_text,
+            theme::on_panel(theme::dim()),
+        )))
+        .style(theme::panel())
+        .wrap(Wrap { trim: false }),
         hint,
     );
 }
@@ -1484,7 +1629,9 @@ fn render_checklist(
         .width
         .saturating_sub(8)
         .clamp(area.width.min(54), area.width.min(92));
-    let height = area.height.saturating_sub(2).max(12);
+    let height = (entries.len() as u16 + 7)
+        .min(area.height.saturating_sub(4))
+        .max(9);
     let modal_rect = centered_rect(area, width.min(area.width), height.min(area.height));
     let inner = draw_modal_block(frame, modal_rect, modal.title(), theme::border_focus(), app);
     let inner_w = inner.width.saturating_sub(1).max(1) as usize;
@@ -1543,16 +1690,19 @@ fn render_checklist(
     }
     let list_rect = Rect::new(inner.x, inner.y, inner.width, list_h);
     app.hitmap.add_scroll(list_rect, ScrollArea::ChecklistList);
-    frame.render_widget(Paragraph::new(lines).style(theme::panel()), list_rect);
+    frame.render_widget(
+        Paragraph::new(on_panel_lines(lines)).style(theme::panel()),
+        list_rect,
+    );
     if let Some(entry) = entries.get(modal.cursor) {
         let desc_y = inner.y + inner.height.saturating_sub(3);
         let desc = format!("{} — {}", entry.label, entry.desc);
         let desc_w = inner.width.saturating_sub(1) as usize;
         frame.render_widget(
-            Paragraph::new(Line::from(Span::styled(
+            Paragraph::new(on_panel_line(Line::from(Span::styled(
                 truncate_width(&desc, desc_w),
                 theme::bold(),
-            )))
+            ))))
             .style(theme::panel()),
             Rect::new(inner.x, desc_y, inner.width, 1),
         );
@@ -1572,7 +1722,11 @@ fn render_checklist(
         &[("Esc close", "Esc")],
     );
     frame.render_widget(
-        Paragraph::new(Line::from(Span::styled(hint_text, theme::dim()))).style(theme::panel()),
+        Paragraph::new(Line::from(Span::styled(
+            hint_text,
+            theme::on_panel(theme::dim()),
+        )))
+        .style(theme::panel()),
         hint,
     );
 }
@@ -1583,11 +1737,14 @@ fn render_commands(
     app: &mut App,
     modal: &crate::tui::app::CommandModal,
 ) {
+    let filtered = modal.filtered();
     let width = area
         .width
         .saturating_sub(8)
         .clamp(area.width.min(56), area.width.min(92));
-    let height = area.height.saturating_sub(4).max(12);
+    let height = (filtered.len() as u16 + 6)
+        .min(area.height.saturating_sub(4))
+        .max(10);
     let modal_rect = centered_rect(area, width.min(area.width), height.min(area.height));
     let inner = draw_modal_block(
         frame,
@@ -1618,7 +1775,6 @@ fn render_commands(
         "─".repeat(inner_w),
         theme::border(),
     )));
-    let filtered = modal.filtered();
     let visible = inner.height.saturating_sub(4) as usize;
     let max_scroll = filtered.len().saturating_sub(visible);
     app.scroll_max.insert(ScrollArea::Modal, max_scroll);
@@ -1673,7 +1829,10 @@ fn render_commands(
             );
         }
     }
-    frame.render_widget(Paragraph::new(lines).style(theme::panel()), inner);
+    frame.render_widget(
+        Paragraph::new(on_panel_lines(lines)).style(theme::panel()),
+        inner,
+    );
 }
 
 #[cfg(test)]
@@ -1737,10 +1896,8 @@ mod tests {
     #[test]
     fn sidebar_tree_uses_indented_connectors() {
         let g = Glyphs { utf8: true };
-        let mid = sidebar_child_text(g, Section::Setup, false);
-        assert!(mid.starts_with("  ├─ "), "{mid}");
-        let last = sidebar_child_text(g, Section::Processes, true);
-        assert!(last.starts_with("  └─ "), "{last}");
+        assert_eq!(sidebar_child_prefix(g, false), "  ├─ ");
+        assert_eq!(sidebar_child_prefix(g, true), "  └─ ");
     }
 
     #[test]
@@ -1878,10 +2035,7 @@ mod tests {
         // The header About entry is clickable through the hit map.
         let about_w = display_width("[i] About") as u16;
         let about_x = 2 + (90 - 4) - about_w;
-        assert_eq!(
-            app.hitmap.hit(about_x, 1),
-            Some(&HitAction::Section(Section::About))
-        );
+        assert_eq!(app.hitmap.hit(about_x, 1), Some(&HitAction::ToggleAbout));
 
         terminal
             .draw(|f| {
@@ -1918,5 +2072,161 @@ mod tests {
         assert!(!crate::tui::app::SIDEBAR_GROUPS
             .iter()
             .any(|(_, sections)| sections.contains(&Section::About)));
+    }
+    #[test]
+    fn wrap_text_uses_display_width_and_loses_nothing() {
+        let text = "alpha beta gamma delta-epsilon-zeta-eta-theta";
+        let lines = wrap_text(text, 12);
+        assert!(lines.len() > 1);
+        for line in &lines {
+            assert!(display_width(line) <= 12, "{line:?}");
+        }
+        let kept: String = lines.iter().flat_map(|l| l.chars()).collect();
+        assert_eq!(kept, text);
+        // Wide glyphs count as two cells.
+        let wide = wrap_text("漢字漢字漢字", 4);
+        assert!(wide.iter().all(|l| display_width(l) <= 4), "{wide:?}");
+        // A long token with no spaces splits at char boundaries, not lost.
+        let url = format!("https://example.com/{}", "a".repeat(80));
+        let parts = wrap_text(&url, 20);
+        assert!(parts.iter().all(|l| display_width(l) <= 20));
+        assert_eq!(parts.concat(), url);
+    }
+
+    #[test]
+    fn value_lines_wrap_without_ellipsis() {
+        let value = format!("very-long-value-{}", "x".repeat(120));
+        let lines = value_lines("Label", &value, 40);
+        assert!(lines.len() > 1);
+        let text: String = lines
+            .iter()
+            .flat_map(|l| l.spans.iter().map(|s| s.content.as_ref()))
+            .collect();
+        assert!(!text.contains('…'), "{text}");
+        assert!(lines.iter().all(|l| line_width(l) <= 40));
+        let kept: String = text
+            .chars()
+            .filter(|c| !c.is_whitespace() && *c != '─')
+            .collect();
+        let want: String = format!("Label{}", value)
+            .chars()
+            .filter(|c| !c.is_whitespace())
+            .collect();
+        assert_eq!(kept, want);
+        let selected = value_lines_selected("Label", &value, 40);
+        assert!(selected
+            .iter()
+            .all(|l| l.spans.iter().all(|s| s.style.bg == Some(theme::SELECT_BG))));
+    }
+
+    #[test]
+    fn modal_lines_use_one_panel_background() {
+        let line = Line::from(vec![
+            Span::styled("plain", theme::base()),
+            Span::styled("active", theme::selected()),
+            Span::styled("cursor", Style::default().bg(theme::ACCENT)),
+        ]);
+        let out = on_panel_line(line);
+        assert_eq!(out.spans[0].style.bg, Some(theme::PANEL_BG));
+        assert_eq!(out.spans[1].style.bg, Some(theme::SELECT_BG));
+        assert_eq!(out.spans[2].style.bg, Some(theme::ACCENT));
+    }
+
+    #[test]
+    fn modal_backdrop_clears_previous_view() {
+        use ratatui::backend::TestBackend;
+        use ratatui::Terminal;
+
+        let mut app = test_app();
+        let backend = TestBackend::new(80, 24);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal
+            .draw(|f| {
+                f.render_widget(
+                    Paragraph::new(Span::styled("LEAKING BACKGROUND TEXT", theme::base())),
+                    f.area(),
+                );
+            })
+            .unwrap();
+        app.overlay = Some(Overlay::Help(crate::tui::app::HelpModal::default()));
+        terminal
+            .draw(|f| {
+                render_overlay(f, f.area(), &mut app);
+            })
+            .unwrap();
+        let text: String = terminal
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|c| c.symbol())
+            .collect();
+        assert!(!text.contains("LEAKING"), "{text}");
+        assert!(text.contains("Keybindings Help"), "{text}");
+        // Interior text rows sit on one seamless PANEL_BG surface.
+        let width = terminal.backend().buffer().area.width as usize;
+        let rows: Vec<Vec<&ratatui::buffer::Cell>> = terminal
+            .backend()
+            .buffer()
+            .content()
+            .chunks(width)
+            .map(|r| r.iter().collect())
+            .collect();
+        let row = rows
+            .iter()
+            .find(|r| {
+                r.iter()
+                    .map(|c| c.symbol())
+                    .collect::<String>()
+                    .contains("GLOBAL")
+            })
+            .expect("help content row");
+        assert!(
+            row.iter()
+                .filter(|c| c.symbol().chars().any(|ch| ch.is_alphanumeric()))
+                .all(|c| c.bg == theme::PANEL_BG),
+            "patchy modal background"
+        );
+    }
+
+    #[test]
+    fn about_toggles_back_to_previous_section_and_focus() {
+        let mut app = test_app();
+        app.switch_section(Section::Logs);
+        app.toggle_about();
+        assert_eq!(app.section, Section::About);
+        app.toggle_about();
+        assert_eq!(app.section, Section::Logs);
+        assert_eq!(app.nav_focus, NavFocus::Content);
+        // Esc on About restores the page too.
+        app.switch_section(Section::Setup);
+        app.toggle_about();
+        app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        assert_eq!(app.section, Section::Setup);
+        // Sidebar focus is preserved across the toggle as well.
+        app.focus_sidebar();
+        app.toggle_about();
+        app.toggle_about();
+        assert_eq!(app.nav_focus, NavFocus::Sidebar);
+    }
+
+    #[test]
+    fn quick_space_activates_selected_field() {
+        let mut app = test_app();
+        app.switch_section(Section::HostTime);
+        app.handle_key(KeyEvent::new(KeyCode::Char(' '), KeyModifiers::NONE));
+        match &app.overlay {
+            Some(Overlay::Input(modal)) => assert_eq!(modal.key, "quick:hostname"),
+            other => panic!("expected the hostname editor, got {other:?}"),
+        }
+    }
+    #[test]
+    fn dismissing_overlay_keeps_previous_focus() {
+        let mut app = test_app();
+        assert_eq!(app.nav_focus, NavFocus::Sidebar);
+        app.overlay = Some(Overlay::Help(crate::tui::app::HelpModal::default()));
+        app.handle_hit(HitAction::FooterKey("Esc".to_string()));
+        assert!(app.overlay.is_none());
+        assert_eq!(app.nav_focus, NavFocus::Sidebar);
     }
 }

@@ -10,7 +10,10 @@ use ratatui::layout::Rect;
 pub enum ScrollArea {
     Sidebar,
     System,
+    DashboardHw,
+    DashboardNet,
     Health,
+    About,
     Processes,
     SetupModules,
     SetupTree,
@@ -56,6 +59,7 @@ pub enum HitAction {
     OpenProxyTargets,
     OpenPackages,
     OpenPresets,
+    ToggleAbout,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

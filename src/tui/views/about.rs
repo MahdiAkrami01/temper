@@ -18,8 +18,6 @@ pub fn render(frame: &mut Frame, area: Rect, app: &mut App) {
         .title(Span::styled(" About ", theme::accent()));
     let inner = padded_inner(&block, area);
     frame.render_widget(block, area);
-    app.hitmap.add_scroll(inner, ScrollArea::ToolsBody);
-    app.scroll_max.insert(ScrollArea::ToolsBody, 0);
     let version = env!("CARGO_PKG_VERSION");
     let update_text = {
         let st = &app.tools.update;
@@ -35,63 +33,68 @@ pub fn render(frame: &mut Frame, area: Rect, app: &mut App) {
             "Press u to check GitHub releases for a newer version".to_string()
         }
     };
-    let kv = |label: &str, value: &str, width: usize| {
-        crate::tui::widgets::value_line(label, value, width)
-    };
-    let width = inner.width.saturating_sub(1) as usize;
-    let lines = vec![
+    let width = inner.width as usize;
+    let mut lines = vec![
         Line::from(Span::styled(
             format!("temper v{}", version),
             theme::accent(),
         )),
         Line::from(""),
-        kv("License", "GNU AGPLv3 (AGPL-3.0-or-later)", width),
-        kv("Repository", "https://github.com/MahdiAkrami01/temper", width),
-        kv(
-            "Updates",
-            &update_text,
-            width,
+    ];
+    for (label, value) in [
+        ("License", "GNU AGPLv3 (AGPL-3.0-or-later)".to_string()),
+        (
+            "Repository",
+            "https://github.com/MahdiAkrami01/temper".to_string(),
         ),
-        Line::from(""),
-        Line::from(Span::styled("Active paths", theme::accent())),
-        kv(
+        ("Updates", update_text),
+    ] {
+        lines.extend(crate::tui::widgets::value_lines(label, &value, width));
+    }
+    lines.push(Line::from(""));
+    lines.push(Line::from(Span::styled("Active paths", theme::accent())));
+    for (label, value) in [
+        (
             "Saved config",
-            &config::default_state_path().display().to_string(),
-            width,
+            config::default_state_path().display().to_string(),
         ),
-        kv(
+        (
             "Manifest",
-            &crate::manifest::manifest_path().display().to_string(),
-            width,
+            crate::manifest::manifest_path().display().to_string(),
         ),
-        kv(
+        (
             "Log file",
             if app.dry_run {
-                "${TMPDIR}/temper.<...>/temper-dry-run.log"
+                "${TMPDIR}/temper.<...>/temper-dry-run.log".to_string()
             } else {
-                "/var/log/temper.log"
+                "/var/log/temper.log".to_string()
             },
-            width,
         ),
-        kv("Backups", "/var/backups/temper-<timestamp>/", width),
-        kv(
+        ("Backups", "/var/backups/temper-<timestamp>/".to_string()),
+        (
             "Audit trail",
-            &crate::audit::default_path().display().to_string(),
-            width,
+            crate::audit::default_path().display().to_string(),
         ),
-        Line::from(""),
-        Line::from(Span::styled(
-            " u check updates   U install available update   F1 / i reopen About",
-            theme::accent(),
-        )),
-        Line::from(Span::styled(
-            " The temporary SSH rollback guard only exists while an SSH configuration change is unconfirmed.",
-            theme::dim(),
-        )),
-    ];
+    ] {
+        lines.extend(crate::tui::widgets::value_lines(label, &value, width));
+    }
+    lines.push(Line::from(""));
+    lines.push(Line::from(Span::styled(
+        "u check updates   U install available update   F1 / i toggle About",
+        theme::accent(),
+    )));
+    lines.push(Line::from(Span::styled(
+        "The temporary SSH rollback guard only exists while an SSH configuration change is unconfirmed.",
+        theme::dim(),
+    )));
+    let max_scroll = lines.len().saturating_sub(inner.height as usize);
+    app.scroll_max.insert(ScrollArea::About, max_scroll);
+    app.hitmap.add_scroll(inner, ScrollArea::About);
+    let scroll = app.about_scroll.min(max_scroll) as u16;
     frame.render_widget(
         Paragraph::new(lines)
             .style(theme::base())
+            .scroll((scroll, 0))
             .wrap(Wrap { trim: false }),
         inner,
     );

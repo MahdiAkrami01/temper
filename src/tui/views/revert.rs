@@ -24,10 +24,7 @@ pub fn render(frame: &mut Frame, area: Rect, app: &mut App) {
     app.scroll_max.insert(ScrollArea::ToolsBody, 0);
     let mut lines: Vec<Line> = Vec::new();
     let g = app.glyphs;
-    let highlight = |base: Line<'static>| -> Line<'static> {
-        let text: String = base.spans.iter().map(|s| s.content.as_ref()).collect();
-        Line::from(Span::styled(text, theme::selected()))
-    };
+    let width = inner.width as usize;
     for (idx, module) in MODULE_ORDER.iter().enumerate() {
         let selected = app.revert.selected[idx];
         let has_state = app.revert.module_states[idx];
@@ -44,15 +41,20 @@ pub fn render(frame: &mut Frame, area: Rect, app: &mut App) {
             "no managed files detected".to_string()
         };
         let label = format!("{} {}", mark, info.map(|i| i.short).unwrap_or(module));
-        let base = crate::tui::widgets::value_line(&label, &state, inner.width as usize);
-        let line = if focused { highlight(base) } else { base };
-        if lines.len() < inner.height as usize {
+        let row_lines = if focused {
+            crate::tui::widgets::value_lines_selected(&label, &state, width)
+        } else {
+            crate::tui::widgets::value_lines(&label, &state, width)
+        };
+        let start = lines.len();
+        if start < inner.height as usize {
+            let h = (row_lines.len() as u16).min(inner.height.saturating_sub(start as u16));
             app.hitmap.add(
-                Rect::new(inner.x, inner.y + lines.len() as u16, inner.width, 1),
+                Rect::new(inner.x, inner.y + start as u16, inner.width, h),
                 HitAction::RevertRow(idx),
             );
         }
-        lines.push(line);
+        lines.extend(row_lines);
     }
     let purge_focused = app.revert.index == MODULE_ORDER.len();
     let purge_mark = if app.revert.purge_packages {
@@ -66,22 +68,23 @@ pub fn render(frame: &mut Frame, area: Rect, app: &mut App) {
     } else {
         "OFF"
     };
-    let purge_base =
-        crate::tui::widgets::value_line(&purge_label, purge_value, inner.width as usize);
-    if lines.len() < inner.height as usize {
+    let purge_lines = if purge_focused {
+        crate::tui::widgets::value_lines_selected(&purge_label, purge_value, width)
+    } else {
+        crate::tui::widgets::value_lines(&purge_label, purge_value, width)
+    };
+    let start = lines.len();
+    if start < inner.height as usize {
+        let h = (purge_lines.len() as u16).min(inner.height.saturating_sub(start as u16));
         app.hitmap.add(
-            Rect::new(inner.x, inner.y + lines.len() as u16, inner.width, 1),
+            Rect::new(inner.x, inner.y + start as u16, inner.width, h),
             HitAction::RevertRow(MODULE_ORDER.len()),
         );
     }
-    lines.push(if purge_focused {
-        highlight(purge_base)
-    } else {
-        purge_base
-    });
+    lines.extend(purge_lines);
     lines.push(Line::from(""));
     lines.push(Line::from(Span::styled(
-        " ⚠ User accounts and home directories are never deleted automatically.",
+        "⚠ User accounts and home directories are never deleted automatically.",
         theme::warn(),
     )));
     frame.render_widget(Paragraph::new(lines).style(theme::base()), inner);
