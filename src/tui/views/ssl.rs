@@ -45,7 +45,7 @@ pub fn render(frame: &mut Frame, area: Rect, app: &mut App) {
         let message = if app.ssl_view.rx.is_some() {
             "Scanning Let's Encrypt, Caddy, Nginx and Apache certificate paths…"
         } else {
-            "No local certificates found. Press p to probe a remote host."
+            "No local certificates found."
         };
         frame.render_widget(
             Paragraph::new(Line::from(Span::styled(message, theme::muted()))).style(theme::base()),

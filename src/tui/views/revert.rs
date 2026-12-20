@@ -5,14 +5,14 @@ use crate::tui::app::App;
 use crate::tui::hitmap::{HitAction, ScrollArea};
 use crate::tui::meta;
 use crate::tui::theme;
-use crate::tui::widgets::padded_inner;
+use crate::tui::widgets::{padded_inner, render_action_bar};
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Paragraph};
 use ratatui::Frame;
 
 pub fn render(frame: &mut Frame, area: Rect, app: &mut App) {
-    let chunks = Layout::vertical([Constraint::Min(0), Constraint::Length(7)]).split(area);
+    let chunks = Layout::vertical([Constraint::Min(0), Constraint::Length(1)]).split(area);
     let block = Block::default()
         .borders(Borders::ALL)
         .border_style(app.content_border())
@@ -87,65 +87,20 @@ pub fn render(frame: &mut Frame, area: Rect, app: &mut App) {
         "⚠ User accounts and home directories are never deleted automatically.",
         theme::warn(),
     )));
+    lines.push(Line::from(Span::styled(
+        "Reverting restores files from the earliest manifest backup and removes temper-created files.",
+        theme::dim(),
+    )));
     frame.render_widget(Paragraph::new(lines).style(theme::base()), inner);
-
-    let action_block = Block::default()
-        .borders(Borders::ALL)
-        .border_style(theme::border())
-        .style(theme::panel())
-        .title(Span::styled(" Actions ", theme::bold()));
-    let action_inner = padded_inner(&action_block, chunks[1]);
-    frame.render_widget(action_block, chunks[1]);
-    for (line_idx, key) in [(0u16, "Space"), (1, "r"), (2, "u"), (3, "p")] {
-        let y = action_inner.y + line_idx;
-        if y < action_inner.y + action_inner.height {
-            app.hitmap.add(
-                Rect::new(action_inner.x, y, 9.min(action_inner.width), 1),
-                HitAction::FooterKey(key.to_string()),
-            );
-        }
-    }
-    let selected_count = app.revert.selected.iter().filter(|b| **b).count();
-    let actions = vec![
-        Line::from(vec![
-            Span::styled("[Space] ", theme::accent()),
-            Span::styled("Toggle the highlighted module or package purge option", theme::base()),
-        ]),
-        Line::from(vec![
-            Span::styled("[r]     ", theme::accent()),
-            Span::styled(
-                format!(
-                    "Review & Confirm Revert Plan ({} module(s) selected)",
-                    selected_count
-                ),
-                theme::base(),
-            ),
-        ]),
-        Line::from(vec![
-            Span::styled("[u]     ", theme::accent()),
-            Span::styled(
-                "Full Uninstall — revert everything and remove temper",
-                theme::warn(),
-            ),
-        ]),
-        Line::from(vec![
-            Span::styled("[p]     ", theme::accent()),
-            Span::styled(
-                format!(
-                    "Purge packages installed by temper: {}",
-                    if app.revert.purge_packages {
-                        "ON"
-                    } else {
-                        "OFF"
-                    }
-                ),
-                theme::base(),
-            ),
-        ]),
-        Line::from(Span::styled(
-            "Reverting restores files from the earliest manifest backup and removes temper-created files.",
-            theme::dim(),
-        )),
-    ];
-    frame.render_widget(Paragraph::new(actions).style(theme::panel()), action_inner);
+    render_action_bar(
+        frame,
+        chunks[1],
+        app,
+        &[
+            ("[Space] Toggle", "Space"),
+            ("[r] Revert", "r"),
+            ("[u] Uninstall", "u"),
+            ("[p] Purge packages", "p"),
+        ],
+    );
 }

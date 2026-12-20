@@ -1046,4 +1046,24 @@ mod tests {
         assert!(!text.contains("supersecret"), "{text}");
         assert!(!text.contains('…'), "{text}");
     }
+
+    #[test]
+    fn dns_fallback_shows_apply_action_and_unsaved_changes() {
+        let mut app = test_app();
+        app.switch_section(app::Section::DnsHosts);
+        app.dns_hosts.snapshot = Some(crate::dns::DnsSnapshot {
+            resolved_active: false,
+            backend: "/etc/resolv.conf".into(),
+            ..Default::default()
+        });
+        app.dns_hosts.resolv.nameservers = vec!["1.1.1.1".into()];
+        let text = frame_text(&mut app, 110, 30);
+        assert!(text.contains("[a] Apply"), "{text}");
+        assert!(!text.contains("Apply & Restart"), "{text}");
+        assert!(text.contains("● unsaved changes"), "{text}");
+
+        app.dns_hosts.loaded_resolv = app.dns_hosts.resolv.clone();
+        let text = frame_text(&mut app, 110, 30);
+        assert!(!text.contains("● unsaved changes"), "{text}");
+    }
 }

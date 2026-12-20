@@ -3,8 +3,8 @@
 use crate::tui::app::{App, ToolKind, QUICK_FIELDS};
 use crate::tui::hitmap::{HitAction, ScrollArea};
 use crate::tui::theme;
-use crate::tui::widgets::padded_inner;
-use ratatui::layout::Rect;
+use crate::tui::widgets::{padded_inner, render_action_bar};
+use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Paragraph};
 use ratatui::Frame;
@@ -207,8 +207,13 @@ pub fn render_cleanup(frame: &mut Frame, area: Rect, app: &mut App) {
         "Disk Cleanup"
     };
     let block = frame_block(title, app);
-    let inner = padded_inner(&block, area);
+    let outer = padded_inner(&block, area);
     frame.render_widget(block, area);
+    if outer.height == 0 || outer.width == 0 {
+        return;
+    }
+    let chunks = Layout::vertical([Constraint::Min(0), Constraint::Length(1)]).split(outer);
+    let inner = chunks[0];
     app.hitmap.add_scroll(inner, ScrollArea::ToolsBody);
     let width = inner.width as usize;
     let height = inner.height as usize;
@@ -241,10 +246,6 @@ pub fn render_cleanup(frame: &mut Frame, area: Rect, app: &mut App) {
     if let Some(msg) = &app.tools.cleanup.message {
         header.push(Line::from(Span::styled(msg.clone(), theme::ok())));
     }
-    header.push(Line::from(Span::styled(
-        "Space toggle • a all • n none • Enter review & apply • r rescan",
-        theme::dim(),
-    )));
     let header_rows = header.len();
     let mut content: Vec<(Option<usize>, Line)> = Vec::new();
     if plan.candidates.is_empty() {
@@ -345,6 +346,17 @@ pub fn render_cleanup(frame: &mut Frame, area: Rect, app: &mut App) {
         )
         .collect();
     frame.render_widget(Paragraph::new(lines).style(theme::base()), inner);
+    render_action_bar(
+        frame,
+        chunks[1],
+        app,
+        &[
+            ("[a] All", "a"),
+            ("[n] None", "n"),
+            ("[Enter] Clean", "Enter"),
+            ("[r] Rescan", "r"),
+        ],
+    );
 }
 
 pub fn render_vps(frame: &mut Frame, area: Rect, app: &mut App) {

@@ -115,7 +115,7 @@ Views:
 - `Setup`: modules on the left, settings tree on the right. `Space` toggles or
   cycles, `Enter` edits, `←`/`→`/`c` handle groups, `/` filters, `p` presets,
   `k` packages, `t` proxy targets, `R` resets a module, `r` opens the plan.
-- `Host`: hostname, timezone, NTP and admin password.
+- `Host`: hostname, timezone and NTP.
   `Space`/`Enter` edits the highlighted field, `s` syncs the clock, `r`
   refreshes the cached values. DNS and `/etc/hosts` live in `DNS & Hosts`.
 - `Users & Access`: accounts on the left, details and actions on the right.

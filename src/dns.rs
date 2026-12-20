@@ -437,15 +437,12 @@ pub fn apply_preset(cfg: &mut ResolvedConfig, idx: usize) {
         return;
     };
     if !preset.dns.is_empty() {
+        // Provider presets replace all DNS transport settings together so
+        // switching from DoT/DNSSEC back to plain DNS clears stale values.
         cfg.dns = preset.dns.to_string();
-    }
-    if !preset.dns_over_tls.is_empty() {
         cfg.dns_over_tls = preset.dns_over_tls.to_string();
-    }
-    if !preset.dnssec.is_empty() {
         cfg.dnssec = preset.dnssec.to_string();
-    }
-    if !preset.dns_stub_listener.is_empty() {
+    } else if !preset.dns_stub_listener.is_empty() {
         cfg.dns_stub_listener = preset.dns_stub_listener.to_string();
     }
 }
@@ -1029,9 +1026,49 @@ mod tests {
         apply_preset(&mut cfg, 2);
         assert_eq!(cfg.dnssec, "allow-downgrade");
         assert!(validate_config(&cfg).is_ok());
+        let before_toggle = (
+            cfg.dns.clone(),
+            cfg.dns_over_tls.clone(),
+            cfg.dnssec.clone(),
+        );
         apply_preset(&mut cfg, 5);
         assert_eq!(cfg.dns_stub_listener, "no");
+        assert_eq!(
+            (
+                cfg.dns.as_str(),
+                cfg.dns_over_tls.as_str(),
+                cfg.dnssec.as_str()
+            ),
+            (
+                before_toggle.0.as_str(),
+                before_toggle.1.as_str(),
+                before_toggle.2.as_str()
+            )
+        );
         assert!(validate_config(&cfg).is_ok());
+    }
+
+    #[test]
+    fn cloudflare_dot_to_plain_clears_dns_over_tls() {
+        let mut cfg = ResolvedConfig::default();
+        apply_preset(&mut cfg, 1);
+        assert_eq!(cfg.dns_over_tls, "yes");
+        apply_preset(&mut cfg, 0);
+        assert_eq!(cfg.dns, "1.1.1.1 1.0.0.1");
+        assert_eq!(cfg.dns_over_tls, "");
+        assert_eq!(cfg.dnssec, "");
+    }
+
+    #[test]
+    fn quad9_dot_to_cloudflare_clears_dns_over_tls_and_dnssec() {
+        let mut cfg = ResolvedConfig::default();
+        apply_preset(&mut cfg, 2);
+        assert_eq!(cfg.dns_over_tls, "yes");
+        assert_eq!(cfg.dnssec, "allow-downgrade");
+        apply_preset(&mut cfg, 0);
+        assert_eq!(cfg.dns_over_tls, "");
+        assert_eq!(cfg.dnssec, "");
+        assert_eq!(cfg.dns, "1.1.1.1 1.0.0.1");
     }
 
     #[test]

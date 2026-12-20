@@ -106,7 +106,12 @@ fn render_dns(frame: &mut Frame, area: Rect, app: &mut App) {
         "/etc/resolv.conf"
     };
     lines.push(Line::from(Span::styled(heading, theme::accent())));
-    if active && app.dns_hosts.resolved != app.dns_hosts.loaded {
+    let dirty = if active {
+        app.dns_hosts.resolved != app.dns_hosts.loaded
+    } else {
+        app.dns_hosts.resolv != app.dns_hosts.loaded_resolv
+    };
+    if dirty {
         lines.push(Line::from(Span::styled("● unsaved changes", theme::warn())));
     }
 
@@ -202,7 +207,6 @@ fn render_dns(frame: &mut Frame, area: Rect, app: &mut App) {
             chunks[1],
             app,
             &[
-                ("[Enter] Edit", "Enter"),
                 ("[a] Apply & Restart", "a"),
                 ("[P] Presets", "P"),
                 ("[F] Flush Cache", "F"),
@@ -214,11 +218,7 @@ fn render_dns(frame: &mut Frame, area: Rect, app: &mut App) {
             frame,
             chunks[1],
             app,
-            &[
-                ("[Enter] Edit", "Enter"),
-                ("[a] Apply & Restart", "a"),
-                ("[r] Refresh", "r"),
-            ],
+            &[("[a] Apply", "a"), ("[r] Refresh", "r")],
         );
     }
 }

@@ -57,26 +57,21 @@ pub fn render(frame: &mut Frame, area: Rect, app: &mut App) {
         theme::err()
     };
     let bar = crate::sys::metrics::bar(report.score as f32, 24);
-    let header = vec![
-        Line::from(vec![
-            Span::styled("Security Score: ", theme::accent()),
-            Span::styled(
-                format!("{} / {}", report.score, report.max_score),
-                score_style,
-            ),
-            Span::styled(format!("  {}", bar), score_style),
-        ]),
-        Line::from(Span::styled(
-            app.secaudit
-                .message
-                .clone()
-                .unwrap_or_else(|| "↑↓ select • f fix • r rescan".to_string()),
-            theme::muted(),
-        )),
-    ];
+    let mut header = vec![Line::from(vec![
+        Span::styled("Security Score: ", theme::accent()),
+        Span::styled(
+            format!("{} / {}", report.score, report.max_score),
+            score_style,
+        ),
+        Span::styled(format!("  {}", bar), score_style),
+    ])];
+    if let Some(message) = &app.secaudit.message {
+        header.push(Line::from(Span::styled(message.clone(), theme::muted())));
+    }
+    let header_h = header.len() as u16;
     frame.render_widget(
         Paragraph::new(header).style(theme::base()),
-        Rect::new(chunks[0].x, chunks[0].y, chunks[0].width, 2),
+        Rect::new(chunks[0].x, chunks[0].y, chunks[0].width, header_h),
     );
 
     let selected = app

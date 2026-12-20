@@ -144,7 +144,7 @@ pub fn render(frame: &mut Frame, area: Rect, app: &mut App) {
     }
     lines.push(Line::from(""));
     lines.push(Line::from(Span::styled(
-        format!("Collected at {}  ([r] refresh)", snap.collected),
+        format!("Collected at {}", snap.collected),
         theme::dim(),
     )));
 

@@ -1333,6 +1333,8 @@ pub struct DnsHostsState {
     pub loaded: crate::dns::ResolvedConfig,
     /// Edited `/etc/resolv.conf` fallback.
     pub resolv: crate::dns::ResolvConf,
+    /// On-disk `/etc/resolv.conf` fallback used to detect unsaved edits.
+    pub loaded_resolv: crate::dns::ResolvConf,
 }
 
 #[derive(Debug, Default)]
@@ -2061,6 +2063,8 @@ impl App {
             Ok(()) => {
                 if active {
                     self.dns_hosts.loaded = self.dns_hosts.resolved.clone();
+                } else {
+                    self.dns_hosts.loaded_resolv = self.dns_hosts.resolv.clone();
                 }
                 self.set_status("DNS configuration applied", StatusKind::Ok);
                 self.refresh_dns_hosts();
@@ -2690,7 +2694,7 @@ impl App {
                     key: format!("user-password:{}", acct.name),
                     env: None,
                     default: None,
-                    hint: Some("Enter applies with chpasswd over stdin.".into()),
+                    hint: None,
                 }));
             }
             1 => {
@@ -3009,7 +3013,7 @@ impl App {
             key: format!("stack-env:{}", idx),
             env: None,
             default: None,
-            hint: Some("Enter saves • Esc cancels".into()),
+            hint: None,
         }));
     }
 
@@ -3408,7 +3412,7 @@ impl App {
                     key: "sync-import".into(),
                     env: None,
                     default: None,
-                    hint: Some("A diff preview is shown before anything is applied.".into()),
+                    hint: None,
                 }));
             }
             _ => {}
@@ -3594,6 +3598,7 @@ impl App {
                     self.dns_hosts.resolved = snap.config.clone();
                     self.dns_hosts.loaded = snap.config.clone();
                     self.dns_hosts.resolv = snap.resolv_conf.clone();
+                    self.dns_hosts.loaded_resolv = snap.resolv_conf.clone();
                     self.dns_hosts.snapshot = Some(snap);
                     if !loaded.entries.is_empty() || self.dns_hosts.entries.is_empty() {
                         self.dns_hosts.entries = loaded.entries;

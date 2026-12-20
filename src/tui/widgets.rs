@@ -879,10 +879,10 @@ fn render_input(frame: &mut Frame, area: Rect, app: &mut App, modal: &crate::tui
         lines.push(Line::from(spans));
     }
     lines.push(Line::from(""));
-    let hint = "Enter save • Esc cancel • ←→/Home/End • Ctrl+A/E/U/K/W • Ctrl+←→ word";
+    let hint = "[Enter] Save    [Esc] Cancel";
     let hint_idx = lines.len();
     lines.push(Line::from(Span::styled(hint, theme::dim())));
-    let height = ((lines.len() as u16) + 2).max(10).min(area.height.max(1));
+    let height = ((lines.len() as u16) + 2).max(7).min(area.height.max(1));
     let modal_rect = centered_rect(area, width.min(area.width), height);
     let inner = draw_modal_block(frame, modal_rect, &modal.title, theme::border_focus(), app);
     register_hint_buttons(
@@ -890,7 +890,7 @@ fn render_input(frame: &mut Frame, area: Rect, app: &mut App, modal: &crate::tui
         inner,
         hint_idx,
         hint,
-        &[("Enter save", "Enter"), ("Esc cancel", "Esc")],
+        &[("[Enter] Save", "Enter"), ("[Esc] Cancel", "Esc")],
     );
     frame.render_widget(
         Paragraph::new(on_panel_lines(lines))
@@ -959,7 +959,7 @@ fn render_select(
         format!("Env: {}  •  Default: {}", modal.meta.env, default),
         theme::muted(),
     )));
-    let hint = "↑↓/click choose • Enter select • Esc cancel";
+    let hint = "[Enter] Select    [Esc] Cancel";
     let hint_idx = lines.len();
     lines.push(Line::from(Span::styled(hint, theme::dim())));
     let height = ((lines.len() as u16) + 2).max(10).min(area.height.max(1));
@@ -974,7 +974,7 @@ fn render_select(
         inner,
         hint_idx.saturating_sub(scroll),
         hint,
-        &[("Enter select", "Enter"), ("Esc cancel", "Esc")],
+        &[("[Enter] Select", "Enter"), ("[Esc] Cancel", "Esc")],
     );
     let shown: Vec<Line> = lines.into_iter().skip(scroll).collect();
     app.hitmap.add_scroll(inner, ScrollArea::SelectList);
@@ -1011,11 +1011,7 @@ fn render_presets(
         .saturating_sub(10)
         .clamp(area.width.min(56), area.width.min(84));
     let inner_w = width.saturating_sub(4).max(1) as usize;
-    let mut lines: Vec<Line> = vec![Line::from(Span::styled(
-        " Choose a quick starting point for the selected modules and safe overrides.",
-        theme::muted(),
-    ))];
-    lines.push(Line::from(""));
+    let mut lines: Vec<Line> = Vec::new();
     let mut offsets = Vec::new();
     for (idx, preset) in meta::PRESETS.iter().enumerate() {
         let selected = idx == modal.selected;
@@ -1041,7 +1037,7 @@ fn render_presets(
             )));
         }
     }
-    let hint = "↑↓/click choose • Enter apply • Esc cancel";
+    let hint = "[Enter] Apply    [Esc] Cancel";
     let hint_idx = lines.len();
     lines.push(Line::from(Span::styled(hint, theme::dim())));
     let height = ((lines.len() as u16) + 2).max(10).min(area.height.max(1));
@@ -1052,7 +1048,7 @@ fn render_presets(
         inner,
         hint_idx,
         hint,
-        &[("Enter apply", "Enter"), ("Esc cancel", "Esc")],
+        &[("[Enter] Apply", "Enter"), ("[Esc] Cancel", "Esc")],
     );
     app.hitmap.add_scroll(inner, ScrollArea::PresetsList);
     app.scroll_max.insert(ScrollArea::PresetsList, 0);
@@ -1083,11 +1079,7 @@ fn render_dns_presets(
         .saturating_sub(10)
         .clamp(area.width.min(56), area.width.min(84));
     let inner_w = width.saturating_sub(4).max(1) as usize;
-    let mut lines: Vec<Line> = vec![Line::from(Span::styled(
-        " Choose a DNS provider preset, then press [a] to apply & restart.",
-        theme::muted(),
-    ))];
-    lines.push(Line::from(""));
+    let mut lines: Vec<Line> = Vec::new();
     let mut offsets = Vec::new();
     for (idx, preset) in crate::dns::DNS_PRESETS.iter().enumerate() {
         let selected = idx == modal.selected;
@@ -1113,7 +1105,7 @@ fn render_dns_presets(
             )));
         }
     }
-    let hint = "↑↓/click choose • Enter select • Esc cancel";
+    let hint = "[Enter] Select    [Esc] Cancel";
     let hint_idx = lines.len();
     lines.push(Line::from(Span::styled(hint, theme::dim())));
     let height = ((lines.len() as u16) + 2).max(10).min(area.height.max(1));
@@ -1124,7 +1116,7 @@ fn render_dns_presets(
         inner,
         hint_idx,
         hint,
-        &[("Enter select", "Enter"), ("Esc cancel", "Esc")],
+        &[("[Enter] Select", "Enter"), ("[Esc] Cancel", "Esc")],
     );
     app.hitmap.add_scroll(inner, ScrollArea::PresetsList);
     app.scroll_max.insert(ScrollArea::PresetsList, 0);
@@ -1179,7 +1171,7 @@ fn render_plan(frame: &mut Frame, area: Rect, app: &mut App, modal: &crate::tui:
         }
     }
     lines.push(Line::from(""));
-    let hint = "Enter/y Run  •  Esc/b Back  •  ↑↓/PgUp/PgDn Scroll";
+    let hint = "[Enter] Run    [Esc] Back";
     let hint_idx = lines.len();
     lines.push(Line::from(Span::styled(hint, theme::accent())));
     let max_scroll = lines.len().saturating_sub(inner.height as usize);
@@ -1191,7 +1183,7 @@ fn render_plan(frame: &mut Frame, area: Rect, app: &mut App, modal: &crate::tui:
         inner,
         hint_idx.saturating_sub(scroll as usize),
         hint,
-        &[("Enter/y Run", "Enter"), ("Esc/b Back", "Esc")],
+        &[("[Enter] Run", "Enter"), ("[Esc] Back", "Esc")],
     );
     frame.render_widget(
         Paragraph::new(on_panel_lines(lines))
@@ -1268,7 +1260,7 @@ fn render_help(frame: &mut Frame, area: Rect, app: &mut App, modal: &crate::tui:
         "  TEMPER: Setup, Presets (export/import), Revert, State (Config|Manifest|Activity)",
         "  Host: ↑↓ select, Space/Enter edit, s sync clock, r refresh",
         "  Storage: ←/→ sub-tabs, ↑↓/PgUp/PgDn scroll; Cleanup uses Space/a/n/Enter/r",
-        "  DNS & Hosts: d edit DNS, a add host, e edit, x delete, r refresh",
+        "  DNS & Hosts: ←/→ DNS|Hosts; DNS: a apply, P presets, F flush, r refresh; Hosts: a add, e edit, x delete",
         "  Proxy: o ON, f OFF, u URL, n no_proxy, t targets, s scope",
         "  Users: Tab/←/→ panes, ↑↓ select, Enter action, s system accounts",
         "  Logs: ↑↓ source, Tab/→ viewer, s/f severity, / search, L live follow, Esc back",
@@ -1301,7 +1293,7 @@ fn render_help(frame: &mut Frame, area: Rect, app: &mut App, modal: &crate::tui:
         };
         lines.push(Line::from(Span::styled(raw, style)));
     }
-    let hint = "Esc / ? close help • ↑↓ scroll";
+    let hint = "[Esc] Close";
     let hint_idx = lines.len();
     lines.push(Line::from(Span::styled(hint, theme::dim())));
     let max_scroll = lines.len().saturating_sub(inner.height as usize);
@@ -1313,7 +1305,7 @@ fn render_help(frame: &mut Frame, area: Rect, app: &mut App, modal: &crate::tui:
         inner,
         hint_idx.saturating_sub(scroll as usize),
         hint,
-        &[("Esc / ? close help", "Esc")],
+        &[("[Esc] Close", "Esc")],
     );
     frame.render_widget(
         Paragraph::new(on_panel_lines(lines))
@@ -1351,12 +1343,12 @@ fn render_confirm(
         } else {
             app.glyphs.box_unchecked()
         };
-        let text = format!("{} Remove home directory (Space toggles)", mark);
+        let text = format!("{} Remove home directory", mark);
         home_hint = Some((lines.len(), text.clone()));
         lines.push(Line::from(Span::styled(text, theme::warn())));
     }
     lines.push(Line::from(""));
-    let hint = "[y / Enter] Confirm    [n / Esc] Cancel";
+    let hint = "[Enter] Confirm    [Esc] Cancel";
     let hint_idx = lines.len();
     lines.push(Line::from(Span::styled(hint, theme::accent())));
     let height = ((lines.len() as u16) + 2).max(8).min(area.height.max(1));
@@ -1371,10 +1363,7 @@ fn render_confirm(
         inner,
         hint_idx.saturating_sub(scroll as usize),
         hint,
-        &[
-            ("[y / Enter] Confirm", "Enter"),
-            ("[n / Esc] Cancel", "Esc"),
-        ],
+        &[("[Enter] Confirm", "Enter"), ("[Esc] Cancel", "Esc")],
     );
     if let Some((idx, text)) = home_hint {
         register_hint_buttons(
@@ -1453,7 +1442,7 @@ fn render_ssh_guard(
             lines.push(Line::from(""));
             hint_idx = Some(lines.len());
             lines.push(Line::from(Span::styled(
-                "[Enter / y] Confirm manually    [r] Rollback now",
+                "[Enter] Confirm    [r] Rollback",
                 theme::accent(),
             )));
         }
@@ -1465,10 +1454,7 @@ fn render_ssh_guard(
             )));
             lines.push(Line::from(""));
             hint_idx = Some(lines.len());
-            lines.push(Line::from(Span::styled(
-                "Press Enter to continue",
-                theme::dim(),
-            )));
+            lines.push(Line::from(Span::styled("[Enter] Close", theme::dim())));
         }
         SshGuardStatus::RolledBack => {
             lines.push(Line::from(Span::styled(
@@ -1480,10 +1466,7 @@ fn render_ssh_guard(
                 theme::muted(),
             )));
             hint_idx = Some(lines.len());
-            lines.push(Line::from(Span::styled(
-                "Press Enter to continue",
-                theme::dim(),
-            )));
+            lines.push(Line::from(Span::styled("[Enter] Close", theme::dim())));
         }
     }
     let height = ((lines.len() as u16) + 2).max(11).min(area.height.max(1));
@@ -1495,18 +1478,15 @@ fn render_ssh_guard(
                 app,
                 inner,
                 idx,
-                "[Enter / y] Confirm manually    [r] Rollback now",
-                &[
-                    ("[Enter / y] Confirm manually", "Enter"),
-                    ("[r] Rollback now", "r"),
-                ],
+                "[Enter] Confirm    [r] Rollback",
+                &[("[Enter] Confirm", "Enter"), ("[r] Rollback", "r")],
             ),
             _ => register_hint_buttons(
                 app,
                 inner,
                 idx,
-                "Press Enter to continue",
-                &[("Press Enter to continue", "Enter")],
+                "[Enter] Close",
+                &[("[Enter] Close", "Enter")],
             ),
         }
     }
@@ -1541,7 +1521,7 @@ fn render_packages(
         app,
     );
     let inner_w = inner.width.saturating_sub(1).max(1) as usize;
-    let visible = inner.height.saturating_sub(3) as usize;
+    let visible = inner.height.saturating_sub(2) as usize;
     let max_scroll = rows.len().saturating_sub(visible);
     app.scroll_max.insert(ScrollArea::Modal, max_scroll);
     app.scroll_max.insert(ScrollArea::PackageList, max_scroll);
@@ -1670,12 +1650,7 @@ fn render_packages(
                 } else {
                     g.branch_last()
                 };
-                let text = format!(
-                    "  {} {} {}  [custom]  (d remove)",
-                    connector,
-                    g.box_checked(),
-                    name
-                );
+                let text = format!("  {} {} {}  [custom]", connector, g.box_checked(), name);
                 (
                     text,
                     if focused {
@@ -1694,7 +1669,7 @@ fn render_packages(
         inner.x,
         inner.y,
         inner.width,
-        inner.height.saturating_sub(2),
+        inner.height.saturating_sub(1),
     );
     app.hitmap.add_scroll(body, ScrollArea::PackageList);
     for (line_y, (row_idx, add_custom)) in line_rows.iter().enumerate() {
@@ -1715,24 +1690,30 @@ fn render_packages(
     );
     let hint = Rect::new(
         inner.x,
-        inner.y + inner.height.saturating_sub(2),
+        inner.y + inner.height.saturating_sub(1),
         inner.width,
-        2,
+        1,
     );
     let hint_text = if modal.adding_custom {
-        "Type package name • Enter add • Esc cancel"
+        "[Enter] Add    [Esc] Cancel"
     } else {
-        "Space/click toggle • a all • n none • d remove custom • Space on + Add custom • Enter save • Esc cancel"
+        "[a] All  [n] None  [d] Remove  [Enter] Save  [Esc] Cancel"
     };
     register_hint_buttons(
         app,
         inner,
-        inner.height.saturating_sub(2) as usize,
+        inner.height.saturating_sub(1) as usize,
         hint_text,
         if modal.adding_custom {
-            &[("Enter add", "Enter"), ("Esc cancel", "Esc")]
+            &[("[Enter] Add", "Enter"), ("[Esc] Cancel", "Esc")]
         } else {
-            &[("Enter save", "Enter"), ("Esc cancel", "Esc")]
+            &[
+                ("[a] All", "a"),
+                ("[n] None", "n"),
+                ("[d] Remove", "d"),
+                ("[Enter] Save", "Enter"),
+                ("[Esc] Cancel", "Esc"),
+            ]
         },
     );
     frame.render_widget(
@@ -1841,13 +1822,13 @@ fn render_checklist(
         inner.width,
         1,
     );
-    let hint_text = "Space/Enter/click toggle • ↑↓ choose • Esc close";
+    let hint_text = "[Esc] Close";
     register_hint_buttons(
         app,
         inner,
         inner.height.saturating_sub(1) as usize,
         hint_text,
-        &[("Esc close", "Esc")],
+        &[("[Esc] Close", "Esc")],
     );
     frame.render_widget(
         Paragraph::new(Line::from(Span::styled(
@@ -2001,16 +1982,25 @@ fn render_service_wizard(
             chunks[1],
         );
     }
-    let hint = if modal.editing.is_some() {
-        "Enter apply field • Esc stop editing • [c] Create • [Esc] Cancel"
+    let (hint, buttons): (&str, [(&str, HitAction); 2]) = if modal.editing.is_some() {
+        (
+            "[Enter] Apply    [Esc] Done",
+            [
+                ("[Enter] Apply", HitAction::FooterKey("Enter".to_string())),
+                ("[Esc] Done", HitAction::FooterKey("Esc".to_string())),
+            ],
+        )
     } else {
-        "[Enter] edit/toggle • [c] Create • [Esc] Cancel"
+        (
+            "[c] Create    [Esc] Cancel",
+            [
+                ("[c] Create", HitAction::WizardCreate),
+                ("[Esc] Cancel", HitAction::FooterKey("Esc".to_string())),
+            ],
+        )
     };
     let hint_y = inner.y + inner.height - 1;
-    for (label, action) in [
-        ("[c] Create", HitAction::WizardCreate),
-        ("[Esc] Cancel", HitAction::FooterKey("Esc".to_string())),
-    ] {
+    for (label, action) in buttons {
         if let Some(pos) = hint.find(label) {
             app.hitmap.add(
                 Rect::new(
@@ -2100,7 +2090,7 @@ fn render_picker(frame: &mut Frame, area: Rect, app: &mut App, modal: &PickerMod
     if modal.items.is_empty() {
         all.push(Line::from(Span::styled(
             match modal.action {
-                PickerAction::Keys => "No keys yet. Press a to add one.",
+                PickerAction::Keys => "No keys yet.",
                 _ => "No entries available.",
             },
             theme::muted(),
@@ -2141,9 +2131,9 @@ fn render_picker(frame: &mut Frame, area: Rect, app: &mut App, modal: &PickerMod
         Rect::new(inner.x, inner.y, inner.width, view as u16),
     );
     let hint = match modal.action {
-        PickerAction::Groups => "Space toggle • a all • n none • Enter apply • Esc cancel",
-        PickerAction::Keys => "a add key • d remove selected • Esc close",
-        _ => "↑↓ choose • Enter apply • Esc cancel",
+        PickerAction::Groups => "[a] All  [n] None  [Enter] Apply  [Esc] Cancel",
+        PickerAction::Keys => "[a] Add  [d] Remove  [Esc] Close",
+        _ => "[Enter] Apply    [Esc] Cancel",
     };
     register_hint_buttons(
         app,
@@ -2152,16 +2142,17 @@ fn render_picker(frame: &mut Frame, area: Rect, app: &mut App, modal: &PickerMod
         hint,
         match modal.action {
             PickerAction::Groups => &[
-                ("Space toggle", "Space"),
-                ("Enter apply", "Enter"),
-                ("Esc cancel", "Esc"),
+                ("[a] All", "a"),
+                ("[n] None", "n"),
+                ("[Enter] Apply", "Enter"),
+                ("[Esc] Cancel", "Esc"),
             ],
             PickerAction::Keys => &[
-                ("a add key", "a"),
-                ("d remove selected", "d"),
-                ("Esc close", "Esc"),
+                ("[a] Add", "a"),
+                ("[d] Remove", "d"),
+                ("[Esc] Close", "Esc"),
             ],
-            _ => &[("Enter apply", "Enter"), ("Esc cancel", "Esc")],
+            _ => &[("[Enter] Apply", "Enter"), ("[Esc] Cancel", "Esc")],
         },
     );
     frame.render_widget(
@@ -2254,7 +2245,7 @@ fn render_commands(
             theme::muted(),
         )));
     }
-    let hint = "Type to filter • ↑↓ choose • Enter run • Esc close";
+    let hint = "[Enter] Run    [Esc] Close";
     let hint_idx = lines.len();
     lines.push(Line::from(Span::styled(hint, theme::dim())));
     register_hint_buttons(
@@ -2262,7 +2253,7 @@ fn render_commands(
         inner,
         hint_idx,
         hint,
-        &[("Enter run", "Enter"), ("Esc close", "Esc")],
+        &[("[Enter] Run", "Enter"), ("[Esc] Close", "Esc")],
     );
     for (idx, line_y) in hit_rows {
         if (line_y as u16) < inner.height {
@@ -2639,6 +2630,43 @@ mod tests {
                 .all(|c| c.bg == theme::PANEL_BG),
             "patchy modal background"
         );
+    }
+
+    #[test]
+    fn input_modal_renders_concise_clickable_hint() {
+        use ratatui::backend::TestBackend;
+        use ratatui::Terminal;
+
+        let mut app = test_app();
+        app.overlay = Some(Overlay::Input(crate::tui::app::InputModal {
+            title: "Edit value".into(),
+            prompt: "Value".into(),
+            input: crate::tui::widgets::input::TextInput::new("abc"),
+            masked: false,
+            multiline: false,
+            key: "test".into(),
+            env: None,
+            default: None,
+            hint: None,
+        }));
+        let backend = TestBackend::new(80, 20);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal
+            .draw(|f| {
+                render_overlay(f, f.area(), &mut app);
+            })
+            .unwrap();
+        let text: String = terminal
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|c| c.symbol())
+            .collect();
+        assert!(text.contains("[Enter] Save"), "{text}");
+        assert!(text.contains("[Esc] Cancel"), "{text}");
+        assert!(!text.contains("Home/End"), "{text}");
+        assert!(!text.contains("Ctrl+A/E/U/K/W"), "{text}");
     }
 
     #[test]

@@ -176,7 +176,7 @@ fn render_modules(frame: &mut Frame, area: Rect, app: &mut App) {
         let line = if app.setup.filter_editing {
             format!("/{}▏", app.setup.filter)
         } else {
-            format!("Filter: {} (Esc clear)", app.setup.filter)
+            format!("Filter: {}", app.setup.filter)
         };
         let style = if app.setup.filter_editing {
             theme::accent()

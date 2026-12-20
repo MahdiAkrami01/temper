@@ -1,0 +1,80 @@
+# temper — Project Rules, Architecture & Roadmap (Source of Truth)
+
+All contributors and coding agents MUST follow this file strictly across every phase.
+
+## 1. Core Identity & Non-Negotiable Constraints
+- **Deliverable:** Single static Linux musl binary (`amd64` & `arm64`) supporting Debian/Ubuntu (`apt`) and RHEL/Rocky/Alma/Fedora (`dnf`).
+- **License:** **GNU AGPLv3 (`AGPL-3.0-or-later`)** headers and `LICENSE` MUST remain intact everywhere.
+- **Public Copy (`README.md`):**
+  - Short and clean (~65–75 lines max), peer-to-peer tone, zero hype.
+  - **NEVER** mention Rust, Ratatui, or implementation libraries in `README.md` taglines, intros, or feature lists.
+  - Keep a prominent `> [!WARNING]` **Under heavy development (pre-1.0)** callout near the top until `v1.0.0`.
+  - Quick Start shows ONLY the single `curl | sudo sh` launcher command (no manual `--install`, `--update`, `wget`, or giant CLI walls — put all CLI/fleet/build docs in `docs/configuration.md`).
+  - Release badge MUST include `?include_prereleases&style=flat-square`.
+  - While pre-1.0, `README.md` launcher URL points to `https://raw.githubusercontent.com/MahdiAkrami01/temper/main/scripts/run.sh`.
+- **Commits:** Conventional Commits + Gitmoji, clean and human-crafted (no boilerplate AI spam).
+
+## 2. Versioning & Release Policy
+- **Pre-1.0 Track:** All versions before `v1.0.0` use `0.x` SemVer and MUST be published as GitHub **Pre-releases** (`.github/workflows/release.yml` auto-sets `--prerelease` for `v0.*` and `*-*`).
+- **Strict Pre-1.0 SemVer:** every feature pass uses `0.<minor>.0-pre.<n>`, milestone stabilization uses `0.<minor>.0`, and hotfixes use `0.<minor>.<patch>`.
+- **Auto-Push & Pre-Release Every Pass:** after the 4 mandatory checks pass and `dist/temper` is verified, commit on `main`, create the annotated tag `v<Cargo.toml version>` and push `main` plus the tag so GitHub Actions publishes the Pre-release.
+- **Hard Stability Gate:** **NEVER** bump to `1.0.0` or tag `v1.0.0` unless the maintainer explicitly instructs to freeze and release `v1.0.0`.
+- **Pre-Release Resolution:** Both `scripts/run.sh` and `src/selfupdate.rs` MUST fall back to GitHub API `/releases?per_page=1` whenever `/releases/latest` 404s or ignores pre-releases.
+
+## 3. UI/UX Standards (Web-Panel-Grade TUI)
+- **Fully Framed Geometry & Uniform Padding:** Every pane sits inside crisp borders/dividers — ZERO floating or unframed elements. Apply the shared `padded_inner()` helper (1 cell left/right when width allows) to every bordered pane and modal. No ad-hoc leading spaces: padding is the only source of horizontal inset.
+- **Top Header Bar (height 3):** `temper vX.Y.Z` + `[DRY-RUN]` (only when active) + active breadcrumb + accent Preset Badge (`🏷 <preset_name>` when `TEMPER_PRESET_NAME` is non-empty) + clickable `[i] About` (inverted accent pill while About is active). `OS • hostname` is NEVER rendered in the header.
+- **Bottom Telemetry Bar (height 3):** one framed `htop`-style strip. CPU, RAM and Disk use the exact same meter + compact value + percent shape; then Load and compact rates (`↓5.8K ↑2.7K`). `OS • hostname` is right-aligned on the same strip, and an active status toast replaces that right side until cleared. Every span (including filler) shares one background color — no two-tone tail. There is NO permanent keybinding/help row. `metrics::bar()` must always show a visible mark for a non-zero percentage.
+- **Left Sidebar:** Collapsible (`Ctrl+B` / click / `F2` focus), vertically scrollable, grouped under uppercase categories with real indented tree connectors (`▼ GROUP`, `├─ child`, `└─ child`). No decorative Unicode icons in sidebars, module lists, revert lists or the header brand: use color, weight and connectors for hierarchy. Starts focused on launch.
+- **Keyboard-First Navigation:** Startup focus is the Sidebar. `↑/↓` (and `j/k`) move across visible groups and children; `Space`/`Enter`/`←`/`→` collapse or expand groups and open children; `Enter`/`→`/`l` opens a child section and focuses Content. `F2`, `Shift+Tab` and `Ctrl+←` toggle Sidebar/Content. In Content, `Esc` returns to the Sidebar (Setup walks Tree → Modules → Sidebar; an active filter clears first), and `←` at the left edge returns to the Sidebar. `q` and `Ctrl+C` quit. The focused pane uses `border_focus()`; unfocused panes use `border()`.
+- **Toggleable About:** `[i] About` in the header, `F1` and `i` toggle About without losing the current screen. `about_return` remembers the exact `(Section, NavFocus)`; toggling again or pressing `Esc` restores it (fallback Dashboard) without resetting the previous view's scroll, selection or sub-view.
+- **Strict Sub-Tabs:** A sub-tab bar appears ONLY for the five cohesive multi-view sections: `Diagnostics` (`Health | Triage | Hardware`), `Storage` (`Disks | Swap | Cleanup`), `Ports` (`Listening | Connections`), `DNS & Hosts` (`DNS | Hosts`) and `State` (`Config | Manifest | Activity`). Every other section renders zero sub-tab rows.
+- **Columnar Logs & Unified Port Map:** Journal entries render as `DATE / PRIO / SERVICE / MESSAGE` with colored priority pills and wrapped messages (zero truncation). `Network -> Ports` correlates listening socket -> process/PID -> container -> firewall verdict, and Firewall rules show a `USED` badge (owner or `Unused`). `ufw` and `firewalld` are both first-class read/write backends, and the SSH/loopback/`$SSH_CLIENT` guards apply to both.
+- **Value-First Multi-Line Lists:** Use `Label ──── Value` rows (`value_lines`) with amber `●` when modified and `[✓]`/`[ ]` checkboxes. `wrap_text()` wraps by terminal display width, word-aware with char-boundary fallback for long tokens (URLs, paths, hashes). NEVER truncate readable content with `…` or `.take(width)`; only fixed 1-line header/telemetry chrome may truncate. Long values wrap onto hanging-indent continuation lines, `max_scroll` is computed from wrapped visual lines, and `HitMap` rects span every visual line of an entry. Descriptions belong only inside Edit/Enum/picker modals.
+- **Clean Modals:** Clear and fill the backdrop with solid `theme::base()` before drawing the centered card so nothing bleeds through behind it. Every non-selected modal span uses `PANEL_BG` (via `theme::on_panel`); only the highlighted row (`SELECT_BG`) and cursor cell (`ACCENT`) differ. Modal height fits its content. Clicking outside dismisses dismissible modals (never an active `SshGuard`), and every modal action hint is a `HitMap` button.
+- **Zero Tutorial Chrome:** Full keybindings live ONLY in the `?` Help overlay. Modals and views never show extra navigation/editing tutorials, scroll instructions, toggle hints or permanent keybinding help rows. Keep only compact, clickable domain action labels (`register_hint_buttons` / `render_action_bar`) while every shortcut continues to work silently.
+- **About & Self-Update:** About is not a sidebar group. It houses version, license, active paths and update check/install (`u`/`U`). Self-Update never lives in a generic Tools menu.
+- **Universal Mouse & Scroll (`HitMap`):** Every sidebar item, sub-tab, row, checkbox, tree arrow, modal button, hint button and footer keycap MUST be clickable; mouse wheel scrolls whichever pane is under the cursor (3 lines/tick, clamped, zero snap-back).
+- **Real `TextInput`:** UTF-8-safe cursor movement, `Ctrl+←/→` word jump, `Home/End`, `Ctrl+A/E/U/K/W`, bracketed paste at cursor, multiline support, horizontal scroll.
+- **Direct Interactive Controls:** Selectable lists (`Packages` with `[installed]` badges + `+ Add custom`, Proxy Targets, Firewall Presets, Cleanup, Revert) MUST use clickable checkboxes — NEVER raw comma-separated textboxes. Fixed choices use typed Radio Pickers. In Host & Time, `Space` activates the highlighted field (`s` triggers an immediate clock sync).
+- **Single Source of Truth & Zero Render I/O:** Dashboard Overview and bottom Telemetry Bar MUST read identical `SystemMetrics` snapshots. NEVER perform disk/subprocess I/O inside `render()` loops; cache state and run system commands on background threads.
+
+## 4. Safety & Defensive Engineering
+- **SSH Auto-Rollback (Dead-Man's Switch):** Temporary watchdog timer/cron on interactive SSH changes; auto-disarms on new login; restores snapshot & reopens old port on timeout; leaves zero permanent timer/cron behind.
+- **Full Revert / Uninstall:** Every managed file tracked in `/etc/temper/manifest.toml` preserving the earliest baseline backup; critical system packages are never removed.
+- **Anti-Lockout Guards:** Never delete active SSH allow rules or blanket/loopback/`$SSH_CLIENT` rules; never ban loopback or `$SSH_CLIENT`; never signal PID 1 or self; require confirmation before stopping/disabling critical services (`ssh`, `dbus`, `journald`, `logind`).
+- **Secret Hygiene:** Passwords, SSH private/public keys, and proxy credentials MUST NEVER be written to `/var/log/temper.log`, `/var/lib/temper/audit.jsonl` (mode `0600`, auto-rotated), or `/etc/temper/config.toml` (mode `0600`).
+- **Atomic & EXDEV-Safe Writes:** Self-update stages verified binaries in the target binary's own directory before `rename()`.
+
+## 5. Development Workflow & End-of-Pass Checklist
+- **Strict Gating:** Never start the next phase until all bugs from the current phase are fixed, tested, and approved.
+- **Mandatory Checks (zero warnings/errors):**
+  1. `cargo fmt --all -- --check`
+  2. `cargo clippy --all-targets -- -D warnings`
+  3. `cargo test --locked`
+  4. `shellcheck -s sh scripts/run.sh`
+- **Local Test Build (`dist/temper`):** At the end of EVERY phase/fix pass, ensure `dist/` is in `.gitignore`, build a release binary (prefer static `x86_64-unknown-linux-musl`, fallback native release) into `dist/temper` (`0755`), verify `--version` and `--health`, and report path, size, and build type.
+- **Publish After Verification:** once all checks are green and the build is verified, commit on `main`, tag `v<Cargo.toml version>` and push both so the release workflow publishes the Pre-release.
+
+## 6. Phased Roadmap
+- [x] **Phase 1 (`0.1.0-pre.1`):** Pre-1.0 versioning reset, framed Sidebar shell, `HitMap`, wheel scroll, real `TextInput`, unified `SystemMetrics`, `TEMPER_PRESET_NAME` field.
+- [x] **Phase 1 Bugfix Pass (`0.1.0-pre.1`):** Fix all 12 audit bugs (word-right whitespace, wheel snap-back, filtered module click index, modal buttons/backdrop & footer clicks, Packages checkbox launch & Inspector removal, render disk-I/O caching, proportional scrollbar & filtered audit scroll, cleanup `/var/tmp` 14d + DNF cache, quick timezone dry-run + resolved DNS read, `/etc/hosts` manifest tracking, `wget` case-insensitive `Location`, `README.md` pre-1.0 notice & links) + `dist/temper` build.
+- [x] **Phase 2 (`v0.1.0` Pre-release):**
+  - `Users & Access` (`root` + non-root accounts, password via `chpasswd` stdin, lock/unlock, shells, SSH keys with fingerprints, groups checkboxes, `visudo`-validated sudo policy, safe delete).
+  - Prioritized & Per-App `Logs` (2-column browser: Priority/Security pinned on top, dynamic systemd service discovery, containers, all journal, severity pills, search, clean-reaping `Live Follow`).
+  - `Sync & Revert` — Export/Import in 3 formats (`JSON`, `curl+env`, `curl+base64` / `--config-b64`) with **Preset Name** embedded across all 3 formats & shown in header badge, OSC 52 clipboard copy, Diff preview on import, secrets excluded by default.
+  - Full `README.md` streamlining (~70 lines) with fresh Sidebar screenshots.
+- [x] **Phase 3 (`v0.2.0` Pre-release) — 7 Selected Pro Operations Features:**
+  - [x] **Phase 3A (implemented):** Podman 6 (`pasta`, unprivileged ports, registry mirror), OpenSSH 9.8+ penalty exemption, full `ufw`/`firewalld` management with unified port map, Compose Stacks manager, categorized Disk Cleanup and columnar Logs. New settings: `TEMPER_REGISTRY_MIRROR`, `TEMPER_REGISTRY_MIRROR_INSECURE`, `TEMPER_PODMAN_UNPRIVILEGED_PORTS`, `TEMPER_PODMAN_PASTA`, `TEMPER_SSH_PENALTY_EXEMPT`. Firewall view adds ICMP ping and container-guard controls.
+  - [x] **Phase 3B (implemented):** Triage (CPU steal/I/O wait, inodes, OOM history, TCP states), weighted Security Audit with safe one-key fixes and `--audit`, SSL/TLS certificate radar with live probing, the validated systemd Service Wizard and the WireGuard/VPN monitor. New entries: `Section::Triage`, `Section::SecurityAudit`, `Section::Ssl`, `Section::Vpn`, `--audit`, `Overlay::ServiceWizard`.
+  1. Incident & Bottleneck Triage (`Dashboard -> Triage`: OOM Killer, Inodes, CPU Steal/I/O Wait, TCP socket states).
+  2. Interactive Security Audit + One-Key `[Fix]` + `--audit` CLI (0–100 score, exposed DB ports, account/`.ssh` hygiene, hardening checks).
+  3. Compose Stack Manager + `.env` Editor (Docker & Podman; never `down -v`).
+  4. SSL / TLS Certificate Radar (Let's Encrypt, Caddy, Nginx/Apache + live TLS probe).
+  5. Unified Port -> Process -> Container -> Firewall Map (Kill/Allow/Block).
+  6. Systemd Service Wizard (`Services -> [+] New Service`).
+  7. WireGuard & VPN Tunnel Monitor (`wg show all dump` + `tun*`/`tap*` interfaces).
+  - **Explicitly Excluded:** Config Diff / Time Machine / Drift Snapshot (do NOT build).
+- [x] **Phase 4 (`v0.3.0`) Cockpit IA Pass 1:** 5-group sidebar (MONITOR / SYSTEM / NETWORK / SECURITY / TEMPER), cohesive sub-tabs for Diagnostics, Storage, Ports and State, dedicated DNS & Hosts and Proxy views, Host trimmed to identity/time.
+- [ ] **Phase 4 Cockpit IA Pass 2:** Fail2ban, live Containers/Runtime, Packages and Kernel views.
+- [ ] **Stable `v1.0.0`:** Strictly gated on explicit maintainer sign-off.
