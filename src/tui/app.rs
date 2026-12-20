@@ -126,6 +126,8 @@ pub const SIDEBAR_GROUPS: &[(&str, &[Section])] = &[
             Section::Stacks,
             Section::Cleanup,
             Section::Vps,
+            Section::SecurityAudit,
+            Section::Ssl,
         ],
     ),
     (
@@ -1250,6 +1252,23 @@ impl ServiceWizardModal {
             _ => if self.enable_now { "yes" } else { "no" }.to_string(),
         }
     }
+    pub fn commit_edit(&mut self) {
+        let Some(input) = self.editing.take() else {
+            return;
+        };
+        let value = input.value().to_string();
+        match self.selected {
+            0 => self.name = value,
+            1 => self.description = value,
+            2 => self.exec_start = value,
+            3 => self.working_dir = value,
+            4 => self.user = value,
+            6 => self.env_file = value,
+            _ => {}
+        }
+        self.error = None;
+    }
+
     pub fn spec(&self) -> crate::services::ServiceSpec {
         crate::services::ServiceSpec {
             name: self.name.clone(),
@@ -3744,6 +3763,11 @@ impl App {
             return;
         }
         match self.overlay.as_mut() {
+            Some(Overlay::ServiceWizard(modal)) => {
+                if let Some(input) = modal.editing.as_mut() {
+                    input.handle_paste(text);
+                }
+            }
             Some(Overlay::Input(modal)) => modal.input.handle_paste(text),
             Some(Overlay::Commands(modal)) => modal.query.handle_paste(text),
             Some(Overlay::Packages(modal)) if modal.adding_custom => {
@@ -4278,6 +4302,8 @@ impl App {
                     | HitAction::UserAction(_)
                     | HitAction::StackRow(_)
                     | HitAction::StackActionRow(_)
+                    | HitAction::SecAuditRow(_)
+                    | HitAction::SslRow(_)
                     | HitAction::PackageRow(_)
                     | HitAction::PackageAddCustom
                     | HitAction::ChecklistRow(_)
@@ -4389,9 +4415,30 @@ impl App {
                     self.activate_user_action();
                 }
             }
+            HitAction::WizardCreate => {
+                if let Some(Overlay::ServiceWizard(modal)) = self.overlay.as_ref() {
+                    let mut modal = modal.clone();
+                    modal.commit_edit();
+                    let spec = modal.spec();
+                    let user_ok = spec.user.trim().is_empty()
+                        || crate::users::parse_passwd(
+                            &fs::read_to_string("/etc/passwd").unwrap_or_default(),
+                        )
+                        .iter()
+                        .any(|e| e.name == spec.user.trim());
+                    match crate::services::validate_spec(&spec, user_ok) {
+                        Ok(()) => self.spawn_service_create(spec),
+                        Err(e) => {
+                            modal.error = Some(e.to_string());
+                            self.overlay = Some(Overlay::ServiceWizard(modal));
+                        }
+                    }
+                }
+            }
             HitAction::WizardRow(idx) => {
                 if let Some(Overlay::ServiceWizard(modal)) = self.overlay.as_ref() {
                     let mut modal = modal.clone();
+                    modal.commit_edit();
                     modal.selected = idx.min(ServiceWizardModal::field_count() - 1);
                     match modal.selected {
                         5 => {
@@ -4640,6 +4687,18 @@ impl App {
                         self.stacks.rx = None;
                         self.refresh_stacks();
                     }
+                    Some(ToolKind::Vpn) => {
+                        self.vpn.rx = None;
+                        self.refresh_vpn();
+                    }
+                    Some(ToolKind::SecurityAudit) => {
+                        self.secaudit.rx = None;
+                        self.refresh_sec_audit();
+                    }
+                    Some(ToolKind::Ssl) => {
+                        self.ssl_view.rx = None;
+                        self.refresh_ssl();
+                    }
                     Some(ToolKind::Revert) => self.refresh_revert_state(),
                     Some(ToolKind::Config) => self.refresh_config_view(),
                     Some(ToolKind::Audit) => {
@@ -4740,14 +4799,19 @@ impl App {
                             }
                         }
                     } else if modal.key == "ssl-probe" {
-                        let (host, port) = crate::ssl::parse_host_port(&raw);
-                        let (tx, rx) = channel::<Result<crate::ssl::CertInfo, String>>();
-                        self.ssl_view.probe_rx = Some(rx);
-                        std::thread::spawn(move || {
-                            let _ = tx.send(
-                                crate::ssl::probe_tls(&host, port).map_err(|e| e.to_string()),
-                            );
-                        });
+                        if raw.trim().is_empty() {
+                            self.ssl_view.message =
+                                Some("Enter a host name (e.g. example.com)".into());
+                        } else {
+                            let (host, port) = crate::ssl::parse_host_port(&raw);
+                            let (tx, rx) = channel::<Result<crate::ssl::CertInfo, String>>();
+                            self.ssl_view.probe_rx = Some(rx);
+                            std::thread::spawn(move || {
+                                let _ = tx.send(
+                                    crate::ssl::probe_tls(&host, port).map_err(|e| e.to_string()),
+                                );
+                            });
+                        }
                     } else if modal.key == "fw-add-rule" {
                         let (port, proto) = raw.split_once('/').unwrap_or((&raw, "tcp"));
                         let mut ctx = self.make_action_ctx();
@@ -5163,29 +5227,20 @@ impl App {
                 }
             }
             Overlay::ServiceWizard(mut modal) => {
-                if let Some(mut input) = modal.editing.take() {
+                if modal.editing.is_some() {
                     match key.code {
-                        KeyCode::Esc => {}
-                        KeyCode::Enter => {
-                            let value = input.value().to_string();
-                            match modal.selected {
-                                0 => modal.name = value,
-                                1 => modal.description = value,
-                                2 => modal.exec_start = value,
-                                3 => modal.working_dir = value,
-                                4 => modal.user = value,
-                                6 => modal.env_file = value,
-                                _ => {}
-                            }
-                        }
+                        KeyCode::Esc => modal.editing = None,
+                        KeyCode::Enter => modal.commit_edit(),
                         _ => {
-                            let _ = input.handle_key(key);
-                            modal.editing = Some(input);
+                            if let Some(input) = modal.editing.as_mut() {
+                                let _ = input.handle_key(key);
+                            }
                         }
                     }
                     self.overlay = Some(Overlay::ServiceWizard(modal));
                     return;
                 }
+                let mut keep = true;
                 match key.code {
                     KeyCode::Up => modal.selected = modal.selected.saturating_sub(1),
                     KeyCode::Down => {
@@ -5202,36 +5257,32 @@ impl App {
                             }
                         }
                         7 => modal.enable_now = !modal.enable_now,
-                        idx => {
-                            modal.editing = Some(TextInput::new(modal.value(idx)));
-                        }
+                        idx => modal.editing = Some(TextInput::new(modal.value(idx))),
                     },
                     KeyCode::Char('c') | KeyCode::Char('s')
                         if key.modifiers.contains(KeyModifiers::CONTROL)
                             || key.code == KeyCode::Char('c') =>
                     {
                         let spec = modal.spec();
-                        match crate::services::validate_spec(
-                            &spec,
-                            spec.user.trim().is_empty()
-                                || crate::users::parse_passwd(
-                                    &fs::read_to_string("/etc/passwd").unwrap_or_default(),
-                                )
-                                .iter()
-                                .any(|e| e.name == spec.user.trim()),
-                        ) {
-                            Ok(()) => self.spawn_service_create(spec),
-                            Err(e) => {
-                                modal.error = Some(e.to_string());
-                                self.overlay = Some(Overlay::ServiceWizard(modal));
+                        let user_ok = spec.user.trim().is_empty()
+                            || crate::users::parse_passwd(
+                                &fs::read_to_string("/etc/passwd").unwrap_or_default(),
+                            )
+                            .iter()
+                            .any(|e| e.name == spec.user.trim());
+                        match crate::services::validate_spec(&spec, user_ok) {
+                            Ok(()) => {
+                                self.spawn_service_create(spec);
+                                keep = false;
                             }
+                            Err(e) => modal.error = Some(e.to_string()),
                         }
                     }
-                    KeyCode::Esc => {}
-                    _ => self.overlay = Some(Overlay::ServiceWizard(modal)),
+                    KeyCode::Esc => keep = false,
+                    _ => {}
                 }
-                if self.overlay.is_none() {
-                    // create path already closed the overlay
+                if keep {
+                    self.overlay = Some(Overlay::ServiceWizard(modal));
                 }
             }
             Overlay::Commands(mut modal) => match key.code {

@@ -855,4 +855,63 @@ mod tests {
             assert_eq!(app.nav_focus, app::NavFocus::Sidebar, "{:?}", section);
         }
     }
+    #[test]
+    fn service_wizard_navigation_paste_and_create_validation() {
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+        let mut app = test_app();
+        app.switch_section(app::Section::Services);
+        app.overlay = Some(app::Overlay::ServiceWizard(
+            app::ServiceWizardModal::default(),
+        ));
+        let press = |app: &mut App, code| {
+            app.handle_key(KeyEvent::new(code, KeyModifiers::NONE));
+        };
+        press(&mut app, KeyCode::Down);
+        match &app.overlay {
+            Some(app::Overlay::ServiceWizard(m)) => assert_eq!(m.selected, 1),
+            other => panic!("wizard closed after Down: {other:?}"),
+        }
+        press(&mut app, KeyCode::Char(' '));
+        match &app.overlay {
+            Some(app::Overlay::ServiceWizard(m)) => assert!(m.editing.is_some()),
+            other => panic!("wizard closed after Space: {other:?}"),
+        }
+        app.handle_paste("hello world");
+        press(&mut app, KeyCode::Enter);
+        match &app.overlay {
+            Some(app::Overlay::ServiceWizard(m)) => {
+                assert_eq!(m.description, "hello world");
+                assert!(m.editing.is_none());
+            }
+            other => panic!("wizard closed after Enter: {other:?}"),
+        }
+        press(&mut app, KeyCode::Down);
+        press(&mut app, KeyCode::Enter);
+        app.handle_paste("/usr/bin/demo --flag");
+        press(&mut app, KeyCode::Enter);
+        match &app.overlay {
+            Some(app::Overlay::ServiceWizard(m)) => {
+                assert_eq!(m.exec_start, "/usr/bin/demo --flag");
+                assert_eq!(m.selected, 2);
+            }
+            other => panic!("wizard closed: {other:?}"),
+        }
+        // Clicking Restart cycles the enum and never opens a text cursor.
+        app.handle_hit(crate::tui::hitmap::HitAction::WizardRow(5));
+        match &app.overlay {
+            Some(app::Overlay::ServiceWizard(m)) => {
+                assert!(m.editing.is_none());
+                assert_eq!(m.restart, "always");
+            }
+            other => panic!("wizard closed after row click: {other:?}"),
+        }
+        // An invalid spec keeps the modal open with an error.
+        app.handle_hit(crate::tui::hitmap::HitAction::WizardCreate);
+        match &app.overlay {
+            Some(app::Overlay::ServiceWizard(m)) => assert!(m.error.is_some()),
+            other => panic!("wizard should stay open on validation error: {other:?}"),
+        }
+        press(&mut app, KeyCode::Esc);
+        assert!(app.overlay.is_none());
+    }
 }

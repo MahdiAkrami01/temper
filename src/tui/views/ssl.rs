@@ -34,14 +34,21 @@ pub fn render(frame: &mut Frame, area: Rect, app: &mut App) {
         return;
     }
     let width = inner.width as usize;
-    let chunks = Layout::vertical([Constraint::Min(0), Constraint::Length(1)]).split(inner);
+    let status_h = u16::from(app.ssl_view.message.is_some());
+    let chunks = Layout::vertical([
+        Constraint::Min(0),
+        Constraint::Length(status_h),
+        Constraint::Length(1),
+    ])
+    .split(inner);
     if app.ssl_view.certs.is_empty() {
+        let message = if app.ssl_view.rx.is_some() {
+            "Scanning Let's Encrypt, Caddy, Nginx and Apache certificate paths…"
+        } else {
+            "No local certificates found. Press p to probe a remote host."
+        };
         frame.render_widget(
-            Paragraph::new(Line::from(Span::styled(
-                "Scanning Let's Encrypt, Caddy, Nginx and Apache certificate paths…",
-                theme::muted(),
-            )))
-            .style(theme::base()),
+            Paragraph::new(Line::from(Span::styled(message, theme::muted()))).style(theme::base()),
             chunks[0],
         );
     }
@@ -153,23 +160,27 @@ pub fn render(frame: &mut Frame, area: Rect, app: &mut App) {
         .collect();
     frame.render_widget(Paragraph::new(lines).style(theme::base()), chunks[0]);
 
-    let message = app
-        .ssl_view
-        .message
-        .clone()
-        .unwrap_or_else(|| "[p] Probe host  [r] Rescan".to_string());
-    let hint_w = crate::tui::widgets::display_width("[p] Probe host") as u16;
+    if let Some(message) = &app.ssl_view.message {
+        frame.render_widget(
+            Paragraph::new(Line::from(Span::styled(message.clone(), theme::muted())))
+                .style(theme::base()),
+            chunks[1],
+        );
+    }
+    let bar = "[p] Probe host  [r] Rescan";
+    let probe_w = crate::tui::widgets::display_width("[p] Probe host") as u16;
     let rescan_w = crate::tui::widgets::display_width("[r] Rescan") as u16;
+    let bar_y = chunks[2].y;
     app.hitmap.add(
-        Rect::new(chunks[1].x, chunks[1].y, hint_w, 1),
+        Rect::new(chunks[2].x, bar_y, probe_w, 1),
         HitAction::FooterKey("p".to_string()),
     );
     app.hitmap.add(
-        Rect::new(chunks[1].x + hint_w + 2, chunks[1].y, rescan_w, 1),
+        Rect::new(chunks[2].x + probe_w + 2, bar_y, rescan_w, 1),
         HitAction::FooterKey("r".to_string()),
     );
     frame.render_widget(
-        Paragraph::new(Line::from(Span::styled(message, theme::muted()))).style(theme::base()),
-        chunks[1],
+        Paragraph::new(Line::from(Span::styled(bar, theme::accent()))).style(theme::base()),
+        chunks[2],
     );
 }

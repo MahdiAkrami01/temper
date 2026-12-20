@@ -22,7 +22,12 @@ pub struct ServiceSpec {
 
 impl ServiceSpec {
     pub fn unit_name(&self) -> String {
-        format!("{}.service", self.name.trim().trim_end_matches(".service"))
+        let name = self.name.trim().trim_end_matches(".service");
+        if name.is_empty() {
+            "<name>.service".to_string()
+        } else {
+            format!("{}.service", name)
+        }
     }
 }
 
@@ -37,6 +42,9 @@ pub fn validate_spec(spec: &ServiceSpec, user_exists: bool) -> Result<()> {
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '@' | '_' | '.' | '-'))
     {
         return Err(anyhow!("invalid service name '{}'", spec.name));
+    }
+    if spec.description.contains('\n') || spec.description.contains('\r') {
+        return Err(anyhow!("Description must be a single line"));
     }
     if spec.exec_start.trim().is_empty() {
         return Err(anyhow!("ExecStart is required"));
@@ -413,5 +421,71 @@ apache2.service       disabled        disabled
         assert!(!valid_unit("../../etc/passwd"));
         assert!(!valid_unit(""));
         assert!(!valid_unit("ssh service"));
+    }
+    #[test]
+    fn service_spec_validation_is_strict() {
+        let mut spec = ServiceSpec {
+            name: "demo".into(),
+            description: "Demo".into(),
+            exec_start: "/usr/bin/demo --flag".into(),
+            restart: "on-failure".into(),
+            env_file: "/etc/demo.env".into(),
+            ..Default::default()
+        };
+        assert!(validate_spec(&spec, true).is_ok());
+        spec.name = "bad name".into();
+        assert!(validate_spec(&spec, true).is_err());
+        spec.name = "../evil".into();
+        assert!(validate_spec(&spec, true).is_err());
+        spec.name = "demo".into();
+        spec.exec_start = "relative --flag".into();
+        assert!(validate_spec(&spec, true).is_err());
+        spec.exec_start = "/usr/bin/demo --flag".into();
+        for inject in ["bad\nexec", "bad\rline"] {
+            spec.exec_start = inject.into();
+            assert!(validate_spec(&spec, true).is_err());
+            spec.exec_start = "/usr/bin/demo".into();
+            spec.description = inject.into();
+            assert!(validate_spec(&spec, true).is_err());
+            spec.description = "Demo".into();
+            spec.working_dir = inject.into();
+            assert!(validate_spec(&spec, true).is_err());
+            spec.working_dir = String::new();
+            spec.env_file = inject.into();
+            assert!(validate_spec(&spec, true).is_err());
+            spec.env_file = "/etc/demo.env".into();
+        }
+        spec.restart = "sometimes".into();
+        assert!(validate_spec(&spec, true).is_err());
+        spec.restart = "always".into();
+        spec.user = "ghost".into();
+        assert!(validate_spec(&spec, false).is_err());
+        assert!(validate_spec(&spec, true).is_ok());
+    }
+
+    #[test]
+    fn unit_file_renders_expected_sections() {
+        let spec = ServiceSpec {
+            name: "demo".into(),
+            description: "Demo".into(),
+            exec_start: "/usr/bin/demo --flag".into(),
+            env_file: "/etc/demo.env".into(),
+            restart: "always".into(),
+            ..Default::default()
+        };
+        let text = render_unit_file(&spec);
+        for needle in [
+            "[Unit]",
+            "[Service]",
+            "[Install]",
+            "ExecStart=/usr/bin/demo --flag",
+            "Restart=always",
+            "EnvironmentFile=-/etc/demo.env",
+            "WantedBy=multi-user.target",
+        ] {
+            assert!(text.contains(needle), "{needle}: {text}");
+        }
+        let empty = ServiceSpec::default();
+        assert_eq!(empty.unit_name(), "<name>.service");
     }
 }

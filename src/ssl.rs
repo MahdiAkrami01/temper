@@ -381,42 +381,132 @@ fn system_roots() -> rustls::RootCertStore {
     roots
 }
 
-/// Perform a live TLS handshake and parse the peer's leaf certificate.
-pub fn probe_tls(host: &str, port: u16) -> Result<CertInfo> {
-    use std::net::{TcpStream, ToSocketAddrs};
-    use std::time::Duration;
+#[derive(Debug)]
+struct RecordAnyCert {
+    provider: std::sync::Arc<rustls::crypto::CryptoProvider>,
+}
 
+impl rustls::client::danger::ServerCertVerifier for RecordAnyCert {
+    fn verify_server_cert(
+        &self,
+        _end_entity: &rustls::pki_types::CertificateDer<'_>,
+        _intermediates: &[rustls::pki_types::CertificateDer<'_>],
+        _server_name: &rustls::pki_types::ServerName<'_>,
+        _ocsp_response: &[u8],
+        _now: rustls::pki_types::UnixTime,
+    ) -> std::result::Result<rustls::client::danger::ServerCertVerified, rustls::Error> {
+        Ok(rustls::client::danger::ServerCertVerified::assertion())
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        cert: &rustls::pki_types::CertificateDer<'_>,
+        dss: &rustls::DigitallySignedStruct,
+    ) -> std::result::Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        rustls::crypto::verify_tls12_signature(
+            message,
+            cert,
+            dss,
+            &self.provider.signature_verification_algorithms,
+        )
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &rustls::pki_types::CertificateDer<'_>,
+        dss: &rustls::DigitallySignedStruct,
+    ) -> std::result::Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        rustls::crypto::verify_tls13_signature(
+            message,
+            cert,
+            dss,
+            &self.provider.signature_verification_algorithms,
+        )
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
+        self.provider
+            .signature_verification_algorithms
+            .supported_schemes()
+    }
+}
+
+fn connect(host: &str, port: u16) -> Result<std::net::TcpStream> {
+    use std::net::ToSocketAddrs;
+    use std::time::Duration;
     let addr = format!("{}:{}", host, port)
         .to_socket_addrs()?
         .next()
         .ok_or_else(|| anyhow!("could not resolve {}", host))?;
-    let mut sock = TcpStream::connect_timeout(&addr, Duration::from_secs(5))?;
+    let sock = std::net::TcpStream::connect_timeout(&addr, Duration::from_secs(5))?;
     sock.set_read_timeout(Some(Duration::from_secs(5)))?;
     sock.set_write_timeout(Some(Duration::from_secs(5)))?;
+    Ok(sock)
+}
+
+fn handshake(
+    host: &str,
+    port: u16,
+    config: rustls::ClientConfig,
+) -> (
+    Option<Vec<rustls::pki_types::CertificateDer<'static>>>,
+    Result<()>,
+) {
+    let mut sock = match connect(host, port) {
+        Ok(sock) => sock,
+        Err(e) => return (None, Err(e)),
+    };
+    let name = match rustls::pki_types::ServerName::try_from(host.to_string()) {
+        Ok(name) => name,
+        Err(e) => return (None, Err(anyhow!("invalid host name: {}", e))),
+    };
+    let mut conn = match rustls::ClientConnection::new(std::sync::Arc::new(config), name) {
+        Ok(conn) => conn,
+        Err(e) => return (None, Err(anyhow!("TLS setup failed: {}", e))),
+    };
+    let result = conn
+        .complete_io(&mut sock)
+        .map(|_| ())
+        .map_err(|e| anyhow!("TLS handshake failed: {}", e));
+    let certs = conn.peer_certificates().map(|c| c.to_vec());
+    (certs, result)
+}
+
+/// Perform a live TLS handshake and parse the peer's leaf certificate. If
+/// verification fails before we capture the certificate, retry with a
+/// recording verifier so expired/self-signed certs still show up.
+pub fn probe_tls(host: &str, port: u16) -> Result<CertInfo> {
     #[allow(deprecated)]
     let provider = std::sync::Arc::new(rustls::crypto::ring::default_provider());
-    let config = rustls::ClientConfig::builder_with_provider(provider)
+    let verified_config = rustls::ClientConfig::builder_with_provider(provider.clone())
         .with_safe_default_protocol_versions()?
         .with_root_certificates(system_roots())
         .with_no_client_auth();
-    let name = rustls::pki_types::ServerName::try_from(host.to_string())
-        .map_err(|e| anyhow!("invalid host name: {}", e))?;
-    let mut conn = rustls::ClientConnection::new(std::sync::Arc::new(config), name)?;
-    let mut sock_ref = &mut sock;
-    let handshake = conn.complete_io(&mut sock_ref);
-    let verified = handshake.is_ok();
-    if let Some(certs) = conn.peer_certificates() {
-        if let Some(leaf) = certs.first() {
-            if let Some(mut info) = parse_der_cert(leaf.as_ref()) {
-                info.source = format!("live:{}:{}", host, port);
-                info.verified = Some(verified);
-                return Ok(info);
-            }
+    let (certs, result) = handshake(host, port, verified_config);
+    let (certs, verified) = match certs {
+        Some(certs) if !certs.is_empty() => (certs, result.is_ok()),
+        _ => {
+            let config = rustls::ClientConfig::builder_with_provider(provider.clone())
+                .with_safe_default_protocol_versions()?
+                .dangerous()
+                .with_custom_certificate_verifier(std::sync::Arc::new(RecordAnyCert {
+                    provider: provider.clone(),
+                }))
+                .with_no_client_auth();
+            let (certs, _) = handshake(host, port, config);
+            (certs.unwrap_or_default(), false)
+        }
+    };
+    if let Some(leaf) = certs.first() {
+        if let Some(mut info) = parse_der_cert(leaf.as_ref()) {
+            info.source = format!("live:{}:{}", host, port);
+            info.verified = Some(verified);
+            return Ok(info);
         }
     }
-    if let Err(e) = handshake {
-        return Err(anyhow!("TLS handshake failed: {}", e));
-    }
+    result.map_err(|e| anyhow!("{}", e))?;
     Err(anyhow!("server presented no certificate"))
 }
 

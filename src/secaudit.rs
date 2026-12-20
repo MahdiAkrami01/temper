@@ -124,26 +124,48 @@ pub fn parse_ssh_config(text: &str) -> BTreeMap<String, String> {
         }
         let mut parts = line.split_whitespace();
         if let (Some(key), Some(value)) = (parts.next(), parts.next()) {
-            map.insert(key.to_ascii_lowercase(), value.to_string());
+            // OpenSSH uses first-match-wins semantics.
+            map.entry(key.to_ascii_lowercase())
+                .or_insert_with(|| value.to_string());
         }
     }
     map
 }
 
-fn ssh_effective() -> BTreeMap<String, String> {
-    let out = run("sshd", &["-T"]);
-    if out.contains("permitrootlogin") || out.contains("passwordauthentication") {
-        return parse_ssh_config(&out);
+fn sshd_binary() -> Option<String> {
+    if have("sshd") {
+        Some("sshd".to_string())
+    } else if std::path::Path::new("/usr/sbin/sshd").exists() {
+        Some("/usr/sbin/sshd".to_string())
+    } else {
+        None
     }
-    let mut text = fs::read_to_string("/etc/ssh/sshd_config").unwrap_or_default();
-    if let Ok(rd) = fs::read_dir("/etc/ssh/sshd_config.d") {
-        for entry in rd.flatten() {
-            if entry.path().extension().and_then(|e| e.to_str()) == Some("conf") {
-                text.push('\n');
-                text.push_str(&fs::read_to_string(entry.path()).unwrap_or_default());
-            }
+}
+
+fn ssh_effective() -> BTreeMap<String, String> {
+    if let Some(bin) = sshd_binary() {
+        let out = run(&bin, &["-T"]);
+        if out.contains("permitrootlogin") || out.contains("passwordauthentication") {
+            return parse_ssh_config(&out);
         }
     }
+    // Match OpenSSH: drop-ins are read in sorted order BEFORE the main file,
+    // and the first value for a key wins.
+    let mut files: Vec<std::path::PathBuf> = fs::read_dir("/etc/ssh/sshd_config.d")
+        .map(|rd| {
+            rd.flatten()
+                .map(|e| e.path())
+                .filter(|p| p.extension().and_then(|e| e.to_str()) == Some("conf"))
+                .collect()
+        })
+        .unwrap_or_default();
+    files.sort();
+    let mut text = String::new();
+    for file in files {
+        text.push_str(&fs::read_to_string(file).unwrap_or_default());
+        text.push('\n');
+    }
+    text.push_str(&fs::read_to_string("/etc/ssh/sshd_config").unwrap_or_default());
     parse_ssh_config(&text)
 }
 
@@ -643,7 +665,7 @@ pub fn apply_fix(ctx: &mut Ctx, action: &FixAction, ssh_port: &str) -> Result<()
 pub fn render_text(report: &SecurityAuditReport, color: bool) -> String {
     let paint = |text: &str, code: &str| -> String {
         if color {
-            format!("\\x1b[{}m{}\\x1b[0m", code, text)
+            format!("\x1b[{}m{}\x1b[0m", code, text)
         } else {
             text.to_string()
         }
@@ -724,6 +746,29 @@ mod tests {
         assert_eq!(map.get("permitrootlogin").unwrap(), "yes");
         assert_eq!(map.get("passwordauthentication").unwrap(), "no");
         assert_eq!(map.get("maxauthtries").unwrap(), "3");
+    }
+
+    #[test]
+    fn colored_output_uses_real_ansi_bytes() {
+        let report = SecurityAuditReport {
+            score: 50,
+            max_score: 100,
+            checks: vec![sample(AuditStatus::Fail, 10)],
+        };
+        let colored = render_text(&report, true);
+        assert!(colored.as_bytes().contains(&0x1b), "{colored:?}");
+        assert!(!colored.contains("\\x1b"), "{colored:?}");
+        let plain = render_text(&report, false);
+        assert!(!plain.as_bytes().contains(&0x1b));
+    }
+
+    #[test]
+    fn ssh_config_first_value_wins() {
+        let map = parse_ssh_config(
+            "PermitRootLogin yes\nPermitRootLogin no\nPasswordAuthentication no\n",
+        );
+        assert_eq!(map.get("permitrootlogin").unwrap(), "yes");
+        assert_eq!(map.get("passwordauthentication").unwrap(), "no");
     }
 
     #[test]

@@ -139,6 +139,21 @@ pub fn is_tunnel(name: &str, has_tun_flags: bool) -> bool {
         .any(|prefix| name.starts_with(prefix))
 }
 
+/// TUN/TAP devices often report `operstate=unknown`; the kernel flags still
+/// carry IFF_UP (0x1), so fall back to those.
+pub fn effective_operstate(operstate: &str, flags_hex: &str) -> String {
+    let state = operstate.trim();
+    if state != "unknown" {
+        return state.to_string();
+    }
+    let flags = u64::from_str_radix(flags_hex.trim().trim_start_matches("0x"), 16).unwrap_or(0);
+    if flags & 0x1 != 0 {
+        "up".to_string()
+    } else {
+        "unknown".to_string()
+    }
+}
+
 pub fn detect_tunnel_names(net_dir: &Path) -> Vec<String> {
     let mut out = Vec::new();
     let Ok(rd) = fs::read_dir(net_dir) else {
@@ -203,7 +218,10 @@ fn collect_tunnels() -> Vec<TunnelIface> {
             let base = Path::new("/sys/class/net").join(&name);
             let (ipv4, ipv6) = addrs.get(&name).cloned().unwrap_or_default();
             TunnelIface {
-                operstate: read_trim(&base.join("operstate")),
+                operstate: effective_operstate(
+                    &read_trim(&base.join("operstate")),
+                    &read_trim(&base.join("flags")),
+                ),
                 mtu: read_num(&base.join("mtu")),
                 rx_bytes: read_num(&base.join("statistics/rx_bytes")),
                 tx_bytes: read_num(&base.join("statistics/tx_bytes")),
@@ -318,6 +336,13 @@ mod tests {
         assert!(is_tunnel("throne-tun", true));
         assert!(!is_tunnel("eth0", false));
         assert!(!is_tunnel("docker0", false));
+    }
+
+    #[test]
+    fn tun_operstate_uses_iff_up_flags() {
+        assert_eq!(effective_operstate("unknown", "0x10d1"), "up");
+        assert_eq!(effective_operstate("unknown", "0x1000"), "unknown");
+        assert_eq!(effective_operstate("down", "0x1"), "down");
     }
 
     #[test]

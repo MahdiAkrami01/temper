@@ -234,7 +234,7 @@ fn real_main() -> i32 {
             .map(|v| is_truthy(&v))
             .unwrap_or(false);
     let env_probe = sys::EnvInfo::detect();
-    if env_probe.os_family == "unknown" && !cli.health && !cli.install {
+    if env_probe.os_family == "unknown" && !cli.health && !cli.audit && !cli.install {
         eprintln!(
             "temper: ERROR Unsupported distribution '{}'. Supported: Debian/Ubuntu family and RHEL/Rocky/Alma/Fedora family.",
             if env_probe.os_id.is_empty() {

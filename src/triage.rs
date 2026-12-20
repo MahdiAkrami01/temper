@@ -255,6 +255,7 @@ pub fn state_name(hex: &str) -> &'static str {
         "09" => "LAST_ACK",
         "0A" => "LISTEN",
         "0B" => "CLOSING",
+        "0C" => "NEW_SYN_RECV",
         _ => "OTHER",
     }
 }
@@ -404,6 +405,7 @@ mod tests {
         assert_eq!(states.get("ESTABLISHED"), Some(&1));
         assert_eq!(state_name("0A"), "LISTEN");
         assert_eq!(state_name("08"), "CLOSE_WAIT");
+        assert_eq!(state_name("0C"), "NEW_SYN_RECV");
         let mut many = BTreeMap::new();
         many.insert("SYN_RECV".to_string(), 30);
         many.insert("CLOSE_WAIT".to_string(), 50);

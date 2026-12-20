@@ -52,6 +52,7 @@ pub enum HitAction {
     SelectOption(usize),
     PickerRow(usize),
     WizardRow(usize),
+    WizardCreate,
     StackRow(usize),
     StackActionRow(usize),
     AccountRow(usize),

@@ -1764,6 +1764,8 @@ fn render_service_wizard(
     app: &mut App,
     modal: &crate::tui::app::ServiceWizardModal,
 ) {
+    use crate::tui::app::ServiceWizardModal;
+
     let width = area
         .width
         .saturating_sub(8)
@@ -1781,19 +1783,32 @@ fn render_service_wizard(
         return;
     }
     let layout = Layout::vertical([Constraint::Min(0), Constraint::Length(1)]).split(inner);
-    let (fields_area, preview_area) = if layout[0].width >= 80 {
-        let panes =
-            Layout::horizontal([Constraint::Length(40), Constraint::Min(0)]).split(layout[0]);
-        (panes[0], Some(panes[1]))
+    let wide = layout[0].width >= 84;
+    let mut preview_area = None;
+    let fields_area;
+    if wide {
+        let panes = Layout::horizontal([
+            Constraint::Length(42),
+            Constraint::Length(1),
+            Constraint::Min(0),
+        ])
+        .spacing(1)
+        .split(layout[0]);
+        fields_area = panes[0];
+        preview_area = Some(panes[2]);
+        let divider: Vec<Line> = (0..panes[1].height)
+            .map(|_| Line::from(Span::styled("│", theme::dim())))
+            .collect();
+        frame.render_widget(Paragraph::new(divider).style(theme::panel()), panes[1]);
     } else {
-        (layout[0], None)
-    };
+        fields_area = layout[0];
+    }
     let left_w = fields_area.width as usize;
     let mut lines: Vec<Line> = Vec::new();
     let mut rows: Vec<(usize, u16, u16)> = Vec::new();
-    for idx in 0..crate::tui::app::ServiceWizardModal::field_count() {
+    for idx in 0..ServiceWizardModal::field_count() {
         let selected = idx == modal.selected;
-        let label = crate::tui::app::ServiceWizardModal::field_label(idx);
+        let label = ServiceWizardModal::field_label(idx);
         let start = lines.len() as u16;
         if selected {
             if let Some(input) = modal.editing.as_ref() {
@@ -1816,7 +1831,29 @@ fn render_service_wizard(
                 continue;
             }
         }
-        let value = modal.value(idx);
+        let mut value = modal.value(idx);
+        if idx == 7 {
+            value = format!(
+                "{} {}",
+                if modal.enable_now {
+                    app.glyphs.box_checked()
+                } else {
+                    app.glyphs.box_unchecked()
+                },
+                if modal.enable_now {
+                    "enabled"
+                } else {
+                    "disabled"
+                }
+            );
+        } else if value.trim().is_empty() {
+            value = match idx {
+                0 | 2 => "(required)",
+                1 | 3 | 4 | 6 => "(optional)",
+                _ => "",
+            }
+            .to_string();
+        }
         let row = if selected {
             crate::tui::widgets::value_lines_selected(label, &value, left_w)
         } else {
@@ -1841,34 +1878,54 @@ fn render_service_wizard(
         }
     }
     if let Some(preview_area) = preview_area {
-        let spec = modal.spec();
-        let unit = crate::services::render_unit_file(&spec);
+        let chunks =
+            Layout::vertical([Constraint::Length(1), Constraint::Min(0)]).split(preview_area);
+        frame.render_widget(
+            Paragraph::new(Line::from(Span::styled("Unit preview", theme::bold())))
+                .style(theme::panel()),
+            chunks[0],
+        );
+        let unit = crate::services::render_unit_file(&modal.spec());
         let mut preview: Vec<Line> = Vec::new();
         for raw in unit.lines() {
-            for part in wrap_text(raw, preview_area.width as usize) {
+            for part in wrap_text(raw, chunks[1].width as usize) {
                 preview.push(Line::from(Span::styled(part, theme::base())));
             }
         }
         frame.render_widget(
             Paragraph::new(on_panel_lines(preview)).style(theme::panel()),
-            preview_area,
+            chunks[1],
         );
     }
-    let hint = "[Enter] edit/toggle  [c] Create  [Esc] Cancel";
-    register_hint_buttons(
-        app,
-        inner,
-        inner.height as usize - 1,
-        hint,
-        &[("[c] Create", "c")],
-    );
+    let hint = if modal.editing.is_some() {
+        "Enter apply field • Esc stop editing • [c] Create • [Esc] Cancel"
+    } else {
+        "[Enter] edit/toggle • [c] Create • [Esc] Cancel"
+    };
+    let hint_y = inner.y + inner.height - 1;
+    for (label, action) in [
+        ("[c] Create", HitAction::WizardCreate),
+        ("[Esc] Cancel", HitAction::FooterKey("Esc".to_string())),
+    ] {
+        if let Some(pos) = hint.find(label) {
+            app.hitmap.add(
+                Rect::new(
+                    inner.x + display_width(&hint[..pos]) as u16,
+                    hint_y,
+                    display_width(label) as u16,
+                    1,
+                ),
+                action,
+            );
+        }
+    }
     frame.render_widget(
         Paragraph::new(Line::from(Span::styled(
             hint,
             theme::on_panel(theme::accent()),
         )))
         .style(theme::panel()),
-        Rect::new(inner.x, inner.y + inner.height - 1, inner.width, 1),
+        Rect::new(inner.x, hint_y, inner.width, 1),
     );
 }
 
@@ -2535,5 +2592,34 @@ mod tests {
         let lines = wrap_text(" 漢漢", 3);
         assert!(lines.iter().all(|l| display_width(l) <= 3), "{lines:?}");
         assert_eq!(lines.concat(), " 漢漢");
+    }
+    #[test]
+    fn every_section_except_about_is_in_the_sidebar() {
+        let listed = crate::tui::app::sidebar_sections();
+        for section in Section::ALL {
+            if section == Section::About {
+                assert!(!listed.contains(&section));
+                continue;
+            }
+            assert!(listed.contains(&section), "{:?} is missing", section);
+            let group = crate::tui::app::SIDEBAR_GROUPS
+                .iter()
+                .find(|(_, sections)| sections.contains(&section))
+                .map(|(title, _)| *title)
+                .expect("section group");
+            assert_eq!(group, section.group(), "{:?}", section);
+        }
+        assert!(crate::tui::app::SIDEBAR_GROUPS
+            .iter()
+            .find(|(title, _)| *title == "OPERATIONS")
+            .unwrap()
+            .1
+            .contains(&Section::SecurityAudit));
+        assert!(crate::tui::app::SIDEBAR_GROUPS
+            .iter()
+            .find(|(title, _)| *title == "OPERATIONS")
+            .unwrap()
+            .1
+            .contains(&Section::Ssl));
     }
 }
