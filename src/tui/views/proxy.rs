@@ -13,8 +13,15 @@ use ratatui::Frame;
 fn redact(url: &str) -> String {
     if let Some(scheme) = url.find("://") {
         let rest = &url[scheme + 3..];
-        if let Some(at) = rest.find('@') {
-            return format!("{}://***@{}", &url[..scheme], &rest[at + 1..]);
+        let authority_end = rest.find('/').unwrap_or(rest.len());
+        let authority = &rest[..authority_end];
+        if let Some(at) = authority.rfind('@') {
+            return format!(
+                "{}://***@{}{}",
+                &url[..scheme],
+                &authority[at + 1..],
+                &rest[authority_end..]
+            );
         }
     }
     url.to_string()
@@ -115,4 +122,19 @@ pub fn render(frame: &mut Frame, area: Rect, app: &mut App) {
         Paragraph::new(Line::from(Span::styled(bar, theme::accent()))).style(theme::base()),
         chunks[1],
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::redact;
+
+    #[test]
+    fn credentials_with_at_signs_are_fully_masked() {
+        assert_eq!(redact("http://user:p@ss@host:8080"), "http://***@host:8080");
+        assert_eq!(
+            redact("http://user:pass@host:8080/path"),
+            "http://***@host:8080/path"
+        );
+        assert_eq!(redact("http://host:8080"), "http://host:8080");
+    }
 }

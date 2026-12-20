@@ -69,6 +69,12 @@ pub fn collect_storage() -> (Vec<String>, Vec<String>) {
     swap.push(live.swap_title());
     swap.push("Active swap devices".to_string());
     if let Ok(text) = std::fs::read_to_string("/proc/swaps") {
+        if text.lines().count() > 1 {
+            swap.push(format!(
+                "{:<22} {:<10} {:>10} {:>10} {:>5}",
+                "DEVICE", "TYPE", "SIZE", "USED", "PRIO"
+            ));
+        }
         for line in text.lines().skip(1) {
             let cols: Vec<&str> = line.split_whitespace().collect();
             if cols.len() >= 5 {
@@ -82,7 +88,7 @@ pub fn collect_storage() -> (Vec<String>, Vec<String>) {
                 let size = cols[2].parse::<u64>().unwrap_or(0);
                 let used = cols[3].parse::<u64>().unwrap_or(0);
                 swap.push(format!(
-                    "{:<22} {:<8} {:>10} {:>10} {:>4}",
+                    "{:<22} {:<10} {:>10} {:>10} {:>5}",
                     cols[0],
                     cols[1],
                     fmt(size),
