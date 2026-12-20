@@ -325,14 +325,48 @@ pub fn parse_apt_source_lines(text: &str, source: &str, file_enabled: bool) -> V
             continue;
         }
         let kind = parts[0].to_string();
-        let uri = parts[1].to_string();
-        let suite = parts[2].to_string();
-        let components = parts[3..].join(" ");
+        let mut idx = 1usize;
+        let mut options = String::new();
+        if let Some(first) = parts.get(idx) {
+            if first.starts_with('[') {
+                let mut opt_parts: Vec<String> = Vec::new();
+                while idx < parts.len() {
+                    let token = parts[idx];
+                    idx += 1;
+                    if let Some(rest) = token.strip_prefix('[') {
+                        if let Some(stripped) = rest.strip_suffix(']') {
+                            opt_parts.push(stripped.to_string());
+                            break;
+                        }
+                        opt_parts.push(rest.to_string());
+                    } else if let Some(stripped) = token.strip_suffix(']') {
+                        opt_parts.push(stripped.to_string());
+                        break;
+                    } else {
+                        opt_parts.push(token.to_string());
+                    }
+                }
+                options = opt_parts.join(" ");
+            }
+        }
+        if idx + 1 >= parts.len() {
+            continue;
+        }
+        let uri = parts[idx].to_string();
+        let suite = parts[idx + 1].to_string();
+        let components = parts[idx + 2..].join(" ");
+        let detail = if options.is_empty() {
+            components
+        } else if components.is_empty() {
+            format!("[{}]", options)
+        } else {
+            format!("[{}] {}", options, components)
+        };
         out.push(RepoEntry {
             source: source.to_string(),
             kind,
             name: format!("{} {}", uri, suite),
-            detail: components,
+            detail,
             enabled: file_enabled && !commented,
         });
     }
@@ -827,6 +861,28 @@ oldbash.x86_64   4.4-1.el9   baseos
         assert!(remove_pkg(&mut ctx, "systemd").is_err());
         assert!(remove_pkg(&mut ctx, "sudo").is_err());
         assert!(remove_pkg(&mut ctx, "nginx;rm").is_err());
+    }
+
+    #[test]
+    fn apt_source_lines_with_bracketed_options_keep_the_real_uri() {
+        let text = "deb [arch=amd64 signed-by=/usr/share/keyrings/docker.gpg] https://download.docker.com/linux/debian bookworm stable\n";
+        let rows = parse_apt_source_lines(text, "/etc/apt/sources.list.d/docker.list", true);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].kind, "deb");
+        assert_eq!(
+            rows[0].name,
+            "https://download.docker.com/linux/debian bookworm"
+        );
+        assert!(rows[0].detail.contains("arch=amd64"));
+        assert!(rows[0]
+            .detail
+            .contains("signed-by=/usr/share/keyrings/docker.gpg"));
+        assert!(rows[0].detail.ends_with("stable"));
+        assert!(rows[0].enabled);
+        let single = "deb [arch=arm64] https://example.com/debian bookworm main\n";
+        let rows = parse_apt_source_lines(single, "/etc/apt/sources.list", true);
+        assert_eq!(rows[0].name, "https://example.com/debian bookworm");
+        assert_eq!(rows[0].detail, "[arch=arm64] main");
     }
 
     #[test]

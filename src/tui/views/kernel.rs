@@ -199,6 +199,7 @@ fn render_sysctl(frame: &mut Frame, area: Rect, app: &mut App) {
         chunks[3],
         app,
         &[
+            ("[/] Filter", "/"),
             ("[Enter] Edit", "Enter"),
             ("[a] Add key", "a"),
             ("[r] Refresh", "r"),
@@ -301,7 +302,11 @@ fn render_modules(frame: &mut Frame, area: Rect, app: &mut App) {
         frame,
         chunks[3],
         app,
-        &[("[l] Load module", "l"), ("[r] Refresh", "r")],
+        &[
+            ("[/] Filter", "/"),
+            ("[l] Load module", "l"),
+            ("[r] Refresh", "r"),
+        ],
     );
 }
 

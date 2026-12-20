@@ -91,8 +91,8 @@ Sidebar groups:
 
 - `MONITOR`: Dashboard, Diagnostics (Health | Triage | Hardware), Processes, Logs
 - `SYSTEM`: Host, Packages (Updates | Installed | Repos), Storage
-  (Disks | Swap | Cleanup), Services, Cron (Cron | Timers), Containers
-  (Stacks | Containers | Runtime), Kernel (Sysctl | Modules | Limits)
+  (Disks | Mounts | Swap | Cleanup), Files, Services, Cron (Cron | Timers),
+  Containers (Stacks | Containers | Runtime), Kernel (Sysctl | Modules | Limits)
 - `NETWORK`: Interfaces, Ports (Listening | Connections), DNS & Hosts, Proxy, VPN
 - `SECURITY`: Firewall, Fail2ban, SSH (Config | Logins), Users, Certs, Audit
 - `TEMPER`: Setup, Presets, Revert, State (Config | Manifest | Activity)
@@ -133,17 +133,24 @@ Views:
 - `Setup`: modules on the left, settings tree on the right. `Space` toggles or
   cycles, `Enter` edits, `←`/`→`/`c` handle groups, `/` filters, `p` presets,
   `k` packages, `t` proxy targets, `R` resets a module, `r` opens the plan.
-- `Host`: hostname, timezone and NTP.
-  `Space`/`Enter` edits the highlighted field, `s` syncs the clock, `r`
-  refreshes the cached values. DNS and `/etc/hosts` live in `DNS & Hosts`.
+- `Host`: hostname, timezone, locale (`/etc/locale.conf` `LANG`, written with
+  `localectl set-locale` or atomically) and NTP. `Space`/`Enter` edits the
+  highlighted field, `s` syncs the clock, `r` refreshes the cached values,
+  `R` reboots and `P` powers off after confirmation (both honor `--dry-run`
+  and are audited). DNS and `/etc/hosts` live in `DNS & Hosts`.
 - `Users & Access`: accounts on the left, details and actions on the right.
   `Tab`/`←`/`→` switch panes, `↑/↓` select, `s` shows/hides system accounts.
   Actions cover password (stdin only), lock/unlock, shell, SSH keys, groups,
   sudo policy, delete and create.
-- `Services`: `↑/↓`/`PgUp`/`PgDn`/`Home`/`End` select; `s` starts or stops,
-  `e` enables or disables, `R` restarts, `n` opens the new-service wizard
-  (name, description, ExecStart, working directory, user, restart policy,
-  environment file, enable-now, live unit preview) and `r` refreshes.
+- `Services`: `/` filters inline (swallowing global keys; `Esc` clears it),
+  `f` cycles the state filter (`All | Active | Failed | Inactive`);
+  `↑/↓`/`PgUp`/`PgDn`/`Home`/`End` select; `s` starts or stops, `e` enables or
+  disables, `R` restarts, `o` edits a multiline drop-in
+  `/etc/systemd/system/<unit>.d/override.conf` (mode `0644`, `daemon-reload`),
+  `l` jumps to `Logs` focused on the unit's journal, `n` opens the
+  new-service wizard (name, description, ExecStart, working directory, user,
+  restart policy, environment file, enable-now, live unit preview) and `r`
+  refreshes.
 - `Containers`: `Stacks | Containers | Runtime` sub-tabs switched with
   `←/→` or `Tab`. `Stacks` is the two-pane compose manager: `Tab`/`←`/`→`
   switch, `↑/↓` select, `Enter` runs the highlighted action (`up`, `stop`,
@@ -170,8 +177,8 @@ Views:
   `Tab`, supporting both `apt` and `dnf` with `--dry-run` and audit on every
   mutation. `Updates` lists available upgrades (with `[SECURITY]` badges):
   `↑/↓` select, `u` upgrades one package, `U` upgrades all after confirmation,
-  `i` installs a validated package name and `r` refreshes the package cache.
-  `Installed` lists local packages: `/` filters inline, `i` installs, `x`
+  `a` installs a validated package name and `r` refreshes the package cache.
+  `Installed` lists local packages: `/` filters inline, `a` installs, `x`
   removes after confirmation (the critical-package guard refuses
   `openssh-server`, `sudo`, `systemd`, `glibc`, `libc6`, `bash`, `apt`, `dnf`,
   `rpm`, `dpkg`, `kernel` and `linux-image-*`) and `r` refreshes. `Repos` is a
@@ -185,9 +192,27 @@ Views:
   validated module via `modprobe` and `r` refreshes. `Limits` shows the active
   `tuned` profile, kernel release/cmdline and `/etc/security/limits.conf` plus
   `limits.d/*.conf` entries with clamped wheel scroll and `r` refresh.
-- `Storage`: `Disks | Swap | Cleanup` sub-tabs; Swap shows aligned `/proc/swaps`
-  columns and Disks hides pseudo-filesystems while Cleanup keeps `Space` toggle,
-  `a`/`n` select all/none, `Enter` review/apply and `r` rescan.
+- `Files`: single-view manager (`SYSTEM > Files`). The header shows the current
+  path breadcrumb plus an inline `/` filter (swallows global keys; `Esc`
+  clears it). `↑/↓` select wrapped rows, `Enter` opens a directory or edits a
+  UTF-8 text file (refuses files over 256 KiB or containing NUL bytes),
+  `Backspace` goes to the parent, `.` toggles hidden entries, `/` filters,
+  `n`/`N` create a file/directory, `m` renames or moves, `p` validates octal
+  chmod (`0000-7777`), `o` validates `user[:group]` chown, `z` archives the
+  selection to `.tar.gz` or extracts a `.tar.gz` (zip-slip guard rejects
+  absolute and `..` members), `x` deletes after confirmation (protected system
+  directories are always refused) and `r` refreshes. All mutations honor
+  `--dry-run` and are audited.
+- `Storage`: `Disks | Mounts | Swap | Cleanup` sub-tabs switched with `←/→` or
+  `Tab`. `Disks` shows `lsblk` block devices, best-effort SMART health and
+  top-level directory usage. `Mounts` merges `/proc/mounts` with `/etc/fstab`:
+  `m` mounts/unmounts after confirmation (protected mounts are refused), `a`
+  adds a validated six-field fstab entry (mode `0644` + `daemon-reload`), `r`
+  refreshes. `Swap` lists `/proc/swaps`: `a` creates a swapfile (path + size
+  such as `/swapfile 2G`, minimum 64 MiB, `0600`, `mkswap`, `swapon`, persisted
+  to fstab), `s` toggles swap on/off after confirmation, `r` refreshes.
+  `Cleanup` keeps `Space` toggle, `a`/`n` select all/none, `Enter`
+  review/apply and `r` rescan.
 - `Firewall`: dedicated sidebar item with no sub-tabs. `d` deletes a firewall
   rule (guarded), `b` bans a remote IP (guarded), `s` toggles ICMP ping, `g`
   restarts the container port guard and `r` refreshes. Firewall rules show a

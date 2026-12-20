@@ -24,8 +24,13 @@ fn render_quick(frame: &mut Frame, area: Rect, app: &mut App) {
     let block = frame_block("Host", app);
     let inner = padded_inner(&block, area);
     frame.render_widget(block, area);
-    app.hitmap.add_scroll(inner, ScrollArea::ToolsBody);
-    let width = inner.width as usize;
+    if inner.width == 0 || inner.height == 0 {
+        return;
+    }
+    let chunks = Layout::vertical([Constraint::Min(0), Constraint::Length(1)]).split(inner);
+    let body = chunks[0];
+    app.hitmap.add_scroll(body, ScrollArea::ToolsBody);
+    let width = body.width as usize;
     let mut content: Vec<(usize, Line)> = Vec::new();
     for (idx, (_, label, _)) in QUICK_FIELDS.iter().enumerate() {
         let selected = idx == app.tools.quick.selected;
@@ -45,7 +50,7 @@ fn render_quick(frame: &mut Frame, area: Rect, app: &mut App) {
         crate::tui::widgets::value_lines("Sync clock", "run now", width)
     };
     content.extend(sync_row.into_iter().map(|line| (sync_idx, line)));
-    let max_scroll = content.len().saturating_sub(inner.height as usize);
+    let max_scroll = content.len().saturating_sub(body.height as usize);
     app.scroll_max.insert(ScrollArea::ToolsBody, max_scroll);
     let mut spans_by_entry: Vec<(usize, usize, usize)> = Vec::new();
     for (pos, (idx, _)) in content.iter().enumerate() {
@@ -57,7 +62,7 @@ fn render_quick(frame: &mut Frame, area: Rect, app: &mut App) {
     let selected = app.tools.quick.selected;
     if app.tools.quick.last_selected != Some(selected) {
         if let Some((_, start, h)) = spans_by_entry.iter().find(|(idx, _, _)| *idx == selected) {
-            let view = inner.height as usize;
+            let view = body.height as usize;
             if *start < app.tools.quick.scroll {
                 app.tools.quick.scroll = *start;
             } else if start + h > app.tools.quick.scroll + view {
@@ -70,13 +75,13 @@ fn render_quick(frame: &mut Frame, area: Rect, app: &mut App) {
     let start = app.tools.quick.scroll;
     for (idx, entry_start, h) in spans_by_entry {
         let from = entry_start.max(start);
-        let to = (entry_start + h).min(start + inner.height as usize);
+        let to = (entry_start + h).min(start + body.height as usize);
         if from < to {
             app.hitmap.add(
                 Rect::new(
-                    inner.x,
-                    inner.y + (from - start) as u16,
-                    inner.width,
+                    body.x,
+                    body.y + (from - start) as u16,
+                    body.width,
                     (to - from) as u16,
                 ),
                 HitAction::QuickRow(idx),
@@ -86,10 +91,21 @@ fn render_quick(frame: &mut Frame, area: Rect, app: &mut App) {
     let lines: Vec<Line> = content
         .into_iter()
         .skip(start)
-        .take(inner.height as usize)
+        .take(body.height as usize)
         .map(|(_, line)| line)
         .collect();
-    frame.render_widget(Paragraph::new(lines).style(theme::base()), inner);
+    frame.render_widget(Paragraph::new(lines).style(theme::base()), body);
+    render_action_bar(
+        frame,
+        chunks[1],
+        app,
+        &[
+            ("[s] Sync clock", "s"),
+            ("[R] Reboot", "R"),
+            ("[P] Poweroff", "P"),
+            ("[r] Refresh", "r"),
+        ],
+    );
 }
 
 pub fn render_cleanup(frame: &mut Frame, area: Rect, app: &mut App) {
@@ -452,6 +468,7 @@ pub fn render(frame: &mut Frame, area: Rect, app: &mut App) {
         Some(ToolKind::Fail2ban) => crate::tui::views::fail2ban::render(frame, area, app),
         Some(ToolKind::Packages) => crate::tui::views::packages::render(frame, area, app),
         Some(ToolKind::Kernel) => crate::tui::views::kernel::render(frame, area, app),
+        Some(ToolKind::Files) => crate::tui::views::files::render(frame, area, app),
         Some(ToolKind::Vpn) => crate::tui::views::vpn::render(frame, area, app),
         Some(ToolKind::Storage) => crate::tui::views::storage::render(frame, area, app),
         Some(ToolKind::DnsHosts) => crate::tui::views::dns_hosts::render(frame, area, app),

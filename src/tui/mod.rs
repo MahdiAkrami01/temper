@@ -561,7 +561,7 @@ mod tests {
             min_age_days: 0,
         };
         app.switch_section(app::Section::Storage);
-        app.storage_sub = 2;
+        app.storage_sub = 3;
         app.tools.cleanup.plan = Some(crate::cleanup::CleanupPlan {
             candidates: vec![
                 cand(crate::cleanup::Category::AptCache),
@@ -1421,6 +1421,232 @@ mod tests {
         // A second Esc (with the filter empty) walks back to the sidebar.
         app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
         assert_eq!(app.nav_focus, app::NavFocus::Sidebar);
+    }
+
+    #[test]
+    fn packages_install_key_a_opens_modal_not_about() {
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+        let mut app = test_app();
+        app.switch_section(app::Section::Packages);
+        app.packages.updates_loaded = true;
+        app.packages.updates = vec![crate::packages::UpdatePkg {
+            name: "curl".into(),
+            current: "1".into(),
+            candidate: "2".into(),
+            repo: "updates".into(),
+            security: false,
+        }];
+        app.handle_key(KeyEvent::new(KeyCode::Char('a'), KeyModifiers::NONE));
+        assert_eq!(app.section, app::Section::Packages);
+        match &app.overlay {
+            Some(app::Overlay::Input(modal)) => assert_eq!(modal.key, "pkg-install"),
+            other => panic!("expected pkg-install input modal, got {other:?}"),
+        }
+        // The Installed tab uses the same `a` binding.
+        app.overlay = None;
+        app.set_active_sub(1);
+        app.handle_key(KeyEvent::new(KeyCode::Char('a'), KeyModifiers::NONE));
+        match &app.overlay {
+            Some(app::Overlay::Input(modal)) => assert_eq!(modal.key, "pkg-install"),
+            other => panic!("expected pkg-install input modal, got {other:?}"),
+        }
+        app.overlay = None;
+        let text = frame_text(&mut app, 110, 30);
+        assert!(text.contains("[a] Install"), "{text}");
+        assert!(text.contains("[/] Filter"), "{text}");
+    }
+
+    #[test]
+    fn files_storage_services_and_host_views_render_cleanly() {
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+        let mut app = test_app();
+
+        // Files: listing, filter swallow, and zero ellipsis.
+        app.switch_section(app::Section::Files);
+        app.files.loaded = true;
+        app.files.cwd = "/srv/app".into();
+        app.files.entries = vec![
+            crate::files_mgr::FileEntry {
+                name: "config".into(),
+                path: "/srv/app/config".into(),
+                is_dir: true,
+                is_symlink: false,
+                mode: 0o755,
+                owner: "root".into(),
+                group: "root".into(),
+                size: 0,
+                modified: "2026-12-20 10:00".into(),
+            },
+            crate::files_mgr::FileEntry {
+                name: "readme.txt".into(),
+                path: "/srv/app/readme.txt".into(),
+                is_dir: false,
+                is_symlink: false,
+                mode: 0o644,
+                owner: "root".into(),
+                group: "root".into(),
+                size: 2048,
+                modified: "2026-12-20 10:05".into(),
+            },
+        ];
+        app.files.last_selected = None;
+        let text = frame_text(&mut app, 110, 30);
+        assert!(text.contains("Files (2)"), "{text}");
+        assert!(text.contains("/srv/app"), "{text}");
+        assert!(text.contains("config/"), "{text}");
+        assert!(text.contains("[n] File"), "{text}");
+        assert!(!text.contains('…'), "{text}");
+        app.handle_key(KeyEvent::new(KeyCode::Char('/'), KeyModifiers::NONE));
+        assert!(app.files.filter_editing);
+        app.handle_key(KeyEvent::new(KeyCode::Char('q'), KeyModifiers::NONE));
+        assert!(!app.should_quit, "filter must swallow global q");
+        assert_eq!(app.files.filter.value(), "q");
+        app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        assert!(!app.files.filter_editing);
+        assert!(app.files.filter.value().is_empty());
+
+        // Storage: Disks, Mounts and Swap tabs render with zero ellipsis.
+        app.switch_section(app::Section::Storage);
+        app.storage.loaded = true;
+        app.storage.snapshot = Some(crate::storage::StorageSnapshot {
+            disks: crate::storage::StorageDisks {
+                devices: vec![crate::storage::BlockDevice {
+                    name: "sda".into(),
+                    size: 256_060_514_304,
+                    dev_type: "disk".into(),
+                    fstype: String::new(),
+                    mountpoint: String::new(),
+                    model: "Samsung SSD 980 PRO".into(),
+                    smart: "PASSED".into(),
+                }],
+                usage: vec![("/var".into(), "2.0 GiB".into())],
+            },
+            mounts: vec![
+                crate::storage::MountRow {
+                    source: "/dev/sda2".into(),
+                    target: "/".into(),
+                    fstype: "ext4".into(),
+                    options: "rw,relatime".into(),
+                    mounted: true,
+                    in_fstab: true,
+                },
+                crate::storage::MountRow {
+                    source: "UUID=ghi".into(),
+                    target: "/backup".into(),
+                    fstype: "xfs".into(),
+                    options: "defaults".into(),
+                    mounted: false,
+                    in_fstab: true,
+                },
+            ],
+            swaps: vec![crate::storage::SwapRow {
+                filename: "/swapfile".into(),
+                kind: "file".into(),
+                size_kb: 2_097_148,
+                used_kb: 0,
+                priority: -2,
+                active: true,
+            }],
+        });
+        app.storage.mounts_last_selected = None;
+        app.storage.swap_last_selected = None;
+        let text = frame_text(&mut app, 110, 30);
+        assert!(text.contains("Storage — Disks"), "{text}");
+        assert!(text.contains("Samsung SSD 980 PRO"), "{text}");
+        assert!(text.contains("PASSED"), "{text}");
+        assert!(!text.contains('…'), "{text}");
+        app.set_active_sub(1);
+        let text = frame_text(&mut app, 110, 30);
+        assert!(text.contains("Storage — Mounts (2)"), "{text}");
+        assert!(text.contains("/backup"), "{text}");
+        assert!(text.contains("[m] Mount/Umount"), "{text}");
+        assert!(!text.contains('…'), "{text}");
+        app.set_active_sub(2);
+        let text = frame_text(&mut app, 110, 30);
+        assert!(text.contains("Storage — Swap (1)"), "{text}");
+        assert!(text.contains("/swapfile"), "{text}");
+        assert!(text.contains("[a] New swapfile"), "{text}");
+        assert!(!text.contains('…'), "{text}");
+
+        // Services: filter, state cycle, override modal, and logs jump.
+        app.switch_section(app::Section::Services);
+        app.services.rows = vec![
+            crate::services::ServiceRow {
+                unit: "ssh.service".into(),
+                load: "loaded".into(),
+                active: "active".into(),
+                sub: "running".into(),
+                description: "OpenSSH".into(),
+                enabled: "enabled".into(),
+            },
+            crate::services::ServiceRow {
+                unit: "cron.service".into(),
+                load: "loaded".into(),
+                active: "failed".into(),
+                sub: "failed".into(),
+                description: "Cron".into(),
+                enabled: "enabled".into(),
+            },
+        ];
+        app.services.last_selected = None;
+        let text = frame_text(&mut app, 170, 30);
+        assert!(text.contains("Services (2) — state: All"), "{text}");
+        assert!(text.contains("ssh.service"), "{text}");
+        assert!(text.contains("[/] Filter"), "{text}");
+        assert!(text.contains("[o] Override"), "{text}");
+        assert!(!text.contains('…'), "{text}");
+        app.handle_key(KeyEvent::new(KeyCode::Char('f'), KeyModifiers::NONE));
+        assert_eq!(
+            app.services.state_filter,
+            crate::services::ServiceStateFilter::Active
+        );
+        let text = frame_text(&mut app, 110, 30);
+        assert!(text.contains("Services (1) — state: Active"), "{text}");
+        app.services.state_filter = crate::services::ServiceStateFilter::All;
+        app.handle_key(KeyEvent::new(KeyCode::Char('o'), KeyModifiers::NONE));
+        match &app.overlay {
+            Some(app::Overlay::Input(modal)) => {
+                assert_eq!(modal.key, "service-override:ssh.service");
+                assert!(modal.multiline);
+                assert!(modal.input.value().starts_with("[Service]"));
+            }
+            other => panic!("expected service override modal, got {other:?}"),
+        }
+        app.overlay = None;
+        app.handle_key(KeyEvent::new(KeyCode::Char('l'), KeyModifiers::NONE));
+        assert_eq!(app.section, app::Section::Logs);
+        assert_eq!(app.logs.focus, app::LogsFocus::Viewer);
+        assert!(app
+            .logs
+            .sources
+            .get(app.logs.source_idx)
+            .map(|s| s.id == "unit:ssh.service")
+            .unwrap_or(false));
+
+        // Host: locale field, action bar, and guarded power confirmations.
+        app.switch_section(app::Section::Host);
+        let text = frame_text(&mut app, 110, 30);
+        assert!(text.contains("Locale"), "{text}");
+        assert!(text.contains("[s] Sync clock"), "{text}");
+        assert!(text.contains("[R] Reboot"), "{text}");
+        assert!(text.contains("[P] Poweroff"), "{text}");
+        assert!(!text.contains('…'), "{text}");
+        app.handle_key(KeyEvent::new(KeyCode::Char('R'), KeyModifiers::NONE));
+        match &app.overlay {
+            Some(app::Overlay::Confirm(modal)) => {
+                assert_eq!(modal.action, app::ConfirmAction::HostReboot)
+            }
+            other => panic!("expected reboot confirm, got {other:?}"),
+        }
+        app.overlay = None;
+        app.handle_key(KeyEvent::new(KeyCode::Char('P'), KeyModifiers::NONE));
+        match &app.overlay {
+            Some(app::Overlay::Confirm(modal)) => {
+                assert_eq!(modal.action, app::ConfirmAction::HostPoweroff)
+            }
+            other => panic!("expected poweroff confirm, got {other:?}"),
+        }
+        app.overlay = None;
     }
 
     #[test]

@@ -340,6 +340,103 @@ pub fn set_timezone(ctx: &mut Ctx, tz: &str) -> Result<()> {
     result
 }
 
+/// Read `LANG=...` from `/etc/locale.conf` contents (default `C.UTF-8`).
+pub fn parse_locale_conf(text: &str) -> String {
+    let mut lang = String::new();
+    for raw in text.lines() {
+        let line = raw.split('#').next().unwrap_or("").trim();
+        if let Some((key, value)) = line.split_once('=') {
+            if key.trim() == "LANG" {
+                lang = value
+                    .trim()
+                    .trim_matches('"')
+                    .trim_matches('\'')
+                    .to_string();
+            }
+        }
+    }
+    if lang.is_empty() {
+        "C.UTF-8".to_string()
+    } else {
+        lang
+    }
+}
+
+pub fn read_locale() -> String {
+    fs::read_to_string("/etc/locale.conf")
+        .map(|text| parse_locale_conf(&text))
+        .unwrap_or_else(|_| "C.UTF-8".to_string())
+}
+
+pub fn validate_locale(locale: &str) -> Result<()> {
+    let locale = locale.trim();
+    if locale.is_empty()
+        || locale.len() > 64
+        || !locale
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '-'))
+    {
+        return Err(anyhow!("invalid locale '{}'", locale));
+    }
+    Ok(())
+}
+
+pub fn render_locale_conf(existing: &str, locale: &str) -> String {
+    let trailing = existing.ends_with('\n') || existing.is_empty();
+    let mut lines: Vec<String> = existing.lines().map(str::to_string).collect();
+    let mut replaced = false;
+    for line in lines.iter_mut() {
+        let body = line.split('#').next().unwrap_or("").trim();
+        if let Some((key, _)) = body.split_once('=') {
+            if key.trim() == "LANG" {
+                *line = format!("LANG={}", locale);
+                replaced = true;
+            }
+        }
+    }
+    if !replaced {
+        lines.push(format!("LANG={}", locale));
+    }
+    let mut out = lines.join("\n");
+    if trailing {
+        out.push('\n');
+    }
+    out
+}
+
+pub fn set_locale(ctx: &mut Ctx, locale: &str) -> Result<()> {
+    let locale = locale.trim();
+    validate_locale(locale)?;
+    let result: Result<()> = (|| {
+        if have("localectl") {
+            let assignment = format!("LANG={}", locale);
+            ctx.run_cmd(
+                "Set system locale",
+                &["localectl", "set-locale", assignment.as_str()],
+            )?;
+        } else {
+            let existing = fs::read_to_string("/etc/locale.conf").unwrap_or_default();
+            let content = render_locale_conf(&existing, locale);
+            ctx.write_config_file("/etc/locale.conf", 0o644, &content);
+        }
+        Ok(())
+    })();
+    audit_action("set-locale", locale, &result);
+    result
+}
+
+pub fn reboot(ctx: &mut Ctx) -> Result<()> {
+    let result = ctx.run_cmd("Reboot the server", &["systemctl", "reboot"]);
+    audit_action("reboot", "server", &result);
+    result
+}
+
+pub fn poweroff(ctx: &mut Ctx) -> Result<()> {
+    let result = ctx.run_cmd("Power off the server", &["systemctl", "poweroff"]);
+    audit_action("poweroff", "server", &result);
+    result
+}
+
 pub fn set_ntp(ctx: &mut Ctx, server: &str) -> Result<()> {
     let server = server.trim();
     if server.is_empty()
@@ -524,6 +621,36 @@ mod tests {
             vec!["1.1.1.1", "2606:4700:4700::1111"]
         );
         assert!(parse_dns_dropin("[Resolve]\nDNS=\n").is_empty());
+    }
+
+    #[test]
+    fn locale_reads_validates_and_writes_in_dry_run() {
+        let text = "LANG=en_US.UTF-8\nLC_TIME=C\n";
+        assert_eq!(parse_locale_conf(text), "en_US.UTF-8");
+        assert_eq!(parse_locale_conf(""), "C.UTF-8");
+        assert_eq!(parse_locale_conf("LANG=\"de_DE.UTF-8\"\n"), "de_DE.UTF-8");
+        assert!(validate_locale("en_US.UTF-8").is_ok());
+        assert!(validate_locale("C.UTF-8").is_ok());
+        assert!(validate_locale("bad locale").is_err());
+        assert!(validate_locale("x;rm -rf /").is_err());
+        assert!(validate_locale("").is_err());
+        let rendered = render_locale_conf("# comment\nLANG=C\nLC_TIME=C\n", "en_US.UTF-8");
+        assert!(rendered.contains("# comment"));
+        assert!(rendered.contains("LANG=en_US.UTF-8\n"));
+        assert!(rendered.contains("LC_TIME=C\n"));
+        assert!(!rendered.contains("LANG=C\n"));
+        let appended = render_locale_conf("LC_TIME=C\n", "C.UTF-8");
+        assert!(appended.contains("LANG=C.UTF-8\n"));
+        let mut ctx = Ctx::new(crate::config::Settings::default(), false, true, false);
+        assert!(set_locale(&mut ctx, "en_US.UTF-8").is_ok());
+        assert!(set_locale(&mut ctx, "bad locale").is_err());
+    }
+
+    #[test]
+    fn power_actions_honor_dry_run() {
+        let mut ctx = Ctx::new(crate::config::Settings::default(), false, true, false);
+        assert!(reboot(&mut ctx).is_ok());
+        assert!(poweroff(&mut ctx).is_ok());
     }
 
     #[test]

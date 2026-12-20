@@ -178,27 +178,50 @@ fn proc_value(key: &str) -> Option<String> {
         .map(|s| s.trim().replace('\t', " "))
 }
 
-/// Collect curated sysctl rows from `/proc/sys` plus the temper persistence
-/// file. Runs file reads: call on a worker thread.
+fn sysctl_row(
+    key: &str,
+    persisted: &HashMap<String, String>,
+    lookup: &dyn Fn(&str) -> Option<String>,
+) -> SysctlRow {
+    let persisted_val = persisted.get(key).cloned().unwrap_or_default();
+    let value = match lookup(key) {
+        Some(live) => live,
+        None if !persisted_val.is_empty() => persisted_val.clone(),
+        None => "unknown".to_string(),
+    };
+    SysctlRow {
+        key: key.to_string(),
+        value,
+        persisted: persisted_val,
+    }
+}
+
+/// Build sysctl rows from curated keys followed by any extra persisted keys
+/// (sorted, deduplicated), using `lookup` for live values.
+pub fn collect_sysctl_with(conf: &str, lookup: &dyn Fn(&str) -> Option<String>) -> Vec<SysctlRow> {
+    let persisted: HashMap<String, String> = parse_sysctl_conf(conf).into_iter().collect();
+    let mut out: Vec<SysctlRow> = CURATED_SYSCTL_KEYS
+        .iter()
+        .map(|key| sysctl_row(key, &persisted, lookup))
+        .collect();
+    let mut extra: Vec<String> = persisted
+        .keys()
+        .filter(|key| !CURATED_SYSCTL_KEYS.contains(&key.as_str()))
+        .cloned()
+        .collect();
+    extra.sort();
+    extra.dedup();
+    for key in extra {
+        out.push(sysctl_row(&key, &persisted, lookup));
+    }
+    out
+}
+
+/// Collect curated sysctl rows plus extra persisted keys from `/proc/sys` and
+/// the temper persistence file. Runs file reads: call on a worker thread.
 pub fn collect_sysctl() -> Vec<SysctlRow> {
     let conf = fs::read_to_string(SYSCTL_CONF_PATH).unwrap_or_default();
-    let persisted: HashMap<String, String> = parse_sysctl_conf(&conf).into_iter().collect();
-    CURATED_SYSCTL_KEYS
-        .iter()
-        .map(|key| {
-            let persisted_val = persisted.get(*key).cloned().unwrap_or_default();
-            let value = match proc_value(key) {
-                Some(live) => live,
-                None if !persisted_val.is_empty() => persisted_val.clone(),
-                None => "unknown".to_string(),
-            };
-            SysctlRow {
-                key: (*key).to_string(),
-                value,
-                persisted: persisted_val,
-            }
-        })
-        .collect()
+    collect_sysctl_with(&conf, &|key| proc_value(key))
 }
 
 /// Apply a sysctl value live (`sysctl -w key=value`) and persist it into
@@ -396,6 +419,38 @@ mod tests {
         assert!(load_module(&mut ctx, "overlay").is_ok());
         assert!(load_module(&mut ctx, "bad module").is_err());
         assert!(load_module(&mut ctx, "x;rm").is_err());
+    }
+
+    #[test]
+    fn custom_persisted_sysctl_keys_are_retained_sorted_and_deduped() {
+        let conf = "\
+# custom settings
+net.ipv4.tcp_congestion_control = bbr
+custom.zeta = 2
+custom.alpha = 1
+custom.alpha = 1
+";
+        let rows = collect_sysctl_with(conf, &|key| match key {
+            "net.ipv4.tcp_congestion_control" => Some("bbr".into()),
+            "custom.alpha" => Some("1".into()),
+            "custom.zeta" => Some("2".into()),
+            _ => None,
+        });
+        assert_eq!(rows.len(), CURATED_SYSCTL_KEYS.len() + 2);
+        assert_eq!(rows[0].key, "net.ipv4.tcp_congestion_control");
+        let tail: Vec<&str> = rows[rows.len() - 2..]
+            .iter()
+            .map(|r| r.key.as_str())
+            .collect();
+        assert_eq!(tail, vec!["custom.alpha", "custom.zeta"]);
+        assert_eq!(rows[rows.len() - 2].value, "1");
+        assert_eq!(rows[rows.len() - 1].value, "2");
+        assert_eq!(rows[rows.len() - 1].persisted, "2");
+        // A custom key with no live /proc value falls back to the persisted value.
+        let rows = collect_sysctl_with("custom.nolive = 7\n", &|_| None);
+        let row = rows.iter().find(|r| r.key == "custom.nolive").unwrap();
+        assert_eq!(row.value, "7");
+        assert_eq!(row.persisted, "7");
     }
 
     #[test]

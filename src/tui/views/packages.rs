@@ -194,7 +194,7 @@ fn render_updates(frame: &mut Frame, area: Rect, app: &mut App) {
         &[
             ("[u] Upgrade", "u"),
             ("[U] Upgrade All", "U"),
-            ("[i] Install", "i"),
+            ("[a] Install", "a"),
             ("[r] Refresh Cache", "r"),
         ],
     );
@@ -305,7 +305,8 @@ fn render_installed(frame: &mut Frame, area: Rect, app: &mut App) {
         chunks[3],
         app,
         &[
-            ("[i] Install", "i"),
+            ("[/] Filter", "/"),
+            ("[a] Install", "a"),
             ("[x] Remove", "x"),
             ("[r] Refresh", "r"),
         ],

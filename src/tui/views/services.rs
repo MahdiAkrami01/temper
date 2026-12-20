@@ -3,62 +3,106 @@
 use crate::tui::app::App;
 use crate::tui::hitmap::{HitAction, ScrollArea};
 use crate::tui::theme;
-use crate::tui::widgets::padded_inner;
-use ratatui::layout::Rect;
+use crate::tui::widgets::{padded_inner, render_action_bar, wrap_text};
+use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Paragraph};
 use ratatui::Frame;
 
+fn selection_offset(heights: &[usize], selected: usize, scroll: usize, view_rows: usize) -> usize {
+    let total: usize = heights.iter().sum();
+    let max_scroll = total.saturating_sub(view_rows);
+    let sel_start: usize = heights.iter().take(selected).sum();
+    let sel_h = heights.get(selected).copied().unwrap_or(1);
+    let mut s = scroll.min(max_scroll);
+    if sel_start < s {
+        s = sel_start;
+    } else if sel_start + sel_h > s + view_rows {
+        s = (sel_start + sel_h).saturating_sub(view_rows);
+    }
+    s.min(max_scroll)
+}
+
 pub fn render(frame: &mut Frame, area: Rect, app: &mut App) {
+    let rows = app.visible_services();
     let block = Block::default()
         .borders(Borders::ALL)
         .border_style(app.content_border())
         .style(theme::base())
         .title(Span::styled(
-            format!(" Services ({}) ", app.services.rows.len()),
+            format!(
+                " Services ({}) — state: {} ",
+                rows.len(),
+                app.services.state_filter.label()
+            ),
             theme::accent(),
         ));
     let inner = padded_inner(&block, area);
     frame.render_widget(block, area);
-    let height = inner.height as usize;
-    let mut lines: Vec<Line> = Vec::new();
-    if app.services.rows.is_empty() {
-        frame.render_widget(
-            Paragraph::new(Line::from(Span::styled(
-                "Collecting service units from systemd…",
-                theme::muted(),
-            )))
-            .style(theme::base()),
-            inner,
+    if inner.width == 0 || inner.height == 0 {
+        return;
+    }
+    let chunks = Layout::vertical([Constraint::Min(0), Constraint::Length(1)]).split(inner);
+    let body = chunks[0];
+    let width = body.width as usize;
+    let mut top: Vec<Line> = Vec::new();
+    if app.services.filter_editing || !app.services.filter.value().is_empty() {
+        let label = if app.services.filter_editing {
+            "Filter (editing): "
+        } else {
+            "Filter: "
+        };
+        top.push(Line::from(vec![
+            Span::styled(label, theme::accent()),
+            Span::styled(app.services.filter.value().to_string(), theme::bold()),
+        ]));
+    }
+    if let Some(msg) = &app.services.message {
+        for part in wrap_text(msg, width).into_iter().take(2) {
+            top.push(Line::from(Span::styled(part, theme::ok())));
+        }
+    }
+    if rows.is_empty() {
+        let text = if app.services.rows.is_empty() {
+            "Collecting service units from systemd"
+        } else {
+            "No matching services."
+        };
+        top.push(Line::from(Span::styled(text, theme::muted())));
+        frame.render_widget(Paragraph::new(top).style(theme::base()), body);
+        render_action_bar(
+            frame,
+            chunks[1],
+            app,
+            &[
+                ("[/] Filter", "/"),
+                ("[f] State", "f"),
+                ("[s] Start/Stop", "s"),
+                ("[e] Enable/Disable", "e"),
+                ("[R] Restart", "R"),
+                ("[o] Override", "o"),
+                ("[l] Logs", "l"),
+                ("[n] New", "n"),
+                ("[r] Refresh", "r"),
+            ],
         );
         return;
     }
-    let width = inner.width as usize;
     let active_w = 11usize;
     let sub_w = 9usize;
     let enabled_w = 9usize;
     let unit_w = width
         .saturating_sub(active_w + sub_w + enabled_w + 3)
         .max(8);
-    lines.push(Line::from(Span::styled(
+    let header_line = Line::from(Span::styled(
         format!(
             "{:<unit_w$} {:<active_w$} {:<sub_w$} {:<enabled_w$}",
             "UNIT", "ACTIVE", "SUB", "ENABLED"
         ),
         theme::bold(),
-    )));
-    let bar_h = u16::from(height >= 3);
-    let list_area = Rect::new(
-        inner.x,
-        inner.y,
-        inner.width,
-        inner.height.saturating_sub(bar_h),
-    );
-    let view_rows = (list_area.height as usize).saturating_sub(1).max(1);
-    let selected = app.services.selected.min(app.services.rows.len() - 1);
-    let rendered: Vec<(usize, Vec<Line>)> = app
-        .services
-        .rows
+    ));
+    let selected = app.services.selected.min(rows.len() - 1);
+    let rendered: Vec<(usize, Vec<Line>)> = rows
         .iter()
         .enumerate()
         .map(|(idx, row)| {
@@ -71,7 +115,7 @@ pub fn render(frame: &mut Frame, area: Rect, app: &mut App) {
             } else {
                 theme::muted()
             };
-            let lines = crate::tui::widgets::wrap_text(&row.unit, unit_w)
+            let lines = wrap_text(&row.unit, unit_w)
                 .into_iter()
                 .enumerate()
                 .map(|(i, part)| {
@@ -90,17 +134,21 @@ pub fn render(frame: &mut Frame, area: Rect, app: &mut App) {
         })
         .collect();
     let heights: Vec<usize> = rendered.iter().map(|(_, ls)| ls.len()).collect();
+    let top_h = (top.len() as u16) + 1; // filter/message rows + column header
+    let top_h = top_h.min(body.height);
+    let split = Layout::vertical([Constraint::Length(top_h), Constraint::Min(0)]).split(body);
+    let list_area = split[1];
+    let view_rows = list_area.height as usize;
+    if app.services.last_selected != Some(selected) && view_rows > 0 {
+        app.services.scroll = selection_offset(&heights, selected, app.services.scroll, view_rows);
+        app.services.last_selected = Some(selected);
+    }
     let total: usize = heights.iter().sum();
     let max_scroll = total.saturating_sub(view_rows);
-    let sel_start: usize = heights.iter().take(selected).sum();
-    let sel_h = heights.get(selected).copied().unwrap_or(1);
-    let start = (sel_start + sel_h)
-        .saturating_sub(view_rows)
-        .min(max_scroll);
-    app.services.scroll = start;
+    app.services.scroll = app.services.scroll.min(max_scroll);
     app.scroll_max.insert(ScrollArea::Services, max_scroll);
     app.hitmap.add_scroll(list_area, ScrollArea::Services);
-    // Hit rects span every visual line of an entry.
+    let start = app.services.scroll;
     let mut entry_start = 0usize;
     for (idx, h) in heights.iter().enumerate() {
         let entry_end = entry_start + h;
@@ -109,9 +157,9 @@ pub fn render(frame: &mut Frame, area: Rect, app: &mut App) {
         if from < to {
             app.hitmap.add(
                 Rect::new(
-                    inner.x,
-                    inner.y + 1 + (from - start) as u16,
-                    inner.width,
+                    list_area.x,
+                    list_area.y + (from - start) as u16,
+                    list_area.width,
                     (to - from) as u16,
                 ),
                 HitAction::ServiceRow(idx),
@@ -119,41 +167,37 @@ pub fn render(frame: &mut Frame, area: Rect, app: &mut App) {
         }
         entry_start = entry_end;
     }
-    let flat: Vec<Line> = rendered
-        .into_iter()
-        .flat_map(|(_, ls)| ls)
-        .skip(start)
-        .take(view_rows)
-        .collect();
-    lines.extend(flat);
-    frame.render_widget(Paragraph::new(lines).style(theme::base()), list_area);
-    if bar_h > 0 {
-        let y = inner.y + inner.height - 1;
-        let items = [
-            ("[n] + New Service", "n"),
+    if top_h > 0 {
+        let mut shown = top;
+        if (shown.len() as u16) < top_h {
+            shown.push(header_line);
+        }
+        shown.truncate(top_h as usize);
+        frame.render_widget(Paragraph::new(shown).style(theme::base()), split[0]);
+    }
+    if view_rows > 0 && list_area.width > 0 {
+        let lines: Vec<Line> = rendered
+            .into_iter()
+            .flat_map(|(_, ls)| ls)
+            .skip(start)
+            .take(view_rows)
+            .collect();
+        frame.render_widget(Paragraph::new(lines).style(theme::base()), list_area);
+    }
+    render_action_bar(
+        frame,
+        chunks[1],
+        app,
+        &[
+            ("[/] Filter", "/"),
+            ("[f] State", "f"),
             ("[s] Start/Stop", "s"),
             ("[e] Enable/Disable", "e"),
             ("[R] Restart", "R"),
+            ("[o] Override", "o"),
+            ("[l] Logs", "l"),
+            ("[n] New", "n"),
             ("[r] Refresh", "r"),
-        ];
-        let mut spans = Vec::new();
-        let mut col = 0u16;
-        for (label, key) in items {
-            let piece = format!("{} ", label);
-            let w = crate::tui::widgets::display_width(&piece) as u16;
-            if col + w > inner.width {
-                break;
-            }
-            app.hitmap.add(
-                Rect::new(inner.x + col, y, w, 1),
-                HitAction::FooterKey(key.to_string()),
-            );
-            spans.push(Span::styled(piece, theme::accent()));
-            col += w;
-        }
-        frame.render_widget(
-            Paragraph::new(Line::from(spans)).style(theme::base()),
-            Rect::new(inner.x, y, inner.width, 1),
-        );
-    }
+        ],
+    );
 }

@@ -175,7 +175,7 @@ pub fn create_service(ctx: &mut Ctx, spec: &ServiceSpec) -> Result<String> {
     Ok(unit)
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct ServiceRow {
     pub unit: String,
     pub load: String,
@@ -301,6 +301,110 @@ pub fn collect() -> Vec<ServiceRow> {
 
 /// Units whose stop/disable can lock the operator out or destabilize the
 /// host: SSH access, the journal, and the message bus / login manager.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ServiceStateFilter {
+    #[default]
+    All,
+    Active,
+    Failed,
+    Inactive,
+}
+
+impl ServiceStateFilter {
+    pub const ALL: [ServiceStateFilter; 4] = [
+        ServiceStateFilter::All,
+        ServiceStateFilter::Active,
+        ServiceStateFilter::Failed,
+        ServiceStateFilter::Inactive,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            ServiceStateFilter::All => "All",
+            ServiceStateFilter::Active => "Active",
+            ServiceStateFilter::Failed => "Failed",
+            ServiceStateFilter::Inactive => "Inactive",
+        }
+    }
+
+    pub fn next(self) -> Self {
+        let pos = Self::ALL
+            .iter()
+            .position(|filter| *filter == self)
+            .unwrap_or(0);
+        Self::ALL[(pos + 1) % Self::ALL.len()]
+    }
+
+    pub fn matches(self, row: &ServiceRow) -> bool {
+        match self {
+            ServiceStateFilter::All => true,
+            ServiceStateFilter::Active => row.is_active(),
+            ServiceStateFilter::Failed => row.active == "failed" || row.sub == "failed",
+            ServiceStateFilter::Inactive => {
+                !row.is_active() && row.active != "failed" && row.sub != "failed"
+            }
+        }
+    }
+}
+
+/// `/etc/systemd/system/<unit>.d` drop-in directory for one unit.
+pub fn override_dir(unit: &str) -> String {
+    format!("/etc/systemd/system/{}.d", unit.trim())
+}
+
+pub fn override_path(unit: &str) -> String {
+    format!("{}/override.conf", override_dir(unit))
+}
+
+pub fn default_override_content() -> String {
+    "[Service]\n".to_string()
+}
+
+pub fn load_override(unit: &str) -> String {
+    std::fs::read_to_string(override_path(unit)).unwrap_or_else(|_| default_override_content())
+}
+
+/// Write a unit drop-in override (mode 0644) and reload systemd.
+pub fn write_override(ctx: &mut Ctx, unit: &str, content: &str) -> Result<String> {
+    let unit = unit.trim();
+    if !valid_unit(unit) {
+        return Err(anyhow!("invalid unit name '{}'", unit));
+    }
+    if content.contains('\0') {
+        return Err(anyhow!("override contains NUL bytes"));
+    }
+    let path = override_path(unit);
+    ctx.write_config_file(&path, 0o644, content);
+    let reload = ctx.run_cmd(
+        "Reload systemd manager configuration",
+        &["systemctl", "daemon-reload"],
+    );
+    audit::append(
+        "services",
+        "override",
+        unit,
+        reload.is_ok(),
+        reload
+            .as_ref()
+            .err()
+            .map(|e| e.to_string())
+            .unwrap_or_else(|| {
+                if ctx.dry_run {
+                    "dry-run".into()
+                } else {
+                    "ok".into()
+                }
+            }),
+    );
+    reload.map(|_| {
+        if ctx.dry_run {
+            format!("[dry-run] would write {}", path)
+        } else {
+            format!("Saved override {}", path)
+        }
+    })
+}
+
 pub fn is_critical_unit(unit: &str) -> bool {
     let base = unit.split(['.', '@']).next().unwrap_or("");
     matches!(
@@ -386,6 +490,73 @@ apache2.service       disabled        disabled
         merge_unit_files(&mut rows, &states);
         assert_eq!(rows[0].enabled, "enabled");
         assert!(states.contains_key("apache2.service"));
+    }
+
+    #[test]
+    fn state_filter_cycles_and_matches_rows() {
+        let active = ServiceRow {
+            unit: "ssh.service".into(),
+            active: "active".into(),
+            sub: "running".into(),
+            enabled: "enabled".into(),
+            ..Default::default()
+        };
+        let failed = ServiceRow {
+            unit: "cron.service".into(),
+            active: "failed".into(),
+            sub: "failed".into(),
+            enabled: "enabled".into(),
+            ..Default::default()
+        };
+        let inactive = ServiceRow {
+            unit: "apache2.service".into(),
+            active: "inactive".into(),
+            sub: "dead".into(),
+            enabled: "disabled".into(),
+            ..Default::default()
+        };
+        assert!(ServiceStateFilter::All.matches(&active));
+        assert!(ServiceStateFilter::All.matches(&failed));
+        assert!(ServiceStateFilter::All.matches(&inactive));
+        assert!(ServiceStateFilter::Active.matches(&active));
+        assert!(!ServiceStateFilter::Active.matches(&failed));
+        assert!(!ServiceStateFilter::Active.matches(&inactive));
+        assert!(ServiceStateFilter::Failed.matches(&failed));
+        assert!(!ServiceStateFilter::Failed.matches(&active));
+        assert!(!ServiceStateFilter::Failed.matches(&inactive));
+        assert!(ServiceStateFilter::Inactive.matches(&inactive));
+        assert!(!ServiceStateFilter::Inactive.matches(&active));
+        assert!(!ServiceStateFilter::Inactive.matches(&failed));
+        assert_eq!(ServiceStateFilter::All.next(), ServiceStateFilter::Active);
+        assert_eq!(
+            ServiceStateFilter::Active.next(),
+            ServiceStateFilter::Failed
+        );
+        assert_eq!(
+            ServiceStateFilter::Failed.next(),
+            ServiceStateFilter::Inactive
+        );
+        assert_eq!(ServiceStateFilter::Inactive.next(), ServiceStateFilter::All);
+        assert_eq!(ServiceStateFilter::ALL.len(), 4);
+        let labels: Vec<&str> = ServiceStateFilter::ALL.iter().map(|f| f.label()).collect();
+        assert_eq!(labels, vec!["All", "Active", "Failed", "Inactive"]);
+    }
+
+    #[test]
+    fn override_helpers_build_path_and_default_content() {
+        assert_eq!(
+            override_dir("nginx.service"),
+            "/etc/systemd/system/nginx.service.d"
+        );
+        assert_eq!(
+            override_path("nginx.service"),
+            "/etc/systemd/system/nginx.service.d/override.conf"
+        );
+        assert_eq!(default_override_content(), "[Service]\n");
+        let mut ctx = Ctx::new(crate::config::Settings::default(), false, true, false);
+        assert!(write_override(&mut ctx, "nginx.service", "[Service]\nRestart=always\n").is_ok());
+        assert!(write_override(&mut ctx, "bad unit", "[Service]\n").is_err());
+        assert!(write_override(&mut ctx, "nginx.service", "bad\0").is_err());
     }
 
     #[test]

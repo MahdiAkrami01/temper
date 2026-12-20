@@ -442,7 +442,7 @@ struct SubTab {
 fn subtab_specs(app: &App) -> Vec<SubTab> {
     let (labels, active): (&[&str], usize) = match app.section {
         Section::Diagnostics => (&["Health", "Triage", "Hardware"], app.diagnostics_sub),
-        Section::Storage => (&["Disks", "Swap", "Cleanup"], app.storage_sub),
+        Section::Storage => (&["Disks", "Mounts", "Swap", "Cleanup"], app.storage_sub),
         Section::Cron => (&["Cron", "Timers"], app.cron_sub),
         Section::Containers => (&["Stacks", "Containers", "Runtime"], app.containers_sub),
         Section::Packages => (&["Updates", "Installed", "Repos"], app.packages_sub),
@@ -1259,17 +1259,20 @@ fn render_help(frame: &mut Frame, area: Rect, app: &mut App, modal: &crate::tui:
         "SIDEBAR VIEWS / ABOUT",
         "  Sidebar: F2 focuses; ↑↓ move, Space/←/→ collapse or expand, Enter opens",
         "  MONITOR: Dashboard, Diagnostics (Health|Triage|Hardware), Processes, Logs",
-        "  SYSTEM: Host, Packages (Updates|Installed|Repos), Storage (Disks|Swap|Cleanup), Services, Cron (Cron|Timers), Containers (Stacks|Containers|Runtime), Kernel (Sysctl|Modules|Limits)",
+        "  SYSTEM: Host, Packages (Updates|Installed|Repos), Storage (Disks|Mounts|Swap|Cleanup), Files, Services, Cron (Cron|Timers), Containers (Stacks|Containers|Runtime), Kernel (Sysctl|Modules|Limits)",
         "  NETWORK: Interfaces, Ports (Listening|Connections), DNS & Hosts, Proxy, VPN",
         "  SECURITY: Firewall, Fail2ban, SSH (Config|Logins), Users, Certs, Audit",
         "  TEMPER: Setup, Presets (export/import), Revert, State (Config|Manifest|Activity)",
         "  Processes: ↑↓/PgUp/PgDn select, / filter, o sort, k Term, K Kill, h HUP, n Renice, r refresh",
-        "  Host: ↑↓ select, Space/Enter edit, s sync clock, r refresh",
-        "  Packages: ←/→ Updates|Installed|Repos; Updates: u upgrade, U upgrade all, i install, r refresh cache",
-        "  Installed: / filter, i install, x remove, r refresh | Repos: ↑↓/PgUp/PgDn scroll, r refresh",
+        "  Packages: ←/→ Updates|Installed|Repos; Updates: u upgrade, U upgrade all, a install, r refresh cache",
+        "  Installed: / filter, a install, x remove, r refresh | Repos: ↑↓/PgUp/PgDn scroll, r refresh",
         "  Kernel: ←/→ Sysctl|Modules|Limits; Sysctl: / filter, Enter edit, a add key, r refresh",
         "  Modules: / filter, l load module, r refresh | Limits: ↑↓/PgUp/PgDn scroll, r refresh",
-        "  Storage: ←/→ sub-tabs, ↑↓/PgUp/PgDn scroll; Cleanup uses Space/a/n/Enter/r",
+        "  Storage: ←/→ Disks|Mounts|Swap|Cleanup; Mounts: m mount/umount, a add fstab, r refresh",
+        "  Swap: a new swapfile, s on/off, r refresh | Cleanup uses Space/a/n/Enter/r",
+        "  Files: Enter open/edit, Backspace parent, . dots, / filter, n file, N dir, m move, p chmod, o chown, z tar, x delete, r refresh",
+        "  Services: / filter, f state, s start/stop, e enable/disable, R restart, o override, l logs, n new, r refresh",
+        "  Host: ↑↓ select, Space/Enter edit, s sync clock, R reboot, P poweroff, r refresh",
         "  Cron: ←/→ Cron|Timers; Cron: a new, e edit, t toggle, R run now, x delete, r refresh",
         "  Timers: s start/stop, e enable/disable, R trigger, r refresh",
         "  Containers: ←/→ Stacks|Containers|Runtime; s start/stop, R restart, l logs, r refresh",
@@ -1280,7 +1283,7 @@ fn render_help(frame: &mut Frame, area: Rect, app: &mut App, modal: &crate::tui:
         "  Fail2ban: Tab/←/→ panes, b ban IP, u unban, r refresh",
         "  Logs: ↑↓ source, Tab/→ viewer, s/f severity, / search, L live follow, Esc back",
         "  Ports: ←/→ Listening|Connections, a allow, x block/remove, k kill (guarded)",
-        "  Services: n new service; s start/stop, e enable/disable, R restart, r refresh",
+
         "  Presets: n name, 1/2/3 or f format, t secrets, c copy, w save, p import",
         "  State: ←/→ Config|Manifest|Activity; Tab file, n preset name, f filter, r refresh",
         "  Certs: p probe host, r rescan | Audit: f fix, r rescan | Revert: p/r/u",
@@ -2412,6 +2415,7 @@ mod tests {
             Section::Firewall,
             Section::Fail2ban,
             Section::Host,
+            Section::Files,
             Section::Revert,
             Section::Audit,
             Section::About,
@@ -2476,6 +2480,36 @@ mod tests {
             .map(|spec| spec.label)
             .collect();
         assert_eq!(labels, vec!["Sysctl", "Modules", "Limits"]);
+    }
+
+    #[test]
+    fn files_sits_in_system_without_subtabs_and_storage_has_four() {
+        let mut app = test_app();
+        let system = crate::tui::app::SIDEBAR_GROUPS
+            .iter()
+            .find(|(title, _)| *title == "SYSTEM")
+            .unwrap()
+            .1;
+        let st_pos = system.iter().position(|s| *s == Section::Storage).unwrap();
+        let fl_pos = system.iter().position(|s| *s == Section::Files).unwrap();
+        let sv_pos = system.iter().position(|s| *s == Section::Services).unwrap();
+        assert_eq!(fl_pos, st_pos + 1);
+        assert_eq!(sv_pos, fl_pos + 1);
+        assert_eq!(Section::Files.group(), "SYSTEM");
+        assert!(display_width(Section::Files.title()) <= 11);
+        assert_eq!(Section::Files.title(), "Files");
+        assert_eq!(Section::Files.id(), "files");
+        assert_eq!(Section::Files.short(), "Fl");
+        app.switch_section(Section::Files);
+        assert_eq!(subtabs_height(&app), 0);
+
+        app.switch_section(Section::Storage);
+        assert_eq!(subtabs_height(&app), 3);
+        let labels: Vec<String> = subtab_specs(&app)
+            .into_iter()
+            .map(|spec| spec.label)
+            .collect();
+        assert_eq!(labels, vec!["Disks", "Mounts", "Swap", "Cleanup"]);
     }
 
     #[test]
