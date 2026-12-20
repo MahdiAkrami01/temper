@@ -21,6 +21,7 @@ mod quick;
 mod secaudit;
 mod selfupdate;
 mod services;
+mod sshcfg;
 mod ssl;
 mod stacks;
 mod sync;

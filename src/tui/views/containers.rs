@@ -70,13 +70,29 @@ fn render_list(frame: &mut Frame, area: Rect, app: &mut App) {
     let rows = app.containers.rows.clone();
     let selected = app.containers.selected.min(rows.len().saturating_sub(1));
     let logs = app.containers.logs.clone();
+    let message = app.containers.message.clone();
     let block = frame_block(&format!("Containers ({})", rows.len()), app);
     let inner = padded_inner(&block, area);
     frame.render_widget(block, area);
     if inner.width == 0 || inner.height == 0 {
         return;
     }
-    let chunks = Layout::vertical([Constraint::Min(0), Constraint::Length(1)]).split(inner);
+    let message_lines: Vec<String> = message
+        .as_deref()
+        .map(|msg| {
+            wrap_text(msg, inner.width as usize)
+                .into_iter()
+                .take(3)
+                .collect()
+        })
+        .unwrap_or_default();
+    let msg_h = message_lines.len() as u16;
+    let chunks = Layout::vertical([
+        Constraint::Min(0),
+        Constraint::Length(msg_h),
+        Constraint::Length(1),
+    ])
+    .split(inner);
     let body = chunks[0];
     let logs_h = if logs.is_some() {
         (body.height / 2).clamp(5, 16).min(body.height)
@@ -162,6 +178,13 @@ fn render_list(frame: &mut Frame, area: Rect, app: &mut App) {
             );
         }
     }
+    if msg_h > 0 {
+        let msg_lines: Vec<Line> = message_lines
+            .iter()
+            .map(|line| Line::from(Span::styled(line.clone(), theme::ok())))
+            .collect();
+        frame.render_widget(Paragraph::new(msg_lines).style(theme::base()), chunks[1]);
+    }
     let running = rows.get(selected).map(|r| r.is_running()).unwrap_or(false);
     let start_stop = if running { "[s] Stop" } else { "[s] Start" };
     let entries: Vec<(&str, &str)> = vec![
@@ -170,7 +193,7 @@ fn render_list(frame: &mut Frame, area: Rect, app: &mut App) {
         ("[l] Logs", "l"),
         ("[r] Refresh", "r"),
     ];
-    render_action_bar(frame, chunks[1], app, &entries);
+    render_action_bar(frame, chunks[2], app, &entries);
 }
 
 fn runtime_lines(snapshot: &RuntimeSnapshot, width: usize) -> Vec<Line<'static>> {

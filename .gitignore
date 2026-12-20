@@ -8,3 +8,5 @@ dist/
 
 # Cargo build artifacts
 /target/
+
+code_part_*_.txt

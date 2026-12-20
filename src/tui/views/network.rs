@@ -27,6 +27,9 @@ struct TableShell {
 }
 
 pub fn render(frame: &mut Frame, area: Rect, app: &mut App) {
+    if app.section == crate::tui::app::Section::Ssh {
+        return crate::tui::views::ssh::render(frame, area, app);
+    }
     let subview = app.network.subview;
     let block = Block::default()
         .borders(Borders::ALL)

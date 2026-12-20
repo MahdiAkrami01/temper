@@ -143,6 +143,7 @@ fn render_details(frame: &mut Frame, area: Rect, app: &mut App) {
     let width = body.width as usize;
     let mut lines: Vec<Line> = Vec::new();
     let mut ip_rows: Vec<(usize, usize)> = Vec::new();
+    let mut selected_ip: Option<usize> = None;
     match &jail {
         None => {
             lines.push(Line::from(Span::styled(
@@ -171,6 +172,7 @@ fn render_details(frame: &mut Frame, area: Rect, app: &mut App) {
                 .fail2ban
                 .ip_selected
                 .min(jail.banned_ips.len().saturating_sub(1));
+            selected_ip = Some(selected);
             for (idx, ip) in jail.banned_ips.iter().enumerate() {
                 let marker = if idx == selected { "›" } else { " " };
                 let style = if idx == selected {
@@ -195,6 +197,21 @@ fn render_details(frame: &mut Frame, area: Rect, app: &mut App) {
     let max_scroll = lines.len().saturating_sub(body.height as usize);
     app.scroll_max.insert(ScrollArea::ToolsBody, max_scroll);
     app.hitmap.add_scroll(body, ScrollArea::ToolsBody);
+    if let Some(sel) = selected_ip {
+        if app.fail2ban.last_ip_selected != Some(sel) {
+            if let Some((_, row)) = ip_rows.iter().find(|(idx, _)| *idx == sel) {
+                let height = body.height as usize;
+                if *row < app.fail2ban.detail_scroll {
+                    app.fail2ban.detail_scroll = *row;
+                } else if *row + 1 > app.fail2ban.detail_scroll + height {
+                    app.fail2ban.detail_scroll = (*row + 1).saturating_sub(height);
+                }
+            }
+            app.fail2ban.last_ip_selected = Some(sel);
+        }
+    } else {
+        app.fail2ban.last_ip_selected = None;
+    }
     app.fail2ban.detail_scroll = app.fail2ban.detail_scroll.min(max_scroll);
     for (idx, row) in &ip_rows {
         if *row >= app.fail2ban.detail_scroll

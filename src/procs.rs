@@ -1,7 +1,11 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
-//! Process table parsed directly from `/proc` (no `ps` subprocess).
+//! Process table parsed directly from `/proc` (no `ps` subprocess), CRUD
+//! queries (sort/filter) and guarded signal/renice actions.
 
+use crate::audit;
+use crate::sys::Ctx;
+use std::cmp::Ordering;
 use std::collections::HashMap;
 use std::fs;
 use std::time::Duration;
@@ -202,8 +206,78 @@ pub fn list_processes() -> Vec<ProcInfo> {
     out
 }
 
-#[allow(dead_code)]
-/// Hard guard before signalling a process from the UI.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ProcSort {
+    #[default]
+    Cpu,
+    Mem,
+    Pid,
+    Rss,
+}
+
+impl ProcSort {
+    pub fn label(self) -> &'static str {
+        match self {
+            ProcSort::Cpu => "CPU",
+            ProcSort::Mem => "MEM",
+            ProcSort::Pid => "PID",
+            ProcSort::Rss => "RSS",
+        }
+    }
+
+    pub fn next(self) -> Self {
+        match self {
+            ProcSort::Cpu => ProcSort::Mem,
+            ProcSort::Mem => ProcSort::Pid,
+            ProcSort::Pid => ProcSort::Rss,
+            ProcSort::Rss => ProcSort::Cpu,
+        }
+    }
+}
+
+/// Pure sort + substring filter (command, user or PID) for the process table.
+pub fn sort_and_filter(rows: &[ProcInfo], sort: ProcSort, query: &str) -> Vec<ProcInfo> {
+    let q = query.trim().to_ascii_lowercase();
+    let mut out: Vec<ProcInfo> = rows
+        .iter()
+        .filter(|p| {
+            q.is_empty()
+                || p.command.to_ascii_lowercase().contains(&q)
+                || p.user.to_ascii_lowercase().contains(&q)
+                || p.pid.to_string().contains(&q)
+        })
+        .cloned()
+        .collect();
+    out.sort_by(|a, b| match sort {
+        ProcSort::Cpu => b
+            .cpu_pct
+            .partial_cmp(&a.cpu_pct)
+            .unwrap_or(Ordering::Equal)
+            .then_with(|| b.mem_pct.partial_cmp(&a.mem_pct).unwrap_or(Ordering::Equal)),
+        ProcSort::Mem => b
+            .mem_pct
+            .partial_cmp(&a.mem_pct)
+            .unwrap_or(Ordering::Equal)
+            .then_with(|| b.rss_kb.cmp(&a.rss_kb)),
+        ProcSort::Pid => a.pid.cmp(&b.pid),
+        ProcSort::Rss => b.rss_kb.cmp(&a.rss_kb),
+    });
+    out
+}
+
+/// Niceness values must be integers in `-20..=19`.
+pub fn parse_niceness(raw: &str) -> Result<i32, String> {
+    let value: i32 = raw
+        .trim()
+        .parse()
+        .map_err(|_| "niceness must be an integer between -20 and 19".to_string())?;
+    if !(-20..=19).contains(&value) {
+        return Err("niceness must be an integer between -20 and 19".to_string());
+    }
+    Ok(value)
+}
+
+/// Hard guard before signalling or renicing a process from the UI.
 pub fn guard_kill(pid: u32, command: &str) -> Result<(), String> {
     if pid == 0 {
         return Err("no process is attached to this port".into());
@@ -214,11 +288,84 @@ pub fn guard_kill(pid: u32, command: &str) -> Result<(), String> {
     if pid == std::process::id() {
         return Err("refusing to signal the temper process itself".into());
     }
+    let trimmed = command.trim();
+    if trimmed.starts_with('[') && trimmed.ends_with(']') {
+        return Err("refusing to signal a kernel thread".into());
+    }
     let lower = command.to_ascii_lowercase();
     if lower.contains("sshd") {
         return Err("refusing to signal sshd: it can lock you out of the server".into());
     }
     Ok(())
+}
+
+/// Send one signal to a guarded process, honouring `--dry-run` and recording
+/// the outcome in the audit trail.
+pub fn signal_process(
+    ctx: &mut Ctx,
+    pid: u32,
+    command: &str,
+    sig: i32,
+    label: &str,
+) -> Result<String, String> {
+    guard_kill(pid, command)?;
+    let target = format!("{} ({})", pid, command);
+    if ctx.dry_run {
+        audit::append("processes", label, &target, true, "dry-run");
+        return Ok(format!(
+            "[dry-run] would send {} to PID {} ({})",
+            label, pid, command
+        ));
+    }
+    let result = send_signal(pid, sig);
+    audit::append(
+        "processes",
+        label,
+        &target,
+        result.is_ok(),
+        result
+            .as_ref()
+            .err()
+            .map(|e| e.to_string())
+            .unwrap_or_else(|| "ok".into()),
+    );
+    result
+        .map(|_| format!("Sent {} to PID {} ({})", label, pid, command))
+        .map_err(|e| e.to_string())
+}
+
+/// Change a guarded process's niceness (`renice -n <v> -p <pid>`).
+pub fn renice_process(
+    ctx: &mut Ctx,
+    pid: u32,
+    command: &str,
+    niceness: i32,
+) -> Result<String, String> {
+    let niceness = parse_niceness(&niceness.to_string())?;
+    guard_kill(pid, command)?;
+    let target = format!("{} ({})", pid, command);
+    let argv = vec![
+        "renice".to_string(),
+        "-n".to_string(),
+        niceness.to_string(),
+        "-p".to_string(),
+        pid.to_string(),
+    ];
+    let result = ctx
+        .run_cmd(&format!("Renice PID {} to {}", pid, niceness), &argv)
+        .map_err(|e| e.to_string());
+    audit::append(
+        "processes",
+        "renice",
+        &target,
+        result.is_ok(),
+        result
+            .as_ref()
+            .err()
+            .cloned()
+            .unwrap_or_else(|| format!("niceness {}", niceness)),
+    );
+    result.map(|_| format!("Reniced PID {} to {}", pid, niceness))
 }
 
 pub fn send_signal(pid: u32, sig: i32) -> std::io::Result<()> {
@@ -281,10 +428,79 @@ mod tests {
         assert!(send_signal(std::process::id(), 0).is_err());
     }
     #[test]
-    fn kill_guard_refuses_init_self_and_sshd() {
+    fn kill_guard_refuses_init_self_kernel_threads_and_sshd() {
         assert!(guard_kill(1, "systemd").is_err());
         assert!(guard_kill(std::process::id(), "temper").is_err());
+        assert!(guard_kill(42, "[kworker/0:1]").is_err());
         assert!(guard_kill(42, "sshd-session").is_err());
         assert!(guard_kill(42, "nginx").is_ok());
+    }
+
+    #[test]
+    fn sorting_and_filtering_cover_all_modes() {
+        let rows = vec![
+            ProcInfo {
+                pid: 30,
+                user: "root".into(),
+                cpu_pct: 5.0,
+                mem_pct: 10.0,
+                rss_kb: 100,
+                command: "nginx: worker".into(),
+                state: 'S',
+            },
+            ProcInfo {
+                pid: 10,
+                user: "www".into(),
+                cpu_pct: 50.0,
+                mem_pct: 2.0,
+                rss_kb: 900,
+                command: "php-fpm".into(),
+                state: 'S',
+            },
+            ProcInfo {
+                pid: 20,
+                user: "root".into(),
+                cpu_pct: 1.0,
+                mem_pct: 40.0,
+                rss_kb: 500,
+                command: "postgres".into(),
+                state: 'S',
+            },
+        ];
+        let cpu = sort_and_filter(&rows, ProcSort::Cpu, "");
+        assert_eq!(
+            cpu.iter().map(|p| p.pid).collect::<Vec<_>>(),
+            vec![10, 30, 20]
+        );
+        let mem = sort_and_filter(&rows, ProcSort::Mem, "");
+        assert_eq!(
+            mem.iter().map(|p| p.pid).collect::<Vec<_>>(),
+            vec![20, 30, 10]
+        );
+        let pid = sort_and_filter(&rows, ProcSort::Pid, "");
+        assert_eq!(
+            pid.iter().map(|p| p.pid).collect::<Vec<_>>(),
+            vec![10, 20, 30]
+        );
+        let rss = sort_and_filter(&rows, ProcSort::Rss, "");
+        assert_eq!(
+            rss.iter().map(|p| p.pid).collect::<Vec<_>>(),
+            vec![10, 20, 30]
+        );
+        let filtered = sort_and_filter(&rows, ProcSort::Cpu, "NGINX");
+        assert_eq!(filtered.len(), 1);
+        assert_eq!(filtered[0].pid, 30);
+        assert_eq!(sort_and_filter(&rows, ProcSort::Cpu, "www").len(), 1);
+        assert!(sort_and_filter(&rows, ProcSort::Cpu, "nope").is_empty());
+    }
+
+    #[test]
+    fn niceness_is_clamped_to_minus_twenty_through_nineteen() {
+        assert_eq!(parse_niceness("-20"), Ok(-20));
+        assert_eq!(parse_niceness("0"), Ok(0));
+        assert_eq!(parse_niceness("19"), Ok(19));
+        assert!(parse_niceness("-21").is_err());
+        assert!(parse_niceness("20").is_err());
+        assert!(parse_niceness("abc").is_err());
     }
 }

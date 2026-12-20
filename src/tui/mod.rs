@@ -1103,6 +1103,23 @@ mod tests {
         assert!(text.contains("[b] Ban IP"), "{text}");
         assert!(!text.contains('…'), "{text}");
 
+        // Auto-scroll keeps a far-down banned IP visible when selected.
+        let mut many = Vec::new();
+        for i in 0..40 {
+            many.push(format!("198.51.100.{}", i + 1));
+        }
+        app.fail2ban.snapshot.as_mut().unwrap().jails[0].banned_ips = many;
+        app.fail2ban.focus = app::Fail2banFocus::BannedIps;
+        app.fail2ban.ip_selected = 39;
+        let text = frame_text(&mut app, 110, 30);
+        assert!(text.contains("198.51.100.40"), "{text}");
+        let detail_scroll = app.fail2ban.detail_scroll;
+        assert!(detail_scroll > 0);
+        // Wheel scroll on the detail pane does not snap the selection back.
+        app.fail2ban.ip_selected = 39;
+        let _ = frame_text(&mut app, 110, 30);
+        assert_eq!(app.fail2ban.detail_scroll, detail_scroll);
+
         app.handle_key(crossterm::event::KeyEvent::new(
             crossterm::event::KeyCode::Char('b'),
             crossterm::event::KeyModifiers::NONE,
@@ -1152,9 +1169,12 @@ mod tests {
             assert!(!text.contains('…'), "sub {}: {}", sub, text);
         }
         app.set_active_sub(1);
+        app.containers.message = Some("web-nginx: Stop ok".into());
         let text = frame_text(&mut app, 110, 30);
         assert!(text.contains("web-nginx"), "{text}");
+        assert!(text.contains("web-nginx: Stop ok"), "{text}");
         assert!(text.contains("[R] Restart"), "{text}");
+        app.containers.message = None;
         // `s` on a running container asks before stopping it.
         app.handle_key(crossterm::event::KeyEvent::new(
             crossterm::event::KeyCode::Char('s'),
@@ -1180,6 +1200,96 @@ mod tests {
         });
         assert_eq!(restored.section, app::Section::Containers);
         assert_eq!(restored.containers_sub, 2);
+    }
+
+    #[test]
+    fn processes_cron_and_ssh_views_render_cleanly() {
+        let mut app = test_app();
+        app.switch_section(app::Section::Processes);
+        app.system_state.processes = vec![crate::procs::ProcInfo {
+            pid: 4321,
+            user: "www-data".into(),
+            cpu_pct: 27.5,
+            mem_pct: 12.0,
+            rss_kb: 4096,
+            command: "/usr/sbin/nginx -g daemon off;".into(),
+            state: 'S',
+        }];
+        let text = frame_text(&mut app, 110, 30);
+        assert!(text.contains("Processes (1) — sort: CPU"), "{text}");
+        assert!(text.contains("4321"), "{text}");
+        assert!(text.contains("[/] Filter"), "{text}");
+        assert!(!text.contains('…'), "{text}");
+
+        app.switch_section(app::Section::Cron);
+        app.tools.cron.managed = vec![crate::cronjobs::ManagedCron {
+            slug: "backup".into(),
+            path: "/etc/cron.d/temper-backup".into(),
+            schedule: "0 3 * * *".into(),
+            user: "root".into(),
+            command: "/usr/local/bin/backup".into(),
+            enabled: true,
+        }];
+        let text = frame_text(&mut app, 110, 30);
+        assert!(text.contains("backup"), "{text}");
+        assert!(text.contains("[a] New"), "{text}");
+        assert!(!text.contains('…'), "{text}");
+        app.set_active_sub(1);
+        app.tools.cron.timers = vec![crate::cronjobs::TimerRow {
+            unit: "logrotate.timer".into(),
+            next: "Sun 2026-12-21 00:00:00 UTC".into(),
+            left: "10h".into(),
+            last: "Sun 2026-12-20 00:00:00 UTC".into(),
+            passed: "13h ago".into(),
+            activates: "logrotate.service".into(),
+            active: true,
+            enabled: true,
+        }];
+        let text = frame_text(&mut app, 110, 30);
+        assert!(text.contains("logrotate.timer"), "{text}");
+        assert!(text.contains("[s] Start/Stop"), "{text}");
+        assert!(!text.contains('…'), "{text}");
+
+        app.switch_section(app::Section::Ssh);
+        let load = crate::sshcfg::SshConfigLoad {
+            config: crate::sshcfg::SshConfig {
+                port: "2222".into(),
+                ..Default::default()
+            },
+            effective: true,
+            penalty_supported: true,
+            active: true,
+            ssh_client: Some("203.0.113.4 50000 22".into()),
+            guard_active: false,
+            has_authorized_keys: true,
+        };
+        app.ssh_view.draft = load.config.clone();
+        app.ssh_view.loaded = load.config.clone();
+        app.ssh_view.load = Some(load);
+        let text = frame_text(&mut app, 110, 30);
+        assert!(text.contains("[a] Apply Safely"), "{text}");
+        assert!(text.contains("2222"), "{text}");
+        assert!(!text.contains("● unsaved changes"), "{text}");
+        assert!(!text.contains('…'), "{text}");
+        app.ssh_view.draft.port = "2200".into();
+        let text = frame_text(&mut app, 110, 30);
+        assert!(text.contains("● unsaved changes"), "{text}");
+        app.set_active_sub(1);
+        app.network.snapshot = Some(crate::netinfo::NetworkSnapshot {
+            logins: vec![crate::logs::LoginEvent {
+                accepted: true,
+                user: "root".into(),
+                source_ip: "203.0.113.4".into(),
+                method: "publickey".into(),
+                time: "Dec 20 12:00:00".into(),
+            }],
+            ssh_summary: vec![("Active logins".into(), "1".into())],
+            ..Default::default()
+        });
+        let text = frame_text(&mut app, 110, 30);
+        assert!(text.contains("SSH Logins (1)"), "{text}");
+        assert!(text.contains("203.0.113.4"), "{text}");
+        assert!(!text.contains('…'), "{text}");
     }
 
     #[test]

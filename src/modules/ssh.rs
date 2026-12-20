@@ -1160,6 +1160,15 @@ pub fn port_from_config_text(text: &str) -> Option<String> {
     None
 }
 
+/// Public wrappers used by the `SSH (Config | Logins)` view.
+pub fn current_port() -> String {
+    current_sshd_port()
+}
+
+pub fn arm_guard_for(ctx: &mut Ctx, old_port: &str) -> Result<()> {
+    arm_guard(ctx, old_port)
+}
+
 fn current_sshd_port() -> String {
     let bin = ssh_detect_binary();
     if !bin.is_empty() {

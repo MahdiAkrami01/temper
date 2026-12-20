@@ -90,10 +90,10 @@ shows CPU/RAM/Disk meters, load, network rates and `OS • hostname` right-align
 Sidebar groups:
 
 - `MONITOR`: Dashboard, Diagnostics (Health | Triage | Hardware), Processes, Logs
-- `SYSTEM`: Host, Storage (Disks | Swap | Cleanup), Services, Cron,
-  Containers (Stacks | Containers | Runtime)
+- `SYSTEM`: Host, Storage (Disks | Swap | Cleanup), Services, Cron
+  (Cron | Timers), Containers (Stacks | Containers | Runtime)
 - `NETWORK`: Interfaces, Ports (Listening | Connections), DNS & Hosts, Proxy, VPN
-- `SECURITY`: Firewall, Fail2ban, SSH, Users, Certs, Audit
+- `SECURITY`: Firewall, Fail2ban, SSH (Config | Logins), Users, Certs, Audit
 - `TEMPER`: Setup, Presets, Revert, State (Config | Manifest | Activity)
 
 Global keys:
@@ -110,9 +110,25 @@ Global keys:
 
 Views:
 
-- `Dashboard` / `Diagnostics` / `Processes`: read-only live views; `r`
-  refreshes and `↑/↓`/`PgUp`/`PgDn` scroll. Triage pins CPU steal/I/O wait,
-  inode usage, OOM history and TCP socket states with OK/WARN/CRIT badges.
+- `Dashboard` / `Diagnostics`: live views; `r` refreshes and
+  `↑/↓`/`PgUp`/`PgDn` scroll. Triage pins CPU steal/I/O wait, inode usage,
+  OOM history and TCP socket states with OK/WARN/CRIT badges.
+- `Processes`: live `/proc` table with CRUD controls. `/` opens the inline
+  filter (swallows global keys except `Ctrl+C`; `Esc` clears it), `o` cycles
+  sort (`CPU | MEM | PID | RSS`), `k`/`K`/`h` send SIGTERM/SIGKILL/SIGHUP
+  after confirmation, `n` opens a renice input (`renice -n <v> -p <pid>`,
+  -20..=19), and `r` refreshes. The guard always refuses PID 1, kernel
+  threads, the temper process and sshd; every action honors `--dry-run` and
+  is audited.
+- `Cron`: `Cron | Timers` sub-tabs switched with `←/→` or `Tab`. The `Cron`
+  tab manages `/etc/cron.d/temper-<slug>` files (mode `0644`, dot-free slugs,
+  validated five-field schedules or `@reboot|@hourly|@daily|@weekly|@monthly|@yearly`,
+  `/etc/passwd` users and single-line commands): `a` creates, `e`/`Enter`
+  edits in place, `t` toggles the `#` marker, `R` runs the job now on a
+  worker thread, `x` deletes after confirmation and `r` refreshes. The
+  `Timers` tab lists `systemctl list-timers --all` with `s` start/stop
+  (critical units confirmed), `e` enable/disable, `R` triggers the activated
+  unit (`systemctl start <activates>`) and `r` refreshes.
 - `Setup`: modules on the left, settings tree on the right. `Space` toggles or
   cycles, `Enter` edits, `←`/`→`/`c` handle groups, `/` filters, `p` presets,
   `k` packages, `t` proxy targets, `R` resets a module, `r` opens the plan.
@@ -152,11 +168,23 @@ Views:
 - `Storage`: `Disks | Swap | Cleanup` sub-tabs; Swap shows aligned `/proc/swaps`
   columns and Disks hides pseudo-filesystems while Cleanup keeps `Space` toggle,
   `a`/`n` select all/none, `Enter` review/apply and `r` rescan.
-- `Firewall` / `SSH`: separate sidebar items with no sub-tabs. `d` deletes a
-  firewall rule (guarded), `b` bans a remote IP (guarded), `s` toggles ICMP
-  ping and `g` restarts the container port guard in the Firewall view, `r`
-  refreshes. Firewall rules show a `USED` badge with the owning
-  process/container or `Unused`.
+- `Firewall`: dedicated sidebar item with no sub-tabs. `d` deletes a firewall
+  rule (guarded), `b` bans a remote IP (guarded), `s` toggles ICMP ping, `g`
+  restarts the container port guard and `r` refreshes. Firewall rules show a
+  `USED` badge with the owning process/container or `Unused`.
+- `SSH`: `Config | Logins` sub-tabs switched with `←/→` or `Tab`. `Config`
+  shows the effective `sshd` configuration (from `sshd -T`, falling back to
+  sorted `/etc/ssh/sshd_config.d/*.conf` + `/etc/ssh/sshd_config`,
+  first-match-wins) with 15 editable directives including
+  `PerSourcePenaltyExemptList` on OpenSSH >= 9.8; the top strip shows sshd
+  state, `$SSH_CLIENT` and the rollback guard, and edits mark amber
+  `● unsaved changes`. `↑/↓` select, `Enter`/`Space` edits or cycles enums,
+  `t` runs `sshd -t`, `a` applies safely (validates, refuses or confirms
+  `PasswordAuthentication=no` without `authorized_keys`, writes
+  `/etc/ssh/sshd_config.d/99-temper-hardening.conf` mode `0600`, updates the
+  `ssh.socket` drop-in when the port changes, pre-opens active ufw/firewalld,
+  runs `sshd -t` before reload, arms the rollback guard overlay and audits)
+  and `r` refreshes. `Logins` lists recent SSH login events with `r` refresh.
 - `Fail2ban`: two panes (`Jails | Banned IPs`) switched with `←/→`/`Tab`;
   `↑/↓` select, `b` bans a new IP in the selected jail (input modal, guarded
   against loopback and the active SSH client), `u` unbans the selected IP

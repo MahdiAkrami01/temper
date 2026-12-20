@@ -37,7 +37,8 @@ impl ContainerRow {
     }
 
     pub fn is_running(&self) -> bool {
-        self.state.eq_ignore_ascii_case("running")
+        let lower = self.state.trim().to_ascii_lowercase();
+        lower == "running" || lower.starts_with("up")
     }
 }
 
@@ -430,6 +431,7 @@ mod tests {
         assert_eq!(rows[0].runtime, "podman");
         assert_eq!(rows[0].name, "local-db");
         assert_eq!(rows[0].ports, "127.0.0.1:5432->5432/tcp");
+        assert!(rows[0].is_running());
         assert!(parse_ps_output("podman", "not\tenough\tcolumns\n").is_empty());
         assert!(parse_ps_output("docker", "\n  \n").is_empty());
     }

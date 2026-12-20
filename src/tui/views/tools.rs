@@ -92,114 +92,6 @@ fn render_quick(frame: &mut Frame, area: Rect, app: &mut App) {
     frame.render_widget(Paragraph::new(lines).style(theme::base()), inner);
 }
 
-fn render_cron(frame: &mut Frame, area: Rect, app: &mut App) {
-    let entries = &app.tools.cron.entries;
-    let block = frame_block(
-        &format!("Cron Jobs — {} schedule(s), read-only", entries.len()),
-        app,
-    );
-    let inner = padded_inner(&block, area);
-    frame.render_widget(block, area);
-    app.hitmap.add_scroll(inner, ScrollArea::ToolsBody);
-    let width = inner.width.saturating_sub(1).max(1) as usize;
-    let height = inner.height as usize;
-    let mut lines: Vec<Line> = Vec::new();
-    if !app.tools.cron.loaded && app.tools.cron.rx.is_some() {
-        app.scroll_max.insert(ScrollArea::ToolsBody, 0);
-        frame.render_widget(Paragraph::new(lines).style(theme::base()), inner);
-        return;
-    }
-    if entries.is_empty() {
-        lines.push(Line::from(Span::styled(
-            " No cron jobs found.",
-            theme::muted(),
-        )));
-        app.scroll_max.insert(ScrollArea::ToolsBody, 0);
-        frame.render_widget(Paragraph::new(lines).style(theme::base()), inner);
-        return;
-    }
-    let selected = app.tools.cron.selected.min(entries.len() - 1);
-    let mut content: Vec<(Option<usize>, Line)> = Vec::new();
-    for (idx, entry) in entries.iter().enumerate() {
-        let style = if idx == selected {
-            theme::selected()
-        } else if entry.enabled {
-            theme::base()
-        } else {
-            theme::muted()
-        };
-        let status = if entry.enabled { "enabled" } else { "disabled" };
-        let summary = crate::cronjobs::humanize(&entry.schedule);
-        let text = format!(
-            "{} {:<8} {}  [{}]  {}",
-            if idx == selected { "›" } else { " " },
-            status,
-            summary,
-            entry.raw.trim(),
-            entry.command,
-        );
-        for (i, part) in crate::tui::widgets::wrap_text(&text, width.saturating_sub(2).max(1))
-            .into_iter()
-            .enumerate()
-        {
-            let text = if i == 0 { part } else { format!("  {}", part) };
-            content.push((Some(idx), Line::from(Span::styled(text, style))));
-        }
-    }
-    if let Some(entry) = entries.get(selected) {
-        for part in crate::tui::widgets::wrap_text(&format!("Source: {}", entry.source), width) {
-            content.push((None, Line::from(Span::styled(part, theme::dim()))));
-        }
-    }
-    let view_rows = height;
-    let max_scroll = content.len().saturating_sub(view_rows);
-    let mut spans_by_entry: Vec<(usize, usize, usize)> = Vec::new();
-    for (pos, (idx, _)) in content.iter().enumerate() {
-        let Some(idx) = idx else { continue };
-        match spans_by_entry.last_mut() {
-            Some(last) if last.0 == *idx => last.2 += 1,
-            _ => spans_by_entry.push((*idx, pos, 1)),
-        }
-    }
-    let (sel_start, sel_h) = spans_by_entry
-        .iter()
-        .find(|(idx, _, _)| *idx == selected)
-        .map(|(_, start, h)| (*start, *h))
-        .unwrap_or((0, 1));
-    let start = if sel_h >= view_rows {
-        sel_start
-    } else {
-        (sel_start + sel_h)
-            .saturating_sub(view_rows)
-            .min(max_scroll)
-    };
-    app.tools.cron.scroll = start;
-    app.scroll_max.insert(ScrollArea::ToolsBody, max_scroll);
-    for (idx, entry_start, h) in spans_by_entry {
-        let from = entry_start.max(start);
-        let to = (entry_start + h).min(start + view_rows);
-        if from < to {
-            app.hitmap.add(
-                Rect::new(
-                    inner.x,
-                    inner.y + (from - start) as u16,
-                    inner.width,
-                    (to - from) as u16,
-                ),
-                HitAction::CronRow(idx),
-            );
-        }
-    }
-    lines.extend(
-        content
-            .into_iter()
-            .skip(start)
-            .take(view_rows)
-            .map(|(_, l)| l),
-    );
-    frame.render_widget(Paragraph::new(lines).style(theme::base()), inner);
-}
-
 pub fn render_cleanup(frame: &mut Frame, area: Rect, app: &mut App) {
     let title = if app.dry_run {
         "Disk Cleanup [DRY-RUN]"
@@ -552,7 +444,7 @@ pub fn render(frame: &mut Frame, area: Rect, app: &mut App) {
     match app.tools.active {
         None => {}
         Some(ToolKind::Quick) => render_quick(frame, area, app),
-        Some(ToolKind::Cron) => render_cron(frame, area, app),
+        Some(ToolKind::Cron) => crate::tui::views::cron::render(frame, area, app),
         Some(ToolKind::Cleanup) => render_cleanup(frame, area, app),
         Some(ToolKind::Vps) => render_vps(frame, area, app),
         Some(ToolKind::Users) => crate::tui::views::users::render(frame, area, app),

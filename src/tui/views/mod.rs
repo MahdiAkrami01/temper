@@ -3,6 +3,7 @@
 pub mod about;
 pub mod config;
 pub mod containers;
+pub mod cron;
 pub mod diagnostics;
 pub mod dns_hosts;
 pub mod fail2ban;
@@ -15,6 +16,7 @@ pub mod runner;
 pub mod secaudit;
 pub mod services;
 pub mod setup;
+pub mod ssh;
 pub mod ssl;
 pub mod stacks;
 pub mod state;

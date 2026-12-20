@@ -182,12 +182,21 @@ pub fn collect() -> Fail2banSnapshot {
     snapshot
 }
 
+pub fn valid_jail_name(jail: &str) -> bool {
+    let jail = jail.trim();
+    if jail.is_empty() || jail.len() > 64 || jail.starts_with('-') {
+        return false;
+    }
+    jail.chars()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '-'))
+}
+
 fn valid_jail(jail: &str) -> Result<&str> {
     let jail = jail.trim();
     if jail.is_empty() {
         return Err(anyhow!("no fail2ban jail selected"));
     }
-    if jail.chars().any(|c| c.is_whitespace() || c == '-') {
+    if !valid_jail_name(jail) {
         return Err(anyhow!("invalid fail2ban jail name: {}", jail));
     }
     Ok(jail)
@@ -312,6 +321,16 @@ mod tests {
         assert_eq!(empty.name, "x");
         assert_eq!(empty.total_banned, 0);
         assert!(empty.banned_ips.is_empty());
+    }
+
+    #[test]
+    fn jail_names_allow_internal_hyphens_and_reject_leading_dash() {
+        assert!(valid_jail_name("nginx-http-auth"));
+        assert!(valid_jail_name("sshd"));
+        assert!(!valid_jail_name("-bad"));
+        assert!(!valid_jail_name("bad name"));
+        assert!(!valid_jail_name("bad;rm"));
+        assert!(!valid_jail_name(""));
     }
 
     #[test]

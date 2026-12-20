@@ -886,20 +886,56 @@ pub enum ConfirmAction {
     ServiceAction,
     SyncIncludeSecrets,
     ApplyImport,
-    UserLock { idx: usize, lock: bool, force: bool },
-    UserDelete { idx: usize },
-    UserKeyRemove { account_idx: usize, key_idx: usize },
+    UserLock {
+        idx: usize,
+        lock: bool,
+        force: bool,
+    },
+    UserDelete {
+        idx: usize,
+    },
+    UserKeyRemove {
+        account_idx: usize,
+        key_idx: usize,
+    },
     PortAllow,
     PortBlock,
     PortRemoveRule,
     PortKill,
-    StackDown { idx: usize },
+    StackDown {
+        idx: usize,
+    },
     TogglePing,
-    FirewallDeleteRule { idx: usize },
-    SecAuditFix { idx: usize },
-    HostsDelete { line_idx: usize },
-    Fail2banUnban { jail: String, ip: String },
-    ContainerStop { idx: usize },
+    FirewallDeleteRule {
+        idx: usize,
+    },
+    SecAuditFix {
+        idx: usize,
+    },
+    HostsDelete {
+        line_idx: usize,
+    },
+    Fail2banUnban {
+        jail: String,
+        ip: String,
+    },
+    ContainerStop {
+        idx: usize,
+    },
+    ProcessSignal {
+        pid: u32,
+        command: String,
+        sig: i32,
+        label: String,
+    },
+    TimerAction {
+        unit: String,
+        verb: String,
+    },
+    CronDelete {
+        slug: String,
+    },
+    SshApplyForce,
 }
 
 #[derive(Debug, Clone)]
@@ -1021,6 +1057,13 @@ pub struct SystemState {
     pub dashboard_rx: Option<Receiver<SystemDashboard>>,
     pub processes: Vec<crate::procs::ProcInfo>,
     pub process_rx: Option<Receiver<Vec<crate::procs::ProcInfo>>>,
+    pub proc_selected: usize,
+    pub proc_last_selected: Option<usize>,
+    pub proc_sort: crate::procs::ProcSort,
+    pub proc_filter: TextInput,
+    pub proc_filter_editing: bool,
+    pub proc_message: Option<String>,
+    pub proc_action_rx: Option<Receiver<Result<String, String>>>,
 }
 
 #[derive(Debug, Default)]
@@ -1198,6 +1241,7 @@ pub struct Fail2banState {
     pub selected: usize,
     pub focus: Fail2banFocus,
     pub ip_selected: usize,
+    pub last_ip_selected: Option<usize>,
     pub detail_scroll: usize,
     pub message: Option<String>,
     pub action_rx: Option<Receiver<Result<(), String>>>,
@@ -1441,6 +1485,44 @@ pub struct CronState {
     pub selected: usize,
     pub scroll: usize,
     pub loaded: bool,
+    pub managed: Vec<crate::cronjobs::ManagedCron>,
+    pub managed_rx: Option<Receiver<Vec<crate::cronjobs::ManagedCron>>>,
+    pub cron_last_selected: Option<usize>,
+    pub timers: Vec<crate::cronjobs::TimerRow>,
+    pub timers_rx: Option<Receiver<Vec<crate::cronjobs::TimerRow>>>,
+    pub timers_loaded: bool,
+    pub timer_selected: usize,
+    pub timer_last_selected: Option<usize>,
+    pub timer_scroll: usize,
+    pub action_rx: Option<Receiver<Result<String, String>>>,
+    pub message: Option<String>,
+}
+
+#[derive(Debug, Default)]
+pub struct SshState {
+    pub load: Option<crate::sshcfg::SshConfigLoad>,
+    pub rx: Option<Receiver<crate::sshcfg::SshConfigLoad>>,
+    pub draft: crate::sshcfg::SshConfig,
+    pub loaded: crate::sshcfg::SshConfig,
+    pub selected: usize,
+    pub last_selected: Option<usize>,
+    pub scroll: usize,
+    pub message: Option<String>,
+    pub test_rx: Option<Receiver<Result<String, String>>>,
+    pub apply_rx: Option<Receiver<Result<String, String>>>,
+    pub apply_force: bool,
+    pub login_selected: usize,
+    pub login_last_selected: Option<usize>,
+    pub login_scroll: usize,
+}
+
+impl SshState {
+    pub fn penalty_supported(&self) -> bool {
+        self.load
+            .as_ref()
+            .map(|l| l.penalty_supported)
+            .unwrap_or(false)
+    }
 }
 
 #[derive(Debug, Default)]
@@ -1607,6 +1689,7 @@ pub struct App {
     pub stacks: StacksState,
     pub fail2ban: Fail2banState,
     pub containers: ContainersState,
+    pub ssh_view: SshState,
     pub triage: TriageState,
     pub storage: StorageState,
     pub dns_hosts: DnsHostsState,
@@ -1644,6 +1727,8 @@ pub struct App {
     pub dns_sub: usize,
     pub state_sub: usize,
     pub containers_sub: usize,
+    pub cron_sub: usize,
+    pub ssh_sub: usize,
     /// Unit and verb awaiting confirmation before a dangerous service action.
     pending_service: Option<(String, String)>,
 }
@@ -1753,6 +1838,7 @@ impl App {
             stacks: StacksState::default(),
             fail2ban: Fail2banState::default(),
             containers: ContainersState::default(),
+            ssh_view: SshState::default(),
             triage: TriageState::default(),
             storage: StorageState::default(),
             dns_hosts: DnsHostsState::default(),
@@ -1789,6 +1875,8 @@ impl App {
             dns_sub: 0,
             state_sub: 0,
             containers_sub: 0,
+            cron_sub: 0,
+            ssh_sub: 0,
             pending_service: None,
         };
         if !app.no_state {
@@ -1877,7 +1965,7 @@ impl App {
             Section::Diagnostics | Section::Storage | Section::State | Section::Containers => {
                 Some(3)
             }
-            Section::Ports | Section::DnsHosts => Some(2),
+            Section::Ports | Section::DnsHosts | Section::Cron | Section::Ssh => Some(2),
             _ => None,
         }
     }
@@ -1890,6 +1978,8 @@ impl App {
             Section::DnsHosts => self.dns_sub,
             Section::State => self.state_sub,
             Section::Containers => self.containers_sub,
+            Section::Cron => self.cron_sub,
+            Section::Ssh => self.ssh_sub,
             _ => 0,
         }
     }
@@ -1961,6 +2051,29 @@ impl App {
                         self.refresh_containers();
                     }
                     _ => self.refresh_runtime(),
+                }
+            }
+            Section::Cron => {
+                self.cron_sub = idx;
+                if idx == 0 {
+                    if self.tools.cron.managed.is_empty() {
+                        self.refresh_cron();
+                    }
+                } else if !self.tools.cron.timers_loaded {
+                    self.refresh_timers();
+                }
+            }
+            Section::Ssh => {
+                self.ssh_sub = idx;
+                match idx {
+                    0 => {
+                        self.ssh_view.scroll = 0;
+                        self.refresh_ssh_config();
+                    }
+                    _ => {
+                        self.ssh_view.login_scroll = 0;
+                        self.ensure_network();
+                    }
                 }
             }
             _ => {}
@@ -2310,7 +2423,11 @@ impl App {
     fn content_left_boundary(&self) -> bool {
         match self.active_tab {
             Tab::Setup => self.setup.focus == Focus::Modules,
-            Tab::Network => !(self.section == Section::Ports && self.ports_sub > 0),
+            Tab::Network => match self.section {
+                Section::Ports => self.ports_sub == 0,
+                Section::Ssh => self.ssh_sub == 0,
+                _ => true,
+            },
             Tab::Logs => self.logs.focus == LogsFocus::Sources,
             _ if self.subview_len().is_some() => {
                 if self.section == Section::Containers && self.containers_sub == 0 {
@@ -2534,6 +2651,43 @@ impl App {
         self.system_state.process_rx = Some(rx);
         std::thread::spawn(move || {
             let _ = tx.send(crate::procs::list_processes());
+        });
+    }
+
+    /// Visible process table: sorted and filtered in memory (no I/O).
+    pub fn process_rows(&self) -> Vec<crate::procs::ProcInfo> {
+        crate::procs::sort_and_filter(
+            &self.system_state.processes,
+            self.system_state.proc_sort,
+            self.system_state.proc_filter.value(),
+        )
+    }
+
+    fn spawn_process_signal(&mut self, pid: u32, command: String, sig: i32, label: String) {
+        if self.system_state.proc_action_rx.is_some() {
+            self.system_state.proc_message = Some("Another process action is still running".into());
+            return;
+        }
+        let mut ctx = self.make_action_ctx();
+        let (tx, rx) = channel::<Result<String, String>>();
+        self.system_state.proc_action_rx = Some(rx);
+        std::thread::spawn(move || {
+            let res = crate::procs::signal_process(&mut ctx, pid, &command, sig, &label);
+            let _ = tx.send(res);
+        });
+    }
+
+    fn spawn_process_renice(&mut self, pid: u32, command: String, niceness: i32) {
+        if self.system_state.proc_action_rx.is_some() {
+            self.system_state.proc_message = Some("Another process action is still running".into());
+            return;
+        }
+        let mut ctx = self.make_action_ctx();
+        let (tx, rx) = channel::<Result<String, String>>();
+        self.system_state.proc_action_rx = Some(rx);
+        std::thread::spawn(move || {
+            let res = crate::procs::renice_process(&mut ctx, pid, &command, niceness);
+            let _ = tx.send(res);
         });
     }
 
@@ -3340,12 +3494,14 @@ impl App {
                 KeyCode::Up | KeyCode::Char('k') => {
                     self.fail2ban.selected = self.fail2ban.selected.saturating_sub(1);
                     self.fail2ban.ip_selected = 0;
+                    self.fail2ban.last_ip_selected = None;
                     self.fail2ban.detail_scroll = 0;
                 }
                 KeyCode::Down | KeyCode::Char('j') => {
                     if jail_len > 0 {
                         self.fail2ban.selected = (self.fail2ban.selected + 1).min(jail_len - 1);
                         self.fail2ban.ip_selected = 0;
+                        self.fail2ban.last_ip_selected = None;
                         self.fail2ban.detail_scroll = 0;
                     }
                 }
@@ -3408,6 +3564,210 @@ impl App {
                 }
                 _ => {}
             },
+        }
+    }
+
+    fn refresh_ssh_config(&mut self) {
+        if self.ssh_view.rx.is_some() {
+            return;
+        }
+        let admin = self.admin_user();
+        let (tx, rx) = channel::<crate::sshcfg::SshConfigLoad>();
+        self.ssh_view.rx = Some(rx);
+        std::thread::spawn(move || {
+            let _ = tx.send(crate::sshcfg::collect_ssh_config(&admin));
+        });
+    }
+
+    fn refresh_ssh_test(&mut self) {
+        if self.ssh_view.test_rx.is_some() {
+            self.ssh_view.message = Some("sshd -t is already running".into());
+            return;
+        }
+        let (tx, rx) = channel::<Result<String, String>>();
+        self.ssh_view.test_rx = Some(rx);
+        std::thread::spawn(move || {
+            let _ = tx.send(crate::sshcfg::test_sshd());
+        });
+    }
+
+    fn start_ssh_apply(&mut self) {
+        if self.ssh_view.apply_rx.is_some() {
+            self.ssh_view.message = Some("SSH apply is already running".into());
+            return;
+        }
+        let draft = self.ssh_view.draft.clone();
+        let has_keys = self
+            .ssh_view
+            .load
+            .as_ref()
+            .map(|l| l.has_authorized_keys)
+            .unwrap_or(false);
+        if let Some(warning) = draft.anti_lockout_warning(has_keys) {
+            if !self.ssh_view.apply_force {
+                self.overlay = Some(Overlay::Confirm(ConfirmModal {
+                    title: "SSH anti-lockout warning".into(),
+                    lines: vec![
+                        warning,
+                        "Applying PasswordAuthentication=no without any authorized_keys can lock you out of this server."
+                            .to_string(),
+                        "Really apply anyway?".to_string(),
+                    ],
+                    action: ConfirmAction::SshApplyForce,
+                    scroll: 0,
+                }));
+                return;
+            }
+        }
+        let force = self.ssh_view.apply_force;
+        let mut ctx = self.make_action_ctx();
+        let (tx, rx) = channel::<Result<String, String>>();
+        self.ssh_view.apply_rx = Some(rx);
+        self.ssh_view.message = Some("Applying SSH configuration".into());
+        std::thread::spawn(move || {
+            let res = crate::sshcfg::apply_ssh_config(&mut ctx, &draft, has_keys, force)
+                .map_err(|e| e.to_string());
+            let _ = tx.send(res);
+        });
+    }
+
+    fn activate_ssh_field(&mut self) {
+        let idx = self.ssh_view.selected;
+        let visible = crate::sshcfg::visible_field_count(self.ssh_view.penalty_supported());
+        if idx >= visible {
+            return;
+        }
+        if self.ssh_view.draft.cycle(idx) {
+            self.ssh_view.apply_force = false;
+            self.ssh_view.message = Some(format!(
+                "{} = {} (not yet applied)",
+                crate::sshcfg::FIELDS[idx].label,
+                self.ssh_view.draft.get(idx)
+            ));
+            return;
+        }
+        let label = crate::sshcfg::FIELDS[idx].label;
+        let prompt = match idx {
+            12 | 13 => "Space-separated entries; leave empty to unset.".to_string(),
+            14 => "Space-separated IP/CIDR entries; leave empty to unset.".to_string(),
+            _ => "Enter the value for the selected directive.".to_string(),
+        };
+        self.overlay = Some(Overlay::Input(InputModal {
+            title: format!("SSH — {}", label),
+            prompt,
+            input: TextInput::new(self.ssh_view.draft.get(idx)),
+            masked: false,
+            multiline: false,
+            key: format!("ssh-field:{}", idx),
+            env: None,
+            default: None,
+            hint: None,
+        }));
+    }
+
+    fn key_ssh(&mut self, key: KeyEvent) {
+        if key.code == KeyCode::Tab {
+            self.set_active_sub((self.ssh_sub + 1) % 2);
+            return;
+        }
+        if self.ssh_sub == 1 {
+            self.key_ssh_logins(key);
+            return;
+        }
+        let visible = crate::sshcfg::visible_field_count(self.ssh_view.penalty_supported());
+        if visible > 0 {
+            self.ssh_view.selected = self.ssh_view.selected.min(visible - 1);
+        }
+        match key.code {
+            KeyCode::Up | KeyCode::Char('k') => {
+                self.ssh_view.selected = self.ssh_view.selected.saturating_sub(1);
+                self.ssh_view.last_selected = None;
+            }
+            KeyCode::Down | KeyCode::Char('j') => {
+                if self.ssh_view.selected + 1 < visible {
+                    self.ssh_view.selected += 1;
+                    self.ssh_view.last_selected = None;
+                }
+            }
+            KeyCode::PageUp => {
+                self.ssh_view.selected = self.ssh_view.selected.saturating_sub(10);
+                self.ssh_view.last_selected = None;
+            }
+            KeyCode::PageDown => {
+                if visible > 0 {
+                    self.ssh_view.selected = (self.ssh_view.selected + 10).min(visible - 1);
+                    self.ssh_view.last_selected = None;
+                }
+            }
+            KeyCode::Home => {
+                self.ssh_view.selected = 0;
+                self.ssh_view.last_selected = None;
+            }
+            KeyCode::End => {
+                self.ssh_view.selected = visible.saturating_sub(1);
+                self.ssh_view.last_selected = None;
+            }
+            KeyCode::Enter | KeyCode::Char(' ') => self.activate_ssh_field(),
+            KeyCode::Char('a') => {
+                self.ssh_view.apply_force = false;
+                self.start_ssh_apply();
+            }
+            KeyCode::Char('t') => self.refresh_ssh_test(),
+            KeyCode::Char('r') => {
+                self.ssh_view.rx = None;
+                self.ssh_view.test_rx = None;
+                self.ssh_view.message = Some("Refreshing SSH configuration".into());
+                self.refresh_ssh_config();
+            }
+            _ => {}
+        }
+    }
+
+    fn key_ssh_logins(&mut self, key: KeyEvent) {
+        let len = self
+            .network
+            .snapshot
+            .as_ref()
+            .map(|s| s.logins.len())
+            .unwrap_or(0);
+        if len > 0 {
+            self.ssh_view.login_selected = self.ssh_view.login_selected.min(len - 1);
+        }
+        match key.code {
+            KeyCode::Up | KeyCode::Char('k') => {
+                self.ssh_view.login_selected = self.ssh_view.login_selected.saturating_sub(1);
+                self.ssh_view.login_last_selected = None;
+            }
+            KeyCode::Down | KeyCode::Char('j') => {
+                if len > 0 {
+                    self.ssh_view.login_selected = (self.ssh_view.login_selected + 1).min(len - 1);
+                    self.ssh_view.login_last_selected = None;
+                }
+            }
+            KeyCode::PageUp => {
+                self.ssh_view.login_selected = self.ssh_view.login_selected.saturating_sub(10);
+                self.ssh_view.login_last_selected = None;
+            }
+            KeyCode::PageDown => {
+                if len > 0 {
+                    self.ssh_view.login_selected = (self.ssh_view.login_selected + 10).min(len - 1);
+                    self.ssh_view.login_last_selected = None;
+                }
+            }
+            KeyCode::Home => {
+                self.ssh_view.login_selected = 0;
+                self.ssh_view.login_last_selected = None;
+            }
+            KeyCode::End => {
+                self.ssh_view.login_selected = len.saturating_sub(1);
+                self.ssh_view.login_last_selected = None;
+            }
+            KeyCode::Char('r') => {
+                self.network.rx = None;
+                self.refresh_network();
+                self.set_status("Refreshing SSH logins", StatusKind::Info);
+            }
+            _ => {}
         }
     }
 
@@ -3864,14 +4224,225 @@ impl App {
     }
 
     fn refresh_cron(&mut self) {
-        if self.tools.cron.rx.is_some() {
+        if self.tools.cron.rx.is_none() {
+            let (tx, rx) = channel::<Vec<crate::cronjobs::CronEntry>>();
+            self.tools.cron.rx = Some(rx);
+            std::thread::spawn(move || {
+                let _ = tx.send(crate::cronjobs::collect());
+            });
+        }
+        if self.tools.cron.managed_rx.is_none() {
+            let (tx, rx) = channel::<Vec<crate::cronjobs::ManagedCron>>();
+            self.tools.cron.managed_rx = Some(rx);
+            std::thread::spawn(move || {
+                let _ = tx.send(crate::cronjobs::collect_managed());
+            });
+        }
+    }
+
+    fn refresh_timers(&mut self) {
+        if self.tools.cron.timers_rx.is_some() {
             return;
         }
-        let (tx, rx) = channel::<Vec<crate::cronjobs::CronEntry>>();
-        self.tools.cron.rx = Some(rx);
+        let (tx, rx) = channel::<Vec<crate::cronjobs::TimerRow>>();
+        self.tools.cron.timers_rx = Some(rx);
         std::thread::spawn(move || {
-            let _ = tx.send(crate::cronjobs::collect());
+            let _ = tx.send(crate::cronjobs::collect_timers());
         });
+    }
+
+    fn spawn_cron_run(&mut self, schedule: String, user: String, command: String) {
+        if self.tools.cron.action_rx.is_some() {
+            self.tools.cron.message = Some("Another cron action is still running".into());
+            return;
+        }
+        let mut ctx = self.make_action_ctx();
+        let (tx, rx) = channel::<Result<String, String>>();
+        self.tools.cron.action_rx = Some(rx);
+        std::thread::spawn(move || {
+            let res = crate::cronjobs::run_job_now(&mut ctx, &schedule, &user, &command)
+                .map_err(|e| e.to_string());
+            let _ = tx.send(res);
+        });
+    }
+
+    fn spawn_timer_action(&mut self, unit: String, verb: String) {
+        if self.tools.cron.action_rx.is_some() {
+            self.tools.cron.message = Some("Another timer action is still running".into());
+            return;
+        }
+        let mut ctx = self.make_action_ctx();
+        let (tx, rx) = channel::<Result<String, String>>();
+        self.tools.cron.action_rx = Some(rx);
+        std::thread::spawn(move || {
+            let res =
+                crate::cronjobs::timer_action(&mut ctx, &unit, &verb).map_err(|e| e.to_string());
+            let _ = tx.send(res);
+        });
+    }
+
+    fn open_cron_editor(&mut self, edit_slug: Option<String>) {
+        let existing = edit_slug.as_deref().and_then(|slug| {
+            self.tools
+                .cron
+                .managed
+                .iter()
+                .find(|job| job.slug == slug)
+                .cloned()
+        });
+        let (title, key, initial) = match &existing {
+            Some(job) => (
+                format!("Edit cron job {}", job.slug),
+                format!("cron-edit:{}", job.slug),
+                format!("{} | {} | {}", job.schedule, job.user, job.command),
+            ),
+            None => (
+                "New cron job".to_string(),
+                "cron-new".to_string(),
+                String::new(),
+            ),
+        };
+        self.overlay = Some(Overlay::Input(InputModal {
+            title,
+            prompt: "<schedule> | <user> | <command>".into(),
+            input: TextInput::new(initial),
+            masked: false,
+            multiline: false,
+            key,
+            env: None,
+            default: None,
+            hint: Some(
+                "Five cron fields or @reboot|@hourly|@daily|@weekly|@monthly|@yearly.".into(),
+            ),
+        }));
+    }
+
+    fn apply_cron_input(&mut self, raw: &str, edit_slug: Option<&str>) {
+        let passwd = fs::read_to_string("/etc/passwd").unwrap_or_default();
+        let parsed = crate::cronjobs::parse_job_input(raw).and_then(|(schedule, user, command)| {
+            crate::cronjobs::validate_job(&schedule, &user, &command, &passwd)?;
+            Ok((schedule, user, command))
+        });
+        let (schedule, user, command) = match parsed {
+            Ok(v) => v,
+            Err(e) => {
+                self.set_status(format!("Invalid cron job: {}", e), StatusKind::Error);
+                self.tools.cron.message = Some(format!("Invalid cron job: {}", e));
+                return;
+            }
+        };
+        let (slug, enabled) = match edit_slug {
+            Some(slug) => {
+                let enabled = self
+                    .tools
+                    .cron
+                    .managed
+                    .iter()
+                    .find(|j| j.slug == slug)
+                    .map(|j| j.enabled)
+                    .unwrap_or(true);
+                (slug.to_string(), enabled)
+            }
+            None => {
+                let existing: Vec<String> = self
+                    .tools
+                    .cron
+                    .managed
+                    .iter()
+                    .map(|j| j.slug.clone())
+                    .collect();
+                (crate::cronjobs::slug_for_command(&existing, &command), true)
+            }
+        };
+        if !crate::cronjobs::valid_slug(&slug) {
+            let msg = format!("Invalid job slug '{}'", slug);
+            self.set_status(msg.clone(), StatusKind::Error);
+            self.tools.cron.message = Some(msg);
+            return;
+        }
+        let job = crate::cronjobs::ManagedCron {
+            path: crate::cronjobs::managed_path(&slug),
+            slug,
+            schedule,
+            user,
+            command,
+            enabled,
+        };
+        let mut ctx = self.make_action_ctx();
+        match crate::cronjobs::save_managed(&mut ctx, &job) {
+            Ok(msg) => {
+                self.tools.cron.message = Some(msg.clone());
+                self.set_status(msg, StatusKind::Ok);
+            }
+            Err(e) => {
+                self.tools.cron.message = Some(format!("Save failed: {}", e));
+                self.set_status(format!("Save failed: {}", e), StatusKind::Error);
+            }
+        }
+        self.tools.cron.managed_rx = None;
+        self.tools.cron.rx = None;
+        self.refresh_cron();
+    }
+
+    fn toggle_cron_job(&mut self) {
+        let Some(job) = self
+            .tools
+            .cron
+            .managed
+            .get(self.tools.cron.selected)
+            .cloned()
+        else {
+            return;
+        };
+        let toggled = crate::cronjobs::ManagedCron {
+            enabled: !job.enabled,
+            ..job.clone()
+        };
+        let mut ctx = self.make_action_ctx();
+        match crate::cronjobs::save_managed(&mut ctx, &toggled) {
+            Ok(msg) => {
+                self.tools.cron.message = Some(msg.clone());
+                self.set_status(msg, StatusKind::Ok);
+            }
+            Err(e) => {
+                self.tools.cron.message = Some(format!("Toggle failed: {}", e));
+                self.set_status(format!("Toggle failed: {}", e), StatusKind::Error);
+            }
+        }
+        self.tools.cron.managed_rx = None;
+        self.tools.cron.rx = None;
+        self.refresh_cron();
+    }
+
+    fn delete_cron_job(&mut self, slug: &str) {
+        let mut ctx = self.make_action_ctx();
+        match crate::cronjobs::delete_managed(&mut ctx, slug) {
+            Ok(msg) => {
+                self.tools.cron.message = Some(msg.clone());
+                self.set_status(msg, StatusKind::Ok);
+            }
+            Err(e) => {
+                self.tools.cron.message = Some(format!("Delete failed: {}", e));
+                self.set_status(format!("Delete failed: {}", e), StatusKind::Error);
+            }
+        }
+        self.tools.cron.managed_rx = None;
+        self.tools.cron.rx = None;
+        self.refresh_cron();
+    }
+
+    fn run_cron_selected(&mut self) {
+        let Some(job) = self
+            .tools
+            .cron
+            .managed
+            .get(self.tools.cron.selected)
+            .cloned()
+        else {
+            self.set_status("Select a managed job first", StatusKind::Warn);
+            return;
+        };
+        self.spawn_cron_run(job.schedule, job.user, job.command);
     }
 
     fn current_proxy(&self) -> Option<String> {
@@ -4076,6 +4647,95 @@ impl App {
                 Err(TryRecvError::Empty) => {}
             }
         }
+        if let Some(rx) = &self.ssh_view.rx {
+            match rx.try_recv() {
+                Ok(load) => {
+                    self.ssh_view.draft = load.config.clone();
+                    self.ssh_view.loaded = load.config.clone();
+                    self.ssh_view.load = Some(load);
+                    let visible =
+                        crate::sshcfg::visible_field_count(self.ssh_view.penalty_supported());
+                    self.ssh_view.selected = self.ssh_view.selected.min(visible.saturating_sub(1));
+                    self.ssh_view.last_selected = None;
+                    self.ssh_view.apply_force = false;
+                    self.ssh_view.rx = None;
+                }
+                Err(TryRecvError::Disconnected) => self.ssh_view.rx = None,
+                Err(TryRecvError::Empty) => {}
+            }
+        }
+        let mut ssh_test: Option<Result<String, String>> = None;
+        if let Some(rx) = &self.ssh_view.test_rx {
+            match rx.try_recv() {
+                Ok(res) => {
+                    ssh_test = Some(res);
+                    self.ssh_view.test_rx = None;
+                }
+                Err(TryRecvError::Disconnected) => self.ssh_view.test_rx = None,
+                Err(TryRecvError::Empty) => {}
+            }
+        }
+        if let Some(res) = ssh_test {
+            match res {
+                Ok(msg) => {
+                    self.ssh_view.message = Some(msg.clone());
+                    self.set_status(msg, StatusKind::Ok);
+                }
+                Err(e) => {
+                    self.ssh_view.message = Some(e.clone());
+                    self.set_status(e, StatusKind::Error);
+                }
+            }
+        }
+        let mut ssh_apply: Option<Result<String, String>> = None;
+        if let Some(rx) = &self.ssh_view.apply_rx {
+            match rx.try_recv() {
+                Ok(res) => {
+                    ssh_apply = Some(res);
+                    self.ssh_view.apply_rx = None;
+                }
+                Err(TryRecvError::Disconnected) => self.ssh_view.apply_rx = None,
+                Err(TryRecvError::Empty) => {}
+            }
+        }
+        if let Some(res) = ssh_apply {
+            self.ssh_view.apply_force = false;
+            match res {
+                Ok(msg) => {
+                    self.ssh_view.message = Some(msg.clone());
+                    self.set_status(msg, StatusKind::Ok);
+                    self.ssh_view.loaded = self.ssh_view.draft.clone();
+                    self.ssh_view.rx = None;
+                    self.refresh_ssh_config();
+                    if !self.dry_run && modules::ssh::guard_active() {
+                        let deadline = modules::ssh::guard_deadline_epoch()
+                            .unwrap_or_else(|| epoch_now().saturating_add(120));
+                        let port = self.ssh_view.draft.port.clone();
+                        let user = if self.settings.admin_user.trim().is_empty() {
+                            "root".to_string()
+                        } else {
+                            self.settings.admin_user.clone()
+                        };
+                        self.overlay = Some(Overlay::SshGuard(SshGuardModal {
+                            deadline_epoch: deadline,
+                            port,
+                            user,
+                            log_offset: 0,
+                            log_file: None,
+                            status: SshGuardStatus::Active,
+                            message: "Log in from a second terminal to verify the new SSH config."
+                                .into(),
+                        }));
+                    }
+                }
+                Err(e) => {
+                    self.ssh_view.message = Some(format!("Apply failed: {}", e));
+                    self.set_status(format!("Apply failed: {}", e), StatusKind::Error);
+                    self.ssh_view.rx = None;
+                    self.refresh_ssh_config();
+                }
+            }
+        }
         if let Some(rx) = &self.storage.rx {
             match rx.try_recv() {
                 Ok((disks, swap)) => {
@@ -4143,6 +4803,31 @@ impl App {
                 }
                 Err(TryRecvError::Disconnected) => self.system_state.process_rx = None,
                 Err(TryRecvError::Empty) => {}
+            }
+        }
+        let mut proc_done: Option<Result<String, String>> = None;
+        if let Some(rx) = &self.system_state.proc_action_rx {
+            match rx.try_recv() {
+                Ok(res) => {
+                    proc_done = Some(res);
+                    self.system_state.proc_action_rx = None;
+                }
+                Err(TryRecvError::Disconnected) => self.system_state.proc_action_rx = None,
+                Err(TryRecvError::Empty) => {}
+            }
+        }
+        if let Some(res) = proc_done {
+            match res {
+                Ok(msg) => {
+                    self.system_state.proc_message = Some(msg.clone());
+                    self.set_status(msg, StatusKind::Ok);
+                    self.system_state.process_rx = None;
+                    self.refresh_processes();
+                }
+                Err(e) => {
+                    self.system_state.proc_message = Some(format!("Process action failed: {}", e));
+                    self.set_status(format!("Process action failed: {}", e), StatusKind::Error);
+                }
             }
         }
         if let Some(rx) = &self.services.rx {
@@ -4325,11 +5010,71 @@ impl App {
                     self.tools.cron.entries = entries;
                     self.tools.cron.loaded = true;
                     self.tools.cron.rx = None;
-                    self.tools.cron.selected = 0;
-                    self.tools.cron.scroll = 0;
                 }
                 Err(TryRecvError::Disconnected) => self.tools.cron.rx = None,
                 Err(TryRecvError::Empty) => {}
+            }
+        }
+        if let Some(rx) = &self.tools.cron.managed_rx {
+            match rx.try_recv() {
+                Ok(jobs) => {
+                    self.tools.cron.managed = jobs;
+                    self.tools.cron.managed_rx = None;
+                    self.tools.cron.selected = self
+                        .tools
+                        .cron
+                        .selected
+                        .min(self.tools.cron.managed.len().saturating_sub(1));
+                }
+                Err(TryRecvError::Disconnected) => self.tools.cron.managed_rx = None,
+                Err(TryRecvError::Empty) => {}
+            }
+        }
+        if let Some(rx) = &self.tools.cron.timers_rx {
+            match rx.try_recv() {
+                Ok(rows) => {
+                    self.tools.cron.timers = rows;
+                    self.tools.cron.timers_loaded = true;
+                    self.tools.cron.timers_rx = None;
+                    self.tools.cron.timer_selected = self
+                        .tools
+                        .cron
+                        .timer_selected
+                        .min(self.tools.cron.timers.len().saturating_sub(1));
+                }
+                Err(TryRecvError::Disconnected) => self.tools.cron.timers_rx = None,
+                Err(TryRecvError::Empty) => {}
+            }
+        }
+        let mut cron_done: Option<Result<String, String>> = None;
+        if let Some(rx) = &self.tools.cron.action_rx {
+            match rx.try_recv() {
+                Ok(res) => {
+                    cron_done = Some(res);
+                    self.tools.cron.action_rx = None;
+                }
+                Err(TryRecvError::Disconnected) => self.tools.cron.action_rx = None,
+                Err(TryRecvError::Empty) => {}
+            }
+        }
+        if let Some(res) = cron_done {
+            match res {
+                Ok(msg) => {
+                    self.tools.cron.message = Some(msg.clone());
+                    self.set_status(msg, StatusKind::Ok);
+                    self.tools.cron.rx = None;
+                    self.tools.cron.managed_rx = None;
+                    self.refresh_cron();
+                    if self.cron_sub == 1 {
+                        self.tools.cron.timers_rx = None;
+                        self.tools.cron.timers_loaded = false;
+                        self.refresh_timers();
+                    }
+                }
+                Err(e) => {
+                    self.tools.cron.message = Some(format!("Cron action failed: {}", e));
+                    self.set_status(format!("Cron action failed: {}", e), StatusKind::Error);
+                }
             }
         }
         if let Some(rx) = &self.tools.vps.rx {
@@ -4496,7 +5241,10 @@ impl App {
                     self.refresh_services();
                 }
             }
-            Section::Cron => self.open_tool(ToolKind::Cron),
+            Section::Cron => {
+                self.cron_sub = 0;
+                self.open_tool(ToolKind::Cron);
+            }
             Section::Containers => {
                 self.open_tool(ToolKind::Stacks);
                 match self.containers_sub {
@@ -4531,10 +5279,10 @@ impl App {
             }
             Section::Fail2ban => self.open_tool(ToolKind::Fail2ban),
             Section::Ssh => {
-                self.network.subview = 4;
-                self.network.selected = 0;
-                self.network.scroll = 0;
-                self.ensure_network();
+                self.ssh_sub = 0;
+                self.ssh_view.scroll = 0;
+                self.ssh_view.last_selected = None;
+                self.refresh_ssh_config();
             }
             Section::Users => self.open_tool(ToolKind::Users),
             Section::Certs => self.open_tool(ToolKind::Ssl),
@@ -4857,6 +5605,15 @@ impl App {
             self.logs.search.handle_paste(text);
             return;
         }
+        if self.overlay.is_none()
+            && self.section == Section::Processes
+            && self.system_state.proc_filter_editing
+        {
+            self.system_state.proc_filter.handle_paste(text);
+            self.system_state.proc_selected = 0;
+            self.system_state.proc_last_selected = None;
+            return;
+        }
         match self.overlay.as_mut() {
             Some(Overlay::ServiceWizard(modal)) => {
                 if let Some(input) = modal.editing.as_mut() {
@@ -4905,12 +5662,17 @@ impl App {
         // every key except Ctrl+C belongs to that field: q, i, ?, digits,
         // brackets and focus keys must never leak into global shortcuts.
         let editing_text = (self.active_tab == Tab::Setup && self.setup.filter_editing)
-            || (self.active_tab == Tab::Logs && self.logs.search_editing);
+            || (self.active_tab == Tab::Logs && self.logs.search_editing)
+            || (self.section == Section::Processes && self.system_state.proc_filter_editing);
         if editing_text {
             match self.active_tab {
                 Tab::Setup => self.key_setup(key),
                 Tab::Logs => self.key_logs(key),
-                _ => {}
+                _ => {
+                    if self.section == Section::Processes {
+                        self.key_system(key);
+                    }
+                }
             }
             return;
         }
@@ -5014,6 +5776,14 @@ impl App {
                     return;
                 }
             }
+            if self.section == Section::Processes
+                && !self.system_state.proc_filter.value().is_empty()
+            {
+                self.system_state.proc_filter.clear();
+                self.system_state.proc_selected = 0;
+                self.system_state.proc_last_selected = None;
+                return;
+            }
             self.focus_sidebar();
             return;
         }
@@ -5085,6 +5855,8 @@ impl App {
                 Section::DnsHosts => self.key_dns_hosts(key),
                 Section::State => self.key_state(key),
                 Section::Containers => self.key_containers(key),
+                Section::Cron => self.key_cron(key),
+                Section::Ssh => self.key_ssh(key),
                 _ => {}
             }
             return;
@@ -5140,9 +5912,16 @@ impl App {
                 let m = self.sidebar_max_scroll;
                 self.sidebar_scroll = HitMap::scroll_delta(self.sidebar_scroll, delta, m);
             }
-            ScrollArea::System | ScrollArea::Processes => {
+            ScrollArea::System => {
                 let next = self.scroll_clamped(self.system_state.scroll, delta, area);
                 self.system_state.scroll = next;
+            }
+            ScrollArea::Processes => {
+                let len = self.process_rows().len();
+                if len > 0 {
+                    self.system_state.proc_selected =
+                        step_index(self.system_state.proc_selected, len, delta);
+                }
             }
             ScrollArea::StacksList => {
                 let len = self.stacks.stacks.len();
@@ -5185,6 +5964,37 @@ impl App {
                     .unwrap_or(0);
                 if len > 0 {
                     self.fail2ban.ip_selected = step_index(self.fail2ban.ip_selected, len, delta);
+                }
+            }
+            ScrollArea::CronList => {
+                let len = self.tools.cron.managed.len();
+                if len > 0 {
+                    self.tools.cron.selected = step_index(self.tools.cron.selected, len, delta);
+                }
+            }
+            ScrollArea::TimersList => {
+                let len = self.tools.cron.timers.len();
+                if len > 0 {
+                    self.tools.cron.timer_selected =
+                        step_index(self.tools.cron.timer_selected, len, delta);
+                }
+            }
+            ScrollArea::SshConfig => {
+                let visible = crate::sshcfg::visible_field_count(self.ssh_view.penalty_supported());
+                if visible > 0 {
+                    self.ssh_view.selected = step_index(self.ssh_view.selected, visible, delta);
+                }
+            }
+            ScrollArea::SshLogins => {
+                let len = self
+                    .network
+                    .snapshot
+                    .as_ref()
+                    .map(|s| s.logins.len())
+                    .unwrap_or(0);
+                if len > 0 {
+                    self.ssh_view.login_selected =
+                        step_index(self.ssh_view.login_selected, len, delta);
                 }
             }
             ScrollArea::SyncControls => {
@@ -5332,17 +6142,18 @@ impl App {
                         self.tools.cleanup.scroll = next;
                     }
                     Some(ToolKind::Cron) => {
-                        let len = self.tools.cron.entries.len();
-                        if len > 0 {
-                            let next = if delta >= 0 {
-                                (self.tools.cron.selected + delta as usize).min(len - 1)
-                            } else {
-                                self.tools
-                                    .cron
-                                    .selected
-                                    .saturating_sub(delta.unsigned_abs())
-                            };
-                            self.tools.cron.selected = next;
+                        if self.cron_sub == 1 {
+                            let len = self.tools.cron.timers.len();
+                            if len > 0 {
+                                self.tools.cron.timer_selected =
+                                    step_index(self.tools.cron.timer_selected, len, delta);
+                            }
+                        } else {
+                            let len = self.tools.cron.managed.len();
+                            if len > 0 {
+                                self.tools.cron.selected =
+                                    step_index(self.tools.cron.selected, len, delta);
+                            }
                         }
                     }
                     Some(ToolKind::Audit) => {
@@ -5557,6 +6368,10 @@ impl App {
                     | HitAction::ContainerRow(_)
                     | HitAction::Fail2banJailRow(_)
                     | HitAction::Fail2banIpRow(_)
+                    | HitAction::ProcessRow(_)
+                    | HitAction::TimerRow(_)
+                    | HitAction::SshFieldRow(_)
+                    | HitAction::SshLoginRow(_)
                     | HitAction::SecAuditRow(_)
                     | HitAction::SslRow(_)
                     | HitAction::SubView(_)
@@ -5701,6 +6516,7 @@ impl App {
                 {
                     self.fail2ban.selected = idx;
                     self.fail2ban.ip_selected = 0;
+                    self.fail2ban.last_ip_selected = None;
                     self.fail2ban.detail_scroll = 0;
                     self.fail2ban.focus = Fail2banFocus::Jails;
                 }
@@ -5713,6 +6529,35 @@ impl App {
                 if idx < len {
                     self.fail2ban.ip_selected = idx;
                     self.fail2ban.focus = Fail2banFocus::BannedIps;
+                }
+            }
+            HitAction::ProcessRow(idx) => {
+                if idx < self.process_rows().len() {
+                    self.system_state.proc_selected = idx;
+                }
+            }
+            HitAction::TimerRow(idx) => {
+                if idx < self.tools.cron.timers.len() {
+                    self.tools.cron.timer_selected = idx;
+                    self.tools.cron.timer_last_selected = None;
+                }
+            }
+            HitAction::SshFieldRow(idx) => {
+                if idx < crate::sshcfg::visible_field_count(self.ssh_view.penalty_supported()) {
+                    self.ssh_view.selected = idx;
+                    self.ssh_view.last_selected = None;
+                }
+            }
+            HitAction::SshLoginRow(idx) => {
+                let len = self
+                    .network
+                    .snapshot
+                    .as_ref()
+                    .map(|s| s.logins.len())
+                    .unwrap_or(0);
+                if idx < len {
+                    self.ssh_view.login_selected = idx;
+                    self.ssh_view.login_last_selected = None;
                 }
             }
             HitAction::UserAction(idx) => {
@@ -5881,8 +6726,9 @@ impl App {
                 }
             }
             HitAction::CronRow(idx) => {
-                if idx < self.tools.cron.entries.len() {
+                if idx < self.tools.cron.managed.len() {
                     self.tools.cron.selected = idx;
+                    self.tools.cron.cron_last_selected = None;
                 }
             }
             HitAction::AuditRow(idx) => {
@@ -5981,8 +6827,18 @@ impl App {
                     self.refresh_services();
                 }
                 Tab::Network => {
-                    self.network.rx = None;
-                    self.refresh_network();
+                    if self.section == Section::Ssh {
+                        if self.ssh_sub == 0 {
+                            self.ssh_view.rx = None;
+                            self.refresh_ssh_config();
+                        } else {
+                            self.network.rx = None;
+                            self.refresh_network();
+                        }
+                    } else {
+                        self.network.rx = None;
+                        self.refresh_network();
+                    }
                 }
                 Tab::Logs => {
                     self.logs.rx = None;
@@ -5998,9 +6854,16 @@ impl App {
                         self.refresh_vps();
                     }
                     Some(ToolKind::Cron) => {
-                        self.tools.cron.rx = None;
-                        self.tools.cron.loaded = false;
-                        self.refresh_cron();
+                        if self.cron_sub == 1 {
+                            self.tools.cron.timers_rx = None;
+                            self.tools.cron.timers_loaded = false;
+                            self.refresh_timers();
+                        } else {
+                            self.tools.cron.rx = None;
+                            self.tools.cron.managed_rx = None;
+                            self.tools.cron.loaded = false;
+                            self.refresh_cron();
+                        }
                     }
                     Some(ToolKind::Quick) => self.refresh_quick_values(),
                     Some(ToolKind::Users) => {
@@ -6163,6 +7026,52 @@ impl App {
                         }
                     } else if let Some(jail) = modal.key.strip_prefix("fail2ban-ban:") {
                         self.spawn_fail2ban_action(jail.to_string(), raw, true);
+                    } else if modal.key == "cron-new" {
+                        self.apply_cron_input(&raw, None);
+                    } else if let Some(slug) = modal.key.strip_prefix("cron-edit:") {
+                        self.apply_cron_input(&raw, Some(slug));
+                    } else if let Some(field) = modal
+                        .key
+                        .strip_prefix("ssh-field:")
+                        .and_then(|v| v.parse::<usize>().ok())
+                    {
+                        let mut candidate = self.ssh_view.draft.clone();
+                        candidate.set(field, &raw);
+                        let value = candidate.get(field);
+                        match candidate.validate_field(field, &value) {
+                            Ok(()) => {
+                                self.ssh_view.draft = candidate;
+                                self.ssh_view.apply_force = false;
+                                self.ssh_view.message = Some(format!(
+                                    "{} = {} (not yet applied)",
+                                    crate::sshcfg::FIELDS[field].label,
+                                    if value.is_empty() { "(unset)" } else { &value }
+                                ));
+                            }
+                            Err(e) => {
+                                self.ssh_view.message = Some(format!("Invalid value: {}", e));
+                                self.set_status(format!("Invalid value: {}", e), StatusKind::Error);
+                            }
+                        }
+                    } else if let Some(pid) = modal
+                        .key
+                        .strip_prefix("process-renice:")
+                        .and_then(|v| v.parse::<u32>().ok())
+                    {
+                        let command = self
+                            .system_state
+                            .processes
+                            .iter()
+                            .find(|p| p.pid == pid)
+                            .map(|p| p.command.clone())
+                            .unwrap_or_default();
+                        match crate::procs::parse_niceness(&raw) {
+                            Ok(value) => self.spawn_process_renice(pid, command, value),
+                            Err(e) => {
+                                self.system_state.proc_message = Some(e.clone());
+                                self.set_status(e, StatusKind::Error);
+                            }
+                        }
                     } else if modal.key == "ssl-probe" {
                         if raw.trim().is_empty() {
                             self.ssl_view.message =
@@ -7032,6 +7941,24 @@ impl App {
             ConfirmAction::ContainerStop { idx } => {
                 self.spawn_container_action(crate::containers::ContainerAction::Stop, idx);
             }
+            ConfirmAction::ProcessSignal {
+                pid,
+                command,
+                sig,
+                label,
+            } => {
+                self.spawn_process_signal(pid, command, sig, label);
+            }
+            ConfirmAction::TimerAction { unit, verb } => {
+                self.spawn_timer_action(unit, verb);
+            }
+            ConfirmAction::CronDelete { slug } => {
+                self.delete_cron_job(&slug);
+            }
+            ConfirmAction::SshApplyForce => {
+                self.ssh_view.apply_force = true;
+                self.start_ssh_apply();
+            }
             ConfirmAction::PortAllow => {
                 if let Some(port) = self.selected_listen_port() {
                     let mut ctx = self.make_action_ctx();
@@ -7279,6 +8206,10 @@ impl App {
     }
 
     fn key_system(&mut self, key: KeyEvent) {
+        if self.section == Section::Processes {
+            self.key_processes(key);
+            return;
+        }
         match key.code {
             KeyCode::Char('r') => {
                 self.refresh_system_force();
@@ -7291,6 +8222,122 @@ impl App {
             KeyCode::Home => self.scroll_system_to(0),
             _ => {}
         }
+    }
+
+    fn key_processes(&mut self, key: KeyEvent) {
+        if self.system_state.proc_filter_editing {
+            match key.code {
+                KeyCode::Esc => {
+                    self.system_state.proc_filter.clear();
+                    self.system_state.proc_filter_editing = false;
+                    self.system_state.proc_selected = 0;
+                    self.system_state.proc_last_selected = None;
+                }
+                KeyCode::Enter => {
+                    self.system_state.proc_filter_editing = false;
+                }
+                _ => {
+                    let _ = self.system_state.proc_filter.handle_key(key);
+                    self.system_state.proc_selected = 0;
+                    self.system_state.proc_last_selected = None;
+                }
+            }
+            return;
+        }
+        let rows = self.process_rows();
+        let len = rows.len();
+        match key.code {
+            KeyCode::Up => self.move_process_selection(&rows, -1),
+            KeyCode::Down => self.move_process_selection(&rows, 1),
+            KeyCode::PageUp => self.move_process_selection(&rows, -10),
+            KeyCode::PageDown => self.move_process_selection(&rows, 10),
+            KeyCode::Home => self.system_state.proc_selected = 0,
+            KeyCode::End => {
+                self.system_state.proc_selected = len.saturating_sub(1);
+            }
+            KeyCode::Char('o') => {
+                self.system_state.proc_sort = self.system_state.proc_sort.next();
+                self.system_state.proc_selected = 0;
+                self.system_state.proc_last_selected = None;
+                self.set_status(
+                    format!("Process sort: {}", self.system_state.proc_sort.label()),
+                    StatusKind::Info,
+                );
+            }
+            KeyCode::Char('/') => {
+                self.system_state.proc_filter_editing = true;
+                self.system_state.proc_selected = 0;
+                self.system_state.proc_last_selected = None;
+            }
+            KeyCode::Char('k') => self.confirm_process_signal(&rows, libc::SIGTERM, "SIGTERM"),
+            KeyCode::Char('K') => self.confirm_process_signal(&rows, libc::SIGKILL, "SIGKILL"),
+            KeyCode::Char('h') => self.confirm_process_signal(&rows, libc::SIGHUP, "SIGHUP"),
+            KeyCode::Char('n') => {
+                let Some(row) = rows.get(self.system_state.proc_selected) else {
+                    return;
+                };
+                if let Err(e) = crate::procs::guard_kill(row.pid, &row.command) {
+                    self.set_status(e, StatusKind::Warn);
+                    return;
+                }
+                self.overlay = Some(Overlay::Input(InputModal {
+                    title: format!("Renice PID {} — {}", row.pid, row.command),
+                    prompt: "Niceness from -20 (highest priority) to 19 (lowest).".into(),
+                    input: TextInput::new("10"),
+                    masked: false,
+                    multiline: false,
+                    key: format!("process-renice:{}", row.pid),
+                    env: None,
+                    default: None,
+                    hint: Some("Runs renice -n <value> -p <pid>.".into()),
+                }));
+            }
+            KeyCode::Char('r') => {
+                self.system_state.process_rx = None;
+                self.refresh_processes();
+                self.set_status("Refreshing process list", StatusKind::Info);
+            }
+            _ => {}
+        }
+    }
+
+    fn move_process_selection(&mut self, rows: &[crate::procs::ProcInfo], delta: isize) {
+        let len = rows.len();
+        if len == 0 {
+            self.system_state.proc_selected = 0;
+            return;
+        }
+        self.system_state.proc_selected = step_index(self.system_state.proc_selected, len, delta);
+    }
+
+    fn confirm_process_signal(&mut self, rows: &[crate::procs::ProcInfo], sig: i32, label: &str) {
+        let Some(row) = rows.get(self.system_state.proc_selected) else {
+            self.set_status("Select a process first", StatusKind::Warn);
+            return;
+        };
+        if let Err(e) = crate::procs::guard_kill(row.pid, &row.command) {
+            self.set_status(e, StatusKind::Warn);
+            return;
+        }
+        self.overlay = Some(Overlay::Confirm(ConfirmModal {
+            title: format!("Send {} to PID {}", label, row.pid),
+            lines: vec![
+                format!("Process: {}", row.command),
+                format!(
+                    "User: {}  •  RSS: {}",
+                    row.user,
+                    crate::procs::format_rss(row.rss_kb)
+                ),
+                format!("Send {} to PID {}?", label, row.pid),
+            ],
+            action: ConfirmAction::ProcessSignal {
+                pid: row.pid,
+                command: row.command.clone(),
+                sig,
+                label: label.to_string(),
+            },
+            scroll: 0,
+        }));
     }
 
     fn scroll_system(&mut self, delta: isize) {
@@ -7936,10 +8983,12 @@ impl App {
                 self.tools.quick.last_selected = None;
             }
             ToolKind::Cron => {
-                self.tools.cron.selected = 0;
                 self.tools.cron.scroll = 0;
-                if !self.tools.cron.loaded {
+                if !self.tools.cron.loaded || self.tools.cron.managed.is_empty() {
                     self.refresh_cron();
+                }
+                if self.cron_sub == 1 && !self.tools.cron.timers_loaded {
+                    self.refresh_timers();
                 }
             }
             ToolKind::Cleanup => {
@@ -8175,30 +9224,193 @@ impl App {
     }
 
     fn key_cron(&mut self, key: KeyEvent) {
-        let len = self.tools.cron.entries.len();
+        if key.code == KeyCode::Tab {
+            self.set_active_sub((self.cron_sub + 1) % 2);
+            return;
+        }
+        if self.cron_sub == 1 {
+            self.key_timers(key);
+            return;
+        }
+        let len = self.tools.cron.managed.len();
+        if len > 0 {
+            self.tools.cron.selected = self.tools.cron.selected.min(len - 1);
+        } else {
+            self.tools.cron.selected = 0;
+        }
         match key.code {
-            KeyCode::Up => {
+            KeyCode::Up | KeyCode::Char('k') => {
                 self.tools.cron.selected = self.tools.cron.selected.saturating_sub(1);
+                self.tools.cron.cron_last_selected = None;
             }
-            KeyCode::Down => {
-                if self.tools.cron.selected + 1 < len {
-                    self.tools.cron.selected += 1;
+            KeyCode::Down | KeyCode::Char('j') => {
+                if len > 0 {
+                    self.tools.cron.selected = (self.tools.cron.selected + 1).min(len - 1);
+                    self.tools.cron.cron_last_selected = None;
                 }
             }
             KeyCode::PageUp => {
                 self.tools.cron.selected = self.tools.cron.selected.saturating_sub(10);
+                self.tools.cron.cron_last_selected = None;
             }
             KeyCode::PageDown => {
                 if len > 0 {
                     self.tools.cron.selected = (self.tools.cron.selected + 10).min(len - 1);
+                    self.tools.cron.cron_last_selected = None;
                 }
             }
-            KeyCode::Home => self.tools.cron.selected = 0,
-            KeyCode::End => self.tools.cron.selected = len.saturating_sub(1),
+            KeyCode::Home => {
+                self.tools.cron.selected = 0;
+                self.tools.cron.cron_last_selected = None;
+            }
+            KeyCode::End => {
+                self.tools.cron.selected = len.saturating_sub(1);
+                self.tools.cron.cron_last_selected = None;
+            }
+            KeyCode::Char('a') => self.open_cron_editor(None),
+            KeyCode::Char('e') | KeyCode::Enter => {
+                if let Some(job) = self.tools.cron.managed.get(self.tools.cron.selected) {
+                    let slug = job.slug.clone();
+                    self.open_cron_editor(Some(slug));
+                } else {
+                    self.set_status("Select a managed cron job to edit", StatusKind::Warn);
+                }
+            }
+            KeyCode::Char('t') => self.toggle_cron_job(),
+            KeyCode::Char('R') => self.run_cron_selected(),
+            KeyCode::Char('x') => {
+                if let Some(job) = self
+                    .tools
+                    .cron
+                    .managed
+                    .get(self.tools.cron.selected)
+                    .cloned()
+                {
+                    self.overlay = Some(Overlay::Confirm(ConfirmModal {
+                        title: format!("Delete cron job {}", job.slug),
+                        lines: vec![
+                            format!(
+                                "Remove {} ({} {} {})?",
+                                job.path, job.schedule, job.user, job.command
+                            ),
+                            "The managed file is deleted and the action is audited.".into(),
+                        ],
+                        action: ConfirmAction::CronDelete { slug: job.slug },
+                        scroll: 0,
+                    }));
+                }
+            }
             KeyCode::Char('r') => {
                 self.tools.cron.rx = None;
+                self.tools.cron.managed_rx = None;
                 self.tools.cron.loaded = false;
                 self.refresh_cron();
+            }
+            _ => {}
+        }
+    }
+
+    fn key_timers(&mut self, key: KeyEvent) {
+        let len = self.tools.cron.timers.len();
+        if len > 0 {
+            self.tools.cron.timer_selected = self.tools.cron.timer_selected.min(len - 1);
+        }
+        match key.code {
+            KeyCode::Up | KeyCode::Char('k') => {
+                self.tools.cron.timer_selected = self.tools.cron.timer_selected.saturating_sub(1);
+                self.tools.cron.timer_last_selected = None;
+            }
+            KeyCode::Down | KeyCode::Char('j') => {
+                if len > 0 {
+                    self.tools.cron.timer_selected =
+                        (self.tools.cron.timer_selected + 1).min(len - 1);
+                    self.tools.cron.timer_last_selected = None;
+                }
+            }
+            KeyCode::PageUp => {
+                self.tools.cron.timer_selected = self.tools.cron.timer_selected.saturating_sub(10);
+                self.tools.cron.timer_last_selected = None;
+            }
+            KeyCode::PageDown => {
+                if len > 0 {
+                    self.tools.cron.timer_selected =
+                        (self.tools.cron.timer_selected + 10).min(len - 1);
+                    self.tools.cron.timer_last_selected = None;
+                }
+            }
+            KeyCode::Home => {
+                self.tools.cron.timer_selected = 0;
+                self.tools.cron.timer_last_selected = None;
+            }
+            KeyCode::End => {
+                self.tools.cron.timer_selected = len.saturating_sub(1);
+                self.tools.cron.timer_last_selected = None;
+            }
+            KeyCode::Char('s') => {
+                let Some(row) = self
+                    .tools
+                    .cron
+                    .timers
+                    .get(self.tools.cron.timer_selected)
+                    .cloned()
+                else {
+                    return;
+                };
+                let verb = if row.active { "stop" } else { "start" }.to_string();
+                if crate::services::is_critical_unit(&row.unit)
+                    || crate::services::is_critical_unit(&row.activates)
+                {
+                    self.overlay = Some(Overlay::Confirm(ConfirmModal {
+                        title: format!("Critical timer: {} {}", verb, row.unit),
+                        lines: vec![
+                            format!("This will run: systemctl {} {}", verb, row.unit),
+                            "Stopping a critical timer can lock you out or break logging."
+                                .to_string(),
+                            format!("Really {} {}?", verb, row.unit),
+                        ],
+                        action: ConfirmAction::TimerAction {
+                            unit: row.unit,
+                            verb,
+                        },
+                        scroll: 0,
+                    }));
+                } else {
+                    self.spawn_timer_action(row.unit, verb);
+                }
+            }
+            KeyCode::Char('e') => {
+                let Some(row) = self
+                    .tools
+                    .cron
+                    .timers
+                    .get(self.tools.cron.timer_selected)
+                    .cloned()
+                else {
+                    return;
+                };
+                let verb = if row.enabled { "disable" } else { "enable" }.to_string();
+                self.spawn_timer_action(row.unit, verb);
+            }
+            KeyCode::Char('R') => {
+                let Some(row) = self
+                    .tools
+                    .cron
+                    .timers
+                    .get(self.tools.cron.timer_selected)
+                    .cloned()
+                else {
+                    return;
+                };
+                if row.activates.is_empty() || !crate::services::valid_unit(&row.activates) {
+                    self.tools.cron.message = Some("No valid activates unit for this timer".into());
+                    return;
+                }
+                self.spawn_timer_action(row.activates, "start".into());
+            }
+            KeyCode::Char('r') => {
+                self.tools.cron.timers_rx = None;
+                self.tools.cron.timers_loaded = false;
+                self.refresh_timers();
             }
             _ => {}
         }
@@ -8955,6 +10167,8 @@ impl App {
                     Section::DnsHosts => self.dns_sub,
                     Section::State => self.state_sub,
                     Section::Containers => self.containers_sub,
+                    Section::Cron => self.cron_sub,
+                    Section::Ssh => self.ssh_sub,
                     _ => 0,
                 }
             } else {

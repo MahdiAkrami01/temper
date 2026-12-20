@@ -4,9 +4,9 @@ use crate::procs::format_rss;
 use crate::sys::metrics;
 use crate::sys::{cmd::have, current_ssh_client_ip, format_mb};
 use crate::tui::app::App;
-use crate::tui::hitmap::ScrollArea;
+use crate::tui::hitmap::{HitAction, ScrollArea};
 use crate::tui::theme;
-use crate::tui::widgets::padded_inner;
+use crate::tui::widgets::{padded_inner, render_action_bar};
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::Style;
 use ratatui::text::{Line, Span};
@@ -559,28 +559,116 @@ fn render_overview(frame: &mut Frame, area: Rect, app: &mut App) {
 }
 
 fn render_processes(frame: &mut Frame, area: Rect, app: &mut App) {
+    let rows = app.process_rows();
     let block = Block::default()
         .borders(Borders::ALL)
         .border_style(app.content_border())
         .style(theme::base())
         .title(Span::styled(
-            " Processes — live (read-only from /proc) ",
+            format!(
+                " Processes ({}) — sort: {} ",
+                rows.len(),
+                app.system_state.proc_sort.label()
+            ),
             theme::accent(),
         ));
     let inner = padded_inner(&block, area);
     frame.render_widget(block, area);
-    let width = inner.width as usize;
-    let height = inner.height as usize;
-    let mut visual: Vec<Line> = vec![Line::from(Span::styled(
-        if app.system_state.processes.is_empty() {
-            "Collecting process list…"
+    if inner.width == 0 || inner.height == 0 {
+        return;
+    }
+    let chunks = Layout::vertical([Constraint::Min(0), Constraint::Length(1)]).split(inner);
+    let body = chunks[0];
+    let width = body.width as usize;
+    let filter_active =
+        app.system_state.proc_filter_editing || !app.system_state.proc_filter.value().is_empty();
+    let mut top: Vec<Line> = Vec::new();
+    if filter_active {
+        let label = if app.system_state.proc_filter_editing {
+            "Filter (editing): "
         } else {
-            "PID    USER       CPU%  MEM%  RSS      COMMAND"
-        },
-        theme::bold(),
-    ))];
-    for proc in &app.system_state.processes {
-        let style = if proc.cpu_pct >= 50.0 {
+            "Filter: "
+        };
+        top.push(Line::from(vec![
+            Span::styled(label, theme::accent()),
+            Span::styled(
+                app.system_state.proc_filter.value().to_string(),
+                theme::bold(),
+            ),
+        ]));
+    }
+    if let Some(msg) = &app.system_state.proc_message {
+        for part in crate::tui::widgets::wrap_text(msg, width)
+            .into_iter()
+            .take(2)
+        {
+            top.push(Line::from(Span::styled(part, theme::ok())));
+        }
+    }
+    let top_h = (top.len() as u16).min(body.height);
+    let split = Layout::vertical([Constraint::Length(top_h), Constraint::Min(0)]).split(body);
+    if top_h > 0 {
+        let shown: Vec<Line> = top.into_iter().take(top_h as usize).collect();
+        frame.render_widget(Paragraph::new(shown).style(theme::base()), split[0]);
+    }
+    let list_area = split[1];
+    if list_area.height == 0 || list_area.width == 0 {
+        return;
+    }
+    let header = "PID    USER       CPU%  MEM%  RSS      COMMAND";
+    let header_lines: Vec<Line> = crate::tui::widgets::wrap_text(header, width)
+        .into_iter()
+        .map(|part| Line::from(Span::styled(part, theme::bold())))
+        .collect();
+    let header_h = (header_lines.len() as u16).min(list_area.height);
+    let lsplit =
+        Layout::vertical([Constraint::Length(header_h), Constraint::Min(0)]).split(list_area);
+    frame.render_widget(Paragraph::new(header_lines).style(theme::base()), lsplit[0]);
+    let rows_area = lsplit[1];
+    if rows_area.height == 0 || rows_area.width == 0 {
+        return;
+    }
+    if rows.is_empty() {
+        frame.render_widget(
+            Paragraph::new(Line::from(Span::styled(
+                if app.system_state.processes.is_empty() {
+                    "Collecting process list"
+                } else {
+                    "No matching processes."
+                },
+                theme::muted(),
+            )))
+            .style(theme::base()),
+            rows_area,
+        );
+        app.scroll_max.insert(ScrollArea::Processes, 0);
+        app.hitmap.add_scroll(rows_area, ScrollArea::Processes);
+        render_action_bar(
+            frame,
+            chunks[1],
+            app,
+            &[
+                ("[/] Filter", "/"),
+                ("[o] Sort", "o"),
+                ("[k] Term", "k"),
+                ("[K] Kill", "K"),
+                ("[h] HUP", "h"),
+                ("[n] Renice", "n"),
+                ("[r] Refresh", "r"),
+            ],
+        );
+        return;
+    }
+    let selected = app
+        .system_state
+        .proc_selected
+        .min(rows.len().saturating_sub(1));
+    let line_width = rows_area.width as usize;
+    let mut visual: Vec<(usize, Line)> = Vec::new();
+    for (idx, proc) in rows.iter().enumerate() {
+        let style = if idx == selected {
+            theme::selected()
+        } else if proc.cpu_pct >= 50.0 {
             theme::err()
         } else if proc.cpu_pct >= 15.0 {
             theme::warn()
@@ -596,20 +684,77 @@ fn render_processes(frame: &mut Frame, area: Rect, app: &mut App) {
             format_rss(proc.rss_kb),
             proc.command,
         );
-        for (i, part) in crate::tui::widgets::wrap_text(&text, width.saturating_sub(2).max(1))
+        for (i, part) in crate::tui::widgets::wrap_text(&text, line_width.saturating_sub(2).max(1))
             .into_iter()
             .enumerate()
         {
             let text = if i == 0 { part } else { format!("  {}", part) };
-            visual.push(Line::from(Span::styled(text, style)));
+            visual.push((idx, Line::from(Span::styled(text, style))));
         }
     }
-    let max_scroll = visual.len().saturating_sub(height);
+    let view_rows = rows_area.height as usize;
+    let max_scroll = visual.len().saturating_sub(view_rows);
+    let mut spans_by_entry: Vec<(usize, usize, usize)> = Vec::new();
+    for (pos, (idx, _)) in visual.iter().enumerate() {
+        match spans_by_entry.last_mut() {
+            Some(last) if last.0 == *idx => last.2 += 1,
+            _ => spans_by_entry.push((*idx, pos, 1)),
+        }
+    }
+    if app.system_state.proc_last_selected != Some(selected) {
+        if let Some((_, sel_start, sel_h)) =
+            spans_by_entry.iter().find(|(idx, _, _)| *idx == selected)
+        {
+            let mut s = app.system_state.scroll;
+            if *sel_start < s {
+                s = *sel_start;
+            } else if *sel_start + *sel_h > s + view_rows {
+                s = (*sel_start + *sel_h).saturating_sub(view_rows);
+            }
+            app.system_state.scroll = s.min(max_scroll);
+        }
+        app.system_state.proc_last_selected = Some(selected);
+    }
+    app.system_state.scroll = app.system_state.scroll.min(max_scroll);
+    let offset = app.system_state.scroll;
     app.scroll_max.insert(ScrollArea::Processes, max_scroll);
-    app.hitmap.add_scroll(inner, ScrollArea::Processes);
-    let scroll = app.system_state.scroll.min(max_scroll);
-    let lines: Vec<Line> = visual.into_iter().skip(scroll).take(height).collect();
-    frame.render_widget(Paragraph::new(lines).style(theme::base()), inner);
+    app.hitmap.add_scroll(rows_area, ScrollArea::Processes);
+    for (idx, entry_start, h) in spans_by_entry {
+        let from = entry_start.max(offset);
+        let to = (entry_start + h).min(offset + view_rows);
+        if from < to {
+            app.hitmap.add(
+                Rect::new(
+                    rows_area.x,
+                    rows_area.y + (from - offset) as u16,
+                    rows_area.width,
+                    (to - from) as u16,
+                ),
+                HitAction::ProcessRow(idx),
+            );
+        }
+    }
+    let lines: Vec<Line> = visual
+        .into_iter()
+        .skip(offset)
+        .take(view_rows)
+        .map(|(_, line)| line)
+        .collect();
+    frame.render_widget(Paragraph::new(lines).style(theme::base()), rows_area);
+    render_action_bar(
+        frame,
+        chunks[1],
+        app,
+        &[
+            ("[/] Filter", "/"),
+            ("[o] Sort", "o"),
+            ("[k] Term", "k"),
+            ("[K] Kill", "K"),
+            ("[h] HUP", "h"),
+            ("[n] Renice", "n"),
+            ("[r] Refresh", "r"),
+        ],
+    );
 }
 
 pub fn render(frame: &mut Frame, area: Rect, app: &mut App) {

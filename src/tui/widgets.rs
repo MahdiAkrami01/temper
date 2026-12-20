@@ -443,9 +443,11 @@ fn subtab_specs(app: &App) -> Vec<SubTab> {
     let (labels, active): (&[&str], usize) = match app.section {
         Section::Diagnostics => (&["Health", "Triage", "Hardware"], app.diagnostics_sub),
         Section::Storage => (&["Disks", "Swap", "Cleanup"], app.storage_sub),
+        Section::Cron => (&["Cron", "Timers"], app.cron_sub),
         Section::Containers => (&["Stacks", "Containers", "Runtime"], app.containers_sub),
         Section::Ports => (&["Listening", "Connections"], app.ports_sub),
         Section::DnsHosts => (&["DNS", "Hosts"], app.dns_sub),
+        Section::Ssh => (&["Config", "Logins"], app.ssh_sub),
         Section::State => (&["Config", "Manifest", "Activity"], app.state_sub),
         _ => return Vec::new(),
     };
@@ -1255,14 +1257,18 @@ fn render_help(frame: &mut Frame, area: Rect, app: &mut App, modal: &crate::tui:
         "SIDEBAR VIEWS / ABOUT",
         "  Sidebar: F2 focuses; ↑↓ move, Space/←/→ collapse or expand, Enter opens",
         "  MONITOR: Dashboard, Diagnostics (Health|Triage|Hardware), Processes, Logs",
-        "  SYSTEM: Host, Storage (Disks|Swap|Cleanup), Services, Cron, Containers",
+        "  SYSTEM: Host, Storage (Disks|Swap|Cleanup), Services, Cron (Cron|Timers), Containers",
         "  NETWORK: Interfaces, Ports (Listening|Connections), DNS & Hosts, Proxy, VPN",
-        "  SECURITY: Firewall, Fail2ban, SSH, Users, Certs, Audit",
+        "  SECURITY: Firewall, Fail2ban, SSH (Config|Logins), Users, Certs, Audit",
         "  TEMPER: Setup, Presets (export/import), Revert, State (Config|Manifest|Activity)",
+        "  Processes: ↑↓/PgUp/PgDn select, / filter, o sort, k Term, K Kill, h HUP, n Renice, r refresh",
         "  Host: ↑↓ select, Space/Enter edit, s sync clock, r refresh",
         "  Storage: ←/→ sub-tabs, ↑↓/PgUp/PgDn scroll; Cleanup uses Space/a/n/Enter/r",
+        "  Cron: ←/→ Cron|Timers; Cron: a new, e edit, t toggle, R run now, x delete, r refresh",
+        "  Timers: s start/stop, e enable/disable, R trigger, r refresh",
         "  Containers: ←/→ Stacks|Containers|Runtime; s start/stop, R restart, l logs, r refresh",
         "  DNS & Hosts: ←/→ DNS|Hosts; DNS: a apply, P presets, F flush, r refresh; Hosts: a add, e edit, x delete",
+        "  SSH: ←/→ Config|Logins; Config: Enter/Space edit/cycle, a apply safely, t sshd -t, r refresh; Logins: r refresh",
         "  Proxy: o ON, f OFF, u URL, n no_proxy, t targets, s scope",
         "  Users: Tab/←/→ panes, ↑↓ select, Enter action, s system accounts",
         "  Fail2ban: Tab/←/→ panes, b ban IP, u unban, r refresh",
@@ -2398,7 +2404,7 @@ mod tests {
             Section::Setup,
             Section::Services,
             Section::Firewall,
-            Section::Ssh,
+            Section::Fail2ban,
             Section::Host,
             Section::Revert,
             Section::Audit,
@@ -2411,16 +2417,37 @@ mod tests {
         for section in [
             Section::Diagnostics,
             Section::Storage,
+            Section::Cron,
             Section::Ports,
             Section::DnsHosts,
             Section::State,
             Section::Containers,
+            Section::Ssh,
         ] {
             app.switch_section(section);
             assert_eq!(subtabs_height(&app), 3, "{:?}", section);
         }
         app.switch_section(Section::Interfaces);
         assert_eq!(subtabs_height(&app), 0);
+    }
+
+    #[test]
+    fn cron_and_ssh_have_two_subtabs_each() {
+        let mut app = test_app();
+        app.switch_section(Section::Cron);
+        assert_eq!(subtabs_height(&app), 3);
+        let labels: Vec<String> = subtab_specs(&app)
+            .into_iter()
+            .map(|spec| spec.label)
+            .collect();
+        assert_eq!(labels, vec!["Cron", "Timers"]);
+        app.switch_section(Section::Ssh);
+        assert_eq!(subtabs_height(&app), 3);
+        let labels: Vec<String> = subtab_specs(&app)
+            .into_iter()
+            .map(|spec| spec.label)
+            .collect();
+        assert_eq!(labels, vec!["Config", "Logins"]);
     }
 
     #[test]

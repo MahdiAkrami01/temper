@@ -3,6 +3,7 @@
 All contributors and coding agents MUST follow this file strictly across every phase.
 
 ## 1. Core Identity & Non-Negotiable Constraints
+- **Product Scope:** temper is a full **Webmin/Virtualmin-grade CRUD terminal server manager and VPS provisioner** (not a read-only monitor). Every view grows into real create/read/update/delete management with safe guards, confirmation and audit.
 - **Deliverable:** Single static Linux musl binary (`amd64` & `arm64`) supporting Debian/Ubuntu (`apt`) and RHEL/Rocky/Alma/Fedora (`dnf`).
 - **License:** **GNU AGPLv3 (`AGPL-3.0-or-later`)** headers and `LICENSE` MUST remain intact everywhere.
 - **Public Copy (`README.md`):**
@@ -28,7 +29,7 @@ All contributors and coding agents MUST follow this file strictly across every p
 - **Left Sidebar:** Collapsible (`Ctrl+B` / click / `F2` focus), vertically scrollable, grouped under uppercase categories with real indented tree connectors (`▼ GROUP`, `├─ child`, `└─ child`). No decorative Unicode icons in sidebars, module lists, revert lists or the header brand: use color, weight and connectors for hierarchy. Starts focused on launch.
 - **Keyboard-First Navigation:** Startup focus is the Sidebar. `↑/↓` (and `j/k`) move across visible groups and children; `Space`/`Enter`/`←`/`→` collapse or expand groups and open children; `Enter`/`→`/`l` opens a child section and focuses Content. `F2`, `Shift+Tab` and `Ctrl+←` toggle Sidebar/Content. In Content, `Esc` returns to the Sidebar (Setup walks Tree → Modules → Sidebar; an active filter clears first), and `←` at the left edge returns to the Sidebar. `q` and `Ctrl+C` quit. The focused pane uses `border_focus()`; unfocused panes use `border()`.
 - **Toggleable About:** `[i] About` in the header, `F1` and `i` toggle About without losing the current screen. `about_return` remembers the exact `(Section, NavFocus)`; toggling again or pressing `Esc` restores it (fallback Dashboard) without resetting the previous view's scroll, selection or sub-view.
-- **Strict Sub-Tabs:** A sub-tab bar appears ONLY for the six cohesive multi-view sections: `Diagnostics` (`Health | Triage | Hardware`), `Storage` (`Disks | Swap | Cleanup`), `Containers` (`Stacks | Containers | Runtime`), `Ports` (`Listening | Connections`), `DNS & Hosts` (`DNS | Hosts`) and `State` (`Config | Manifest | Activity`). Every other section renders zero sub-tab rows.
+- **Strict Sub-Tabs:** The target sidebar has six groups — `MONITOR`, `SYSTEM`, `NETWORK`, `SECURITY`, `SERVERS`, `TEMPER` (group titles ≤ 11 chars; `SERVERS` arrives in W5). A sub-tab bar appears ONLY for the eight active cohesive multi-view sections: `Diagnostics` (`Health | Triage | Hardware`), `Storage` (`Disks | Swap | Cleanup`), `Cron` (`Cron | Timers`), `Containers` (`Stacks | Containers | Runtime`), `Ports` (`Listening | Connections`), `DNS & Hosts` (`DNS | Hosts`), `SSH` (`Config | Logins`) and `State` (`Config | Manifest | Activity`). Every other section renders zero sub-tab rows.
 - **Columnar Logs & Unified Port Map:** Journal entries render as `DATE / PRIO / SERVICE / MESSAGE` with colored priority pills and wrapped messages (zero truncation). `Network -> Ports` correlates listening socket -> process/PID -> container -> firewall verdict, and Firewall rules show a `USED` badge (owner or `Unused`). `ufw` and `firewalld` are both first-class read/write backends, and the SSH/loopback/`$SSH_CLIENT` guards apply to both.
 - **Value-First Multi-Line Lists:** Use `Label ──── Value` rows (`value_lines`) with amber `●` when modified and `[✓]`/`[ ]` checkboxes. `wrap_text()` wraps by terminal display width, word-aware with char-boundary fallback for long tokens (URLs, paths, hashes). NEVER truncate readable content with `…` or `.take(width)`; only fixed 1-line header/telemetry chrome may truncate. Long values wrap onto hanging-indent continuation lines, `max_scroll` is computed from wrapped visual lines, and `HitMap` rects span every visual line of an entry. Descriptions belong only inside Edit/Enum/picker modals.
 - **Clean Modals:** Clear and fill the backdrop with solid `theme::base()` before drawing the centered card so nothing bleeds through behind it. Every non-selected modal span uses `PANEL_BG` (via `theme::on_panel`); only the highlighted row (`SELECT_BG`) and cursor cell (`ACCENT`) differ. Modal height fits its content. Clicking outside dismisses dismissible modals (never an active `SshGuard`), and every modal action hint is a `HitMap` button.
@@ -77,5 +78,16 @@ All contributors and coding agents MUST follow this file strictly across every p
   - **Explicitly Excluded:** Config Diff / Time Machine / Drift Snapshot (do NOT build).
 - [x] **Phase 4 (`v0.3.0`) Cockpit IA Pass 1:** 5-group sidebar (MONITOR / SYSTEM / NETWORK / SECURITY / TEMPER), cohesive sub-tabs for Diagnostics, Storage, Ports and State, dedicated DNS & Hosts and Proxy views, Host trimmed to identity/time.
 - [x] **Phase 4 Cockpit IA Pass 2A (`v0.3.0-pre.5` Pre-release):** live Fail2ban view (jails, banned IPs, guarded ban/unban) and Containers upgraded to `Stacks | Containers | Runtime` with lifecycle actions, log drawer and Docker/Podman/Compose diagnostics.
-- [ ] **Phase 4 Cockpit IA Pass 2B:** Packages and Kernel views.
+- [x] **W1 `v0.3.0-pre.6`:** A2A bridge + tracked project rules + pre.5 bugfixes; CRUD Processes; `Cron | Timers`; `SSH (Config | Logins)`.
+- [ ] **W2 `v0.3.0-pre.7`:** Packages (`apt`/`dnf`) and Kernel (`sysctl`, modules, limits, tuned).
+- [ ] **W3 `v0.4.0-pre.1`:** Files (file manager, editor, chmod/chown, archive), Storage CRUD (mount/fstab/SMART/swap/usage), Services (filters, unit edit, logs) and Host (locale/power).
+- [ ] **W4 `v0.4.0-pre.2`:** Interfaces (UP/DOWN/IP/routes & ARP), advanced Firewall, WireGuard peers and Certbot.
+- [ ] **W5 `v0.5.0-pre.1` [SERVERS]:** Containers (+Images tab, moved under `SERVERS`) and Web (Nginx/Caddy/Apache/HAProxy).
+- [ ] **W6 `v0.5.0-pre.2` [SERVERS]:** Databases (MariaDB/PostgreSQL/Redis) and Backups.
 - [ ] **Stable `v1.0.0`:** Strictly gated on explicit maintainer sign-off.
+
+## 7. A2A_BRIDGE_V1 Protocol
+- Inbound prompts use the compact DSL (`[0]..[N]`, `WIRE`, `GATE`).
+- Every final response MUST contain ONLY the `===A2A_REPORT===` block (zero prose outside).
+- The report records `TASK`/`STATUS`, `GIT` (commit, tag, pushed, tracked), `CHECKS`, `BIN`, `FILES`, `MATRIX`, `SELF_AUDIT`, `DEVIATIONS_OR_RISKS` and `NEXT_IF_PARTIAL`.
+- If any gate or item is incomplete, set `STATUS: PARTIAL`, do NOT tag or push, and list the exact remaining items in `NEXT_IF_PARTIAL`.
