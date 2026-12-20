@@ -917,6 +917,92 @@ mod tests {
         assert!(app.overlay.is_none());
     }
     #[test]
+    fn dns_hosts_subtabs_scroll_and_restore() {
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseEvent, MouseEventKind};
+        let mut app = test_app();
+        app.switch_section(app::Section::DnsHosts);
+        assert_eq!(app.dns_sub, 0);
+        let snapshot = crate::dns::DnsSnapshot {
+            resolved_active: true,
+            backend: "systemd-resolved (active)".into(),
+            global_dns: vec!["1.1.1.1".into()],
+            ..Default::default()
+        };
+        app.dns_hosts.snapshot = Some(snapshot.clone());
+        app.dns_hosts.dns_servers = vec!["1.1.1.1".into()];
+        app.dns_hosts.entries = (0..40)
+            .map(|i| {
+                (
+                    i,
+                    crate::quick::HostEntry {
+                        ip: "10.0.0.5".into(),
+                        names: vec![format!("host-{i}.internal")],
+                    },
+                )
+            })
+            .collect();
+        // Both sub-tabs render cleanly with no ellipsis truncation.
+        let text = frame_text(&mut app, 110, 30);
+        assert!(text.contains("DNS Servers"), "{text}");
+        assert!(text.contains("unsaved") || !text.contains('…'), "{text}");
+        assert!(!text.contains('…'), "{text}");
+        app.nav_focus = app::NavFocus::Content;
+        app.handle_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE));
+        assert_eq!(app.dns_sub, 1);
+        let text = frame_text(&mut app, 110, 30);
+        assert!(text.contains("host-0.internal"), "{text}");
+        assert!(!text.contains('…'), "{text}");
+
+        // Wheel over the Hosts list moves the selection.
+        app.handle_mouse(MouseEvent {
+            kind: MouseEventKind::ScrollDown,
+            column: 70,
+            row: 15,
+            modifiers: KeyModifiers::NONE,
+        });
+        assert!(app.dns_hosts.selected > 0);
+
+        // Choosing a DNS preset loads values into the editable config.
+        app.set_active_sub(0);
+        app.handle_key(KeyEvent::new(KeyCode::Char('P'), KeyModifiers::NONE));
+        assert!(matches!(app.overlay, Some(app::Overlay::DnsPresets(_))));
+        app.handle_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
+        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert!(app.overlay.is_none());
+        assert!(app.dns_hosts.resolved.dns.contains("cloudflare-dns.com"));
+
+        // Last-page ids round-trip for every section.
+        for section in app::Section::ALL {
+            assert_eq!(app::Section::from_id(section.id()), Some(section));
+        }
+
+        // Saved page restores section, active sub-tab and sidebar collapse.
+        let mut restored = test_app();
+        restored.restore_ui_state(&crate::uistate::UiState {
+            section: "dns_hosts".into(),
+            sub: 1,
+            sidebar_collapsed: true,
+        });
+        assert_eq!(restored.section, app::Section::DnsHosts);
+        assert_eq!(restored.dns_sub, 1);
+        assert!(restored.sidebar_collapsed);
+        // Unknown ids and out-of-range sub-tabs fall back safely.
+        let mut fallback = test_app();
+        fallback.restore_ui_state(&crate::uistate::UiState {
+            section: "does-not-exist".into(),
+            sub: 99,
+            sidebar_collapsed: false,
+        });
+        assert_eq!(fallback.section, app::Section::Dashboard);
+        fallback.restore_ui_state(&crate::uistate::UiState {
+            section: "dns_hosts".into(),
+            sub: 99,
+            sidebar_collapsed: false,
+        });
+        assert_eq!(fallback.dns_sub, 1);
+    }
+
+    #[test]
     fn dns_hosts_and_proxy_views_render_with_masked_secrets() {
         let mut app = test_app();
         app.switch_section(app::Section::DnsHosts);
@@ -928,9 +1014,28 @@ mod tests {
                 names: vec!["db.internal".into()],
             },
         )];
+        app.dns_hosts.snapshot = Some(crate::dns::DnsSnapshot {
+            resolved_active: true,
+            backend: "systemd-resolved (active)".into(),
+            global_dns: vec!["1.1.1.1".into()],
+            ..Default::default()
+        });
+        app.dns_hosts.resolved.dns = "1.1.1.1".into();
+        app.dns_hosts.loaded.dns = "1.1.1.1".into();
         let text = frame_text(&mut app, 110, 30);
         assert!(text.contains("DNS & Hosts"), "{text}");
         assert!(text.contains("1.1.1.1"), "{text}");
+        assert!(text.contains("DNS Servers"), "{text}");
+        assert!(!text.contains('…'), "{text}");
+
+        // Tab switches to the Hosts sub-tab from the content pane.
+        app.nav_focus = app::NavFocus::Content;
+        app.handle_key(crossterm::event::KeyEvent::new(
+            crossterm::event::KeyCode::Tab,
+            crossterm::event::KeyModifiers::NONE,
+        ));
+        assert_eq!(app.dns_sub, 1);
+        let text = frame_text(&mut app, 110, 30);
         assert!(text.contains("db.internal"), "{text}");
         assert!(!text.contains('…'), "{text}");
 

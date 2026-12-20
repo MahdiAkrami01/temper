@@ -6,6 +6,7 @@ mod cleanup;
 mod cli;
 mod config;
 mod cronjobs;
+mod dns;
 mod fail2ban;
 mod firewall;
 mod health;
@@ -25,6 +26,7 @@ mod sync;
 mod sys;
 mod triage;
 mod tui;
+mod uistate;
 mod uninstall;
 mod users;
 mod vpn;
@@ -256,6 +258,9 @@ fn real_main() -> i32 {
     if reset_state {
         let path = config::default_state_path();
         if !path.exists() {
+            if !early_dry {
+                uistate::clear();
+            }
             reset_msg = Some(format!("No saved config at {}", path.display()));
         } else if early_dry {
             reset_msg = Some(format!(
@@ -270,6 +275,7 @@ fn real_main() -> i32 {
             );
             return 1;
         } else {
+            uistate::clear();
             reset_msg = Some(format!("Deleted saved config {}", path.display()));
         }
     } else if !no_state {

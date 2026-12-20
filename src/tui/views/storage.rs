@@ -25,34 +25,7 @@ pub fn collect_storage() -> (Vec<String>, Vec<String>) {
     }
     disks.push("Mounted filesystems".to_string());
     if let Ok(out) = Command::new("df").arg("-PTh").output() {
-        for line in String::from_utf8_lossy(&out.stdout).lines().skip(1) {
-            let cols: Vec<&str> = line.split_whitespace().collect();
-            if cols.len() > 1
-                && matches!(
-                    cols[1],
-                    "tmpfs"
-                        | "devtmpfs"
-                        | "overlay"
-                        | "squashfs"
-                        | "proc"
-                        | "sysfs"
-                        | "cgroup"
-                        | "cgroup2"
-                        | "efivarfs"
-                        | "autofs"
-                        | "devpts"
-                        | "fusectl"
-                        | "pstore"
-                        | "bpf"
-                        | "tracefs"
-                        | "debugfs"
-                        | "securityfs"
-                )
-            {
-                continue;
-            }
-            disks.push(line.replace('\t', " "));
-        }
+        disks.extend(filter_df_mounts(&String::from_utf8_lossy(&out.stdout)));
     }
     disks.push("Inode usage".to_string());
     if let Ok(out) = Command::new("df").arg("-PTi").output() {
@@ -69,34 +42,7 @@ pub fn collect_storage() -> (Vec<String>, Vec<String>) {
     swap.push(live.swap_title());
     swap.push("Active swap devices".to_string());
     if let Ok(text) = std::fs::read_to_string("/proc/swaps") {
-        if text.lines().count() > 1 {
-            swap.push(format!(
-                "{:<22} {:<10} {:>10} {:>10} {:>5}",
-                "DEVICE", "TYPE", "SIZE", "USED", "PRIO"
-            ));
-        }
-        for line in text.lines().skip(1) {
-            let cols: Vec<&str> = line.split_whitespace().collect();
-            if cols.len() >= 5 {
-                let fmt = |kb: u64| {
-                    if kb >= 1_048_576 {
-                        format!("{:.1} GiB", kb as f64 / 1_048_576.0)
-                    } else {
-                        format!("{:.0} MiB", kb as f64 / 1024.0)
-                    }
-                };
-                let size = cols[2].parse::<u64>().unwrap_or(0);
-                let used = cols[3].parse::<u64>().unwrap_or(0);
-                swap.push(format!(
-                    "{:<22} {:<10} {:>10} {:>10} {:>5}",
-                    cols[0],
-                    cols[1],
-                    fmt(size),
-                    fmt(used),
-                    cols[4]
-                ));
-            }
-        }
+        swap.extend(parse_proc_swaps(&text));
     }
     swap.push("ZRAM & kernel".to_string());
     if let Ok(out) = Command::new("zramctl")
@@ -115,6 +61,76 @@ pub fn collect_storage() -> (Vec<String>, Vec<String>) {
         swap.push(format!("vm.swappiness={}", v.trim()));
     }
     (disks, swap)
+}
+
+fn is_pseudo_fs(fs_type: &str) -> bool {
+    matches!(
+        fs_type,
+        "tmpfs"
+            | "devtmpfs"
+            | "overlay"
+            | "squashfs"
+            | "proc"
+            | "sysfs"
+            | "cgroup"
+            | "cgroup2"
+            | "efivarfs"
+            | "autofs"
+            | "devpts"
+            | "fusectl"
+            | "pstore"
+            | "bpf"
+            | "tracefs"
+            | "debugfs"
+            | "securityfs"
+    )
+}
+
+/// Filter pseudo-filesystems from `df -PTh` output and replace tabs with spaces.
+pub fn filter_df_mounts(text: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for line in text.lines().skip(1) {
+        let cols: Vec<&str> = line.split_whitespace().collect();
+        if cols.len() > 1 && is_pseudo_fs(cols[1]) {
+            continue;
+        }
+        out.push(line.replace('\t', " "));
+    }
+    out
+}
+
+/// Parse `/proc/swaps` into aligned, tab-free rows with human-readable sizes.
+pub fn parse_proc_swaps(text: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    if text.lines().count() > 1 {
+        out.push(format!(
+            "{:<22} {:<10} {:>10} {:>10} {:>5}",
+            "DEVICE", "TYPE", "SIZE", "USED", "PRIO"
+        ));
+    }
+    for line in text.lines().skip(1) {
+        let cols: Vec<&str> = line.split_whitespace().collect();
+        if cols.len() >= 5 {
+            let fmt = |kb: u64| {
+                if kb >= 1_048_576 {
+                    format!("{:.1} GiB", kb as f64 / 1_048_576.0)
+                } else {
+                    format!("{:.0} MiB", kb as f64 / 1024.0)
+                }
+            };
+            let size = cols[2].parse::<u64>().unwrap_or(0);
+            let used = cols[3].parse::<u64>().unwrap_or(0);
+            out.push(format!(
+                "{:<22} {:<10} {:>10} {:>10} {:>5}",
+                cols[0],
+                cols[1],
+                fmt(size),
+                fmt(used),
+                cols[4]
+            ));
+        }
+    }
+    out
 }
 
 pub fn render(frame: &mut Frame, area: Rect, app: &mut App) {
@@ -176,4 +192,42 @@ pub fn render(frame: &mut Frame, area: Rect, app: &mut App) {
             .scroll((app.storage.scroll.min(u16::MAX as usize) as u16, 0)),
         inner,
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn proc_swaps_are_aligned_without_tabs() {
+        let raw = "Filename\t\tType\t\tSize\t\tUsed\t\tPriority\n/swapfile\t\tfile\t\t2097148\t\t0\t\t-2\n/dev/sda3\t\tpartition\t\t8388604\t\t1024\t\t-3\n";
+        let rows = parse_proc_swaps(raw);
+        assert_eq!(rows.len(), 3);
+        assert!(rows[0].starts_with("DEVICE"));
+        assert!(rows[0].contains("TYPE"));
+        for row in &rows {
+            assert!(!row.contains('\t'), "tab leaked into row: {row:?}");
+        }
+        // Column starts line up across the header and every data row.
+        let type_col = rows[0].find("TYPE").unwrap();
+        assert_eq!(rows[1].rfind("file").unwrap(), type_col);
+        assert!(rows[1][type_col..].starts_with("file"));
+        assert!(rows[2][type_col..].starts_with("partition"));
+        assert!(rows[1].contains("2.0 GiB"));
+        assert!(rows[2].contains("8.0 GiB"));
+        assert!(rows[2].contains("-3"));
+    }
+
+    #[test]
+    fn df_filter_drops_pseudo_filesystems_and_tabs() {
+        let raw = "Filesystem\tType\tSize\tUsed\tAvail\tUse%\tMounted on\n/dev/sda1\text4\t100G\t20G\t80G\t20%\t/\ntmpfs\ttmpfs\t1G\t1M\t1G\t1%\t/run\noverlay\toverlay\t50G\t10G\t40G\t20%\t/var/lib/docker\n/dev/sdb1\txfs\t200G\t5G\t195G\t3%\t/data\n";
+        let rows = filter_df_mounts(raw);
+        assert_eq!(rows.len(), 2);
+        assert!(rows[0].contains("/dev/sda1"));
+        assert!(rows[1].contains("/dev/sdb1"));
+        assert!(!rows
+            .iter()
+            .any(|r| r.contains("tmpfs") || r.contains("overlay")));
+        assert!(rows.iter().all(|r| !r.contains('\t')));
+    }
 }

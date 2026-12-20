@@ -150,6 +150,40 @@ pub fn sidebar_sections() -> Vec<Section> {
 }
 
 impl Section {
+    /// Stable identifier persisted in `ui-state.json`.
+    pub fn id(self) -> &'static str {
+        match self {
+            Section::Dashboard => "dashboard",
+            Section::Diagnostics => "diagnostics",
+            Section::Processes => "processes",
+            Section::Logs => "logs",
+            Section::Host => "host",
+            Section::Storage => "storage",
+            Section::Services => "services",
+            Section::Cron => "cron",
+            Section::Containers => "containers",
+            Section::Interfaces => "interfaces",
+            Section::Ports => "ports",
+            Section::DnsHosts => "dns_hosts",
+            Section::Proxy => "proxy",
+            Section::Vpn => "vpn",
+            Section::Firewall => "firewall",
+            Section::Ssh => "ssh",
+            Section::Users => "users",
+            Section::Certs => "certs",
+            Section::Audit => "audit",
+            Section::Setup => "setup",
+            Section::Presets => "presets",
+            Section::Revert => "revert",
+            Section::State => "state",
+            Section::About => "about",
+        }
+    }
+
+    pub fn from_id(id: &str) -> Option<Section> {
+        Section::ALL.iter().copied().find(|s| s.id() == id)
+    }
+
     #[allow(dead_code)]
     pub const ALL: [Section; 24] = [
         Section::Dashboard,
@@ -473,6 +507,11 @@ pub struct PickerModal {
 
 #[derive(Debug, Clone)]
 pub struct PresetModal {
+    pub selected: usize,
+}
+
+#[derive(Debug, Clone)]
+pub struct DnsPresetModal {
     pub selected: usize,
 }
 
@@ -886,6 +925,7 @@ pub enum Overlay {
     Input(InputModal),
     Select(SelectModal),
     Presets(PresetModal),
+    DnsPresets(DnsPresetModal),
     Plan(PlanModal),
     Help(HelpModal),
     Confirm(ConfirmModal),
@@ -1268,6 +1308,12 @@ pub struct StorageState {
 }
 
 #[derive(Debug, Default)]
+pub struct DnsHostsLoaded {
+    pub snapshot: crate::dns::DnsSnapshot,
+    pub entries: Vec<(usize, crate::quick::HostEntry)>,
+}
+
+#[derive(Debug, Default)]
 pub struct DnsHostsState {
     pub dns_servers: Vec<String>,
     pub backend: String,
@@ -1275,6 +1321,18 @@ pub struct DnsHostsState {
     pub selected: usize,
     pub scroll: usize,
     pub message: Option<String>,
+    pub dns_selected: usize,
+    pub dns_scroll: usize,
+    pub last_selected: Option<usize>,
+    pub last_dns_selected: Option<usize>,
+    pub snapshot: Option<crate::dns::DnsSnapshot>,
+    pub rx: Option<Receiver<DnsHostsLoaded>>,
+    /// Edited `[Resolve]` configuration shown in the DNS sub-tab.
+    pub resolved: crate::dns::ResolvedConfig,
+    /// On-disk configuration used to detect unsaved edits.
+    pub loaded: crate::dns::ResolvedConfig,
+    /// Edited `/etc/resolv.conf` fallback.
+    pub resolv: crate::dns::ResolvConf,
 }
 
 #[derive(Debug, Default)]
@@ -1534,6 +1592,7 @@ pub struct App {
     pub diagnostics_sub: usize,
     pub storage_sub: usize,
     pub ports_sub: usize,
+    pub dns_sub: usize,
     pub state_sub: usize,
     /// Unit and verb awaiting confirmation before a dangerous service action.
     pending_service: Option<(String, String)>,
@@ -1675,9 +1734,15 @@ impl App {
             diagnostics_sub: 0,
             storage_sub: 0,
             ports_sub: 0,
+            dns_sub: 0,
             state_sub: 0,
             pending_service: None,
         };
+        if !app.no_state {
+            if let Some(saved) = crate::uistate::load() {
+                app.restore_ui_state(&saved);
+            }
+        }
         crate::sys::metrics::start();
         app.refresh_dashboard();
         app.refresh_health();
@@ -1757,7 +1822,7 @@ impl App {
     fn subview_len(&self) -> Option<usize> {
         match self.section {
             Section::Diagnostics | Section::Storage | Section::State => Some(3),
-            Section::Ports => Some(2),
+            Section::Ports | Section::DnsHosts => Some(2),
             _ => None,
         }
     }
@@ -1767,12 +1832,13 @@ impl App {
             Section::Diagnostics => self.diagnostics_sub,
             Section::Storage => self.storage_sub,
             Section::Ports => self.ports_sub,
+            Section::DnsHosts => self.dns_sub,
             Section::State => self.state_sub,
             _ => 0,
         }
     }
 
-    fn set_active_sub(&mut self, idx: usize) {
+    pub fn set_active_sub(&mut self, idx: usize) {
         match self.section {
             Section::Diagnostics => {
                 self.diagnostics_sub = idx;
@@ -1799,6 +1865,17 @@ impl App {
                 self.network.selected = 0;
                 self.network.scroll = 0;
                 self.ensure_network();
+            }
+            Section::DnsHosts => {
+                self.dns_sub = idx;
+                if idx == 0 {
+                    self.dns_hosts.dns_scroll = 0;
+                    if self.dns_hosts.snapshot.is_none() {
+                        self.refresh_dns_snapshot();
+                    }
+                } else {
+                    self.dns_hosts.scroll = 0;
+                }
             }
             Section::State => {
                 self.state_sub = idx;
@@ -1879,6 +1956,141 @@ impl App {
     }
 
     fn key_dns_hosts(&mut self, key: KeyEvent) {
+        if key.code == KeyCode::Tab {
+            let next = (self.dns_sub + 1) % 2;
+            self.set_active_sub(next);
+            return;
+        }
+        if self.dns_sub == 0 {
+            self.key_dns_dns(key);
+        } else {
+            self.key_hosts(key);
+        }
+    }
+
+    fn key_dns_dns(&mut self, key: KeyEvent) {
+        let active = self.dns_resolved_active();
+        let len = if active {
+            crate::dns::FIELDS.len()
+        } else {
+            crate::dns::RESOLV_FIELDS.len()
+        };
+        match key.code {
+            KeyCode::Up | KeyCode::Char('k') => {
+                self.dns_hosts.dns_selected = self.dns_hosts.dns_selected.saturating_sub(1)
+            }
+            KeyCode::Down | KeyCode::Char('j') => {
+                if len > 0 {
+                    self.dns_hosts.dns_selected = (self.dns_hosts.dns_selected + 1).min(len - 1);
+                }
+            }
+            KeyCode::PageUp => {
+                self.dns_hosts.dns_selected = self.dns_hosts.dns_selected.saturating_sub(10)
+            }
+            KeyCode::PageDown => {
+                if len > 0 {
+                    self.dns_hosts.dns_selected = (self.dns_hosts.dns_selected + 10).min(len - 1);
+                }
+            }
+            KeyCode::Home => self.dns_hosts.dns_selected = 0,
+            KeyCode::End => self.dns_hosts.dns_selected = len.saturating_sub(1),
+            KeyCode::Enter | KeyCode::Char(' ') => self.dns_activate_field(),
+            KeyCode::Char('a') => self.dns_apply_config(),
+            KeyCode::Char('P') => {
+                self.overlay = Some(Overlay::DnsPresets(DnsPresetModal { selected: 0 }));
+            }
+            KeyCode::Char('F') => self.dns_flush_cache(),
+            KeyCode::Char('r') => self.refresh_dns_hosts(),
+            _ => {}
+        }
+    }
+
+    fn dns_activate_field(&mut self) {
+        let idx = self.dns_hosts.dns_selected;
+        if self.dns_resolved_active() {
+            let Some(field) = crate::dns::FIELDS.get(idx) else {
+                return;
+            };
+            if field.options.is_empty() {
+                self.overlay = Some(Overlay::Input(InputModal {
+                    title: field.label.into(),
+                    prompt: field.hint.into(),
+                    input: TextInput::new(self.dns_hosts.resolved.get(field.key)),
+                    masked: false,
+                    multiline: false,
+                    key: format!("dns-field:{}", field.key),
+                    env: None,
+                    default: None,
+                    hint: None,
+                }));
+            } else {
+                let cur = self.dns_hosts.resolved.get(field.key).to_string();
+                let pos = field.options.iter().position(|o| *o == cur).unwrap_or(0);
+                let next = field.options[(pos + 1) % field.options.len()];
+                self.dns_hosts.resolved.set(field.key, next);
+            }
+        } else {
+            let Some(field) = crate::dns::RESOLV_FIELDS.get(idx) else {
+                return;
+            };
+            self.overlay = Some(Overlay::Input(InputModal {
+                title: field.label.into(),
+                prompt: field.hint.into(),
+                input: TextInput::new(self.dns_hosts.resolv.get(field.key)),
+                masked: false,
+                multiline: false,
+                key: format!("resolv-field:{}", field.key),
+                env: None,
+                default: None,
+                hint: None,
+            }));
+        }
+    }
+
+    fn dns_apply_config(&mut self) {
+        let active = self.dns_resolved_active();
+        let mut ctx = self.make_action_ctx();
+        let result = if active {
+            let cfg = self.dns_hosts.resolved.clone();
+            crate::dns::apply_resolved_config(&mut ctx, &cfg)
+        } else {
+            let conf = self.dns_hosts.resolv.clone();
+            crate::dns::apply_resolv_conf(&mut ctx, &conf)
+        };
+        match result {
+            Ok(()) => {
+                if active {
+                    self.dns_hosts.loaded = self.dns_hosts.resolved.clone();
+                }
+                self.set_status("DNS configuration applied", StatusKind::Ok);
+                self.refresh_dns_hosts();
+            }
+            Err(e) => self.set_status(format!("DNS apply failed: {}", e), StatusKind::Error),
+        }
+    }
+
+    fn dns_flush_cache(&mut self) {
+        let mut ctx = self.make_action_ctx();
+        match crate::dns::flush_caches(&mut ctx) {
+            Ok(()) => {
+                self.set_status("DNS cache flushed", StatusKind::Ok);
+                self.refresh_dns_snapshot();
+            }
+            Err(e) => self.set_status(format!("Flush failed: {}", e), StatusKind::Error),
+        }
+    }
+
+    fn dns_apply_preset(&mut self, idx: usize) {
+        if let Some(preset) = crate::dns::DNS_PRESETS.get(idx) {
+            crate::dns::apply_preset(&mut self.dns_hosts.resolved, idx);
+            self.set_status(
+                format!("Preset loaded: {} (press a to apply)", preset.name),
+                StatusKind::Ok,
+            );
+        }
+    }
+
+    fn key_hosts(&mut self, key: KeyEvent) {
         let len = self.dns_hosts.entries.len();
         match key.code {
             KeyCode::Up | KeyCode::Char('k') => {
@@ -1942,19 +2154,6 @@ impl App {
                         }));
                     }
                 }
-            }
-            KeyCode::Char('d') => {
-                self.overlay = Some(Overlay::Input(InputModal {
-                    title: "DNS servers".into(),
-                    prompt: "Comma or space separated IPv4/IPv6 resolver addresses.".into(),
-                    input: TextInput::new(self.dns_hosts.dns_servers.join(", ")),
-                    masked: false,
-                    multiline: false,
-                    key: "dns-servers".into(),
-                    env: None,
-                    default: None,
-                    hint: None,
-                }));
             }
             KeyCode::Char('r') => self.refresh_dns_hosts(),
             _ => {}
@@ -2058,6 +2257,19 @@ impl App {
             crate::tui::theme::border_focus()
         } else {
             crate::tui::theme::border()
+        }
+    }
+
+    /// Restore the last open page from persisted UI state. Unknown section
+    /// ids and out-of-range sub-tab indexes fall back safely.
+    pub fn restore_ui_state(&mut self, saved: &crate::uistate::UiState) {
+        self.sidebar_collapsed = saved.sidebar_collapsed;
+        if let Some(sec) = Section::from_id(&saved.section) {
+            if sec != Section::About {
+                self.switch_section(sec);
+                let max = self.subview_len().map(|n| n.saturating_sub(1)).unwrap_or(0);
+                self.set_active_sub(saved.sub.min(max));
+            }
         }
     }
 
@@ -2891,26 +3103,39 @@ impl App {
         });
     }
 
+    fn refresh_dns_snapshot(&mut self) {
+        if self.dns_hosts.rx.is_some() {
+            return;
+        }
+        let (tx, rx) = channel::<DnsHostsLoaded>();
+        self.dns_hosts.rx = Some(rx);
+        std::thread::spawn(move || {
+            let snapshot = crate::dns::collect_snapshot();
+            let text = std::fs::read_to_string("/etc/hosts").unwrap_or_default();
+            let entries = crate::quick::parse_hosts(&text)
+                .into_iter()
+                .enumerate()
+                .filter_map(|(idx, line)| match line {
+                    crate::quick::HostsLine::Entry(entry) => Some((idx, entry)),
+                    _ => None,
+                })
+                .collect();
+            let _ = tx.send(DnsHostsLoaded { snapshot, entries });
+        });
+    }
+
+    pub fn dns_resolved_active(&self) -> bool {
+        self.dns_hosts
+            .snapshot
+            .as_ref()
+            .map(|s| s.resolved_active)
+            .unwrap_or(true)
+    }
+
     fn refresh_dns_hosts(&mut self) {
-        self.dns_hosts.dns_servers = crate::quick::read_dns_servers();
-        self.dns_hosts.backend = if PathBuf::from("/run/systemd/resolve").exists() {
-            "systemd-resolved".to_string()
-        } else {
-            "/etc/resolv.conf".to_string()
-        };
-        let text = std::fs::read_to_string("/etc/hosts").unwrap_or_default();
-        self.dns_hosts.entries = crate::quick::parse_hosts(&text)
-            .into_iter()
-            .enumerate()
-            .filter_map(|(idx, line)| match line {
-                crate::quick::HostsLine::Entry(entry) => Some((idx, entry)),
-                _ => None,
-            })
-            .collect();
-        self.dns_hosts.selected = self
-            .dns_hosts
-            .selected
-            .min(self.dns_hosts.entries.len().saturating_sub(1));
+        // All file reads and `resolvectl` invocations happen on the worker
+        // thread; the UI thread only drains the result in `poll_background`.
+        self.refresh_dns_snapshot();
     }
 
     fn refresh_proxy_view(&mut self) {
@@ -3360,6 +3585,29 @@ impl App {
                 Err(TryRecvError::Empty) => {}
             }
         }
+        if let Some(rx) = &self.dns_hosts.rx {
+            match rx.try_recv() {
+                Ok(loaded) => {
+                    let snap = loaded.snapshot;
+                    self.dns_hosts.backend = snap.backend.clone();
+                    self.dns_hosts.dns_servers = snap.all_upstreams();
+                    self.dns_hosts.resolved = snap.config.clone();
+                    self.dns_hosts.loaded = snap.config.clone();
+                    self.dns_hosts.resolv = snap.resolv_conf.clone();
+                    self.dns_hosts.snapshot = Some(snap);
+                    if !loaded.entries.is_empty() || self.dns_hosts.entries.is_empty() {
+                        self.dns_hosts.entries = loaded.entries;
+                        self.dns_hosts.selected = self
+                            .dns_hosts
+                            .selected
+                            .min(self.dns_hosts.entries.len().saturating_sub(1));
+                    }
+                    self.dns_hosts.rx = None;
+                }
+                Err(TryRecvError::Disconnected) => self.dns_hosts.rx = None,
+                Err(TryRecvError::Empty) => {}
+            }
+        }
         if let Some(rx) = &self.users.rx {
             match rx.try_recv() {
                 Ok(accounts) => {
@@ -3759,7 +4007,10 @@ impl App {
                 self.network.scroll = 0;
                 self.ensure_network();
             }
-            Section::DnsHosts => self.open_tool(ToolKind::DnsHosts),
+            Section::DnsHosts => {
+                self.dns_sub = 0;
+                self.open_tool(ToolKind::DnsHosts);
+            }
             Section::Proxy => self.open_tool(ToolKind::Proxy),
             Section::Vpn => self.open_tool(ToolKind::Vpn),
             Section::Firewall => {
@@ -4297,6 +4548,7 @@ impl App {
                 Section::Diagnostics => self.key_diagnostics(key),
                 Section::Storage => self.key_storage(key),
                 Section::Ports => self.key_network(key),
+                Section::DnsHosts => self.key_dns_hosts(key),
                 Section::State => self.key_state(key),
                 _ => {}
             }
@@ -4462,6 +4714,52 @@ impl App {
                         let next = self.scroll_clamped(self.config_view.scroll, delta, area);
                         self.config_view.scroll = next;
                     }
+                    Some(ToolKind::Storage) => {
+                        if self.storage_sub == 2 {
+                            let next = self.scroll_clamped(self.tools.cleanup.scroll, delta, area);
+                            self.tools.cleanup.scroll = next;
+                        } else {
+                            let next = self.scroll_clamped(self.storage.scroll, delta, area);
+                            self.storage.scroll = next;
+                        }
+                    }
+                    Some(ToolKind::DnsHosts) => {
+                        if self.dns_sub == 0 {
+                            let next = self.scroll_clamped(self.dns_hosts.dns_scroll, delta, area);
+                            self.dns_hosts.dns_scroll = next;
+                        } else {
+                            let len = self.dns_hosts.entries.len();
+                            if len > 0 {
+                                self.dns_hosts.selected =
+                                    step_index(self.dns_hosts.selected, len, delta);
+                            }
+                        }
+                    }
+                    Some(ToolKind::Proxy) => {
+                        let next = self.scroll_clamped(self.proxy_view.scroll, delta, area);
+                        self.proxy_view.scroll = next;
+                    }
+                    Some(ToolKind::State) => {
+                        if self.state_sub == 2 {
+                            let len = crate::audit::filter(
+                                &self.tools.audit.records,
+                                "",
+                                self.tools.audit.filter,
+                            )
+                            .len();
+                            if len > 0 {
+                                self.tools.audit.selected =
+                                    step_index(self.tools.audit.selected, len, delta);
+                            }
+                        } else {
+                            let next = self.scroll_clamped(self.config_view.scroll, delta, area);
+                            self.config_view.scroll = next;
+                        }
+                    }
+                    Some(ToolKind::Sync) => {
+                        let next = self.scroll_clamped(self.sync_view.scroll, delta, area);
+                        self.sync_view.scroll = next;
+                    }
                     Some(ToolKind::Cleanup) => {
                         let next = self.scroll_clamped(self.tools.cleanup.scroll, delta, area);
                         self.tools.cleanup.scroll = next;
@@ -4573,6 +4871,10 @@ impl App {
                     Overlay::Presets(modal) => {
                         modal.selected = step_index(modal.selected, PRESETS.len(), delta);
                     }
+                    Overlay::DnsPresets(modal) => {
+                        modal.selected =
+                            step_index(modal.selected, crate::dns::DNS_PRESETS.len(), delta);
+                    }
                     Overlay::Checklist(modal) => {
                         modal.cursor = step_index(modal.cursor, checklist_len, delta);
                     }
@@ -4637,6 +4939,10 @@ impl App {
                 if let Some(Overlay::Presets(modal)) = self.overlay.as_mut() {
                     modal.selected = step_index(modal.selected, PRESETS.len(), delta);
                 }
+                if let Some(Overlay::DnsPresets(modal)) = self.overlay.as_mut() {
+                    modal.selected =
+                        step_index(modal.selected, crate::dns::DNS_PRESETS.len(), delta);
+                }
             }
         }
     }
@@ -4671,6 +4977,7 @@ impl App {
                     | HitAction::SslRow(_)
                     | HitAction::SubView(_)
                     | HitAction::DnsHostRow(_)
+                    | HitAction::DnsFieldRow(_)
                     | HitAction::ProxyTarget(_)
                     | HitAction::PackageRow(_)
                     | HitAction::PackageAddCustom
@@ -4743,6 +5050,21 @@ impl App {
                 if pos < self.dns_hosts.entries.len() {
                     self.dns_hosts.selected = pos;
                 }
+            }
+            HitAction::DnsFieldRow(idx) => {
+                let len = if self.dns_resolved_active() {
+                    crate::dns::FIELDS.len()
+                } else {
+                    crate::dns::RESOLV_FIELDS.len()
+                };
+                if idx < len {
+                    self.dns_hosts.dns_selected = idx;
+                    self.dns_activate_field();
+                }
+            }
+            HitAction::DnsPresetOption(idx) => {
+                self.overlay = None;
+                self.dns_apply_preset(idx);
             }
             HitAction::ProxyTarget(idx) => {
                 if let Some((key, _, _)) = PROXY_TARGET_KEYS.get(idx) {
@@ -4998,6 +5320,10 @@ impl App {
                     }
                 }
             }
+            HitAction::DnsPresetOption(idx) => {
+                self.overlay = None;
+                self.dns_apply_preset(idx);
+            }
             HitAction::PresetOption(idx) => {
                 if let Some(preset) = PRESETS.get(idx) {
                     meta::apply_preset(&mut self.settings, &mut self.selected, preset);
@@ -5214,6 +5540,24 @@ impl App {
                                 );
                             });
                         }
+                    } else if let Some(field) = modal.key.strip_prefix("dns-field:") {
+                        let value = raw.trim().to_string();
+                        let validation = match field {
+                            "dns" | "fallback_dns" | "dns_stub_listener_extra" => {
+                                crate::dns::validate_resolved_dns_list(&value)
+                            }
+                            "domains" => crate::dns::validate_domains(&value),
+                            "stale_retention_sec" => crate::dns::validate_duration(&value),
+                            _ => Ok(()),
+                        };
+                        match validation {
+                            Ok(()) => self.dns_hosts.resolved.set(field, &value),
+                            Err(e) => {
+                                self.set_status(format!("Invalid value: {}", e), StatusKind::Error)
+                            }
+                        }
+                    } else if let Some(field) = modal.key.strip_prefix("resolv-field:") {
+                        self.dns_hosts.resolv.set(field, raw.trim());
                     } else if modal.key == "dns-servers" {
                         match crate::quick::validate_dns_servers(&raw) {
                             Ok(servers) => {
@@ -5410,6 +5754,29 @@ impl App {
                     }
                 }
                 _ => self.overlay = Some(Overlay::Presets(modal)),
+            },
+            Overlay::DnsPresets(mut modal) => match key.code {
+                KeyCode::Esc => {}
+                KeyCode::Up => {
+                    if modal.selected > 0 {
+                        modal.selected -= 1;
+                    }
+                    self.overlay = Some(Overlay::DnsPresets(modal));
+                }
+                KeyCode::Down => {
+                    if modal.selected + 1 < crate::dns::DNS_PRESETS.len() {
+                        modal.selected += 1;
+                    } else {
+                        modal.selected = 0;
+                    }
+                    self.overlay = Some(Overlay::DnsPresets(modal));
+                }
+                KeyCode::Enter | KeyCode::Char(' ') => {
+                    let idx = modal.selected;
+                    self.overlay = None;
+                    self.dns_apply_preset(idx);
+                }
+                _ => self.overlay = Some(Overlay::DnsPresets(modal)),
             },
             Overlay::Plan(mut modal) => match key.code {
                 KeyCode::Esc | KeyCode::Char('b') | KeyCode::Char('q') => {}
@@ -7927,6 +8294,33 @@ impl App {
 
     pub fn take_outcome(mut self) -> TuiOutcome {
         self.stop_live_follow();
+        if !self.no_state {
+            let section = if self.section == Section::About {
+                self.about_return
+                    .map(|(s, _)| s)
+                    .unwrap_or(Section::Dashboard)
+            } else {
+                self.section
+            };
+            let sub = if self.section == Section::About {
+                match section {
+                    Section::Diagnostics => self.diagnostics_sub,
+                    Section::Storage => self.storage_sub,
+                    Section::Ports => self.ports_sub,
+                    Section::DnsHosts => self.dns_sub,
+                    Section::State => self.state_sub,
+                    _ => 0,
+                }
+            } else {
+                self.active_sub()
+            };
+            let state = crate::uistate::UiState {
+                section: section.id().to_string(),
+                sub,
+                sidebar_collapsed: self.sidebar_collapsed,
+            };
+            let _ = crate::uistate::save(&state);
+        }
         TuiOutcome {
             aborted: self.aborted || (self.last_run.is_none() && self.should_quit),
             last_run: self.last_run.take(),

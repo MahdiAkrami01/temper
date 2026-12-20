@@ -444,6 +444,7 @@ fn subtab_specs(app: &App) -> Vec<SubTab> {
         Section::Diagnostics => (&["Health", "Triage", "Hardware"], app.diagnostics_sub),
         Section::Storage => (&["Disks", "Swap", "Cleanup"], app.storage_sub),
         Section::Ports => (&["Listening", "Connections"], app.ports_sub),
+        Section::DnsHosts => (&["DNS", "Hosts"], app.dns_sub),
         Section::State => (&["Config", "Manifest", "Activity"], app.state_sub),
         _ => return Vec::new(),
     };
@@ -774,6 +775,37 @@ fn register_hint_buttons(
     }
 }
 
+/// Render a pinned, clickable one-line action bar. Each entry is
+/// `(label, key)`; every label registers a `FooterKey` hitbox.
+pub fn render_action_bar(frame: &mut Frame, area: Rect, app: &mut App, entries: &[(&str, &str)]) {
+    if area.width == 0 || area.height == 0 {
+        return;
+    }
+    let mut x = 0u16;
+    let mut spans: Vec<Span> = Vec::new();
+    let mut joined = String::new();
+    for (idx, (label, key)) in entries.iter().enumerate() {
+        if idx > 0 {
+            joined.push_str("  ");
+            spans.push(Span::styled("  ", theme::accent()));
+            x = x.saturating_add(2);
+        }
+        let w = display_width(label) as u16;
+        if x + w > area.width {
+            break;
+        }
+        joined.push_str(label);
+        spans.push(Span::styled((*label).to_string(), theme::accent()));
+        app.hitmap.add(
+            Rect::new(area.x + x, area.y, w, 1),
+            HitAction::FooterKey((*key).to_string()),
+        );
+        x = x.saturating_add(w);
+    }
+    let _ = joined;
+    frame.render_widget(Paragraph::new(Line::from(spans)).style(theme::base()), area);
+}
+
 pub fn render_overlay(frame: &mut Frame, area: Rect, app: &mut App) {
     if app.overlay.is_none() {
         return;
@@ -786,6 +818,7 @@ pub fn render_overlay(frame: &mut Frame, area: Rect, app: &mut App) {
         Overlay::Input(modal) => render_input(frame, area, app, modal),
         Overlay::Select(modal) => render_select(frame, area, app, modal),
         Overlay::Presets(modal) => render_presets(frame, area, app, modal),
+        Overlay::DnsPresets(modal) => render_dns_presets(frame, area, app, modal),
         Overlay::Plan(modal) => render_plan(frame, area, app, modal),
         Overlay::Help(modal) => render_help(frame, area, app, modal),
         Overlay::Confirm(modal) => render_confirm(frame, area, app, modal),
@@ -1028,6 +1061,78 @@ fn render_presets(
             app.hitmap.add(
                 Rect::new(inner.x, inner.y + line as u16, inner.width, 1),
                 HitAction::PresetOption(idx),
+            );
+        }
+    }
+    frame.render_widget(
+        Paragraph::new(on_panel_lines(lines))
+            .style(theme::panel())
+            .wrap(Wrap { trim: false }),
+        inner,
+    );
+}
+
+fn render_dns_presets(
+    frame: &mut Frame,
+    area: Rect,
+    app: &mut App,
+    modal: &crate::tui::app::DnsPresetModal,
+) {
+    let width = area
+        .width
+        .saturating_sub(10)
+        .clamp(area.width.min(56), area.width.min(84));
+    let inner_w = width.saturating_sub(4).max(1) as usize;
+    let mut lines: Vec<Line> = vec![Line::from(Span::styled(
+        " Choose a DNS provider preset, then press [a] to apply & restart.",
+        theme::muted(),
+    ))];
+    lines.push(Line::from(""));
+    let mut offsets = Vec::new();
+    for (idx, preset) in crate::dns::DNS_PRESETS.iter().enumerate() {
+        let selected = idx == modal.selected;
+        let radio = if selected {
+            app.glyphs.radio_selected()
+        } else {
+            app.glyphs.radio_unselected()
+        };
+        let style = if selected {
+            theme::selected()
+        } else {
+            theme::bold()
+        };
+        offsets.push((idx, lines.len()));
+        lines.push(Line::from(vec![
+            Span::styled(format!("{} ", radio), style),
+            Span::styled(preset.name, style),
+        ]));
+        for wrapped in wrap_text(preset.desc, inner_w.saturating_sub(4)) {
+            lines.push(Line::from(Span::styled(
+                format!("    {}", wrapped),
+                theme::muted(),
+            )));
+        }
+    }
+    let hint = "↑↓/click choose • Enter select • Esc cancel";
+    let hint_idx = lines.len();
+    lines.push(Line::from(Span::styled(hint, theme::dim())));
+    let height = ((lines.len() as u16) + 2).max(10).min(area.height.max(1));
+    let modal_rect = centered_rect(area, width.min(area.width), height);
+    let inner = draw_modal_block(frame, modal_rect, "DNS Presets", theme::border_focus(), app);
+    register_hint_buttons(
+        app,
+        inner,
+        hint_idx,
+        hint,
+        &[("Enter select", "Enter"), ("Esc cancel", "Esc")],
+    );
+    app.hitmap.add_scroll(inner, ScrollArea::PresetsList);
+    app.scroll_max.insert(ScrollArea::PresetsList, 0);
+    for (idx, line) in offsets {
+        if (line as u16) < inner.height {
+            app.hitmap.add(
+                Rect::new(inner.x, inner.y + line as u16, inner.width, 1),
+                HitAction::DnsPresetOption(idx),
             );
         }
     }
@@ -2313,6 +2418,7 @@ mod tests {
             Section::Diagnostics,
             Section::Storage,
             Section::Ports,
+            Section::DnsHosts,
             Section::State,
         ] {
             app.switch_section(section);

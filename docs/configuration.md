@@ -60,6 +60,14 @@ keys). URLs are fetched with the proxy when the proxy is enabled.
   path with `TEMPER_STATE_FILE`. `TEMPER_ADMIN_PASSWORD` and
   `TEMPER_SSH_PUBKEY` are never written to it. Last selected modules and last
   run timestamp are saved.
+- UI state: the last open page (section, active sub-tab and sidebar collapse
+  state) is saved atomically with mode `0600` at
+  `$XDG_STATE_HOME/temper/ui-state.json`, falling back to
+  `$HOME/.local/state/temper/ui-state.json` and finally
+  `/tmp/temper-ui-state-<uid>.json`. Override the path with
+  `TEMPER_UI_STATE_FILE`. No secrets or settings are stored. `--no-state`
+  ignores and does not write it; `--reset-state` deletes it along with saved
+  config.
 - Manifest: `/etc/temper/manifest.toml`, mode `0600`. Records applied modules,
   files created vs modified per module, the earliest backup path for every
   modified file, newly installed packages and module metadata used by revert.
@@ -107,9 +115,9 @@ Views:
 - `Setup`: modules on the left, settings tree on the right. `Space` toggles or
   cycles, `Enter` edits, `←`/`→`/`c` handle groups, `/` filters, `p` presets,
   `k` packages, `t` proxy targets, `R` resets a module, `r` opens the plan.
-- `Host`: hostname, `/etc/hosts`, DNS, timezone, NTP and admin password.
+- `Host`: hostname, timezone, NTP and admin password.
   `Space`/`Enter` edits the highlighted field, `s` syncs the clock, `r`
-  refreshes the cached values.
+  refreshes the cached values. DNS and `/etc/hosts` live in `DNS & Hosts`.
 - `Users & Access`: accounts on the left, details and actions on the right.
   `Tab`/`←`/`→` switch panes, `↑/↓` select, `s` shows/hides system accounts.
   Actions cover password (stdin only), lock/unlock, shell, SSH keys, groups,
@@ -121,23 +129,38 @@ Views:
 - `Compose Stacks`: two panes; `Tab`/`←`/`→` switch, `↑/↓` select,
   `Enter` runs the highlighted action (`up`, `stop`, `restart`, `pull`,
   `down` without volumes, logs or `.env` editing), `r` rediscovers.
-- `Network` / `Firewall` / `SSH Access`: Network owns three internal sub-tabs
-  (`Interfaces | Ports | Connections`) cycled with `←/→`; Firewall and SSH
-  Access are separate sidebar items and do not cycle. `d` deletes a firewall
-  rule (guarded), `b` bans a remote IP (guarded), `s` toggles ICMP ping and `g`
-  restarts the container port guard in the Firewall view, `r` refreshes.
-  Ports shows `PORT PROTO BIND PROCESS CONTAINER FIREWALL` with `a` allow,
-  `x` block/remove and `k` kill (all guarded). Firewall rules show a `USED`
-  badge with the owning process/container or `Unused`.
+- `DNS & Hosts`: two sub-tabs (`DNS | Hosts`) switched with `←/→` or `Tab`,
+  each with a pinned action bar and clamped wheel scrolling. The `DNS` tab
+  shows live `resolvectl status`/`statistics` (backend, upstreams, per-link
+  DNS/domains, cache) and edits every `resolved.conf(5)` `[Resolve]` directive
+  written to `/etc/systemd/resolved.conf.d/99-temper-dns.conf`; `↑/↓` selects a
+  field, `Enter`/`Space` edits or cycles it, `a` validates, writes and restarts
+  `systemd-resolved`, `P` opens provider presets (Cloudflare and Quad9 DoT,
+  Google DoT, Mullvad, stub-listener disable) and `F` flushes the resolved
+  cache, `r` refreshes. When `systemd-resolved` is inactive it falls back to
+  editing `/etc/resolv.conf` (`nameserver`, `search`, `domain`, `options`).
+  The `Hosts` tab edits `/etc/hosts`: `a` adds, `Enter`/`e` edits, `x` deletes
+  after confirmation (localhost entries are protected), `r` refreshes.
+- `Storage`: `Disks | Swap | Cleanup` sub-tabs; Swap shows aligned `/proc/swaps`
+  columns and Disks hides pseudo-filesystems while Cleanup keeps `Space` toggle,
+  `a`/`n` select all/none, `Enter` review/apply and `r` rescan.
+- `Firewall` / `SSH`: separate sidebar items with no sub-tabs. `d` deletes a
+  firewall rule (guarded), `b` bans a remote IP (guarded), `s` toggles ICMP
+  ping and `g` restarts the container port guard in the Firewall view, `r`
+  refreshes. Firewall rules show a `USED` badge with the owning
+  process/container or `Unused`.
+- `Ports`: `Listening | Connections` sub-tabs showing `PORT PROTO BIND PROCESS
+  CONTAINER FIREWALL`; `a` allows, `x` blocks/removes and `k` kills (all
+  guarded).
 - `Logs`: two-column browser. Priority sources (SSH/auth, kernel/OOM,
   firewall/fail2ban, temper/audit) are pinned above discovered services,
   containers and the full journal. `↑/↓` chooses a source, `Tab`/`→` enters the
   viewer, `s`/`f` cycle severity, `/` searches, `L` toggles Live Follow, `r`
   reloads. Journal entries render as `DATE PRIO SERVICE MESSAGE` columns with
   wrapped messages. Live Follow kills and reaps its child on every exit path.
-- `Disk Cleanup`: `Space` toggles, `a`/`n` select all/none, `Enter` reviews and
-  applies, `r` rescans.
-- `Diagnostics -> Hardware`: read-only host details; `↑/↓` scroll, `r` refreshes.
+- `Diagnostics`: `Health | Triage | Hardware` sub-tabs switched with `←/→`
+  or `Tab`; `Hardware` is read-only host details with `↑/↓` scroll and `r`
+  refresh.
 - `Audit`: weighted score with PASS/WARN/FAIL checks, `↑/↓` select,
   `f` applies the selected safe fix after confirmation, `r` rescans.
 - `Certs`: local certificates sorted by expiry with CN, SANs, issuer,
@@ -151,9 +174,10 @@ Views:
 - `Presets`: `n` edits the preset name, `1`/`2`/`3` or `f` switch
   JSON / curl+env / curl+base64, `t` opts into secrets, `c` copies via OSC 52,
   `w` saves a file and `p` imports (with a diff preview before applying).
-- `State`: `Tab` switches `config.toml`/`manifest.toml`, `d`
-  resets saved config.
-- `State -> Activity`: `↑/↓` select, `f` cycles the status filter, `r` refreshes.
+- `State`: three sub-tabs (`Config | Manifest | Activity`) switched with
+  `←/→` or `Tab`; `Config`/`Manifest` show saved files with `d` resetting saved
+  config, `Activity` supports `↑/↓` select, `f` status filter cycling and `r`
+  refresh.
 - `About`: `u` checks for updates and `U` installs the available update.
 - Runner view: live wrapped logs, overall gauge, per-module status and elapsed
   time; `↑/↓`/`PgUp`/`PgDn` scroll, `End` follows the tail, `Home` jumps to top.
@@ -219,6 +243,7 @@ are never deleted automatically.
 | `TEMPER_CONFIG_B64` | *(empty)* | Base64 preset payload applied like `--config-b64`. |
 | `TEMPER_PRESET_NAME` | *(empty)* | Preset name embedded in exports and shown in the header badge. |
 | `TEMPER_STATE_FILE` | `/etc/temper/config.toml` | Saved state path (mode `0600`). |
+| `TEMPER_UI_STATE_FILE` | XDG state dir `temper/ui-state.json` | Last open UI page (section, sub-tab, sidebar collapse), mode `0600`. |
 | `TEMPER_LAST_MODULES` | *(empty)* | Last selected modules, used to pre-fill the interactive checklist. |
 | `TEMPER_LAST_RUN` | *(empty)* | UTC timestamp of the last saved run. |
 | `TEMPER_LOG_FILE` | `/var/log/temper.log` | Log path (dry-run defaults to a temp file). |

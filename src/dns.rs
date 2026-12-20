@@ -1,0 +1,1095 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+//! Full `systemd-resolved` DNS manager: parse/render all `resolved.conf(5)`
+//! `[Resolve]` directives, validate DNS/DoT/domain/time values, apply a
+//! managed drop-in, read live `resolvectl` state and support a plain
+//! `/etc/resolv.conf` fallback when resolved is not active.
+
+use crate::audit;
+use crate::sys::Ctx;
+use anyhow::{anyhow, Result};
+use std::fs;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::path::Path;
+use std::process::Command;
+
+pub const RESOLVED_CONF: &str = "/etc/systemd/resolved.conf";
+pub const RESOLVED_DROPIN_DIR: &str = "/etc/systemd/resolved.conf.d";
+pub const TEMPER_DROPIN: &str = "/etc/systemd/resolved.conf.d/99-temper-dns.conf";
+
+/// Every supported `[Resolve]` directive.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ResolvedConfig {
+    pub dns: String,
+    pub fallback_dns: String,
+    pub domains: String,
+    pub dnssec: String,
+    pub dns_over_tls: String,
+    pub cache: String,
+    pub cache_from_localhost: String,
+    pub dns_stub_listener: String,
+    pub dns_stub_listener_extra: String,
+    pub read_etc_hosts: String,
+    pub llmnr: String,
+    pub multicast_dns: String,
+    pub resolve_unicast_single_label: String,
+    pub stale_retention_sec: String,
+}
+
+pub struct DnsField {
+    pub key: &'static str,
+    pub config_key: &'static str,
+    pub label: &'static str,
+    pub hint: &'static str,
+    /// Non-empty for enum fields; the first item is the empty default.
+    pub options: &'static [&'static str],
+}
+
+pub const FIELDS: &[DnsField] = &[
+    DnsField {
+        key: "dns",
+        config_key: "DNS",
+        label: "DNS Servers",
+        hint: "Space-separated IP[:port][#servername], e.g. 1.1.1.1#cloudflare-dns.com",
+        options: &[],
+    },
+    DnsField {
+        key: "fallback_dns",
+        config_key: "FallbackDNS",
+        label: "Fallback DNS",
+        hint: "Space-separated fallback servers (empty disables compiled-in fallback)",
+        options: &[],
+    },
+    DnsField {
+        key: "domains",
+        config_key: "Domains",
+        label: "Domains",
+        hint: "Search & routing domains, e.g. example.com ~corp.local ~.",
+        options: &[],
+    },
+    DnsField {
+        key: "dnssec",
+        config_key: "DNSSEC",
+        label: "DNSSEC",
+        hint: "",
+        options: &["", "no", "allow-downgrade", "yes"],
+    },
+    DnsField {
+        key: "dns_over_tls",
+        config_key: "DNSOverTLS",
+        label: "DNS over TLS",
+        hint: "",
+        options: &["", "no", "opportunistic", "yes"],
+    },
+    DnsField {
+        key: "cache",
+        config_key: "Cache",
+        label: "Cache",
+        hint: "",
+        options: &["", "yes", "no", "no-negative"],
+    },
+    DnsField {
+        key: "cache_from_localhost",
+        config_key: "CacheFromLocalhost",
+        label: "Cache from localhost",
+        hint: "",
+        options: &["", "no", "yes"],
+    },
+    DnsField {
+        key: "dns_stub_listener",
+        config_key: "DNSStubListener",
+        label: "DNS stub listener",
+        hint: "",
+        options: &["", "yes", "no", "udp", "tcp"],
+    },
+    DnsField {
+        key: "dns_stub_listener_extra",
+        config_key: "DNSStubListenerExtra",
+        label: "Stub listener extra",
+        hint: "Optional IP[:port] list for extra stub listeners",
+        options: &[],
+    },
+    DnsField {
+        key: "read_etc_hosts",
+        config_key: "ReadEtcHosts",
+        label: "Read /etc/hosts",
+        hint: "",
+        options: &["", "yes", "no"],
+    },
+    DnsField {
+        key: "llmnr",
+        config_key: "LLMNR",
+        label: "LLMNR",
+        hint: "",
+        options: &["", "yes", "no", "resolve"],
+    },
+    DnsField {
+        key: "multicast_dns",
+        config_key: "MulticastDNS",
+        label: "MulticastDNS",
+        hint: "",
+        options: &["", "yes", "no", "resolve"],
+    },
+    DnsField {
+        key: "resolve_unicast_single_label",
+        config_key: "ResolveUnicastSingleLabel",
+        label: "Resolve unicast single label",
+        hint: "",
+        options: &["", "no", "yes"],
+    },
+    DnsField {
+        key: "stale_retention_sec",
+        config_key: "StaleRetentionSec",
+        label: "Stale retention",
+        hint: "Cache lifetime, e.g. 0, 1h, 1d",
+        options: &[],
+    },
+];
+
+pub struct ResolvField {
+    pub key: &'static str,
+    pub label: &'static str,
+    pub hint: &'static str,
+}
+
+pub const RESOLV_FIELDS: &[ResolvField] = &[
+    ResolvField {
+        key: "nameservers",
+        label: "Nameservers",
+        hint: "Space-separated IPv4/IPv6 addresses, e.g. 1.1.1.1 1.0.0.1",
+    },
+    ResolvField {
+        key: "search",
+        label: "Search",
+        hint: "Space-separated search domains",
+    },
+    ResolvField {
+        key: "domain",
+        label: "Domain",
+        hint: "Local domain name (single value)",
+    },
+    ResolvField {
+        key: "options",
+        label: "Options",
+        hint: "Space-separated resolver options, e.g. edns0 trust-ad",
+    },
+];
+
+impl ResolvedConfig {
+    pub fn get(&self, key: &str) -> &str {
+        match key {
+            "dns" => &self.dns,
+            "fallback_dns" => &self.fallback_dns,
+            "domains" => &self.domains,
+            "dnssec" => &self.dnssec,
+            "dns_over_tls" => &self.dns_over_tls,
+            "cache" => &self.cache,
+            "cache_from_localhost" => &self.cache_from_localhost,
+            "dns_stub_listener" => &self.dns_stub_listener,
+            "dns_stub_listener_extra" => &self.dns_stub_listener_extra,
+            "read_etc_hosts" => &self.read_etc_hosts,
+            "llmnr" => &self.llmnr,
+            "multicast_dns" => &self.multicast_dns,
+            "resolve_unicast_single_label" => &self.resolve_unicast_single_label,
+            "stale_retention_sec" => &self.stale_retention_sec,
+            _ => "",
+        }
+    }
+
+    pub fn set(&mut self, key: &str, value: &str) {
+        let slot = match key {
+            "dns" => &mut self.dns,
+            "fallback_dns" => &mut self.fallback_dns,
+            "domains" => &mut self.domains,
+            "dnssec" => &mut self.dnssec,
+            "dns_over_tls" => &mut self.dns_over_tls,
+            "cache" => &mut self.cache,
+            "cache_from_localhost" => &mut self.cache_from_localhost,
+            "dns_stub_listener" => &mut self.dns_stub_listener,
+            "dns_stub_listener_extra" => &mut self.dns_stub_listener_extra,
+            "read_etc_hosts" => &mut self.read_etc_hosts,
+            "llmnr" => &mut self.llmnr,
+            "multicast_dns" => &mut self.multicast_dns,
+            "resolve_unicast_single_label" => &mut self.resolve_unicast_single_label,
+            "stale_retention_sec" => &mut self.stale_retention_sec,
+            _ => return,
+        };
+        *slot = value.trim().to_string();
+    }
+
+    /// Merge `[Resolve]` keys from one file's text over the current values.
+    pub fn parse_into(&mut self, text: &str) {
+        let mut in_resolve = true;
+        for raw in text.lines() {
+            let line = raw.trim();
+            if line.is_empty() || line.starts_with('#') || line.starts_with(';') {
+                continue;
+            }
+            if line.starts_with('[') && line.ends_with(']') {
+                in_resolve = line.eq_ignore_ascii_case("[Resolve]");
+                continue;
+            }
+            if !in_resolve {
+                continue;
+            }
+            let Some((key, value)) = line.split_once('=') else {
+                continue;
+            };
+            let key = key.trim();
+            let value = value.trim();
+            if let Some(field) = FIELDS
+                .iter()
+                .find(|f| f.config_key.eq_ignore_ascii_case(key))
+            {
+                self.set(field.key, value);
+            }
+        }
+    }
+
+    pub fn parse(text: &str) -> Self {
+        let mut cfg = Self::default();
+        cfg.parse_into(text);
+        cfg
+    }
+
+    /// Merge the main config plus sorted drop-ins (later overrides earlier).
+    pub fn parse_merged(base: &str, dropins: &[String]) -> Self {
+        let mut cfg = Self::parse(base);
+        for text in dropins {
+            cfg.parse_into(text);
+        }
+        cfg
+    }
+
+    /// Read `/etc/systemd/resolved.conf` and its sorted drop-ins.
+    pub fn load() -> Self {
+        let base = fs::read_to_string(RESOLVED_CONF).unwrap_or_default();
+        let mut files: Vec<_> = fs::read_dir(RESOLVED_DROPIN_DIR)
+            .map(|rd| {
+                rd.flatten()
+                    .map(|e| e.path())
+                    .filter(|p| p.extension().and_then(|e| e.to_str()) == Some("conf"))
+                    .collect()
+            })
+            .unwrap_or_default();
+        files.sort();
+        let dropins: Vec<String> = files
+            .iter()
+            .filter_map(|p| fs::read_to_string(p).ok())
+            .collect();
+        Self::parse_merged(&base, &dropins)
+    }
+
+    /// Render temper's managed drop-in. Empty values fall back to defaults.
+    pub fn render(&self) -> String {
+        let mut out = String::from("# Managed by temper\n[Resolve]\n");
+        for field in FIELDS {
+            let value = self.get(field.key).trim();
+            if value.is_empty() {
+                continue;
+            }
+            out.push_str(&format!("{}={}\n", field.config_key, value));
+        }
+        out
+    }
+}
+
+/// Parse `/etc/resolv.conf` into its four editable directives.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ResolvConf {
+    pub nameservers: Vec<String>,
+    pub search: Vec<String>,
+    pub domain: String,
+    pub options: Vec<String>,
+}
+
+impl ResolvConf {
+    pub fn parse(text: &str) -> Self {
+        let mut conf = Self::default();
+        for raw in text.lines() {
+            let line = raw.trim();
+            if line.is_empty() || line.starts_with('#') || line.starts_with(';') {
+                continue;
+            }
+            let mut parts = line.split_whitespace();
+            let Some(key) = parts.next() else {
+                continue;
+            };
+            let rest: Vec<String> = parts.map(str::to_string).collect();
+            match key {
+                "nameserver" => {
+                    if let Some(ns) = rest.first() {
+                        conf.nameservers.push(ns.clone());
+                    }
+                }
+                "search" => conf.search = rest,
+                "domain" => conf.domain = rest.first().cloned().unwrap_or_default(),
+                "options" => conf.options = rest,
+                _ => {}
+            }
+        }
+        conf
+    }
+
+    pub fn get(&self, key: &str) -> String {
+        match key {
+            "nameservers" => self.nameservers.join(" "),
+            "search" => self.search.join(" "),
+            "domain" => self.domain.clone(),
+            "options" => self.options.join(" "),
+            _ => String::new(),
+        }
+    }
+
+    pub fn set(&mut self, key: &str, value: &str) {
+        let tokens: Vec<String> = value.split_whitespace().map(str::to_string).collect();
+        match key {
+            "nameservers" => self.nameservers = tokens,
+            "search" => self.search = tokens,
+            "domain" => self.domain = tokens.into_iter().next().unwrap_or_default(),
+            "options" => self.options = tokens,
+            _ => {}
+        }
+    }
+
+    /// Render a clean `/etc/resolv.conf` (drops comments and stale entries).
+    pub fn render(&self) -> String {
+        let mut out = String::from("# Managed by temper\n");
+        if !self.search.is_empty() {
+            out.push_str(&format!("search {}\n", self.search.join(" ")));
+        }
+        if !self.domain.trim().is_empty() {
+            out.push_str(&format!("domain {}\n", self.domain.trim()));
+        }
+        for ns in &self.nameservers {
+            out.push_str(&format!("nameserver {}\n", ns));
+        }
+        if !self.options.is_empty() {
+            out.push_str(&format!("options {}\n", self.options.join(" ")));
+        }
+        out
+    }
+}
+
+/// Built-in DNS presets offered by the `[P]` picker.
+pub struct DnsPreset {
+    pub name: &'static str,
+    pub desc: &'static str,
+    pub dns: &'static str,
+    pub dns_over_tls: &'static str,
+    pub dnssec: &'static str,
+    pub dns_stub_listener: &'static str,
+}
+
+pub const DNS_PRESETS: &[DnsPreset] = &[
+    DnsPreset {
+        name: "Cloudflare (1.1.1.1 / 1.0.0.1)",
+        desc: "Fast public resolver over plain DNS.",
+        dns: "1.1.1.1 1.0.0.1",
+        dns_over_tls: "",
+        dnssec: "",
+        dns_stub_listener: "",
+    },
+    DnsPreset {
+        name: "Cloudflare DoT (Strict)",
+        desc: "Encrypted DNS-over-TLS with strict certificate validation.",
+        dns: "1.1.1.1#cloudflare-dns.com 1.0.0.1#cloudflare-dns.com",
+        dns_over_tls: "yes",
+        dnssec: "",
+        dns_stub_listener: "",
+    },
+    DnsPreset {
+        name: "Quad9 DoT (Malware Blocking + DNSSEC)",
+        desc: "Malware-blocking resolver over strict DNS-over-TLS.",
+        dns: "9.9.9.9#dns.quad9.net 149.112.112.112#dns.quad9.net",
+        dns_over_tls: "yes",
+        dnssec: "allow-downgrade",
+        dns_stub_listener: "",
+    },
+    DnsPreset {
+        name: "Google DoT",
+        desc: "Google Public DNS over strict DNS-over-TLS.",
+        dns: "8.8.8.8#dns.google 8.8.4.4#dns.google",
+        dns_over_tls: "yes",
+        dnssec: "",
+        dns_stub_listener: "",
+    },
+    DnsPreset {
+        name: "Mullvad Ad-Block DoT",
+        desc: "Mullvad ad-blocking resolver over strict DNS-over-TLS.",
+        dns: "194.242.2.3#adblock.dns.mullvad.net",
+        dns_over_tls: "yes",
+        dnssec: "",
+        dns_stub_listener: "",
+    },
+    DnsPreset {
+        name: "Disable Stub Listener (Free Port 53)",
+        desc: "Free port 53 for AdGuard, Pi-hole, Unbound or sing-box.",
+        dns: "",
+        dns_over_tls: "",
+        dnssec: "",
+        dns_stub_listener: "no",
+    },
+];
+
+pub fn apply_preset(cfg: &mut ResolvedConfig, idx: usize) {
+    let Some(preset) = DNS_PRESETS.get(idx) else {
+        return;
+    };
+    if !preset.dns.is_empty() {
+        cfg.dns = preset.dns.to_string();
+    }
+    if !preset.dns_over_tls.is_empty() {
+        cfg.dns_over_tls = preset.dns_over_tls.to_string();
+    }
+    if !preset.dnssec.is_empty() {
+        cfg.dnssec = preset.dnssec.to_string();
+    }
+    if !preset.dns_stub_listener.is_empty() {
+        cfg.dns_stub_listener = preset.dns_stub_listener.to_string();
+    }
+}
+
+/// Validate one server token: `IP`, `[IPv6]`, `IP:port`, `[IPv6]:port`,
+/// each optionally followed by `#servername` for DoT SNI.
+pub fn validate_resolved_dns_entry(token: &str) -> Result<(), String> {
+    if token.is_empty() {
+        return Err("empty DNS server".into());
+    }
+    if token.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return Err(format!(
+            "'{}' contains control or whitespace characters",
+            token
+        ));
+    }
+    let (addr, sni) = match token.split_once('#') {
+        Some((a, s)) => (a, Some(s)),
+        None => (token, None),
+    };
+    if let Some(sni) = sni {
+        validate_sni(sni).map_err(|e| format!("'{}': {}", token, e))?;
+    }
+    if addr.is_empty() {
+        return Err(format!("'{}' is missing a server address", token));
+    }
+    let parsed = if let Some(rest) = addr.strip_prefix('[') {
+        let Some((v6, tail)) = rest.split_once(']') else {
+            return Err(format!("'{}' has an unclosed IPv6 bracket", token));
+        };
+        v6.parse::<Ipv6Addr>()
+            .map_err(|_| format!("'{}' is not a valid IPv6 address", token))?;
+        if tail.is_empty() {
+            true
+        } else if let Some(port) = tail.strip_prefix(':') {
+            validate_port(port).map_err(|e| format!("'{}': {}", token, e))?;
+            true
+        } else {
+            return Err(format!("'{}' has an unexpected suffix after ']'", token));
+        }
+    } else if addr.parse::<IpAddr>().is_ok() {
+        true
+    } else if let Some((ip, port)) = addr.rsplit_once(':') {
+        if ip.parse::<Ipv4Addr>().is_ok() {
+            validate_port(port).map_err(|e| format!("'{}': {}", token, e))?;
+            true
+        } else {
+            return Err(format!("'{}' is not a valid IPv4 or IPv6 address", token));
+        }
+    } else {
+        return Err(format!("'{}' is not a valid IPv4 or IPv6 address", token));
+    };
+    if parsed {
+        Ok(())
+    } else {
+        Err(format!("'{}' is not a valid DNS entry", token))
+    }
+}
+
+fn validate_port(port: &str) -> Result<(), String> {
+    if port.is_empty() || !port.chars().all(|c| c.is_ascii_digit()) {
+        return Err(format!("invalid port '{}'", port));
+    }
+    let n: u32 = port
+        .parse()
+        .map_err(|_| format!("invalid port '{}'", port))?;
+    if !(1..=65535).contains(&n) {
+        return Err(format!("port {} out of range", n));
+    }
+    Ok(())
+}
+
+fn validate_sni(sni: &str) -> Result<(), String> {
+    if sni.is_empty() {
+        return Err("empty DoT servername".into());
+    }
+    if sni.len() > 253 {
+        return Err("DoT servername too long".into());
+    }
+    for label in sni.split('.') {
+        if label.is_empty() {
+            return Err(format!("invalid DoT servername '{}'", sni));
+        }
+        if label.starts_with('-') || label.ends_with('-') {
+            return Err(format!("invalid DoT servername '{}'", sni));
+        }
+        if !label.chars().all(|c| c.is_ascii_alphanumeric() || c == '-') {
+            return Err(format!("invalid DoT servername '{}'", sni));
+        }
+    }
+    Ok(())
+}
+
+pub fn validate_resolved_dns_list(value: &str) -> Result<(), String> {
+    if value.trim().is_empty() {
+        return Ok(());
+    }
+    for token in value.split_whitespace() {
+        validate_resolved_dns_entry(token)?;
+    }
+    Ok(())
+}
+
+pub fn validate_domains(value: &str) -> Result<(), String> {
+    if value.trim().is_empty() {
+        return Ok(());
+    }
+    for token in value.split_whitespace() {
+        if token.chars().any(|c| c.is_control()) {
+            return Err(format!("'{}' contains control characters", token));
+        }
+        let base = token.strip_prefix('~').unwrap_or(token);
+        if base == "." {
+            continue;
+        }
+        if base.is_empty() || base.len() > 253 {
+            return Err(format!("invalid domain '{}'", token));
+        }
+        for label in base.split('.') {
+            if label.is_empty() || label.starts_with('-') || label.ends_with('-') {
+                return Err(format!("invalid domain '{}'", token));
+            }
+            if !label
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+            {
+                return Err(format!("invalid domain '{}'", token));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Validate a systemd time span like `0`, `1h`, `1d` or `1h 30m`.
+pub fn validate_duration(value: &str) -> Result<(), String> {
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+        return Ok(());
+    }
+    for part in trimmed.split_whitespace() {
+        if part.chars().any(|c| c.is_control()) {
+            return Err(format!("invalid duration '{}'", value));
+        }
+        let digits_len = part.chars().take_while(|c| c.is_ascii_digit()).count();
+        if digits_len == 0 {
+            return Err(format!("invalid duration '{}'", value));
+        }
+        let unit = &part[digits_len..];
+        const UNITS: &[&str] = &[
+            "", "us", "µs", "ms", "s", "sec", "second", "seconds", "m", "min", "minute", "minutes",
+            "h", "hr", "hour", "hours", "d", "day", "days", "w", "week", "weeks", "M", "month",
+            "months", "y", "year", "years",
+        ];
+        if !UNITS.contains(&unit) {
+            return Err(format!("invalid duration unit in '{}'", value));
+        }
+    }
+    Ok(())
+}
+
+pub fn validate_enum(key: &str, value: &str) -> Result<(), String> {
+    let Some(field) = FIELDS.iter().find(|f| f.key == key) else {
+        return Ok(());
+    };
+    if field.options.is_empty() || value.is_empty() {
+        return Ok(());
+    }
+    if field.options.contains(&value) {
+        Ok(())
+    } else {
+        Err(format!(
+            "{} must be one of {}",
+            field.label,
+            field.options[1..].join(", ")
+        ))
+    }
+}
+
+/// Validate every field of an edited configuration before writing.
+pub fn validate_config(cfg: &ResolvedConfig) -> Result<()> {
+    validate_resolved_dns_list(&cfg.dns).map_err(|e| anyhow!("DNS: {}", e))?;
+    validate_resolved_dns_list(&cfg.fallback_dns).map_err(|e| anyhow!("FallbackDNS: {}", e))?;
+    validate_domains(&cfg.domains).map_err(|e| anyhow!("Domains: {}", e))?;
+    validate_resolved_dns_list(&cfg.dns_stub_listener_extra)
+        .map_err(|e| anyhow!("DNSStubListenerExtra: {}", e))?;
+    validate_duration(&cfg.stale_retention_sec).map_err(|e| anyhow!("StaleRetentionSec: {}", e))?;
+    for field in FIELDS {
+        validate_enum(field.key, cfg.get(field.key)).map_err(|e| anyhow!("{}", e))?;
+    }
+    Ok(())
+}
+
+/// Write temper's managed drop-in and restart `systemd-resolved`.
+pub fn apply_resolved_config(ctx: &mut Ctx, cfg: &ResolvedConfig) -> Result<()> {
+    validate_config(cfg)?;
+    let content = cfg.render();
+    ctx.write_config_file(TEMPER_DROPIN, 0o644, &content);
+    let restart = ctx.run_cmd(
+        "Restart systemd-resolved",
+        &["systemctl", "restart", "systemd-resolved"],
+    );
+    let result = restart.map_err(|e| anyhow!("could not restart systemd-resolved: {}", e));
+    audit::append(
+        "dns",
+        "apply-resolved-config",
+        TEMPER_DROPIN,
+        result.is_ok(),
+        result
+            .as_ref()
+            .err()
+            .map(|e| e.to_string())
+            .unwrap_or_else(|| "applied".to_string()),
+    );
+    result
+}
+
+/// Write a clean `/etc/resolv.conf` (the non-resolved fallback).
+pub fn apply_resolv_conf(ctx: &mut Ctx, conf: &ResolvConf) -> Result<()> {
+    for ns in &conf.nameservers {
+        if ns.parse::<IpAddr>().is_err() {
+            return Err(anyhow!("'{}' is not a valid IPv4 or IPv6 address", ns));
+        }
+    }
+    validate_domains(&conf.search.join(" ")).map_err(|e| anyhow!("search: {}", e))?;
+    if !conf.domain.trim().is_empty() {
+        validate_domains(&conf.domain).map_err(|e| anyhow!("domain: {}", e))?;
+    }
+    let content = conf.render();
+    let result: Result<()> = if ctx.dry_run {
+        ctx.log.info("[dry-run] would write /etc/resolv.conf");
+        Ok(())
+    } else {
+        // Write through a symlink target so NetworkManager links survive.
+        let real = fs::canonicalize("/etc/resolv.conf")
+            .unwrap_or_else(|_| Path::new("/etc/resolv.conf").to_path_buf());
+        ctx.write_config_file(real.to_string_lossy().as_ref(), 0o644, &content);
+        Ok(())
+    };
+    audit::append(
+        "dns",
+        "apply-resolv-conf",
+        "/etc/resolv.conf",
+        result.is_ok(),
+        result
+            .as_ref()
+            .err()
+            .map(|e| e.to_string())
+            .unwrap_or_else(|| "applied".to_string()),
+    );
+    result
+}
+
+/// Flush the `systemd-resolved` cache.
+pub fn flush_caches(ctx: &mut Ctx) -> Result<()> {
+    let result: Result<()> = if ctx.dry_run {
+        ctx.log.info("[dry-run] would run: resolvectl flush-caches");
+        Ok(())
+    } else {
+        match Command::new("resolvectl").arg("flush-caches").output() {
+            Ok(out) if out.status.success() => Ok(()),
+            Ok(out) => Err(anyhow!(
+                "resolvectl flush-caches failed: {}",
+                String::from_utf8_lossy(&out.stderr).trim()
+            )),
+            Err(e) => Err(anyhow!("could not run resolvectl: {}", e)),
+        }
+    };
+    audit::append(
+        "dns",
+        "flush-caches",
+        "systemd-resolved",
+        result.is_ok(),
+        result
+            .as_ref()
+            .err()
+            .map(|e| e.to_string())
+            .unwrap_or_else(|| "flushed".to_string()),
+    );
+    result
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct LinkDns {
+    pub name: String,
+    pub dns: Vec<String>,
+    pub domains: Vec<String>,
+    pub current: String,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CacheStats {
+    pub current_size: String,
+    pub hits: String,
+    pub misses: String,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct DnsSnapshot {
+    pub resolved_active: bool,
+    pub backend: String,
+    pub global_dns: Vec<String>,
+    pub current_dns: String,
+    pub protocols: String,
+    pub links: Vec<LinkDns>,
+    pub cache_stats: Option<CacheStats>,
+    pub config: ResolvedConfig,
+    pub resolv_conf: ResolvConf,
+}
+
+impl DnsSnapshot {
+    /// Every active upstream server (global plus per-link, deduplicated).
+    pub fn all_upstreams(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        let mut push = |v: &str| {
+            if !v.is_empty() && !out.iter().any(|x| x == v) {
+                out.push(v.to_string());
+            }
+        };
+        for s in &self.global_dns {
+            push(s);
+        }
+        if !self.resolved_active {
+            for s in &self.resolv_conf.nameservers {
+                push(s);
+            }
+        }
+        for link in &self.links {
+            push(&link.current);
+            for s in &link.dns {
+                push(s);
+            }
+        }
+        out
+    }
+}
+
+pub fn parse_resolvectl_status(text: &str) -> (Vec<String>, String, String, Vec<LinkDns>) {
+    let mut global_dns: Vec<String> = Vec::new();
+    let mut current_dns = String::new();
+    let mut protocols = String::new();
+    let mut links: Vec<LinkDns> = Vec::new();
+    let mut in_global = false;
+    for raw in text.lines() {
+        let line = raw.trim();
+        if line == "Global" {
+            in_global = true;
+            continue;
+        }
+        if line.starts_with("Link ") {
+            in_global = false;
+            let name = line
+                .split_once('(')
+                .and_then(|(_, rest)| rest.split_once(')'))
+                .map(|(n, _)| n.trim().to_string())
+                .unwrap_or_else(|| line.to_string());
+            links.push(LinkDns {
+                name,
+                ..Default::default()
+            });
+            continue;
+        }
+        let Some((key, value)) = line.split_once(':') else {
+            continue;
+        };
+        let key = key.trim();
+        let value = value.trim();
+        match key {
+            "Protocols" => {
+                if in_global {
+                    protocols = value.to_string();
+                }
+            }
+            "DNS Servers" => {
+                let tokens: Vec<String> = value.split_whitespace().map(str::to_string).collect();
+                if in_global {
+                    global_dns = tokens;
+                } else if let Some(link) = links.last_mut() {
+                    link.dns = tokens;
+                }
+            }
+            "Current DNS Server" => {
+                if in_global {
+                    current_dns = value.to_string();
+                } else if let Some(link) = links.last_mut() {
+                    link.current = value.to_string();
+                }
+            }
+            "DNS Domain" => {
+                if let Some(link) = links.last_mut() {
+                    link.domains = value.split_whitespace().map(str::to_string).collect();
+                }
+            }
+            _ => {}
+        }
+    }
+    (global_dns, current_dns, protocols, links)
+}
+
+pub fn parse_resolvectl_statistics(text: &str) -> Option<CacheStats> {
+    let mut stats = CacheStats::default();
+    let mut found = false;
+    for raw in text.lines() {
+        let line = raw.trim();
+        let Some((key, value)) = line.split_once(':') else {
+            continue;
+        };
+        match key.trim() {
+            "Current Cache Size" => {
+                stats.current_size = value.trim().to_string();
+                found = true;
+            }
+            "Cache Hits" => {
+                stats.hits = value.trim().to_string();
+                found = true;
+            }
+            "Cache Misses" => {
+                stats.misses = value.trim().to_string();
+                found = true;
+            }
+            _ => {}
+        }
+    }
+    if found {
+        Some(stats)
+    } else {
+        None
+    }
+}
+
+fn resolved_is_active() -> bool {
+    if let Ok(out) = Command::new("systemctl")
+        .args(["is-active", "systemd-resolved"])
+        .output()
+    {
+        if String::from_utf8_lossy(&out.stdout).trim() == "active" {
+            return true;
+        }
+    }
+    Path::new("/run/systemd/resolve").exists()
+}
+
+/// Collect live DNS runtime state. Runs on a worker thread (spawns commands).
+pub fn collect_snapshot() -> DnsSnapshot {
+    let active = resolved_is_active();
+    let config = ResolvedConfig::load();
+    let resolv_conf =
+        ResolvConf::parse(&fs::read_to_string("/etc/resolv.conf").unwrap_or_default());
+    let mut snap = DnsSnapshot {
+        resolved_active: active,
+        backend: if active {
+            "systemd-resolved (active)".to_string()
+        } else {
+            "/etc/resolv.conf".to_string()
+        },
+        config,
+        resolv_conf,
+        ..Default::default()
+    };
+    if active {
+        if let Ok(out) = Command::new("resolvectl").arg("status").output() {
+            let text = String::from_utf8_lossy(&out.stdout);
+            let (global_dns, current_dns, protocols, links) = parse_resolvectl_status(&text);
+            snap.global_dns = global_dns;
+            snap.current_dns = current_dns;
+            snap.protocols = protocols;
+            snap.links = links;
+        }
+        if let Ok(out) = Command::new("resolvectl").arg("statistics").output() {
+            let text = String::from_utf8_lossy(&out.stdout);
+            snap.cache_stats = parse_resolvectl_statistics(&text);
+        }
+    }
+    snap
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resolve_config_parse_render_round_trip_covers_all_directives() {
+        let cfg = ResolvedConfig {
+            dns: "1.1.1.1#cloudflare-dns.com 9.9.9.9:853#dns.quad9.net".into(),
+            fallback_dns: "8.8.8.8 8.8.4.4".into(),
+            domains: "example.com ~corp.local ~.".into(),
+            dnssec: "allow-downgrade".into(),
+            dns_over_tls: "yes".into(),
+            cache: "no-negative".into(),
+            cache_from_localhost: "no".into(),
+            dns_stub_listener: "no".into(),
+            dns_stub_listener_extra: "127.0.0.1:5353".into(),
+            read_etc_hosts: "yes".into(),
+            llmnr: "resolve".into(),
+            multicast_dns: "no".into(),
+            resolve_unicast_single_label: "yes".into(),
+            stale_retention_sec: "1h".into(),
+        };
+        let rendered = cfg.render();
+        assert!(rendered.contains("[Resolve]"));
+        for field in FIELDS {
+            assert!(
+                rendered.contains(&format!("{}={}", field.config_key, cfg.get(field.key))),
+                "missing directive {}",
+                field.config_key
+            );
+        }
+        let parsed = ResolvedConfig::parse(&rendered);
+        assert_eq!(parsed, cfg);
+    }
+
+    #[test]
+    fn later_drop_in_overrides_earlier_keys() {
+        let base = "[Resolve]\nDNS=1.1.1.1\nDNSOverTLS=no\n";
+        let dropin_a = "[Resolve]\nDNS=9.9.9.9\n";
+        let dropin_b = "[Resolve]\nDNSOverTLS=yes\n";
+        let cfg = ResolvedConfig::parse_merged(base, &[dropin_a.to_string(), dropin_b.to_string()]);
+        assert_eq!(cfg.dns, "9.9.9.9");
+        assert_eq!(cfg.dns_over_tls, "yes");
+    }
+
+    #[test]
+    fn dns_entry_validation_accepts_supported_forms() {
+        for ok in [
+            "1.1.1.1",
+            "2606:4700:4700::1111",
+            "[2606:4700:4700::1111]",
+            "1.1.1.1:853",
+            "[2606:4700:4700::1111]:853",
+            "1.1.1.1#cloudflare-dns.com",
+            "1.1.1.1:853#cloudflare-dns.com",
+            "[2606:4700:4700::1111]:853#cloudflare-dns.com",
+        ] {
+            assert!(
+                validate_resolved_dns_entry(ok).is_ok(),
+                "should accept {ok}"
+            );
+        }
+        for bad in [
+            "",
+            "not-an-ip",
+            "1.1.1.1:0",
+            "1.1.1.1:99999",
+            "1.1.1.1#",
+            "1.1.1.1#bad host",
+            "1.1.1.1\n2.2.2.2",
+            "1.1.1.1:port",
+            "[::1",
+            "1.1.1.1#-bad.example",
+        ] {
+            assert!(
+                validate_resolved_dns_entry(bad).is_err(),
+                "should reject {bad:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn domain_duration_and_enum_validators() {
+        assert!(validate_domains("example.com ~corp.local ~.").is_ok());
+        assert!(validate_domains("bad!domain").is_err());
+        assert!(validate_domains("-bad.com").is_err());
+        assert!(validate_duration("0").is_ok());
+        assert!(validate_duration("1h").is_ok());
+        assert!(validate_duration("1h 30m").is_ok());
+        assert!(validate_duration("1d").is_ok());
+        assert!(validate_duration("banana").is_err());
+        assert!(validate_duration("-1h").is_err());
+        assert!(validate_enum("dnssec", "allow-downgrade").is_ok());
+        assert!(validate_enum("dnssec", "").is_ok());
+        assert!(validate_enum("dnssec", "maybe").is_err());
+    }
+
+    #[test]
+    fn presets_cover_expected_providers_and_validate() {
+        assert!(DNS_PRESETS.len() >= 6);
+        let mut cfg = ResolvedConfig::default();
+        apply_preset(&mut cfg, 1);
+        assert!(cfg.dns.contains("cloudflare-dns.com"));
+        assert_eq!(cfg.dns_over_tls, "yes");
+        assert!(validate_config(&cfg).is_ok());
+        apply_preset(&mut cfg, 2);
+        assert_eq!(cfg.dnssec, "allow-downgrade");
+        assert!(validate_config(&cfg).is_ok());
+        apply_preset(&mut cfg, 5);
+        assert_eq!(cfg.dns_stub_listener, "no");
+        assert!(validate_config(&cfg).is_ok());
+    }
+
+    #[test]
+    fn resolvectl_status_and_statistics_parsers() {
+        let status = "\
+Global
+       Protocols: +LLMNR +mDNS -DNSOverTLS DNSSEC=no/unsupported
+resolv.conf mode: stub
+
+Link 2 (eth0)
+    Current Scopes: DNS
+         Protocols: +DefaultRoute +LLMNR -mDNS -DNSOverTLS
+Current DNS Server: 1.1.1.1
+       DNS Servers: 1.1.1.1 1.0.0.1
+        DNS Domain: example.com ~.
+
+Link 7 (wg0)
+    Current Scopes: DNS
+Current DNS Server: 10.64.0.1
+       DNS Servers: 10.64.0.1
+        DNS Domain: ~.
+";
+        let (global, current, protocols, links) = parse_resolvectl_status(status);
+        assert!(global.is_empty());
+        assert!(current.is_empty());
+        assert!(protocols.contains("-DNSOverTLS"));
+        assert_eq!(links.len(), 2);
+        assert_eq!(links[0].name, "eth0");
+        assert_eq!(links[0].dns, vec!["1.1.1.1", "1.0.0.1"]);
+        assert_eq!(links[0].current, "1.1.1.1");
+        assert_eq!(links[0].domains, vec!["example.com", "~."]);
+        assert_eq!(links[1].name, "wg0");
+        assert_eq!(links[1].current, "10.64.0.1");
+
+        let stats = "\
+Cache
+  Current Cache Size: 12
+          Cache Hits: 100
+        Cache Misses: 50
+Transactions
+      Current Transactions: 2
+";
+        let parsed = parse_resolvectl_statistics(stats).unwrap();
+        assert_eq!(parsed.current_size, "12");
+        assert_eq!(parsed.hits, "100");
+        assert_eq!(parsed.misses, "50");
+        assert!(parse_resolvectl_statistics("nothing here").is_none());
+    }
+
+    #[test]
+    fn resolv_conf_fallback_round_trips() {
+        let conf = ResolvConf::parse(
+            "# comment\nsearch example.com corp.local\ndomain lab.local\nnameserver 1.1.1.1\nnameserver 9.9.9.9\noptions edns0 trust-ad\n",
+        );
+        assert_eq!(conf.nameservers, vec!["1.1.1.1", "9.9.9.9"]);
+        assert_eq!(conf.search, vec!["example.com", "corp.local"]);
+        assert_eq!(conf.domain, "lab.local");
+        assert_eq!(conf.options, vec!["edns0", "trust-ad"]);
+        assert_eq!(ResolvConf::parse(&conf.render()), conf);
+    }
+}
