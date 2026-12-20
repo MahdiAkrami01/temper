@@ -81,11 +81,11 @@ shows CPU/RAM/Disk meters, load, network rates and `OS • hostname` right-align
 
 Sidebar groups:
 
-- `MONITOR`: Dashboard, Triage, Health, Processes
-- `SYSTEM`: Setup, Host & Time, Users & Access, Services, Cron Jobs
-- `NETWORK`: Network, Firewall, SSH Access, VPN / WireGuard
-- `OPERATIONS`: Logs, Compose Stacks, Disk Cleanup, VPS Diagnostics, Security Audit, SSL / TLS Radar
-- `CONFIG`: Revert / Uninstall, Export / Import, Config & Manifest, Audit Trail
+- `MONITOR`: Dashboard, Diagnostics (Health | Triage | Hardware), Processes, Logs
+- `SYSTEM`: Host, Storage (Disks | Swap | Cleanup), Services, Cron, Containers
+- `NETWORK`: Interfaces, Ports (Listening | Connections), DNS & Hosts, Proxy, VPN
+- `SECURITY`: Firewall, SSH, Users, Certs, Audit
+- `TEMPER`: Setup, Presets, Revert, State (Config | Manifest | Activity)
 
 Global keys:
 

@@ -43,7 +43,7 @@ pub enum HitAction {
     Section(Section),
     SidebarGroup(&'static str),
     SidebarCollapse,
-    NetworkSubview(usize),
+    SubView(usize),
     LogSourceRow(usize),
     LogSeverity(usize),
     LogToggleLive,

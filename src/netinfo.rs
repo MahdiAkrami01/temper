@@ -282,6 +282,57 @@ pub struct NetworkSnapshot {
     pub ping_disabled: bool,
     pub docker_guard: String,
     pub ipv6_enabled: bool,
+    pub ssh_summary: Vec<(String, String)>,
+}
+
+fn ssh_summary() -> Vec<(String, String)> {
+    let bin = if std::path::Path::new("/usr/sbin/sshd").exists() {
+        "/usr/sbin/sshd"
+    } else {
+        "sshd"
+    };
+    let mut text = Command::new(bin)
+        .arg("-T")
+        .output()
+        .ok()
+        .map(|o| String::from_utf8_lossy(&o.stdout).to_string())
+        .unwrap_or_default();
+    if text.trim().is_empty() {
+        text = fs::read_to_string("/etc/ssh/sshd_config").unwrap_or_default();
+    }
+    let get = |key: &str| -> String {
+        text.lines()
+            .find_map(|line| {
+                let mut parts = line.split_whitespace();
+                if parts
+                    .next()
+                    .map(|p| p.eq_ignore_ascii_case(key))
+                    .unwrap_or(false)
+                {
+                    parts.next().map(str::to_string)
+                } else {
+                    None
+                }
+            })
+            .unwrap_or_else(|| "unknown".into())
+    };
+    vec![
+        ("Port".into(), get("port")),
+        ("PermitRootLogin".into(), get("permitrootlogin")),
+        (
+            "PasswordAuthentication".into(),
+            get("passwordauthentication"),
+        ),
+        ("MaxAuthTries".into(), get("maxauthtries")),
+        (
+            "Rollback guard".into(),
+            if crate::modules::ssh::guard_active() {
+                "ARMED".into()
+            } else {
+                "off".into()
+            },
+        ),
+    ]
 }
 
 pub fn collect_snapshot() -> NetworkSnapshot {
@@ -308,6 +359,7 @@ pub fn collect_snapshot() -> NetworkSnapshot {
         ping_disabled: crate::firewall::ping_disabled(),
         docker_guard: crate::firewall::docker_guard_status(),
         ipv6_enabled: crate::firewall::ipv6_enabled(),
+        ssh_summary: ssh_summary(),
     }
 }
 

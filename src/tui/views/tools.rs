@@ -200,7 +200,7 @@ fn render_cron(frame: &mut Frame, area: Rect, app: &mut App) {
     frame.render_widget(Paragraph::new(lines).style(theme::base()), inner);
 }
 
-fn render_cleanup(frame: &mut Frame, area: Rect, app: &mut App) {
+pub fn render_cleanup(frame: &mut Frame, area: Rect, app: &mut App) {
     let title = if app.dry_run {
         "Disk Cleanup [DRY-RUN]"
     } else {
@@ -347,8 +347,8 @@ fn render_cleanup(frame: &mut Frame, area: Rect, app: &mut App) {
     frame.render_widget(Paragraph::new(lines).style(theme::base()), inner);
 }
 
-fn render_vps(frame: &mut Frame, area: Rect, app: &mut App) {
-    let block = frame_block("VPS Diagnostics", app);
+pub fn render_vps(frame: &mut Frame, area: Rect, app: &mut App) {
+    let block = frame_block("Hardware & Kernel", app);
     let inner = padded_inner(&block, area);
     frame.render_widget(block, area);
     app.hitmap.add_scroll(inner, ScrollArea::ToolsBody);
@@ -426,7 +426,7 @@ fn render_vps(frame: &mut Frame, area: Rect, app: &mut App) {
     );
 }
 
-fn render_audit(frame: &mut Frame, area: Rect, app: &mut App) {
+pub fn render_audit(frame: &mut Frame, area: Rect, app: &mut App) {
     let filter = app.tools.audit.filter;
     let records = crate::audit::filter(&app.tools.audit.records, "", filter);
     let block = frame_block(
@@ -546,6 +546,10 @@ pub fn render(frame: &mut Frame, area: Rect, app: &mut App) {
         Some(ToolKind::Users) => crate::tui::views::users::render(frame, area, app),
         Some(ToolKind::Stacks) => crate::tui::views::stacks::render(frame, area, app),
         Some(ToolKind::Vpn) => crate::tui::views::vpn::render(frame, area, app),
+        Some(ToolKind::Storage) => crate::tui::views::storage::render(frame, area, app),
+        Some(ToolKind::DnsHosts) => crate::tui::views::dns_hosts::render(frame, area, app),
+        Some(ToolKind::Proxy) => crate::tui::views::proxy::render(frame, area, app),
+        Some(ToolKind::State) => crate::tui::views::state::render(frame, area, app),
         Some(ToolKind::SecurityAudit) => crate::tui::views::secaudit::render(frame, area, app),
         Some(ToolKind::Ssl) => crate::tui::views::ssl::render(frame, area, app),
         Some(ToolKind::Revert) => crate::tui::views::revert::render(frame, area, app),

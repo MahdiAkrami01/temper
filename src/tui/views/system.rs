@@ -613,6 +613,9 @@ fn render_processes(frame: &mut Frame, area: Rect, app: &mut App) {
 }
 
 pub fn render(frame: &mut Frame, area: Rect, app: &mut App) {
+    if app.section == crate::tui::app::Section::Diagnostics {
+        return super::diagnostics::render(frame, area, app);
+    }
     match app.system_state.subview {
         0 => render_overview(frame, area, app),
         1 => super::health::render(frame, area, app),

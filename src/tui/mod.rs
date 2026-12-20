@@ -289,9 +289,9 @@ mod tests {
         assert!(text.contains("Live:"), "{text}");
         assert!(!text.contains('…'), "{text}");
 
-        app.switch_section(app::Section::Sync);
+        app.switch_section(app::Section::Presets);
         let text = frame_text(&mut app, 110, 30);
-        assert!(text.contains("Export / Import"), "{text}");
+        assert!(text.contains("Preset & Format"), "{text}");
         assert!(text.contains("Preset"), "{text}");
         assert!(text.contains("JSON"), "{text}");
         assert!(!text.contains('…'), "{text}");
@@ -340,8 +340,8 @@ mod tests {
         let rows = app.sidebar_rows();
         let config_at = rows
             .iter()
-            .position(|(group, label, _)| *group && *label == "CONFIG")
-            .expect("CONFIG group");
+            .position(|(group, label, _)| *group && *label == "TEMPER")
+            .expect("TEMPER group");
         let next_group = rows[config_at + 1..]
             .iter()
             .position(|(group, _, _)| *group)
@@ -349,10 +349,10 @@ mod tests {
             .unwrap_or(rows.len());
         assert!(rows[config_at + 1..next_group]
             .iter()
-            .any(|(group, _, section)| !*group && *section == Some(app::Section::Sync)));
-        assert_eq!(app::Section::Sync.group(), "CONFIG");
+            .any(|(group, _, section)| !*group && *section == Some(app::Section::Presets)));
+        assert_eq!(app::Section::Presets.group(), "TEMPER");
 
-        app.switch_section(app::Section::Sync);
+        app.switch_section(app::Section::Presets);
         assert_eq!(app.sync_view.format, app::SyncFormat::Json);
         for (key, expected) in [
             (crossterm::event::KeyCode::Char('2'), app::SyncFormat::Env),
@@ -364,7 +364,7 @@ mod tests {
                 crossterm::event::KeyModifiers::NONE,
             ));
             assert_eq!(app.sync_view.format, expected);
-            assert_eq!(app.section, app::Section::Sync);
+            assert_eq!(app.section, app::Section::Presets);
         }
         app.handle_key(crossterm::event::KeyEvent::new(
             crossterm::event::KeyCode::Char('p'),
@@ -483,7 +483,7 @@ mod tests {
         assert!(!text.contains('…'), "{text}");
 
         // Compose stacks.
-        app.switch_section(app::Section::Stacks);
+        app.switch_section(app::Section::Containers);
         app.stacks.stacks = vec![crate::stacks::Stack {
             name: "web".into(),
             dir: "/opt/stacks/web".into(),
@@ -528,7 +528,7 @@ mod tests {
         assert!(text.contains("ctr:web (8080)"), "{text}");
         assert!(!text.contains('…'), "{text}");
 
-        app.switch_section(app::Section::Network);
+        app.switch_section(app::Section::Interfaces);
         app.network.subview = 1;
         app.network.snapshot = Some(snapshot);
         let text = frame_text(&mut app, 110, 30);
@@ -547,7 +547,8 @@ mod tests {
             selected: cat.recommendation().default_selected(),
             min_age_days: 0,
         };
-        app.switch_section(app::Section::Cleanup);
+        app.switch_section(app::Section::Storage);
+        app.storage_sub = 2;
         app.tools.cleanup.plan = Some(crate::cleanup::CleanupPlan {
             candidates: vec![
                 cand(crate::cleanup::Category::AptCache),
@@ -603,7 +604,7 @@ mod tests {
 
         // Compose stacks: wheel over the details pane scrolls, then selecting
         // another stack clears the logs and resets the offset.
-        app.switch_section(app::Section::Stacks);
+        app.switch_section(app::Section::Containers);
         app.stacks.stacks = vec![
             crate::stacks::Stack {
                 name: "one".into(),
@@ -710,7 +711,8 @@ mod tests {
     fn phase3b_views_and_service_wizard_render_cleanly() {
         let mut app = test_app();
 
-        app.switch_section(app::Section::Triage);
+        app.switch_section(app::Section::Diagnostics);
+        app.diagnostics_sub = 1;
         app.triage.report = Some(crate::triage::TriageReport {
             cpu: crate::triage::CpuSample {
                 user: 10.0,
@@ -748,7 +750,7 @@ mod tests {
         }
         assert!(!text.contains('…'), "{text}");
 
-        app.switch_section(app::Section::SecurityAudit);
+        app.switch_section(app::Section::Audit);
         app.secaudit.report = Some(crate::secaudit::SecurityAuditReport {
             score: 84,
             max_score: 100,
@@ -771,7 +773,7 @@ mod tests {
         assert!(text.contains("fix:"), "{text}");
         assert!(!text.contains('…'), "{text}");
 
-        app.switch_section(app::Section::Ssl);
+        app.switch_section(app::Section::Certs);
         app.ssl_view.certs = vec![crate::ssl::CertInfo {
             subject_cn: "demo.example.com".into(),
             issuer_cn: "Demo CA".into(),
@@ -842,9 +844,9 @@ mod tests {
         app.overlay = None;
 
         for section in [
-            app::Section::Triage,
-            app::Section::SecurityAudit,
-            app::Section::Ssl,
+            app::Section::Diagnostics,
+            app::Section::Audit,
+            app::Section::Certs,
             app::Section::Vpn,
         ] {
             app.switch_section(section);
@@ -913,5 +915,30 @@ mod tests {
         }
         press(&mut app, KeyCode::Esc);
         assert!(app.overlay.is_none());
+    }
+    #[test]
+    fn dns_hosts_and_proxy_views_render_with_masked_secrets() {
+        let mut app = test_app();
+        app.switch_section(app::Section::DnsHosts);
+        app.dns_hosts.dns_servers = vec!["1.1.1.1".into()];
+        app.dns_hosts.entries = vec![(
+            1,
+            crate::quick::HostEntry {
+                ip: "10.0.0.5".into(),
+                names: vec!["db.internal".into()],
+            },
+        )];
+        let text = frame_text(&mut app, 110, 30);
+        assert!(text.contains("DNS & Hosts"), "{text}");
+        assert!(text.contains("1.1.1.1"), "{text}");
+        assert!(text.contains("db.internal"), "{text}");
+        assert!(!text.contains('…'), "{text}");
+
+        app.settings.proxy_url = "http://user:supersecret@10.0.0.1:8080".into();
+        app.switch_section(app::Section::Proxy);
+        let text = frame_text(&mut app, 110, 30);
+        assert!(text.contains("Proxy"), "{text}");
+        assert!(!text.contains("supersecret"), "{text}");
+        assert!(!text.contains('…'), "{text}");
     }
 }

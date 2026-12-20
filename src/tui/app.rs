@@ -65,28 +65,28 @@ impl Tab {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Section {
     Dashboard,
-    Triage,
-    Health,
+    Diagnostics,
     Processes,
-    Setup,
-    HostTime,
-    Users,
+    Logs,
+    Host,
+    Storage,
     Services,
-    CronJobs,
-    Network,
+    Cron,
+    Containers,
+    Interfaces,
+    Ports,
+    DnsHosts,
+    Proxy,
+    Vpn,
     Firewall,
     Ssh,
-    Vpn,
-    Logs,
-    Stacks,
-    Cleanup,
-    Vps,
-    SecurityAudit,
-    Ssl,
-    Revert,
-    Sync,
-    Config,
+    Users,
+    Certs,
     Audit,
+    Setup,
+    Presets,
+    Revert,
+    State,
     About,
 }
 
@@ -95,48 +95,48 @@ pub const SIDEBAR_GROUPS: &[(&str, &[Section])] = &[
         "MONITOR",
         &[
             Section::Dashboard,
-            Section::Triage,
-            Section::Health,
+            Section::Diagnostics,
             Section::Processes,
+            Section::Logs,
         ],
     ),
     (
         "SYSTEM",
         &[
-            Section::Setup,
-            Section::HostTime,
-            Section::Users,
+            Section::Host,
+            Section::Storage,
             Section::Services,
-            Section::CronJobs,
+            Section::Cron,
+            Section::Containers,
         ],
     ),
     (
         "NETWORK",
         &[
-            Section::Network,
-            Section::Firewall,
-            Section::Ssh,
+            Section::Interfaces,
+            Section::Ports,
+            Section::DnsHosts,
+            Section::Proxy,
             Section::Vpn,
         ],
     ),
     (
-        "OPERATIONS",
+        "SECURITY",
         &[
-            Section::Logs,
-            Section::Stacks,
-            Section::Cleanup,
-            Section::Vps,
-            Section::SecurityAudit,
-            Section::Ssl,
+            Section::Firewall,
+            Section::Ssh,
+            Section::Users,
+            Section::Certs,
+            Section::Audit,
         ],
     ),
     (
-        "CONFIG",
+        "TEMPER",
         &[
+            Section::Setup,
+            Section::Presets,
             Section::Revert,
-            Section::Sync,
-            Section::Config,
-            Section::Audit,
+            Section::State,
         ],
     ),
 ];
@@ -153,56 +153,56 @@ impl Section {
     #[allow(dead_code)]
     pub const ALL: [Section; 24] = [
         Section::Dashboard,
-        Section::Triage,
-        Section::Health,
+        Section::Diagnostics,
         Section::Processes,
-        Section::Setup,
-        Section::HostTime,
-        Section::Users,
+        Section::Logs,
+        Section::Host,
+        Section::Storage,
         Section::Services,
-        Section::CronJobs,
-        Section::Network,
+        Section::Cron,
+        Section::Containers,
+        Section::Interfaces,
+        Section::Ports,
+        Section::DnsHosts,
+        Section::Proxy,
+        Section::Vpn,
         Section::Firewall,
         Section::Ssh,
-        Section::Vpn,
-        Section::Logs,
-        Section::Stacks,
-        Section::Cleanup,
-        Section::Vps,
-        Section::SecurityAudit,
-        Section::Ssl,
-        Section::Revert,
-        Section::Sync,
-        Section::Config,
+        Section::Users,
+        Section::Certs,
         Section::Audit,
+        Section::Setup,
+        Section::Presets,
+        Section::Revert,
+        Section::State,
         Section::About,
     ];
 
     pub fn title(self) -> &'static str {
         match self {
             Section::Dashboard => "Dashboard",
-            Section::Triage => "Triage",
-            Section::Health => "Health",
+            Section::Diagnostics => "Diagnostics",
             Section::Processes => "Processes",
-            Section::Setup => "Setup",
-            Section::HostTime => "Host & Time",
-            Section::Users => "Users & Access",
-            Section::Services => "Services",
-            Section::CronJobs => "Cron Jobs",
-            Section::Network => "Network",
-            Section::Firewall => "Firewall",
             Section::Logs => "Logs",
-            Section::Stacks => "Compose Stacks",
-            Section::Ssh => "SSH Access",
-            Section::Vpn => "VPN / WireGuard",
-            Section::Revert => "Revert / Uninstall",
-            Section::Sync => "Export / Import",
-            Section::Cleanup => "Disk Cleanup",
-            Section::Vps => "VPS Diagnostics",
-            Section::SecurityAudit => "Security Audit",
-            Section::Ssl => "SSL / TLS Radar",
-            Section::Config => "Config & Manifest",
-            Section::Audit => "Audit Trail",
+            Section::Host => "Host",
+            Section::Storage => "Storage",
+            Section::Services => "Services",
+            Section::Cron => "Cron",
+            Section::Containers => "Containers",
+            Section::Interfaces => "Interfaces",
+            Section::Ports => "Ports",
+            Section::DnsHosts => "DNS & Hosts",
+            Section::Proxy => "Proxy",
+            Section::Vpn => "VPN",
+            Section::Firewall => "Firewall",
+            Section::Ssh => "SSH",
+            Section::Users => "Users",
+            Section::Certs => "Certs",
+            Section::Audit => "Audit",
+            Section::Setup => "Setup",
+            Section::Presets => "Presets",
+            Section::Revert => "Revert",
+            Section::State => "State",
             Section::About => "About",
         }
     }
@@ -213,66 +213,47 @@ impl Section {
                 return title;
             }
         }
-        if self == Section::About {
-            "ABOUT"
-        } else {
-            "MONITOR"
-        }
+        "TEMPER"
     }
 
     pub fn tab(self) -> Tab {
         match self {
-            Section::Dashboard | Section::Triage | Section::Health | Section::Processes => {
-                Tab::System
-            }
-            Section::Setup => Tab::Setup,
-            Section::Services => Tab::Services,
-            Section::Network | Section::Firewall | Section::Ssh => Tab::Network,
+            Section::Dashboard | Section::Diagnostics | Section::Processes => Tab::System,
             Section::Logs => Tab::Logs,
-            Section::HostTime
-            | Section::Users
-            | Section::CronJobs
-            | Section::Stacks
-            | Section::Vpn
-            | Section::SecurityAudit
-            | Section::Ssl
-            | Section::Sync
-            | Section::Revert
-            | Section::Cleanup
-            | Section::Vps
-            | Section::Config
-            | Section::Audit => Tab::Tools,
+            Section::Services => Tab::Services,
+            Section::Interfaces | Section::Ports | Section::Firewall | Section::Ssh => Tab::Network,
+            Section::Setup => Tab::Setup,
             Section::About => Tab::About,
+            _ => Tab::Tools,
         }
     }
 
-    /// Compact labels for the collapsed sidebar. Plain text only: terminals
-    /// cannot render custom icon fonts consistently.
+    /// Compact labels for the collapsed sidebar (plain text only).
     pub fn short(self) -> &'static str {
         match self {
             Section::Dashboard => "Da",
-            Section::Triage => "Tr",
-            Section::Health => "He",
+            Section::Diagnostics => "Dg",
             Section::Processes => "Pr",
-            Section::Setup => "Se",
-            Section::HostTime => "HT",
-            Section::Users => "Us",
+            Section::Logs => "Lg",
+            Section::Host => "Ho",
+            Section::Storage => "St",
             Section::Services => "Sv",
-            Section::CronJobs => "CJ",
-            Section::Network => "Nw",
+            Section::Cron => "Cr",
+            Section::Containers => "Ct",
+            Section::Interfaces => "If",
+            Section::Ports => "Po",
+            Section::DnsHosts => "DN",
+            Section::Proxy => "Px",
+            Section::Vpn => "VN",
             Section::Firewall => "Fw",
             Section::Ssh => "SS",
-            Section::Vpn => "VN",
-            Section::Logs => "Lg",
-            Section::Stacks => "St",
-            Section::Cleanup => "Cl",
-            Section::Vps => "VP",
-            Section::SecurityAudit => "SA",
-            Section::Ssl => "TLS",
-            Section::Revert => "Rv",
-            Section::Sync => "Sy",
-            Section::Config => "Cf",
+            Section::Users => "Us",
+            Section::Certs => "Ce",
             Section::Audit => "Au",
+            Section::Setup => "Se",
+            Section::Presets => "Ps",
+            Section::Revert => "Rv",
+            Section::State => "Sg",
             Section::About => "Ab",
         }
     }
@@ -733,28 +714,28 @@ pub enum Command {
 impl Command {
     pub const ALL: &'static [Command] = &[
         Command::Section(Section::Dashboard),
-        Command::Section(Section::Triage),
-        Command::Section(Section::Health),
+        Command::Section(Section::Diagnostics),
         Command::Section(Section::Processes),
-        Command::Section(Section::Setup),
-        Command::Section(Section::HostTime),
-        Command::Section(Section::Users),
+        Command::Section(Section::Logs),
+        Command::Section(Section::Host),
+        Command::Section(Section::Storage),
         Command::Section(Section::Services),
-        Command::Section(Section::CronJobs),
-        Command::Section(Section::Network),
+        Command::Section(Section::Cron),
+        Command::Section(Section::Containers),
+        Command::Section(Section::Interfaces),
+        Command::Section(Section::Ports),
+        Command::Section(Section::DnsHosts),
+        Command::Section(Section::Proxy),
+        Command::Section(Section::Vpn),
         Command::Section(Section::Firewall),
         Command::Section(Section::Ssh),
-        Command::Section(Section::Vpn),
-        Command::Section(Section::Logs),
-        Command::Section(Section::Stacks),
-        Command::Section(Section::Cleanup),
-        Command::Section(Section::Vps),
-        Command::Section(Section::SecurityAudit),
-        Command::Section(Section::Ssl),
-        Command::Section(Section::Revert),
-        Command::Section(Section::Sync),
-        Command::Section(Section::Config),
+        Command::Section(Section::Users),
+        Command::Section(Section::Certs),
         Command::Section(Section::Audit),
+        Command::Section(Section::Setup),
+        Command::Section(Section::Presets),
+        Command::Section(Section::Revert),
+        Command::Section(Section::State),
         Command::Section(Section::About),
         Command::Refresh,
         Command::Help,
@@ -866,6 +847,7 @@ pub enum ConfirmAction {
     TogglePing,
     FirewallDeleteRule { idx: usize },
     SecAuditFix { idx: usize },
+    HostsDelete { line_idx: usize },
 }
 
 #[derive(Debug, Clone)]
@@ -1060,6 +1042,7 @@ impl Default for LogsState {
     }
 }
 
+#[allow(dead_code)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ToolKind {
     Quick,
@@ -1068,6 +1051,10 @@ pub enum ToolKind {
     Vps,
     Users,
     Stacks,
+    Storage,
+    DnsHosts,
+    Proxy,
+    State,
     Vpn,
     SecurityAudit,
     Ssl,
@@ -1094,26 +1081,11 @@ pub const QUICK_FIELDS: &[(&str, &str, &str)] = &[
         "Set the system hostname and 127.0.1.1 hosts entry",
     ),
     (
-        "hosts",
-        "/etc/hosts entry",
-        "Format: <ip> <hostname> [aliases...]",
-    ),
-    (
-        "dns",
-        "DNS servers",
-        "Comma or space separated IPv4/IPv6 resolver addresses",
-    ),
-    (
         "timezone",
         "Timezone",
         "IANA timezone such as UTC or Europe/Berlin",
     ),
     ("ntp", "NTP server", "NTP server hostname or address"),
-    (
-        "password",
-        "Admin password",
-        "Change the admin user's password (min 6 chars)",
-    ),
 ];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -1281,6 +1253,31 @@ impl ServiceWizardModal {
             enable_now: self.enable_now,
         }
     }
+}
+
+#[derive(Debug, Default)]
+pub struct StorageState {
+    pub disks: Vec<String>,
+    pub swap: Vec<String>,
+    pub rx: Option<Receiver<(Vec<String>, Vec<String>)>>,
+    pub scroll: usize,
+}
+
+#[derive(Debug, Default)]
+pub struct DnsHostsState {
+    pub dns_servers: Vec<String>,
+    pub backend: String,
+    pub entries: Vec<(usize, crate::quick::HostEntry)>,
+    pub selected: usize,
+    pub scroll: usize,
+    pub message: Option<String>,
+}
+
+#[derive(Debug, Default)]
+pub struct ProxyState {
+    pub detected: String,
+    pub scroll: usize,
+    pub message: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -1500,6 +1497,9 @@ pub struct App {
     pub users: UsersState,
     pub stacks: StacksState,
     pub triage: TriageState,
+    pub storage: StorageState,
+    pub dns_hosts: DnsHostsState,
+    pub proxy_view: ProxyState,
     pub secaudit: SecAuditState,
     pub ssl_view: SslState,
     pub vpn: VpnState,
@@ -1527,6 +1527,10 @@ pub struct App {
     /// Where About returns to when it was opened as a toggle.
     pub about_return: Option<(Section, NavFocus)>,
     pub about_scroll: usize,
+    pub diagnostics_sub: usize,
+    pub storage_sub: usize,
+    pub ports_sub: usize,
+    pub state_sub: usize,
     /// Unit and verb awaiting confirmation before a dangerous service action.
     pending_service: Option<(String, String)>,
 }
@@ -1635,6 +1639,9 @@ impl App {
             users: UsersState::default(),
             stacks: StacksState::default(),
             triage: TriageState::default(),
+            storage: StorageState::default(),
+            dns_hosts: DnsHostsState::default(),
+            proxy_view: ProxyState::default(),
             secaudit: SecAuditState::default(),
             ssl_view: SslState::default(),
             vpn: VpnState::default(),
@@ -1661,6 +1668,10 @@ impl App {
             sidebar_cursor: 0,
             about_return: None,
             about_scroll: 0,
+            diagnostics_sub: 0,
+            storage_sub: 0,
+            ports_sub: 0,
+            state_sub: 0,
             pending_service: None,
         };
         crate::sys::metrics::start();
@@ -1739,13 +1750,257 @@ impl App {
         self.nav_focus == NavFocus::Content
     }
 
+    fn subview_len(&self) -> Option<usize> {
+        match self.section {
+            Section::Diagnostics | Section::Storage | Section::State => Some(3),
+            Section::Ports => Some(2),
+            _ => None,
+        }
+    }
+
+    fn active_sub(&self) -> usize {
+        match self.section {
+            Section::Diagnostics => self.diagnostics_sub,
+            Section::Storage => self.storage_sub,
+            Section::Ports => self.ports_sub,
+            Section::State => self.state_sub,
+            _ => 0,
+        }
+    }
+
+    fn set_active_sub(&mut self, idx: usize) {
+        match self.section {
+            Section::Diagnostics => self.diagnostics_sub = idx,
+            Section::Storage => self.storage_sub = idx,
+            Section::Ports => {
+                self.ports_sub = idx;
+                self.network.subview = 1 + idx;
+                self.network.selected = 0;
+                self.network.scroll = 0;
+            }
+            Section::State => self.state_sub = idx,
+            _ => {}
+        }
+    }
+
+    fn key_diagnostics(&mut self, key: KeyEvent) {
+        match self.diagnostics_sub {
+            0 => match key.code {
+                KeyCode::Up => self.health.scroll = self.health.scroll.saturating_sub(1),
+                KeyCode::Down => self.health.scroll = self.health.scroll.saturating_add(1),
+                KeyCode::PageUp => self.health.scroll = self.health.scroll.saturating_sub(10),
+                KeyCode::PageDown => self.health.scroll = self.health.scroll.saturating_add(10),
+                KeyCode::Home => self.health.scroll = 0,
+                KeyCode::Char('r') => {
+                    self.health_rx = None;
+                    self.refresh_health();
+                }
+                _ => {}
+            },
+            1 => match key.code {
+                KeyCode::Up => self.triage.scroll = self.triage.scroll.saturating_sub(1),
+                KeyCode::Down => self.triage.scroll = self.triage.scroll.saturating_add(1),
+                KeyCode::PageUp => self.triage.scroll = self.triage.scroll.saturating_sub(10),
+                KeyCode::PageDown => self.triage.scroll = self.triage.scroll.saturating_add(10),
+                KeyCode::Home => self.triage.scroll = 0,
+                KeyCode::Char('r') => {
+                    self.triage.rx = None;
+                    self.refresh_triage();
+                }
+                _ => {}
+            },
+            _ => match key.code {
+                KeyCode::Up => self.tools.vps.scroll = self.tools.vps.scroll.saturating_sub(1),
+                KeyCode::Down => self.tools.vps.scroll = self.tools.vps.scroll.saturating_add(1),
+                KeyCode::PageUp => self.tools.vps.scroll = self.tools.vps.scroll.saturating_sub(10),
+                KeyCode::PageDown => {
+                    self.tools.vps.scroll = self.tools.vps.scroll.saturating_add(10)
+                }
+                KeyCode::Home => self.tools.vps.scroll = 0,
+                KeyCode::Char('r') => {
+                    self.tools.vps.rx = None;
+                    self.refresh_vps();
+                }
+                _ => {}
+            },
+        }
+    }
+
+    fn key_storage(&mut self, key: KeyEvent) {
+        if self.storage_sub == 2 {
+            self.key_cleanup(key);
+            return;
+        }
+        match key.code {
+            KeyCode::Up => self.storage.scroll = self.storage.scroll.saturating_sub(1),
+            KeyCode::Down => self.storage.scroll = self.storage.scroll.saturating_add(1),
+            KeyCode::PageUp => self.storage.scroll = self.storage.scroll.saturating_sub(10),
+            KeyCode::PageDown => self.storage.scroll = self.storage.scroll.saturating_add(10),
+            KeyCode::Home => self.storage.scroll = 0,
+            KeyCode::Char('r') => self.refresh_storage(),
+            _ => {}
+        }
+    }
+
+    fn key_dns_hosts(&mut self, key: KeyEvent) {
+        let len = self.dns_hosts.entries.len();
+        match key.code {
+            KeyCode::Up | KeyCode::Char('k') => {
+                self.dns_hosts.selected = self.dns_hosts.selected.saturating_sub(1)
+            }
+            KeyCode::Down | KeyCode::Char('j') => {
+                if len > 0 {
+                    self.dns_hosts.selected = (self.dns_hosts.selected + 1).min(len - 1);
+                }
+            }
+            KeyCode::PageUp => self.dns_hosts.selected = self.dns_hosts.selected.saturating_sub(10),
+            KeyCode::PageDown => {
+                if len > 0 {
+                    self.dns_hosts.selected = (self.dns_hosts.selected + 10).min(len - 1);
+                }
+            }
+            KeyCode::Home => self.dns_hosts.selected = 0,
+            KeyCode::End => self.dns_hosts.selected = len.saturating_sub(1),
+            KeyCode::Char('a') => {
+                self.overlay = Some(Overlay::Input(InputModal {
+                    title: "Add host entry".into(),
+                    prompt: "<ip> <hostname> [aliases...]".into(),
+                    input: TextInput::new(""),
+                    masked: false,
+                    multiline: false,
+                    key: "hosts-add".into(),
+                    env: None,
+                    default: None,
+                    hint: None,
+                }));
+            }
+            KeyCode::Enter | KeyCode::Char('e') => {
+                if let Some((line_idx, entry)) = self.dns_hosts.entries.get(self.dns_hosts.selected)
+                {
+                    self.overlay = Some(Overlay::Input(InputModal {
+                        title: "Edit host entry".into(),
+                        prompt: "<ip> <hostname> [aliases...]".into(),
+                        input: TextInput::new(format!("{} {}", entry.ip, entry.names.join(" "))),
+                        masked: false,
+                        multiline: false,
+                        key: format!("hosts-edit:{}", line_idx),
+                        env: None,
+                        default: None,
+                        hint: None,
+                    }));
+                }
+            }
+            KeyCode::Delete | KeyCode::Char('x') => {
+                if let Some((line_idx, entry)) = self.dns_hosts.entries.get(self.dns_hosts.selected)
+                {
+                    if crate::quick::is_protected_host_ip(&entry.ip) {
+                        self.set_status("Refusing to delete the localhost entry", StatusKind::Warn);
+                    } else {
+                        self.overlay = Some(Overlay::Confirm(ConfirmModal {
+                            title: "Delete /etc/hosts entry".into(),
+                            lines: vec![format!("{} {}", entry.ip, entry.names.join(" "))],
+                            action: ConfirmAction::HostsDelete {
+                                line_idx: *line_idx,
+                            },
+                            scroll: 0,
+                        }));
+                    }
+                }
+            }
+            KeyCode::Char('d') => {
+                self.overlay = Some(Overlay::Input(InputModal {
+                    title: "DNS servers".into(),
+                    prompt: "Comma or space separated IPv4/IPv6 resolver addresses.".into(),
+                    input: TextInput::new(self.dns_hosts.dns_servers.join(", ")),
+                    masked: false,
+                    multiline: false,
+                    key: "dns-servers".into(),
+                    env: None,
+                    default: None,
+                    hint: None,
+                }));
+            }
+            KeyCode::Char('r') => self.refresh_dns_hosts(),
+            _ => {}
+        }
+    }
+
+    fn key_proxy(&mut self, key: KeyEvent) {
+        match key.code {
+            KeyCode::Up => self.proxy_view.scroll = self.proxy_view.scroll.saturating_sub(1),
+            KeyCode::Down => self.proxy_view.scroll = self.proxy_view.scroll.saturating_add(1),
+            KeyCode::PageUp => self.proxy_view.scroll = self.proxy_view.scroll.saturating_sub(10),
+            KeyCode::PageDown => self.proxy_view.scroll = self.proxy_view.scroll.saturating_add(10),
+            KeyCode::Char('o') => {
+                self.proxy_quick_action(true);
+                self.refresh_proxy_view();
+            }
+            KeyCode::Char('f') => {
+                self.proxy_quick_action(false);
+                self.refresh_proxy_view();
+            }
+            KeyCode::Char('u') => {
+                let url = self.settings.proxy_url.clone();
+                self.overlay = Some(Overlay::Input(InputModal {
+                    title: "Proxy URL".into(),
+                    prompt: "http://, https://, socks5:// or socks5h:// (optional user:pass@)."
+                        .into(),
+                    input: TextInput::new(url),
+                    masked: true,
+                    multiline: false,
+                    key: "proxy_url".into(),
+                    env: Some("TEMPER_PROXY_URL".into()),
+                    default: None,
+                    hint: None,
+                }));
+            }
+            KeyCode::Char('n') => {
+                let value = self.settings.no_proxy.clone();
+                self.overlay = Some(Overlay::Input(InputModal {
+                    title: "no_proxy".into(),
+                    prompt: "Comma separated hosts and CIDRs that bypass the proxy.".into(),
+                    input: TextInput::new(value),
+                    masked: false,
+                    multiline: false,
+                    key: "no_proxy".into(),
+                    env: Some("TEMPER_NO_PROXY".into()),
+                    default: None,
+                    hint: None,
+                }));
+            }
+            KeyCode::Char('t') => self.open_checklist(ChecklistKind::ProxyTargets),
+            KeyCode::Char('s') => {
+                self.settings.proxy_scope = if self.settings.proxy_scope == "persistent" {
+                    "session".into()
+                } else {
+                    "persistent".into()
+                };
+                self.set_status(
+                    format!("Proxy scope: {}", self.settings.proxy_scope),
+                    StatusKind::Info,
+                );
+            }
+            KeyCode::Char('r') => self.refresh_proxy_view(),
+            _ => {}
+        }
+    }
+
+    fn key_state(&mut self, key: KeyEvent) {
+        if self.state_sub == 2 {
+            self.key_audit(key);
+        } else {
+            self.key_config(key);
+        }
+    }
+
     /// Whether a plain ← would leave the content area instead of moving
     /// inside it. Used to make ← walk back to the sidebar at the left edge.
     fn content_left_boundary(&self) -> bool {
         match self.active_tab {
             Tab::Setup => self.setup.focus == Focus::Modules,
-            Tab::Network => !(self.section == Section::Network && self.network.subview > 0),
+            Tab::Network => !(self.section == Section::Ports && self.ports_sub > 0),
             Tab::Logs => self.logs.focus == LogsFocus::Sources,
+            _ if self.subview_len().is_some() => self.active_sub() == 0,
             Tab::Tools => {
                 !((self.tools.active == Some(ToolKind::Users)
                     && self.users.focus == UsersFocus::Details)
@@ -2585,6 +2840,44 @@ impl App {
         }
     }
 
+    fn refresh_storage(&mut self) {
+        if self.storage.rx.is_some() {
+            return;
+        }
+        let (tx, rx) = channel::<(Vec<String>, Vec<String>)>();
+        self.storage.rx = Some(rx);
+        std::thread::spawn(move || {
+            let _ = tx.send(crate::tui::views::storage::collect_storage());
+        });
+    }
+
+    fn refresh_dns_hosts(&mut self) {
+        self.dns_hosts.dns_servers = crate::quick::read_dns_servers();
+        self.dns_hosts.backend = if PathBuf::from("/run/systemd/resolve").exists() {
+            "systemd-resolved".to_string()
+        } else {
+            "/etc/resolv.conf".to_string()
+        };
+        let text = std::fs::read_to_string("/etc/hosts").unwrap_or_default();
+        self.dns_hosts.entries = crate::quick::parse_hosts(&text)
+            .into_iter()
+            .enumerate()
+            .filter_map(|(idx, line)| match line {
+                crate::quick::HostsLine::Entry(entry) => Some((idx, entry)),
+                _ => None,
+            })
+            .collect();
+        self.dns_hosts.selected = self
+            .dns_hosts
+            .selected
+            .min(self.dns_hosts.entries.len().saturating_sub(1));
+    }
+
+    fn refresh_proxy_view(&mut self) {
+        self.proxy_view.detected =
+            crate::modules::proxy::detect_active_proxy_url().unwrap_or_default();
+    }
+
     fn refresh_triage(&mut self) {
         if self.triage.rx.is_some() {
             return;
@@ -3375,16 +3668,8 @@ impl App {
                     self.refresh_dashboard();
                 }
             }
-            Section::Triage => {
-                self.system_state.subview = 3;
-                self.system_state.scroll = 0;
-                self.triage.scroll = 0;
-                if self.triage.report.is_none() {
-                    self.refresh_triage();
-                }
-            }
-            Section::Health => {
-                self.system_state.subview = 1;
+            Section::Diagnostics => {
+                self.diagnostics_sub = 0;
                 self.health.scroll = 0;
                 if self.health.report.is_none() || self.health_rx.is_none() {
                     self.refresh_health();
@@ -3395,21 +3680,37 @@ impl App {
                 self.system_state.scroll = 0;
                 self.refresh_processes();
             }
-            Section::Setup => {}
-            Section::HostTime => self.open_tool(ToolKind::Quick),
-            Section::Users => self.open_tool(ToolKind::Users),
+            Section::Logs => {
+                if self.logs.sources.is_empty() {
+                    self.refresh_log_sources();
+                } else if self.logs.lines.is_empty() && self.logs.rx.is_none() {
+                    self.refresh_logs();
+                }
+            }
+            Section::Host => self.open_tool(ToolKind::Quick),
+            Section::Storage => self.open_tool(ToolKind::Storage),
             Section::Services => {
                 if self.services.rows.is_empty() && self.services.rx.is_none() {
                     self.refresh_services();
                 }
             }
-            Section::CronJobs => self.open_tool(ToolKind::Cron),
-            Section::Network => {
+            Section::Cron => self.open_tool(ToolKind::Cron),
+            Section::Containers => self.open_tool(ToolKind::Stacks),
+            Section::Interfaces => {
                 self.network.subview = 0;
                 self.network.selected = 0;
                 self.network.scroll = 0;
                 self.ensure_network();
             }
+            Section::Ports => {
+                self.network.subview = 1 + self.ports_sub;
+                self.network.selected = 0;
+                self.network.scroll = 0;
+                self.ensure_network();
+            }
+            Section::DnsHosts => self.open_tool(ToolKind::DnsHosts),
+            Section::Proxy => self.open_tool(ToolKind::Proxy),
+            Section::Vpn => self.open_tool(ToolKind::Vpn),
             Section::Firewall => {
                 self.network.subview = 3;
                 self.network.selected = 0;
@@ -3422,35 +3723,16 @@ impl App {
                 self.network.scroll = 0;
                 self.ensure_network();
             }
-            Section::Vpn => self.open_tool(ToolKind::Vpn),
-            Section::Logs => {
-                if self.logs.sources.is_empty() {
-                    self.refresh_log_sources();
-                } else if self.logs.lines.is_empty() && self.logs.rx.is_none() {
-                    self.refresh_logs();
-                }
-            }
-            Section::Stacks => self.open_tool(ToolKind::Stacks),
-            Section::Cleanup => self.open_tool(ToolKind::Cleanup),
-            Section::Vps => self.open_tool(ToolKind::Vps),
+            Section::Users => self.open_tool(ToolKind::Users),
+            Section::Certs => self.open_tool(ToolKind::Ssl),
+            Section::Audit => self.open_tool(ToolKind::SecurityAudit),
+            Section::Setup => {}
+            Section::Presets => self.open_tool(ToolKind::Sync),
             Section::Revert => {
                 self.tools.active = Some(ToolKind::Revert);
                 self.refresh_revert_state();
             }
-            Section::Sync => self.open_tool(ToolKind::Sync),
-            Section::SecurityAudit => self.open_tool(ToolKind::SecurityAudit),
-            Section::Ssl => self.open_tool(ToolKind::Ssl),
-            Section::Config => {
-                self.tools.active = Some(ToolKind::Config);
-                self.config_view.scroll = 0;
-                self.refresh_config_view();
-            }
-            Section::Audit => {
-                self.tools.active = Some(ToolKind::Audit);
-                self.tools.audit.records = crate::audit::read(500);
-                self.tools.audit.selected = 0;
-                self.tools.audit.scroll = 0;
-            }
+            Section::State => self.open_tool(ToolKind::State),
             Section::About => {}
         }
     }
@@ -3460,9 +3742,9 @@ impl App {
             Tab::System => Section::Dashboard,
             Tab::Setup => Section::Setup,
             Tab::Services => Section::Services,
-            Tab::Network => Section::Network,
+            Tab::Network => Section::Interfaces,
             Tab::Logs => Section::Logs,
-            Tab::Tools => Section::Cleanup,
+            Tab::Tools => Section::Host,
             Tab::About => Section::About,
         };
         if section == Section::About {
@@ -3708,7 +3990,7 @@ impl App {
     }
 
     fn proxy_quick_action(&mut self, on: bool) {
-        if self.current_module() != "proxy" {
+        if self.current_module() != "proxy" && self.section != Section::Proxy {
             return;
         }
         if on {
@@ -3839,7 +4121,7 @@ impl App {
         }
         // Sync and the Logs viewer own the 1/2/3 keys (format and severity
         // pills), so the legacy tab switcher must not steal them.
-        let owns_digits = self.section == Section::Sync
+        let owns_digits = self.section == Section::Presets
             || (self.section == Section::Logs && self.logs.focus == LogsFocus::Viewer);
         if !owns_digits {
             match key.code {
@@ -3941,6 +4223,32 @@ impl App {
         }
         if self.nav_focus == NavFocus::Sidebar {
             self.key_sidebar(key);
+            return;
+        }
+        if let Some(len) = self.subview_len() {
+            match key.code {
+                KeyCode::Left => {
+                    let current = self.active_sub();
+                    if current == 0 {
+                        self.focus_sidebar();
+                    } else {
+                        self.set_active_sub(current - 1);
+                    }
+                    return;
+                }
+                KeyCode::Right => {
+                    self.set_active_sub((self.active_sub() + 1) % len);
+                    return;
+                }
+                _ => {}
+            }
+            match self.section {
+                Section::Diagnostics => self.key_diagnostics(key),
+                Section::Storage => self.key_storage(key),
+                Section::Ports => self.key_network(key),
+                Section::State => self.key_state(key),
+                _ => {}
+            }
             return;
         }
         match self.active_tab {
@@ -4283,8 +4591,7 @@ impl App {
         if self.overlay.is_none()
             && matches!(
                 &action,
-                HitAction::NetworkSubview(_)
-                    | HitAction::LogSourceRow(_)
+                HitAction::LogSourceRow(_)
                     | HitAction::LogSeverity(_)
                     | HitAction::LogToggleLive
                     | HitAction::LogSearch
@@ -4338,20 +4645,7 @@ impl App {
             HitAction::SidebarCollapse => {
                 self.sidebar_collapsed = !self.sidebar_collapsed;
             }
-            HitAction::NetworkSubview(idx) => {
-                let section = match idx {
-                    0 => Section::Network,
-                    1 | 2 => Section::Network,
-                    3 => Section::Firewall,
-                    _ => Section::Ssh,
-                };
-                self.section = section;
-                self.active_tab = Tab::Network;
-                self.network.subview = idx;
-                self.network.selected = 0;
-                self.network.scroll = 0;
-                self.ensure_network();
-            }
+            HitAction::SubView(idx) => self.set_active_sub(idx),
             HitAction::LogSourceRow(idx) => {
                 self.select_log_source(idx);
                 self.logs.focus = LogsFocus::Viewer;
@@ -4811,6 +5105,81 @@ impl App {
                                     crate::ssl::probe_tls(&host, port).map_err(|e| e.to_string()),
                                 );
                             });
+                        }
+                    } else if modal.key == "dns-servers" {
+                        match crate::quick::validate_dns_servers(&raw) {
+                            Ok(servers) => {
+                                let mut ctx = self.make_action_ctx();
+                                match crate::quick::set_dns(&mut ctx, &servers) {
+                                    Ok(()) => {
+                                        self.set_status("DNS updated", StatusKind::Ok);
+                                        self.refresh_dns_hosts();
+                                    }
+                                    Err(e) => self.set_status(
+                                        format!("DNS update failed: {}", e),
+                                        StatusKind::Error,
+                                    ),
+                                }
+                            }
+                            Err(e) => self.set_status(
+                                format!("Invalid DNS servers: {}", e),
+                                StatusKind::Error,
+                            ),
+                        }
+                    } else if modal.key == "hosts-add" || modal.key.starts_with("hosts-edit:") {
+                        let edit_line = modal
+                            .key
+                            .strip_prefix("hosts-edit:")
+                            .and_then(|v| v.parse::<usize>().ok());
+                        let entry =
+                            crate::quick::parse_hosts(&raw)
+                                .into_iter()
+                                .find_map(|l| match l {
+                                    crate::quick::HostsLine::Entry(e) => Some(e),
+                                    _ => None,
+                                });
+                        match entry {
+                            Some(entry)
+                                if entry.ip.parse::<std::net::IpAddr>().is_ok()
+                                    && !entry.names.is_empty() =>
+                            {
+                                let mut lines = crate::quick::parse_hosts(
+                                    &fs::read_to_string("/etc/hosts").unwrap_or_default(),
+                                );
+                                if let Some(line_idx) = edit_line {
+                                    if line_idx < lines.len() {
+                                        lines[line_idx] = crate::quick::HostsLine::Entry(entry);
+                                    }
+                                } else {
+                                    let mut replaced = false;
+                                    for line in lines.iter_mut() {
+                                        if let crate::quick::HostsLine::Entry(old) = line {
+                                            if old.ip == entry.ip {
+                                                *old = entry.clone();
+                                                replaced = true;
+                                            }
+                                        }
+                                    }
+                                    if !replaced {
+                                        lines.push(crate::quick::HostsLine::Entry(entry));
+                                    }
+                                }
+                                let mut ctx = self.make_action_ctx();
+                                match crate::quick::set_hosts(&mut ctx, &lines) {
+                                    Ok(()) => {
+                                        self.set_status("Hosts updated", StatusKind::Ok);
+                                        self.refresh_dns_hosts();
+                                    }
+                                    Err(e) => self.set_status(
+                                        format!("Hosts update failed: {}", e),
+                                        StatusKind::Error,
+                                    ),
+                                }
+                            }
+                            _ => self.set_status(
+                                "Expected '<ip> <hostname> [aliases...]' with a valid IP",
+                                StatusKind::Error,
+                            ),
                         }
                     } else if modal.key == "fw-add-rule" {
                         let (port, proto) = raw.split_once('/').unwrap_or((&raw, "tcp"));
@@ -5436,6 +5805,34 @@ impl App {
                 }
                 self.refresh_users();
             }
+            ConfirmAction::HostsDelete { line_idx } => {
+                let text = std::fs::read_to_string("/etc/hosts").unwrap_or_default();
+                let mut lines = crate::quick::parse_hosts(&text);
+                let guard = lines.get(line_idx).and_then(|line| match line {
+                    crate::quick::HostsLine::Entry(e) => Some(e.ip.clone()),
+                    _ => None,
+                });
+                if guard
+                    .as_deref()
+                    .map(crate::quick::is_protected_host_ip)
+                    .unwrap_or(false)
+                {
+                    self.set_status("Refusing to delete the localhost entry", StatusKind::Warn);
+                } else if line_idx < lines.len() {
+                    lines.remove(line_idx);
+                    let mut ctx = self.make_action_ctx();
+                    match crate::quick::set_hosts(&mut ctx, &lines) {
+                        Ok(()) => {
+                            self.set_status("Host entry deleted", StatusKind::Ok);
+                            self.refresh_dns_hosts();
+                        }
+                        Err(e) => self.set_status(
+                            format!("Could not delete host entry: {}", e),
+                            StatusKind::Error,
+                        ),
+                    }
+                }
+            }
             ConfirmAction::SecAuditFix { idx } => {
                 let fix = self
                     .secaudit
@@ -5941,12 +6338,15 @@ impl App {
         match key.code {
             // Only the Network item owns internal sub-views; Firewall and SSH
             // Access are separate sidebar destinations and do not cycle.
-            KeyCode::Left | KeyCode::Right | KeyCode::Tab if self.section == Section::Network => {
-                let dir: isize = if key.code == KeyCode::Left { -1 } else { 1 };
-                self.network.subview = (self.network.subview as isize + dir).rem_euclid(3) as usize;
+            KeyCode::Left | KeyCode::Right if self.section == Section::Ports => {
+                if key.code == KeyCode::Left {
+                    self.ports_sub = self.ports_sub.saturating_sub(1);
+                } else {
+                    self.ports_sub = (self.ports_sub + 1) % 2;
+                }
+                self.network.subview = 1 + self.ports_sub;
                 self.network.selected = 0;
                 self.network.scroll = 0;
-                self.sync_network_section();
                 self.ensure_network();
             }
             KeyCode::Up => self.network.selected = self.network.selected.saturating_sub(1),
@@ -6035,18 +6435,6 @@ impl App {
         if self.network.snapshot.is_none() && self.network.rx.is_none() {
             self.refresh_network();
         }
-    }
-
-    /// Keep the sidebar's active section in step with the Network sub-view
-    /// (Firewall and SSH Access are separate sidebar destinations).
-    fn sync_network_section(&mut self) {
-        self.section = match self.network.subview {
-            3 => Section::Firewall,
-            4 => Section::Ssh,
-            _ => Section::Network,
-        };
-        self.active_tab = Tab::Network;
-        self.nav_focus = NavFocus::Content;
     }
 
     fn selected_listen_port(&self) -> Option<crate::netinfo::ListenPort> {
@@ -6405,6 +6793,10 @@ impl App {
             ToolKind::Vps => self.key_vps(key),
             ToolKind::Users => self.key_users(key),
             ToolKind::Stacks => self.key_stacks(key),
+            ToolKind::Storage => self.key_storage(key),
+            ToolKind::DnsHosts => self.key_dns_hosts(key),
+            ToolKind::Proxy => self.key_proxy(key),
+            ToolKind::State => self.key_state(key),
             ToolKind::Vpn => self.key_vpn(key),
             ToolKind::SecurityAudit => self.key_sec_audit(key),
             ToolKind::Ssl => self.key_ssl(key),
@@ -6451,6 +6843,13 @@ impl App {
             }
             ToolKind::Users => self.refresh_users(),
             ToolKind::Stacks => self.refresh_stacks(),
+            ToolKind::Storage => self.refresh_storage(),
+            ToolKind::DnsHosts => self.refresh_dns_hosts(),
+            ToolKind::Proxy => self.refresh_proxy_view(),
+            ToolKind::State => {
+                self.refresh_config_view();
+                self.tools.audit.records = crate::audit::read(500);
+            }
             ToolKind::Vpn => self.refresh_vpn(),
             ToolKind::SecurityAudit => self.refresh_sec_audit(),
             ToolKind::Ssl => self.refresh_ssl(),
@@ -7329,7 +7728,8 @@ impl App {
         self.refresh_quick_values();
         self.refresh_config_view();
         self.active_tab = Tab::System;
-        self.section = Section::Health;
+        self.section = Section::Diagnostics;
+        self.diagnostics_sub = 0;
         self.system_state.subview = 1;
         self.system_state.scroll = 0;
         if ssh_guard_armed && !self.dry_run && modules::ssh::guard_active() {

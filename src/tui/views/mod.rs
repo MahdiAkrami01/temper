@@ -2,9 +2,12 @@
 
 pub mod about;
 pub mod config;
+pub mod diagnostics;
+pub mod dns_hosts;
 pub mod health;
 pub mod logs;
 pub mod network;
+pub mod proxy;
 pub mod revert;
 pub mod runner;
 pub mod secaudit;
@@ -12,6 +15,8 @@ pub mod services;
 pub mod setup;
 pub mod ssl;
 pub mod stacks;
+pub mod state;
+pub mod storage;
 pub mod sync;
 pub mod system;
 pub mod tools;

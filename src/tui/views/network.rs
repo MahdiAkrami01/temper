@@ -232,8 +232,14 @@ pub fn render(frame: &mut Frame, area: Rect, app: &mut App) {
                 };
                 rows.push((text, style));
             }
+            let mut summary = String::new();
+            for (label, value) in &snap.ssh_summary {
+                summary.push_str(&format!("{}: {}   ", label, value));
+            }
+            summary.push('\n');
+            summary.push_str("RES  TIME  USER  SOURCE IP  METHOD");
             TableShell {
-                header: "RES  TIME  USER  SOURCE IP  METHOD".to_string(),
+                header: summary,
                 lines: rows,
             }
         }

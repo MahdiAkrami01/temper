@@ -440,21 +440,22 @@ struct SubTab {
 }
 
 fn subtab_specs(app: &App) -> Vec<SubTab> {
-    // Only a single sidebar item with several internal views gets a sub-tab
-    // bar. Sidebar siblings (Dashboard/Health/Processes, Firewall, SSH, the
-    // tools) are never duplicated here.
-    match app.section {
-        Section::Network => ["Interfaces", "Ports", "Connections"]
-            .iter()
-            .enumerate()
-            .map(|(i, label)| SubTab {
-                label: (*label).to_string(),
-                active: app.network.subview == i,
-                action: HitAction::NetworkSubview(i),
-            })
-            .collect(),
-        _ => Vec::new(),
-    }
+    let (labels, active): (&[&str], usize) = match app.section {
+        Section::Diagnostics => (&["Health", "Triage", "Hardware"], app.diagnostics_sub),
+        Section::Storage => (&["Disks", "Swap", "Cleanup"], app.storage_sub),
+        Section::Ports => (&["Listening", "Connections"], app.ports_sub),
+        Section::State => (&["Config", "Manifest", "Activity"], app.state_sub),
+        _ => return Vec::new(),
+    };
+    labels
+        .iter()
+        .enumerate()
+        .map(|(i, label)| SubTab {
+            label: (*label).to_string(),
+            active: active == i,
+            action: HitAction::SubView(i),
+        })
+        .collect()
 }
 
 /// Sub-tab bar height: a single view needs no bar at all.
@@ -1163,21 +1164,23 @@ fn render_help(frame: &mut Frame, area: Rect, app: &mut App, modal: &crate::tui:
         "  VPN / WireGuard: ↑↓/PgUp/PgDn scroll, r refresh (read-only)",
         "",
         "SIDEBAR VIEWS / ABOUT",
-        "  Sidebar: F2 focuses it; ↑↓ move, Space/←/→ collapse or expand, Enter opens",
-        "  Host & Time: ↑↓ select, Space/Enter edit, s sync clock, r refresh values",
-        "  Triage: CPU steal/I/O wait, inodes, OOM history and TCP states; r refresh",
-        "  Users & Access: Tab/←/→ panes, ↑↓ select, Enter action, s system accounts",
-        "  Cron Jobs: ↑↓ select, r refresh (read-only)",
-        "  Compose Stacks: Tab/←/→ panes, ↑↓ select, Enter action, r refresh",
-        "  Disk Cleanup: Space toggle, a/n all/none, Enter review, r rescan",
-        "  VPS Diagnostics: ↑↓ scroll, r refresh (read-only)",
-        "  Security Audit: ↑↓ select, f fix, r rescan",
-        "  SSL / TLS Radar: ↑↓ select, p probe host, r rescan",
+        "  Sidebar: F2 focuses; ↑↓ move, Space/←/→ collapse or expand, Enter opens",
+        "  MONITOR: Dashboard, Diagnostics (Health|Triage|Hardware), Processes, Logs",
+        "  SYSTEM: Host, Storage (Disks|Swap|Cleanup), Services, Cron, Containers",
+        "  NETWORK: Interfaces, Ports (Listening|Connections), DNS & Hosts, Proxy, VPN",
+        "  SECURITY: Firewall, SSH, Users, Certs, Audit",
+        "  TEMPER: Setup, Presets (export/import), Revert, State (Config|Manifest|Activity)",
+        "  Host: ↑↓ select, Space/Enter edit, s sync clock, r refresh",
+        "  Storage: ←/→ sub-tabs, ↑↓/PgUp/PgDn scroll; Cleanup uses Space/a/n/Enter/r",
+        "  DNS & Hosts: d edit DNS, a add host, e edit, x delete, r refresh",
+        "  Proxy: o ON, f OFF, u URL, n no_proxy, t targets, s scope",
+        "  Users: Tab/←/→ panes, ↑↓ select, Enter action, s system accounts",
         "  Logs: ↑↓ source, Tab/→ viewer, s/f severity, / search, L live follow, Esc back",
-        "  Revert: ↑↓ item, Space toggle, p purge packages, r review, u full uninstall",
-        "  Export / Import: n name, 1/2/3 or f format, t secrets, c copy, w save, p import",
-        "  Config & Manifest: Tab switch file, n edit preset name, d reset saved config",
-        "  Audit Trail: ↑↓ select, f filter, r refresh",
+        "  Ports: ←/→ Listening|Connections, a allow, x block/remove, k kill (guarded)",
+        "  Services: n new service; s start/stop, e enable/disable, R restart, r refresh",
+        "  Presets: n name, 1/2/3 or f format, t secrets, c copy, w save, p import",
+        "  State: ←/→ Config|Manifest|Activity; Tab file, n preset name, f filter, r refresh",
+        "  Certs: p probe host, r rescan | Audit: f fix, r rescan | Revert: Space/p/r/u",
         "  About: u check for updates, U install available update",
         "",
         "SSH VERIFICATION COUNTDOWN",
@@ -2259,7 +2262,7 @@ mod tests {
         );
         app.handle_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
         app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
-        assert_eq!(app.section, Section::Triage);
+        assert_eq!(app.section, Section::Diagnostics);
         assert_eq!(app.nav_focus, NavFocus::Content);
         // ← at the left edge of a single-pane view also returns to the sidebar.
         app.handle_key(KeyEvent::new(KeyCode::Left, KeyModifiers::NONE));
@@ -2301,15 +2304,13 @@ mod tests {
         let mut app = test_app();
         for section in [
             Section::Dashboard,
-            Section::Health,
             Section::Processes,
             Section::Setup,
             Section::Services,
             Section::Firewall,
             Section::Ssh,
-            Section::HostTime,
+            Section::Host,
             Section::Revert,
-            Section::Config,
             Section::Audit,
             Section::About,
             Section::Logs,
@@ -2317,8 +2318,17 @@ mod tests {
             app.switch_section(section);
             assert_eq!(subtabs_height(&app), 0, "{:?}", section);
         }
-        app.switch_section(Section::Network);
-        assert_eq!(subtabs_height(&app), 3);
+        for section in [
+            Section::Diagnostics,
+            Section::Storage,
+            Section::Ports,
+            Section::State,
+        ] {
+            app.switch_section(section);
+            assert_eq!(subtabs_height(&app), 3, "{:?}", section);
+        }
+        app.switch_section(Section::Interfaces);
+        assert_eq!(subtabs_height(&app), 0);
     }
 
     #[test]
@@ -2558,7 +2568,7 @@ mod tests {
     #[test]
     fn quick_space_activates_selected_field() {
         let mut app = test_app();
-        app.switch_section(Section::HostTime);
+        app.switch_section(Section::Host);
         app.handle_key(KeyEvent::new(KeyCode::Char(' '), KeyModifiers::NONE));
         match &app.overlay {
             Some(Overlay::Input(modal)) => assert_eq!(modal.key, "quick:hostname"),
@@ -2616,15 +2626,23 @@ mod tests {
         }
         assert!(crate::tui::app::SIDEBAR_GROUPS
             .iter()
-            .find(|(title, _)| *title == "OPERATIONS")
+            .find(|(title, _)| *title == "SECURITY")
             .unwrap()
             .1
-            .contains(&Section::SecurityAudit));
+            .contains(&Section::Audit));
         assert!(crate::tui::app::SIDEBAR_GROUPS
             .iter()
-            .find(|(title, _)| *title == "OPERATIONS")
+            .find(|(title, _)| *title == "SECURITY")
             .unwrap()
             .1
-            .contains(&Section::Ssl));
+            .contains(&Section::Certs));
+        for section in Section::ALL {
+            assert!(
+                display_width(section.title()) <= 11,
+                "{:?} title is too wide",
+                section
+            );
+        }
+        assert_eq!(crate::tui::app::SIDEBAR_GROUPS.len(), 5);
     }
 }

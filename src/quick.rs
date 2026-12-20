@@ -140,6 +140,11 @@ pub fn read_dns_servers() -> Vec<String> {
     Vec::new()
 }
 
+/// Localhost mappings that must never be removed from /etc/hosts.
+pub fn is_protected_host_ip(ip: &str) -> bool {
+    matches!(ip.trim(), "127.0.0.1" | "::1")
+}
+
 pub fn read_hostname() -> String {
     crate::sys::hostname()
 }
@@ -445,6 +450,13 @@ pub fn change_password(ctx: &mut Ctx, user: &str, password: &str) -> Result<()> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn localhost_entries_are_protected() {
+        assert!(is_protected_host_ip("127.0.0.1"));
+        assert!(is_protected_host_ip("::1"));
+        assert!(!is_protected_host_ip("10.0.0.5"));
+    }
 
     #[test]
     fn hosts_parse_and_render_roundtrip() {
