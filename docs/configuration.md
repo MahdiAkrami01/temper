@@ -90,8 +90,9 @@ shows CPU/RAM/Disk meters, load, network rates and `OS • hostname` right-align
 Sidebar groups:
 
 - `MONITOR`: Dashboard, Diagnostics (Health | Triage | Hardware), Processes, Logs
-- `SYSTEM`: Host, Storage (Disks | Swap | Cleanup), Services, Cron
-  (Cron | Timers), Containers (Stacks | Containers | Runtime)
+- `SYSTEM`: Host, Packages (Updates | Installed | Repos), Storage
+  (Disks | Swap | Cleanup), Services, Cron (Cron | Timers), Containers
+  (Stacks | Containers | Runtime), Kernel (Sysctl | Modules | Limits)
 - `NETWORK`: Interfaces, Ports (Listening | Connections), DNS & Hosts, Proxy, VPN
 - `SECURITY`: Firewall, Fail2ban, SSH (Config | Logins), Users, Certs, Audit
 - `TEMPER`: Setup, Presets, Revert, State (Config | Manifest | Activity)
@@ -165,6 +166,25 @@ Views:
   editing `/etc/resolv.conf` (`nameserver`, `search`, `domain`, `options`).
   The `Hosts` tab edits `/etc/hosts`: `a` adds, `Enter`/`e` edits, `x` deletes
   after confirmation (localhost entries are protected), `r` refreshes.
+- `Packages`: `Updates | Installed | Repos` sub-tabs switched with `←/→` or
+  `Tab`, supporting both `apt` and `dnf` with `--dry-run` and audit on every
+  mutation. `Updates` lists available upgrades (with `[SECURITY]` badges):
+  `↑/↓` select, `u` upgrades one package, `U` upgrades all after confirmation,
+  `i` installs a validated package name and `r` refreshes the package cache.
+  `Installed` lists local packages: `/` filters inline, `i` installs, `x`
+  removes after confirmation (the critical-package guard refuses
+  `openssh-server`, `sudo`, `systemd`, `glibc`, `libc6`, `bash`, `apt`, `dnf`,
+  `rpm`, `dpkg`, `kernel` and `linux-image-*`) and `r` refreshes. `Repos` is a
+  read-only list of `sources.list`/`sources.list.d` or `*.repo` entries with
+  enabled/disabled badges, scroll and `r` refresh.
+- `Kernel`: `Sysctl | Modules | Limits` sub-tabs switched with `←/→` or `Tab`.
+  `Sysctl` lists curated server keys read from `/proc/sys` plus
+  `/etc/sysctl.d/99-temper-kernel.conf`: `/` filters, `Enter` edits a value
+  (`sysctl -w` and persists mode `0644`), `a` adds any `key=value` and `r`
+  refreshes. `Modules` parses `/proc/modules` with `/` filter, `l` loads a
+  validated module via `modprobe` and `r` refreshes. `Limits` shows the active
+  `tuned` profile, kernel release/cmdline and `/etc/security/limits.conf` plus
+  `limits.d/*.conf` entries with clamped wheel scroll and `r` refresh.
 - `Storage`: `Disks | Swap | Cleanup` sub-tabs; Swap shows aligned `/proc/swaps`
   columns and Disks hides pseudo-filesystems while Cleanup keeps `Space` toggle,
   `a`/`n` select all/none, `Enter` review/apply and `r` rescan.

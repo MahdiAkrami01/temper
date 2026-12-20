@@ -69,10 +69,12 @@ pub enum Section {
     Processes,
     Logs,
     Host,
+    Packages,
     Storage,
     Services,
     Cron,
     Containers,
+    Kernel,
     Interfaces,
     Ports,
     DnsHosts,
@@ -105,10 +107,12 @@ pub const SIDEBAR_GROUPS: &[(&str, &[Section])] = &[
         "SYSTEM",
         &[
             Section::Host,
+            Section::Packages,
             Section::Storage,
             Section::Services,
             Section::Cron,
             Section::Containers,
+            Section::Kernel,
         ],
     ),
     (
@@ -160,10 +164,12 @@ impl Section {
             Section::Processes => "processes",
             Section::Logs => "logs",
             Section::Host => "host",
+            Section::Packages => "packages",
             Section::Storage => "storage",
             Section::Services => "services",
             Section::Cron => "cron",
             Section::Containers => "containers",
+            Section::Kernel => "kernel",
             Section::Interfaces => "interfaces",
             Section::Ports => "ports",
             Section::DnsHosts => "dns_hosts",
@@ -188,16 +194,18 @@ impl Section {
     }
 
     #[allow(dead_code)]
-    pub const ALL: [Section; 25] = [
+    pub const ALL: [Section; 27] = [
         Section::Dashboard,
         Section::Diagnostics,
         Section::Processes,
         Section::Logs,
         Section::Host,
+        Section::Packages,
         Section::Storage,
         Section::Services,
         Section::Cron,
         Section::Containers,
+        Section::Kernel,
         Section::Interfaces,
         Section::Ports,
         Section::DnsHosts,
@@ -223,10 +231,12 @@ impl Section {
             Section::Processes => "Processes",
             Section::Logs => "Logs",
             Section::Host => "Host",
+            Section::Packages => "Packages",
             Section::Storage => "Storage",
             Section::Services => "Services",
             Section::Cron => "Cron",
             Section::Containers => "Containers",
+            Section::Kernel => "Kernel",
             Section::Interfaces => "Interfaces",
             Section::Ports => "Ports",
             Section::DnsHosts => "DNS & Hosts",
@@ -279,10 +289,12 @@ impl Section {
             Section::Processes => "Pr",
             Section::Logs => "Lg",
             Section::Host => "Ho",
+            Section::Packages => "Pk",
             Section::Storage => "St",
             Section::Services => "Sv",
             Section::Cron => "Cr",
             Section::Containers => "Ct",
+            Section::Kernel => "Kn",
             Section::Interfaces => "If",
             Section::Ports => "Po",
             Section::DnsHosts => "DN",
@@ -767,10 +779,12 @@ impl Command {
         Command::Section(Section::Processes),
         Command::Section(Section::Logs),
         Command::Section(Section::Host),
+        Command::Section(Section::Packages),
         Command::Section(Section::Storage),
         Command::Section(Section::Services),
         Command::Section(Section::Cron),
         Command::Section(Section::Containers),
+        Command::Section(Section::Kernel),
         Command::Section(Section::Interfaces),
         Command::Section(Section::Ports),
         Command::Section(Section::DnsHosts),
@@ -936,6 +950,10 @@ pub enum ConfirmAction {
         slug: String,
     },
     SshApplyForce,
+    PackagesUpgradeAll,
+    PackagesRemove {
+        name: String,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -963,6 +981,21 @@ pub struct SshGuardModal {
     pub log_file: Option<PathBuf>,
     pub status: SshGuardStatus,
     pub message: String,
+}
+
+#[derive(Debug, Clone)]
+enum PackagesAction {
+    RefreshCache,
+    Upgrade(String),
+    UpgradeAll,
+    Install(String),
+    Remove(String),
+}
+
+#[derive(Debug, Clone)]
+enum KernelAction {
+    ApplySysctl { key: String, value: String },
+    LoadModule(String),
 }
 
 #[derive(Debug, Clone)]
@@ -1148,6 +1181,8 @@ pub enum ToolKind {
     Users,
     Stacks,
     Fail2ban,
+    Packages,
+    Kernel,
     Storage,
     DnsHosts,
     Proxy,
@@ -1479,6 +1514,54 @@ pub struct CleanupState {
 }
 
 #[derive(Debug, Default)]
+pub struct PackagesState {
+    pub updates: Vec<crate::packages::UpdatePkg>,
+    pub updates_rx: Option<Receiver<Vec<crate::packages::UpdatePkg>>>,
+    pub updates_loaded: bool,
+    pub update_selected: usize,
+    pub update_last_selected: Option<usize>,
+    pub update_scroll: usize,
+    pub installed: Vec<crate::packages::InstalledPkg>,
+    pub installed_rx: Option<Receiver<Vec<crate::packages::InstalledPkg>>>,
+    pub installed_loaded: bool,
+    pub installed_selected: usize,
+    pub installed_last_selected: Option<usize>,
+    pub installed_scroll: usize,
+    pub filter: TextInput,
+    pub filter_editing: bool,
+    pub repos: Vec<crate::packages::RepoEntry>,
+    pub repos_rx: Option<Receiver<Vec<crate::packages::RepoEntry>>>,
+    pub repos_loaded: bool,
+    pub repos_scroll: usize,
+    pub message: Option<String>,
+    pub action_rx: Option<Receiver<Result<String, String>>>,
+}
+
+#[derive(Debug, Default)]
+pub struct KernelState {
+    pub sysctl: Vec<crate::kernel::SysctlRow>,
+    pub sysctl_rx: Option<Receiver<Vec<crate::kernel::SysctlRow>>>,
+    pub sysctl_loaded: bool,
+    pub sysctl_selected: usize,
+    pub sysctl_last_selected: Option<usize>,
+    pub sysctl_scroll: usize,
+    pub modules: Vec<crate::kernel::ModuleRow>,
+    pub modules_rx: Option<Receiver<Vec<crate::kernel::ModuleRow>>>,
+    pub modules_loaded: bool,
+    pub modules_selected: usize,
+    pub modules_last_selected: Option<usize>,
+    pub modules_scroll: usize,
+    pub limits: Option<crate::kernel::LimitsSnapshot>,
+    pub limits_rx: Option<Receiver<crate::kernel::LimitsSnapshot>>,
+    pub limits_loaded: bool,
+    pub limits_scroll: usize,
+    pub filter: TextInput,
+    pub filter_editing: bool,
+    pub message: Option<String>,
+    pub action_rx: Option<Receiver<Result<String, String>>>,
+}
+
+#[derive(Debug, Default)]
 pub struct CronState {
     pub entries: Vec<crate::cronjobs::CronEntry>,
     pub rx: Option<Receiver<Vec<crate::cronjobs::CronEntry>>>,
@@ -1690,6 +1773,8 @@ pub struct App {
     pub fail2ban: Fail2banState,
     pub containers: ContainersState,
     pub ssh_view: SshState,
+    pub packages: PackagesState,
+    pub kernel: KernelState,
     pub triage: TriageState,
     pub storage: StorageState,
     pub dns_hosts: DnsHostsState,
@@ -1728,6 +1813,8 @@ pub struct App {
     pub state_sub: usize,
     pub containers_sub: usize,
     pub cron_sub: usize,
+    pub packages_sub: usize,
+    pub kernel_sub: usize,
     pub ssh_sub: usize,
     /// Unit and verb awaiting confirmation before a dangerous service action.
     pending_service: Option<(String, String)>,
@@ -1839,6 +1926,8 @@ impl App {
             fail2ban: Fail2banState::default(),
             containers: ContainersState::default(),
             ssh_view: SshState::default(),
+            packages: PackagesState::default(),
+            kernel: KernelState::default(),
             triage: TriageState::default(),
             storage: StorageState::default(),
             dns_hosts: DnsHostsState::default(),
@@ -1876,6 +1965,8 @@ impl App {
             state_sub: 0,
             containers_sub: 0,
             cron_sub: 0,
+            packages_sub: 0,
+            kernel_sub: 0,
             ssh_sub: 0,
             pending_service: None,
         };
@@ -1962,9 +2053,12 @@ impl App {
 
     fn subview_len(&self) -> Option<usize> {
         match self.section {
-            Section::Diagnostics | Section::Storage | Section::State | Section::Containers => {
-                Some(3)
-            }
+            Section::Diagnostics
+            | Section::Storage
+            | Section::State
+            | Section::Containers
+            | Section::Packages
+            | Section::Kernel => Some(3),
             Section::Ports | Section::DnsHosts | Section::Cron | Section::Ssh => Some(2),
             _ => None,
         }
@@ -1979,6 +2073,8 @@ impl App {
             Section::State => self.state_sub,
             Section::Containers => self.containers_sub,
             Section::Cron => self.cron_sub,
+            Section::Packages => self.packages_sub,
+            Section::Kernel => self.kernel_sub,
             Section::Ssh => self.ssh_sub,
             _ => 0,
         }
@@ -2073,6 +2169,51 @@ impl App {
                     _ => {
                         self.ssh_view.login_scroll = 0;
                         self.ensure_network();
+                    }
+                }
+            }
+            Section::Packages => {
+                self.packages_sub = idx;
+                if idx == 1 {
+                    self.packages.filter_editing = false;
+                }
+                match idx {
+                    0 => {
+                        if !self.packages.updates_loaded {
+                            self.refresh_packages_updates();
+                        }
+                    }
+                    1 => {
+                        if !self.packages.installed_loaded {
+                            self.refresh_packages_installed();
+                        }
+                    }
+                    _ => {
+                        if !self.packages.repos_loaded {
+                            self.refresh_packages_repos();
+                        }
+                    }
+                }
+            }
+            Section::Kernel => {
+                self.kernel_sub = idx;
+                self.kernel.filter.clear();
+                self.kernel.filter_editing = false;
+                match idx {
+                    0 => {
+                        if !self.kernel.sysctl_loaded {
+                            self.refresh_kernel_sysctl();
+                        }
+                    }
+                    1 => {
+                        if !self.kernel.modules_loaded {
+                            self.refresh_kernel_modules();
+                        }
+                    }
+                    _ => {
+                        if !self.kernel.limits_loaded {
+                            self.refresh_kernel_limits();
+                        }
                     }
                 }
             }
@@ -3866,6 +4007,607 @@ impl App {
         }
     }
 
+    /// Filtered installed package list used by the Installed sub-tab (no I/O).
+    pub fn installed_rows(&self) -> Vec<crate::packages::InstalledPkg> {
+        let q = self.packages.filter.value().trim().to_ascii_lowercase();
+        self.packages
+            .installed
+            .iter()
+            .filter(|p| {
+                q.is_empty()
+                    || p.name.to_ascii_lowercase().contains(&q)
+                    || p.version.to_ascii_lowercase().contains(&q)
+                    || p.summary.to_ascii_lowercase().contains(&q)
+                    || p.arch.to_ascii_lowercase().contains(&q)
+            })
+            .cloned()
+            .collect()
+    }
+
+    /// Filtered curated sysctl rows used by the Sysctl sub-tab (no I/O).
+    pub fn sysctl_rows(&self) -> Vec<crate::kernel::SysctlRow> {
+        let q = self.kernel.filter.value().trim().to_ascii_lowercase();
+        self.kernel
+            .sysctl
+            .iter()
+            .filter(|row| {
+                q.is_empty()
+                    || row.key.to_ascii_lowercase().contains(&q)
+                    || row.value.to_ascii_lowercase().contains(&q)
+            })
+            .cloned()
+            .collect()
+    }
+
+    /// Filtered loaded module rows used by the Modules sub-tab (no I/O).
+    pub fn module_rows(&self) -> Vec<crate::kernel::ModuleRow> {
+        let q = self.kernel.filter.value().trim().to_ascii_lowercase();
+        self.kernel
+            .modules
+            .iter()
+            .filter(|m| {
+                q.is_empty()
+                    || m.name.to_ascii_lowercase().contains(&q)
+                    || m.used_by.to_ascii_lowercase().contains(&q)
+            })
+            .cloned()
+            .collect()
+    }
+
+    fn refresh_packages_updates(&mut self) {
+        if self.packages.updates_rx.is_some() {
+            return;
+        }
+        let (tx, rx) = channel::<Vec<crate::packages::UpdatePkg>>();
+        self.packages.updates_rx = Some(rx);
+        std::thread::spawn(move || {
+            let _ = tx.send(crate::packages::collect_updates());
+        });
+    }
+
+    fn refresh_packages_installed(&mut self) {
+        if self.packages.installed_rx.is_some() {
+            return;
+        }
+        let (tx, rx) = channel::<Vec<crate::packages::InstalledPkg>>();
+        self.packages.installed_rx = Some(rx);
+        std::thread::spawn(move || {
+            let _ = tx.send(crate::packages::collect_installed());
+        });
+    }
+
+    fn refresh_packages_repos(&mut self) {
+        if self.packages.repos_rx.is_some() {
+            return;
+        }
+        let (tx, rx) = channel::<Vec<crate::packages::RepoEntry>>();
+        self.packages.repos_rx = Some(rx);
+        std::thread::spawn(move || {
+            let _ = tx.send(crate::packages::collect_repos());
+        });
+    }
+
+    fn refresh_kernel_sysctl(&mut self) {
+        if self.kernel.sysctl_rx.is_some() {
+            return;
+        }
+        let (tx, rx) = channel::<Vec<crate::kernel::SysctlRow>>();
+        self.kernel.sysctl_rx = Some(rx);
+        std::thread::spawn(move || {
+            let _ = tx.send(crate::kernel::collect_sysctl());
+        });
+    }
+
+    fn refresh_kernel_modules(&mut self) {
+        if self.kernel.modules_rx.is_some() {
+            return;
+        }
+        let (tx, rx) = channel::<Vec<crate::kernel::ModuleRow>>();
+        self.kernel.modules_rx = Some(rx);
+        std::thread::spawn(move || {
+            let _ = tx.send(crate::kernel::collect_modules());
+        });
+    }
+
+    fn refresh_kernel_limits(&mut self) {
+        if self.kernel.limits_rx.is_some() {
+            return;
+        }
+        let (tx, rx) = channel::<crate::kernel::LimitsSnapshot>();
+        self.kernel.limits_rx = Some(rx);
+        std::thread::spawn(move || {
+            let _ = tx.send(crate::kernel::collect_limits());
+        });
+    }
+
+    fn spawn_packages_action(&mut self, action: PackagesAction) {
+        if self.packages.action_rx.is_some() {
+            self.packages.message = Some("Another package action is still running".into());
+            return;
+        }
+        let mut ctx = self.make_action_ctx();
+        let (tx, rx) = channel::<Result<String, String>>();
+        self.packages.action_rx = Some(rx);
+        self.packages.message = Some("Running package action".into());
+        std::thread::spawn(move || {
+            let res = match action {
+                PackagesAction::RefreshCache => crate::packages::refresh_cache(&mut ctx),
+                PackagesAction::Upgrade(name) => crate::packages::upgrade_pkg(&mut ctx, &name),
+                PackagesAction::UpgradeAll => crate::packages::upgrade_all(&mut ctx),
+                PackagesAction::Install(name) => crate::packages::install_pkg(&mut ctx, &name),
+                PackagesAction::Remove(name) => crate::packages::remove_pkg(&mut ctx, &name),
+            }
+            .map_err(|e| e.to_string());
+            let _ = tx.send(res);
+        });
+    }
+
+    fn spawn_kernel_action(&mut self, action: KernelAction) {
+        if self.kernel.action_rx.is_some() {
+            self.kernel.message = Some("Another kernel action is still running".into());
+            return;
+        }
+        let mut ctx = self.make_action_ctx();
+        let (tx, rx) = channel::<Result<String, String>>();
+        self.kernel.action_rx = Some(rx);
+        self.kernel.message = Some("Running kernel action".into());
+        std::thread::spawn(move || {
+            let res = match action {
+                KernelAction::ApplySysctl { key, value } => {
+                    crate::kernel::apply_sysctl(&mut ctx, &key, &value)
+                }
+                KernelAction::LoadModule(name) => crate::kernel::load_module(&mut ctx, &name),
+            }
+            .map_err(|e| e.to_string());
+            let _ = tx.send(res);
+        });
+    }
+
+    fn open_pkg_install_modal(&mut self) {
+        self.overlay = Some(Overlay::Input(InputModal {
+            title: "Install package".into(),
+            prompt: "Package name (for apt or dnf).".into(),
+            input: TextInput::new(""),
+            masked: false,
+            multiline: false,
+            key: "pkg-install".into(),
+            env: None,
+            default: None,
+            hint: None,
+        }));
+    }
+
+    fn key_packages(&mut self, key: KeyEvent) {
+        if self.packages_sub == 1 && self.packages.filter_editing {
+            match key.code {
+                KeyCode::Esc => {
+                    self.packages.filter.clear();
+                    self.packages.filter_editing = false;
+                    self.packages.installed_selected = 0;
+                    self.packages.installed_last_selected = None;
+                }
+                KeyCode::Enter => self.packages.filter_editing = false,
+                _ => {
+                    let _ = self.packages.filter.handle_key(key);
+                    self.packages.installed_selected = 0;
+                    self.packages.installed_last_selected = None;
+                }
+            }
+            return;
+        }
+        if key.code == KeyCode::Tab {
+            self.set_active_sub((self.packages_sub + 1) % 3);
+            return;
+        }
+        match self.packages_sub {
+            0 => {
+                let len = self.packages.updates.len();
+                if len > 0 {
+                    self.packages.update_selected = self.packages.update_selected.min(len - 1);
+                } else {
+                    self.packages.update_selected = 0;
+                }
+                match key.code {
+                    KeyCode::Up | KeyCode::Char('k') => {
+                        self.packages.update_selected =
+                            self.packages.update_selected.saturating_sub(1);
+                        self.packages.update_last_selected = None;
+                    }
+                    KeyCode::Down | KeyCode::Char('j') => {
+                        if len > 0 {
+                            self.packages.update_selected =
+                                (self.packages.update_selected + 1).min(len - 1);
+                            self.packages.update_last_selected = None;
+                        }
+                    }
+                    KeyCode::PageUp => {
+                        self.packages.update_selected =
+                            self.packages.update_selected.saturating_sub(10);
+                        self.packages.update_last_selected = None;
+                    }
+                    KeyCode::PageDown => {
+                        if len > 0 {
+                            self.packages.update_selected =
+                                (self.packages.update_selected + 10).min(len - 1);
+                            self.packages.update_last_selected = None;
+                        }
+                    }
+                    KeyCode::Home => {
+                        self.packages.update_selected = 0;
+                        self.packages.update_last_selected = None;
+                    }
+                    KeyCode::End => {
+                        self.packages.update_selected = len.saturating_sub(1);
+                        self.packages.update_last_selected = None;
+                    }
+                    KeyCode::Char('u') => {
+                        if let Some(pkg) = self
+                            .packages
+                            .updates
+                            .get(self.packages.update_selected)
+                            .cloned()
+                        {
+                            self.spawn_packages_action(PackagesAction::Upgrade(pkg.name));
+                        }
+                    }
+                    KeyCode::Char('U') => {
+                        self.overlay = Some(Overlay::Confirm(ConfirmModal {
+                            title: "Upgrade all packages".into(),
+                            lines: vec![
+                                "Upgrade every available package?".to_string(),
+                                "Long-running on many packages; honors --dry-run and is audited."
+                                    .to_string(),
+                            ],
+                            action: ConfirmAction::PackagesUpgradeAll,
+                            scroll: 0,
+                        }));
+                    }
+                    KeyCode::Char('i') => self.open_pkg_install_modal(),
+                    KeyCode::Char('r') => self.spawn_packages_action(PackagesAction::RefreshCache),
+                    _ => {}
+                }
+            }
+            1 => {
+                let len = self.installed_rows().len();
+                if len > 0 {
+                    self.packages.installed_selected =
+                        self.packages.installed_selected.min(len - 1);
+                } else {
+                    self.packages.installed_selected = 0;
+                }
+                match key.code {
+                    KeyCode::Up | KeyCode::Char('k') => {
+                        self.packages.installed_selected =
+                            self.packages.installed_selected.saturating_sub(1);
+                        self.packages.installed_last_selected = None;
+                    }
+                    KeyCode::Down | KeyCode::Char('j') => {
+                        if len > 0 {
+                            self.packages.installed_selected =
+                                (self.packages.installed_selected + 1).min(len - 1);
+                            self.packages.installed_last_selected = None;
+                        }
+                    }
+                    KeyCode::PageUp => {
+                        self.packages.installed_selected =
+                            self.packages.installed_selected.saturating_sub(10);
+                        self.packages.installed_last_selected = None;
+                    }
+                    KeyCode::PageDown => {
+                        if len > 0 {
+                            self.packages.installed_selected =
+                                (self.packages.installed_selected + 10).min(len - 1);
+                            self.packages.installed_last_selected = None;
+                        }
+                    }
+                    KeyCode::Home => {
+                        self.packages.installed_selected = 0;
+                        self.packages.installed_last_selected = None;
+                    }
+                    KeyCode::End => {
+                        self.packages.installed_selected = len.saturating_sub(1);
+                        self.packages.installed_last_selected = None;
+                    }
+                    KeyCode::Char('/') => {
+                        self.packages.filter_editing = true;
+                        self.packages.installed_selected = 0;
+                        self.packages.installed_last_selected = None;
+                    }
+                    KeyCode::Char('i') => self.open_pkg_install_modal(),
+                    KeyCode::Char('x') => {
+                        if let Some(pkg) = self
+                            .installed_rows()
+                            .get(self.packages.installed_selected)
+                            .cloned()
+                        {
+                            if !crate::packages::critical_package_removal_allowed(&pkg.name) {
+                                let msg =
+                                    format!("Refusing to remove critical package '{}'", pkg.name);
+                                self.packages.message = Some(msg.clone());
+                                self.set_status(msg, StatusKind::Warn);
+                            } else {
+                                self.overlay = Some(Overlay::Confirm(ConfirmModal {
+                                    title: format!("Remove package {}", pkg.name),
+                                    lines: vec![
+                                        format!("Remove {} ({})?", pkg.name, pkg.version),
+                                        "This honors --dry-run and is recorded in the audit trail."
+                                            .to_string(),
+                                    ],
+                                    action: ConfirmAction::PackagesRemove { name: pkg.name },
+                                    scroll: 0,
+                                }));
+                            }
+                        }
+                    }
+                    KeyCode::Char('r') => {
+                        self.packages.installed_rx = None;
+                        self.packages.installed_loaded = false;
+                        self.refresh_packages_installed();
+                    }
+                    _ => {}
+                }
+            }
+            _ => match key.code {
+                KeyCode::Up | KeyCode::Char('k') => {
+                    self.packages.repos_scroll =
+                        self.scroll_clamped(self.packages.repos_scroll, -1, ScrollArea::PkgRepos);
+                }
+                KeyCode::Down | KeyCode::Char('j') => {
+                    self.packages.repos_scroll =
+                        self.scroll_clamped(self.packages.repos_scroll, 1, ScrollArea::PkgRepos);
+                }
+                KeyCode::PageUp => {
+                    self.packages.repos_scroll =
+                        self.scroll_clamped(self.packages.repos_scroll, -10, ScrollArea::PkgRepos);
+                }
+                KeyCode::PageDown => {
+                    self.packages.repos_scroll =
+                        self.scroll_clamped(self.packages.repos_scroll, 10, ScrollArea::PkgRepos);
+                }
+                KeyCode::Home => self.packages.repos_scroll = 0,
+                KeyCode::End => {
+                    self.packages.repos_scroll = self.scroll_clamped(
+                        self.packages.repos_scroll,
+                        100_000,
+                        ScrollArea::PkgRepos,
+                    );
+                }
+                KeyCode::Char('r') => {
+                    self.packages.repos_rx = None;
+                    self.packages.repos_loaded = false;
+                    self.refresh_packages_repos();
+                }
+                _ => {}
+            },
+        }
+    }
+
+    fn key_kernel(&mut self, key: KeyEvent) {
+        if (self.kernel_sub == 0 || self.kernel_sub == 1) && self.kernel.filter_editing {
+            match key.code {
+                KeyCode::Esc => {
+                    self.kernel.filter.clear();
+                    self.kernel.filter_editing = false;
+                    if self.kernel_sub == 0 {
+                        self.kernel.sysctl_selected = 0;
+                        self.kernel.sysctl_last_selected = None;
+                    } else {
+                        self.kernel.modules_selected = 0;
+                        self.kernel.modules_last_selected = None;
+                    }
+                }
+                KeyCode::Enter => self.kernel.filter_editing = false,
+                _ => {
+                    let _ = self.kernel.filter.handle_key(key);
+                    if self.kernel_sub == 0 {
+                        self.kernel.sysctl_selected = 0;
+                        self.kernel.sysctl_last_selected = None;
+                    } else {
+                        self.kernel.modules_selected = 0;
+                        self.kernel.modules_last_selected = None;
+                    }
+                }
+            }
+            return;
+        }
+        if key.code == KeyCode::Tab {
+            self.set_active_sub((self.kernel_sub + 1) % 3);
+            return;
+        }
+        match self.kernel_sub {
+            0 => {
+                let rows = self.sysctl_rows();
+                let len = rows.len();
+                if len > 0 {
+                    self.kernel.sysctl_selected = self.kernel.sysctl_selected.min(len - 1);
+                } else {
+                    self.kernel.sysctl_selected = 0;
+                }
+                match key.code {
+                    KeyCode::Up | KeyCode::Char('k') => {
+                        self.kernel.sysctl_selected = self.kernel.sysctl_selected.saturating_sub(1);
+                        self.kernel.sysctl_last_selected = None;
+                    }
+                    KeyCode::Down | KeyCode::Char('j') => {
+                        if len > 0 {
+                            self.kernel.sysctl_selected =
+                                (self.kernel.sysctl_selected + 1).min(len - 1);
+                            self.kernel.sysctl_last_selected = None;
+                        }
+                    }
+                    KeyCode::PageUp => {
+                        self.kernel.sysctl_selected =
+                            self.kernel.sysctl_selected.saturating_sub(10);
+                        self.kernel.sysctl_last_selected = None;
+                    }
+                    KeyCode::PageDown => {
+                        if len > 0 {
+                            self.kernel.sysctl_selected =
+                                (self.kernel.sysctl_selected + 10).min(len - 1);
+                            self.kernel.sysctl_last_selected = None;
+                        }
+                    }
+                    KeyCode::Home => {
+                        self.kernel.sysctl_selected = 0;
+                        self.kernel.sysctl_last_selected = None;
+                    }
+                    KeyCode::End => {
+                        self.kernel.sysctl_selected = len.saturating_sub(1);
+                        self.kernel.sysctl_last_selected = None;
+                    }
+                    KeyCode::Char('/') => {
+                        self.kernel.filter_editing = true;
+                        self.kernel.sysctl_selected = 0;
+                        self.kernel.sysctl_last_selected = None;
+                    }
+                    KeyCode::Enter => {
+                        if let Some(row) = rows.get(self.kernel.sysctl_selected).cloned() {
+                            self.overlay = Some(Overlay::Input(InputModal {
+                                title: format!("Sysctl {}", row.key),
+                                prompt: "New value (applied live with sysctl -w and persisted)."
+                                    .into(),
+                                input: TextInput::new(row.value),
+                                masked: false,
+                                multiline: false,
+                                key: format!("sysctl-edit:{}", row.key),
+                                env: None,
+                                default: None,
+                                hint: None,
+                            }));
+                        }
+                    }
+                    KeyCode::Char('a') => {
+                        self.overlay = Some(Overlay::Input(InputModal {
+                            title: "Add sysctl key".into(),
+                            prompt: "key=value".into(),
+                            input: TextInput::new(""),
+                            masked: false,
+                            multiline: false,
+                            key: "sysctl-add".into(),
+                            env: None,
+                            default: None,
+                            hint: None,
+                        }));
+                    }
+                    KeyCode::Char('r') => {
+                        self.kernel.sysctl_rx = None;
+                        self.kernel.sysctl_loaded = false;
+                        self.refresh_kernel_sysctl();
+                    }
+                    _ => {}
+                }
+            }
+            1 => {
+                let rows = self.module_rows();
+                let len = rows.len();
+                if len > 0 {
+                    self.kernel.modules_selected = self.kernel.modules_selected.min(len - 1);
+                } else {
+                    self.kernel.modules_selected = 0;
+                }
+                match key.code {
+                    KeyCode::Up | KeyCode::Char('k') => {
+                        self.kernel.modules_selected =
+                            self.kernel.modules_selected.saturating_sub(1);
+                        self.kernel.modules_last_selected = None;
+                    }
+                    KeyCode::Down | KeyCode::Char('j') => {
+                        if len > 0 {
+                            self.kernel.modules_selected =
+                                (self.kernel.modules_selected + 1).min(len - 1);
+                            self.kernel.modules_last_selected = None;
+                        }
+                    }
+                    KeyCode::PageUp => {
+                        self.kernel.modules_selected =
+                            self.kernel.modules_selected.saturating_sub(10);
+                        self.kernel.modules_last_selected = None;
+                    }
+                    KeyCode::PageDown => {
+                        if len > 0 {
+                            self.kernel.modules_selected =
+                                (self.kernel.modules_selected + 10).min(len - 1);
+                            self.kernel.modules_last_selected = None;
+                        }
+                    }
+                    KeyCode::Home => {
+                        self.kernel.modules_selected = 0;
+                        self.kernel.modules_last_selected = None;
+                    }
+                    KeyCode::End => {
+                        self.kernel.modules_selected = len.saturating_sub(1);
+                        self.kernel.modules_last_selected = None;
+                    }
+                    KeyCode::Char('/') => {
+                        self.kernel.filter_editing = true;
+                        self.kernel.modules_selected = 0;
+                        self.kernel.modules_last_selected = None;
+                    }
+                    KeyCode::Char('l') => {
+                        self.overlay = Some(Overlay::Input(InputModal {
+                            title: "Load kernel module".into(),
+                            prompt: "Module name for modprobe.".into(),
+                            input: TextInput::new(""),
+                            masked: false,
+                            multiline: false,
+                            key: "kernel-module-load".into(),
+                            env: None,
+                            default: None,
+                            hint: None,
+                        }));
+                    }
+                    KeyCode::Char('r') => {
+                        self.kernel.modules_rx = None;
+                        self.kernel.modules_loaded = false;
+                        self.refresh_kernel_modules();
+                    }
+                    _ => {}
+                }
+            }
+            _ => match key.code {
+                KeyCode::Up | KeyCode::Char('k') => {
+                    self.kernel.limits_scroll = self.scroll_clamped(
+                        self.kernel.limits_scroll,
+                        -1,
+                        ScrollArea::KernelLimits,
+                    );
+                }
+                KeyCode::Down | KeyCode::Char('j') => {
+                    self.kernel.limits_scroll =
+                        self.scroll_clamped(self.kernel.limits_scroll, 1, ScrollArea::KernelLimits);
+                }
+                KeyCode::PageUp => {
+                    self.kernel.limits_scroll = self.scroll_clamped(
+                        self.kernel.limits_scroll,
+                        -10,
+                        ScrollArea::KernelLimits,
+                    );
+                }
+                KeyCode::PageDown => {
+                    self.kernel.limits_scroll = self.scroll_clamped(
+                        self.kernel.limits_scroll,
+                        10,
+                        ScrollArea::KernelLimits,
+                    );
+                }
+                KeyCode::Home => self.kernel.limits_scroll = 0,
+                KeyCode::End => {
+                    self.kernel.limits_scroll = self.scroll_clamped(
+                        self.kernel.limits_scroll,
+                        100_000,
+                        ScrollArea::KernelLimits,
+                    );
+                }
+                KeyCode::Char('r') => {
+                    self.kernel.limits_rx = None;
+                    self.kernel.limits_loaded = false;
+                    self.refresh_kernel_limits();
+                }
+                _ => {}
+            },
+        }
+    }
+
     fn refresh_storage(&mut self) {
         if self.storage.rx.is_some() {
             return;
@@ -4716,12 +5458,14 @@ impl App {
                         } else {
                             self.settings.admin_user.clone()
                         };
+                        let log_path = PathBuf::from("/var/log/temper.log");
+                        let log_offset = fs::metadata(&log_path).map(|m| m.len()).unwrap_or(0);
                         self.overlay = Some(Overlay::SshGuard(SshGuardModal {
                             deadline_epoch: deadline,
                             port,
                             user,
-                            log_offset: 0,
-                            log_file: None,
+                            log_offset,
+                            log_file: Some(log_path),
                             status: SshGuardStatus::Active,
                             message: "Log in from a second terminal to verify the new SSH config."
                                 .into(),
@@ -4733,6 +5477,145 @@ impl App {
                     self.set_status(format!("Apply failed: {}", e), StatusKind::Error);
                     self.ssh_view.rx = None;
                     self.refresh_ssh_config();
+                }
+            }
+        }
+        if let Some(rx) = &self.packages.updates_rx {
+            match rx.try_recv() {
+                Ok(rows) => {
+                    self.packages.updates = rows;
+                    self.packages.updates_loaded = true;
+                    self.packages.updates_rx = None;
+                    self.packages.update_selected = self
+                        .packages
+                        .update_selected
+                        .min(self.packages.updates.len().saturating_sub(1));
+                }
+                Err(TryRecvError::Disconnected) => self.packages.updates_rx = None,
+                Err(TryRecvError::Empty) => {}
+            }
+        }
+        if let Some(rx) = &self.packages.installed_rx {
+            match rx.try_recv() {
+                Ok(rows) => {
+                    self.packages.installed = rows;
+                    self.packages.installed_loaded = true;
+                    self.packages.installed_rx = None;
+                }
+                Err(TryRecvError::Disconnected) => self.packages.installed_rx = None,
+                Err(TryRecvError::Empty) => {}
+            }
+        }
+        if let Some(rx) = &self.packages.repos_rx {
+            match rx.try_recv() {
+                Ok(rows) => {
+                    self.packages.repos = rows;
+                    self.packages.repos_loaded = true;
+                    self.packages.repos_rx = None;
+                }
+                Err(TryRecvError::Disconnected) => self.packages.repos_rx = None,
+                Err(TryRecvError::Empty) => {}
+            }
+        }
+        let mut pkg_done: Option<Result<String, String>> = None;
+        if let Some(rx) = &self.packages.action_rx {
+            match rx.try_recv() {
+                Ok(res) => {
+                    pkg_done = Some(res);
+                    self.packages.action_rx = None;
+                }
+                Err(TryRecvError::Disconnected) => self.packages.action_rx = None,
+                Err(TryRecvError::Empty) => {}
+            }
+        }
+        if let Some(res) = pkg_done {
+            match res {
+                Ok(msg) => {
+                    self.packages.message = Some(msg.clone());
+                    self.set_status(msg, StatusKind::Ok);
+                    self.packages.updates_rx = None;
+                    self.packages.updates_loaded = false;
+                    self.refresh_packages_updates();
+                    self.packages.installed_rx = None;
+                    self.packages.installed_loaded = false;
+                    self.refresh_packages_installed();
+                    self.packages.repos_rx = None;
+                    self.packages.repos_loaded = false;
+                    self.refresh_packages_repos();
+                }
+                Err(e) => {
+                    self.packages.message = Some(format!("Package action failed: {}", e));
+                    self.set_status(format!("Package action failed: {}", e), StatusKind::Error);
+                }
+            }
+        }
+        if let Some(rx) = &self.kernel.sysctl_rx {
+            match rx.try_recv() {
+                Ok(rows) => {
+                    self.kernel.sysctl = rows;
+                    self.kernel.sysctl_loaded = true;
+                    self.kernel.sysctl_rx = None;
+                    self.kernel.sysctl_selected = self
+                        .kernel
+                        .sysctl_selected
+                        .min(self.kernel.sysctl.len().saturating_sub(1));
+                }
+                Err(TryRecvError::Disconnected) => self.kernel.sysctl_rx = None,
+                Err(TryRecvError::Empty) => {}
+            }
+        }
+        if let Some(rx) = &self.kernel.modules_rx {
+            match rx.try_recv() {
+                Ok(rows) => {
+                    self.kernel.modules = rows;
+                    self.kernel.modules_loaded = true;
+                    self.kernel.modules_rx = None;
+                    self.kernel.modules_selected = self
+                        .kernel
+                        .modules_selected
+                        .min(self.kernel.modules.len().saturating_sub(1));
+                }
+                Err(TryRecvError::Disconnected) => self.kernel.modules_rx = None,
+                Err(TryRecvError::Empty) => {}
+            }
+        }
+        if let Some(rx) = &self.kernel.limits_rx {
+            match rx.try_recv() {
+                Ok(snapshot) => {
+                    self.kernel.limits = Some(snapshot);
+                    self.kernel.limits_loaded = true;
+                    self.kernel.limits_rx = None;
+                }
+                Err(TryRecvError::Disconnected) => self.kernel.limits_rx = None,
+                Err(TryRecvError::Empty) => {}
+            }
+        }
+        let mut kernel_done: Option<Result<String, String>> = None;
+        if let Some(rx) = &self.kernel.action_rx {
+            match rx.try_recv() {
+                Ok(res) => {
+                    kernel_done = Some(res);
+                    self.kernel.action_rx = None;
+                }
+                Err(TryRecvError::Disconnected) => self.kernel.action_rx = None,
+                Err(TryRecvError::Empty) => {}
+            }
+        }
+        if let Some(res) = kernel_done {
+            match res {
+                Ok(msg) => {
+                    self.kernel.message = Some(msg.clone());
+                    self.set_status(msg, StatusKind::Ok);
+                    self.kernel.sysctl_rx = None;
+                    self.kernel.sysctl_loaded = false;
+                    self.refresh_kernel_sysctl();
+                    self.kernel.modules_rx = None;
+                    self.kernel.modules_loaded = false;
+                    self.refresh_kernel_modules();
+                }
+                Err(e) => {
+                    self.kernel.message = Some(format!("Kernel action failed: {}", e));
+                    self.set_status(format!("Kernel action failed: {}", e), StatusKind::Error);
                 }
             }
         }
@@ -5253,6 +6136,16 @@ impl App {
                     _ => {}
                 }
             }
+            Section::Packages => {
+                self.packages_sub = 0;
+                self.open_tool(ToolKind::Packages);
+            }
+            Section::Kernel => {
+                self.kernel_sub = 0;
+                self.kernel.filter.clear();
+                self.kernel.filter_editing = false;
+                self.open_tool(ToolKind::Kernel);
+            }
             Section::Interfaces => {
                 self.network.subview = 0;
                 self.network.selected = 0;
@@ -5614,6 +6507,31 @@ impl App {
             self.system_state.proc_last_selected = None;
             return;
         }
+        if self.overlay.is_none()
+            && self.section == Section::Packages
+            && self.packages_sub == 1
+            && self.packages.filter_editing
+        {
+            self.packages.filter.handle_paste(text);
+            self.packages.installed_selected = 0;
+            self.packages.installed_last_selected = None;
+            return;
+        }
+        if self.overlay.is_none()
+            && self.section == Section::Kernel
+            && (self.kernel_sub == 0 || self.kernel_sub == 1)
+            && self.kernel.filter_editing
+        {
+            self.kernel.filter.handle_paste(text);
+            if self.kernel_sub == 0 {
+                self.kernel.sysctl_selected = 0;
+                self.kernel.sysctl_last_selected = None;
+            } else {
+                self.kernel.modules_selected = 0;
+                self.kernel.modules_last_selected = None;
+            }
+            return;
+        }
         match self.overlay.as_mut() {
             Some(Overlay::ServiceWizard(modal)) => {
                 if let Some(input) = modal.editing.as_mut() {
@@ -5663,16 +6581,23 @@ impl App {
         // brackets and focus keys must never leak into global shortcuts.
         let editing_text = (self.active_tab == Tab::Setup && self.setup.filter_editing)
             || (self.active_tab == Tab::Logs && self.logs.search_editing)
-            || (self.section == Section::Processes && self.system_state.proc_filter_editing);
+            || (self.section == Section::Processes && self.system_state.proc_filter_editing)
+            || (self.section == Section::Packages
+                && self.packages_sub == 1
+                && self.packages.filter_editing)
+            || (self.section == Section::Kernel
+                && (self.kernel_sub == 0 || self.kernel_sub == 1)
+                && self.kernel.filter_editing);
         if editing_text {
             match self.active_tab {
                 Tab::Setup => self.key_setup(key),
                 Tab::Logs => self.key_logs(key),
-                _ => {
-                    if self.section == Section::Processes {
-                        self.key_system(key);
-                    }
-                }
+                _ => match self.section {
+                    Section::Processes => self.key_system(key),
+                    Section::Packages => self.key_packages(key),
+                    Section::Kernel => self.key_kernel(key),
+                    _ => {}
+                },
             }
             return;
         }
@@ -5784,6 +6709,29 @@ impl App {
                 self.system_state.proc_last_selected = None;
                 return;
             }
+            if self.section == Section::Packages
+                && self.packages_sub == 1
+                && !self.packages.filter.value().is_empty()
+            {
+                self.packages.filter.clear();
+                self.packages.installed_selected = 0;
+                self.packages.installed_last_selected = None;
+                return;
+            }
+            if self.section == Section::Kernel
+                && (self.kernel_sub == 0 || self.kernel_sub == 1)
+                && !self.kernel.filter.value().is_empty()
+            {
+                self.kernel.filter.clear();
+                if self.kernel_sub == 0 {
+                    self.kernel.sysctl_selected = 0;
+                    self.kernel.sysctl_last_selected = None;
+                } else {
+                    self.kernel.modules_selected = 0;
+                    self.kernel.modules_last_selected = None;
+                }
+                return;
+            }
             self.focus_sidebar();
             return;
         }
@@ -5856,6 +6804,8 @@ impl App {
                 Section::State => self.key_state(key),
                 Section::Containers => self.key_containers(key),
                 Section::Cron => self.key_cron(key),
+                Section::Packages => self.key_packages(key),
+                Section::Kernel => self.key_kernel(key),
                 Section::Ssh => self.key_ssh(key),
                 _ => {}
             }
@@ -5965,6 +6915,42 @@ impl App {
                 if len > 0 {
                     self.fail2ban.ip_selected = step_index(self.fail2ban.ip_selected, len, delta);
                 }
+            }
+            ScrollArea::PkgUpdates => {
+                let len = self.packages.updates.len();
+                if len > 0 {
+                    self.packages.update_selected =
+                        step_index(self.packages.update_selected, len, delta);
+                }
+            }
+            ScrollArea::PkgInstalled => {
+                let len = self.installed_rows().len();
+                if len > 0 {
+                    self.packages.installed_selected =
+                        step_index(self.packages.installed_selected, len, delta);
+                }
+            }
+            ScrollArea::PkgRepos => {
+                let next = self.scroll_clamped(self.packages.repos_scroll, delta, area);
+                self.packages.repos_scroll = next;
+            }
+            ScrollArea::KernelSysctl => {
+                let len = self.sysctl_rows().len();
+                if len > 0 {
+                    self.kernel.sysctl_selected =
+                        step_index(self.kernel.sysctl_selected, len, delta);
+                }
+            }
+            ScrollArea::KernelModules => {
+                let len = self.module_rows().len();
+                if len > 0 {
+                    self.kernel.modules_selected =
+                        step_index(self.kernel.modules_selected, len, delta);
+                }
+            }
+            ScrollArea::KernelLimits => {
+                let next = self.scroll_clamped(self.kernel.limits_scroll, delta, area);
+                self.kernel.limits_scroll = next;
             }
             ScrollArea::CronList => {
                 let len = self.tools.cron.managed.len();
@@ -6372,6 +7358,10 @@ impl App {
                     | HitAction::TimerRow(_)
                     | HitAction::SshFieldRow(_)
                     | HitAction::SshLoginRow(_)
+                    | HitAction::PkgUpdateRow(_)
+                    | HitAction::PkgInstalledRow(_)
+                    | HitAction::SysctlRow(_)
+                    | HitAction::KernelModuleRow(_)
                     | HitAction::SecAuditRow(_)
                     | HitAction::SslRow(_)
                     | HitAction::SubView(_)
@@ -6558,6 +7548,30 @@ impl App {
                 if idx < len {
                     self.ssh_view.login_selected = idx;
                     self.ssh_view.login_last_selected = None;
+                }
+            }
+            HitAction::PkgUpdateRow(idx) => {
+                if idx < self.packages.updates.len() {
+                    self.packages.update_selected = idx;
+                    self.packages.update_last_selected = None;
+                }
+            }
+            HitAction::PkgInstalledRow(idx) => {
+                if idx < self.installed_rows().len() {
+                    self.packages.installed_selected = idx;
+                    self.packages.installed_last_selected = None;
+                }
+            }
+            HitAction::SysctlRow(idx) => {
+                if idx < self.sysctl_rows().len() {
+                    self.kernel.sysctl_selected = idx;
+                    self.kernel.sysctl_last_selected = None;
+                }
+            }
+            HitAction::KernelModuleRow(idx) => {
+                if idx < self.module_rows().len() {
+                    self.kernel.modules_selected = idx;
+                    self.kernel.modules_last_selected = None;
                 }
             }
             HitAction::UserAction(idx) => {
@@ -6895,6 +7909,40 @@ impl App {
                         self.fail2ban.rx = None;
                         self.refresh_fail2ban();
                     }
+                    Some(ToolKind::Packages) => match self.packages_sub {
+                        0 => {
+                            self.packages.updates_rx = None;
+                            self.packages.updates_loaded = false;
+                            self.refresh_packages_updates();
+                        }
+                        1 => {
+                            self.packages.installed_rx = None;
+                            self.packages.installed_loaded = false;
+                            self.refresh_packages_installed();
+                        }
+                        _ => {
+                            self.packages.repos_rx = None;
+                            self.packages.repos_loaded = false;
+                            self.refresh_packages_repos();
+                        }
+                    },
+                    Some(ToolKind::Kernel) => match self.kernel_sub {
+                        0 => {
+                            self.kernel.sysctl_rx = None;
+                            self.kernel.sysctl_loaded = false;
+                            self.refresh_kernel_sysctl();
+                        }
+                        1 => {
+                            self.kernel.modules_rx = None;
+                            self.kernel.modules_loaded = false;
+                            self.refresh_kernel_modules();
+                        }
+                        _ => {
+                            self.kernel.limits_rx = None;
+                            self.kernel.limits_loaded = false;
+                            self.refresh_kernel_limits();
+                        }
+                    },
                     Some(ToolKind::Storage) => {
                         if self.storage_sub == 2 {
                             self.tools.cleanup.rx = None;
@@ -7030,6 +8078,68 @@ impl App {
                         self.apply_cron_input(&raw, None);
                     } else if let Some(slug) = modal.key.strip_prefix("cron-edit:") {
                         self.apply_cron_input(&raw, Some(slug));
+                    } else if modal.key == "pkg-install" {
+                        match crate::packages::validate_pkg_name(&raw) {
+                            Ok(()) => self.spawn_packages_action(PackagesAction::Install(raw)),
+                            Err(e) => {
+                                self.packages.message =
+                                    Some(format!("Invalid package name: {}", e));
+                                self.set_status(
+                                    format!("Invalid package name: {}", e),
+                                    StatusKind::Error,
+                                );
+                            }
+                        }
+                    } else if let Some(key) = modal.key.strip_prefix("sysctl-edit:") {
+                        let key = key.to_string();
+                        match crate::kernel::validate_sysctl_pair(&key, &raw) {
+                            Ok(()) => self
+                                .spawn_kernel_action(KernelAction::ApplySysctl { key, value: raw }),
+                            Err(e) => {
+                                self.kernel.message = Some(format!("Invalid sysctl: {}", e));
+                                self.set_status(
+                                    format!("Invalid sysctl: {}", e),
+                                    StatusKind::Error,
+                                );
+                            }
+                        }
+                    } else if modal.key == "sysctl-add" {
+                        match raw.split_once('=') {
+                            Some((key, value)) => {
+                                let key = key.trim().to_string();
+                                let value = value.trim().to_string();
+                                match crate::kernel::validate_sysctl_pair(&key, &value) {
+                                    Ok(()) => self.spawn_kernel_action(KernelAction::ApplySysctl {
+                                        key,
+                                        value,
+                                    }),
+                                    Err(e) => {
+                                        self.kernel.message =
+                                            Some(format!("Invalid sysctl: {}", e));
+                                        self.set_status(
+                                            format!("Invalid sysctl: {}", e),
+                                            StatusKind::Error,
+                                        );
+                                    }
+                                }
+                            }
+                            None => {
+                                let msg = "Expected key=value".to_string();
+                                self.kernel.message = Some(msg.clone());
+                                self.set_status(msg, StatusKind::Error);
+                            }
+                        }
+                    } else if modal.key == "kernel-module-load" {
+                        match crate::kernel::validate_module_name(&raw) {
+                            Ok(()) => self.spawn_kernel_action(KernelAction::LoadModule(raw)),
+                            Err(e) => {
+                                self.kernel.message = Some(format!("Invalid module name: {}", e));
+                                self.set_status(
+                                    format!("Invalid module name: {}", e),
+                                    StatusKind::Error,
+                                );
+                            }
+                        }
                     } else if let Some(field) = modal
                         .key
                         .strip_prefix("ssh-field:")
@@ -7958,6 +9068,12 @@ impl App {
             ConfirmAction::SshApplyForce => {
                 self.ssh_view.apply_force = true;
                 self.start_ssh_apply();
+            }
+            ConfirmAction::PackagesUpgradeAll => {
+                self.spawn_packages_action(PackagesAction::UpgradeAll);
+            }
+            ConfirmAction::PackagesRemove { name } => {
+                self.spawn_packages_action(PackagesAction::Remove(name));
             }
             ConfirmAction::PortAllow => {
                 if let Some(port) = self.selected_listen_port() {
@@ -8959,6 +10075,8 @@ impl App {
             ToolKind::Users => self.key_users(key),
             ToolKind::Stacks => self.key_containers(key),
             ToolKind::Fail2ban => self.key_fail2ban(key),
+            ToolKind::Packages => self.key_packages(key),
+            ToolKind::Kernel => self.key_kernel(key),
             ToolKind::Storage => self.key_storage(key),
             ToolKind::DnsHosts => self.key_dns_hosts(key),
             ToolKind::Proxy => self.key_proxy(key),
@@ -9012,6 +10130,40 @@ impl App {
             ToolKind::Users => self.refresh_users(),
             ToolKind::Stacks => self.refresh_stacks(),
             ToolKind::Fail2ban => self.refresh_fail2ban(),
+            ToolKind::Packages => match self.packages_sub {
+                0 => {
+                    if !self.packages.updates_loaded {
+                        self.refresh_packages_updates();
+                    }
+                }
+                1 => {
+                    if !self.packages.installed_loaded {
+                        self.refresh_packages_installed();
+                    }
+                }
+                _ => {
+                    if !self.packages.repos_loaded {
+                        self.refresh_packages_repos();
+                    }
+                }
+            },
+            ToolKind::Kernel => match self.kernel_sub {
+                0 => {
+                    if !self.kernel.sysctl_loaded {
+                        self.refresh_kernel_sysctl();
+                    }
+                }
+                1 => {
+                    if !self.kernel.modules_loaded {
+                        self.refresh_kernel_modules();
+                    }
+                }
+                _ => {
+                    if !self.kernel.limits_loaded {
+                        self.refresh_kernel_limits();
+                    }
+                }
+            },
             ToolKind::Storage => self.refresh_storage(),
             ToolKind::DnsHosts => self.refresh_dns_hosts(),
             ToolKind::Proxy => self.refresh_proxy_view(),
@@ -10168,6 +11320,8 @@ impl App {
                     Section::State => self.state_sub,
                     Section::Containers => self.containers_sub,
                     Section::Cron => self.cron_sub,
+                    Section::Packages => self.packages_sub,
+                    Section::Kernel => self.kernel_sub,
                     Section::Ssh => self.ssh_sub,
                     _ => 0,
                 }

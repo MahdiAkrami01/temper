@@ -678,6 +678,14 @@ pub fn apply_ssh_config(
         crate::modules::ssh::current_port()
     };
     let content = cfg.render();
+    // Arm the rollback guard BEFORE writing any drop-in so its snapshot
+    // captures the OLD configuration, never the newly written one.
+    if !ctx.dry_run {
+        if let Err(e) = crate::modules::ssh::arm_guard_for(ctx, &old_port) {
+            record_audit(false, format!("could not arm rollback guard: {}", e));
+            return Err(anyhow!("could not arm SSH rollback guard: {}", e));
+        }
+    }
     ctx.write_config_file(DROPIN_PATH, 0o600, &content);
     let socket_unit = socket_uses_dropin();
     if socket_unit {
@@ -700,6 +708,8 @@ pub fn apply_ssh_config(
     let bin = sshd_bin();
     if bin.is_empty() {
         ctx.restore_from_backup(DROPIN_PATH);
+        ctx.restore_from_backup(LISTEN_DROPIN);
+        let _ = crate::modules::ssh::confirm_guard(ctx);
         record_audit(false, "sshd binary not found".into());
         return Err(anyhow!("sshd binary not found"));
     }
@@ -721,20 +731,9 @@ pub fn apply_ssh_config(
             .unwrap_or_else(|| "sshd -t failed to run".into());
         ctx.restore_from_backup(DROPIN_PATH);
         ctx.restore_from_backup(LISTEN_DROPIN);
+        let _ = crate::modules::ssh::confirm_guard(ctx);
         record_audit(false, format!("sshd -t failed: {}", detail));
         return Err(anyhow!("sshd -t failed: {}", detail));
-    }
-    let arm = if !socket_unit {
-        crate::modules::ssh::arm_guard_for(ctx, &old_port)
-    } else {
-        // Arm before restarting either unit so a lockout can auto-roll back.
-        crate::modules::ssh::arm_guard_for(ctx, &old_port)
-    };
-    if let Err(e) = arm {
-        ctx.restore_from_backup(DROPIN_PATH);
-        ctx.restore_from_backup(LISTEN_DROPIN);
-        record_audit(false, format!("could not arm rollback guard: {}", e));
-        return Err(anyhow!("could not arm SSH rollback guard: {}", e));
     }
     let reload_result = if socket_unit {
         ctx.run_cmd(
@@ -853,6 +852,40 @@ persourcepenaltyexemptlist 203.0.113.5
         assert!(cfg.validate().is_err());
         cfg.per_source_penalty_exempt_list = "203.0.113.0/24 2001:db8::1".into();
         assert!(cfg.validate().is_ok());
+    }
+
+    #[test]
+    fn apply_validation_fails_first_and_guard_arms_before_writes() {
+        // Invalid configuration is rejected before any file or guard action.
+        let mut ctx = Ctx::new(crate::config::Settings::default(), false, true, false);
+        let bad = SshConfig {
+            port: "99999".into(),
+            ..Default::default()
+        };
+        assert!(apply_ssh_config(&mut ctx, &bad, true, false).is_err());
+        // Dry-run succeeds without arming the rollback guard or writing files.
+        let good = SshConfig::default();
+        assert!(apply_ssh_config(&mut ctx, &good, true, false).is_ok());
+        assert!(!crate::modules::ssh::guard_active());
+        // Ordering invariants: guard snapshot precedes drop-in writes, and
+        // failures after arming restore backups then confirm/disarm the guard.
+        let src = include_str!("sshcfg.rs");
+        let arm = src.find("arm_guard_for(ctx, &old_port)").unwrap();
+        let write_dropin = src.find("write_config_file(DROPIN_PATH").unwrap();
+        assert!(arm < write_dropin, "guard must arm before drop-in write");
+        let fail_branch = src[write_dropin..]
+            .find("sshd -t failed: {}")
+            .map(|pos| pos + write_dropin)
+            .expect("sshd -t failure branch");
+        let restore = src[..fail_branch]
+            .rfind("restore_from_backup(DROPIN_PATH)")
+            .unwrap();
+        let confirm = src[..fail_branch].rfind("confirm_guard(ctx)").unwrap();
+        assert!(
+            restore < confirm,
+            "rollback must restore backups before disarming the guard"
+        );
+        assert!(fail_branch < src.len());
     }
 
     #[test]

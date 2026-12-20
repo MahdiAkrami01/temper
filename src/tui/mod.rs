@@ -1293,6 +1293,137 @@ mod tests {
     }
 
     #[test]
+    fn packages_and_kernel_render_without_ellipsis_on_all_subtabs() {
+        let mut app = test_app();
+        app.switch_section(app::Section::Packages);
+        app.packages.updates_loaded = true;
+        app.packages.updates = vec![
+            crate::packages::UpdatePkg {
+                name: "curl".into(),
+                current: "8.5.0-1".into(),
+                candidate: "8.5.0-2".into(),
+                repo: "noble-updates".into(),
+                security: false,
+            },
+            crate::packages::UpdatePkg {
+                name: "openssl".into(),
+                current: "3.0.2-1".into(),
+                candidate: "3.0.2-2".into(),
+                repo: "noble-security".into(),
+                security: true,
+            },
+        ];
+        app.packages.update_last_selected = None;
+        let text = frame_text(&mut app, 110, 30);
+        assert!(text.contains("Updates (2)"), "{text}");
+        assert!(text.contains("curl"), "{text}");
+        assert!(text.contains("[SECURITY]"), "{text}");
+        assert!(text.contains("[U] Upgrade All"), "{text}");
+        assert!(!text.contains('…'), "{text}");
+
+        app.set_active_sub(1);
+        app.packages.installed_loaded = true;
+        app.packages.installed = vec![crate::packages::InstalledPkg {
+            name: "nginx".into(),
+            version: "1.24.0-1".into(),
+            arch: "amd64".into(),
+            summary: "small, powerful, scalable web/proxy server".into(),
+        }];
+        app.packages.installed_last_selected = None;
+        let text = frame_text(&mut app, 110, 30);
+        assert!(text.contains("Installed (1)"), "{text}");
+        assert!(text.contains("nginx"), "{text}");
+        assert!(text.contains("[x] Remove"), "{text}");
+        assert!(!text.contains('…'), "{text}");
+
+        app.set_active_sub(2);
+        app.packages.repos_loaded = true;
+        app.packages.repos = vec![crate::packages::RepoEntry {
+            source: "/etc/apt/sources.list".into(),
+            kind: "deb".into(),
+            name: "https://deb.debian.org/debian noble".into(),
+            detail: "main contrib".into(),
+            enabled: true,
+        }];
+        let text = frame_text(&mut app, 110, 30);
+        assert!(text.contains("Repositories (1)"), "{text}");
+        assert!(text.contains("[enabled]"), "{text}");
+        assert!(!text.contains('…'), "{text}");
+
+        app.switch_section(app::Section::Kernel);
+        app.kernel.sysctl_loaded = true;
+        app.kernel.sysctl = vec![
+            crate::kernel::SysctlRow {
+                key: "net.ipv4.tcp_congestion_control".into(),
+                value: "bbr".into(),
+                persisted: "bbr".into(),
+            },
+            crate::kernel::SysctlRow {
+                key: "vm.swappiness".into(),
+                value: "60".into(),
+                persisted: "10".into(),
+            },
+        ];
+        app.kernel.sysctl_last_selected = None;
+        let text = frame_text(&mut app, 110, 30);
+        assert!(text.contains("Sysctl (2)"), "{text}");
+        assert!(text.contains("net.ipv4.tcp_congestion_control"), "{text}");
+        assert!(text.contains("(persisted: 10)"), "{text}");
+        assert!(text.contains("[Enter] Edit"), "{text}");
+        assert!(!text.contains('…'), "{text}");
+
+        app.set_active_sub(1);
+        app.kernel.modules_loaded = true;
+        app.kernel.modules = vec![crate::kernel::ModuleRow {
+            name: "overlay".into(),
+            size: 212992,
+            used_by: "-".into(),
+        }];
+        app.kernel.modules_last_selected = None;
+        let text = frame_text(&mut app, 110, 30);
+        assert!(text.contains("Modules (1)"), "{text}");
+        assert!(text.contains("overlay"), "{text}");
+        assert!(text.contains("[l] Load module"), "{text}");
+        assert!(!text.contains('…'), "{text}");
+
+        app.set_active_sub(2);
+        app.kernel.limits_loaded = true;
+        app.kernel.limits = Some(crate::kernel::LimitsSnapshot {
+            tuned: "virtual-guest".into(),
+            osrelease: "6.6.0-test".into(),
+            cmdline: "BOOT_IMAGE=/vmlinuz".into(),
+            limits: vec![(
+                "* soft nofile".into(),
+                "65535  (/etc/security/limits.conf)".into(),
+            )],
+        });
+        let text = frame_text(&mut app, 110, 30);
+        assert!(text.contains("Limits"), "{text}");
+        assert!(text.contains("Kernel release"), "{text}");
+        assert!(text.contains("virtual-guest"), "{text}");
+        assert!(text.contains("* soft nofile"), "{text}");
+        assert!(!text.contains('…'), "{text}");
+    }
+
+    #[test]
+    fn packages_installed_filter_swallows_global_keys_and_esc_clears() {
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+        let mut app = test_app();
+        app.switch_section(app::Section::Packages);
+        app.set_active_sub(1);
+        app.packages.filter_editing = true;
+        app.handle_key(KeyEvent::new(KeyCode::Char('q'), KeyModifiers::NONE));
+        assert!(!app.should_quit);
+        assert_eq!(app.packages.filter.value(), "q");
+        app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        assert!(app.packages.filter.value().is_empty());
+        assert!(!app.packages.filter_editing);
+        // A second Esc (with the filter empty) walks back to the sidebar.
+        app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        assert_eq!(app.nav_focus, app::NavFocus::Sidebar);
+    }
+
+    #[test]
     fn revert_action_bar_sits_inside_the_border_without_space_toggle() {
         let mut app = test_app();
         app.switch_section(app::Section::Revert);

@@ -1,0 +1,389 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+use crate::tui::app::App;
+use crate::tui::hitmap::{HitAction, ScrollArea};
+use crate::tui::theme;
+use crate::tui::widgets::{
+    padded_inner, render_action_bar, value_lines, value_lines_selected, wrap_text,
+};
+use ratatui::layout::{Constraint, Layout, Rect};
+use ratatui::text::{Line, Span};
+use ratatui::widgets::{Block, Borders, Paragraph};
+use ratatui::Frame;
+
+fn frame_block(title: &str, app: &App) -> Block<'static> {
+    Block::default()
+        .borders(Borders::ALL)
+        .border_style(app.content_border())
+        .style(theme::base())
+        .title(Span::styled(
+            format!(" {} ", title),
+            crate::tui::theme::accent(),
+        ))
+}
+
+fn message_lines(app: &App, width: usize) -> (Vec<Line<'static>>, u16) {
+    let lines: Vec<Line<'static>> = app
+        .kernel
+        .message
+        .as_deref()
+        .map(|msg| {
+            wrap_text(msg, width)
+                .into_iter()
+                .take(3)
+                .map(|part| Line::from(Span::styled(part, theme::ok())))
+                .collect()
+        })
+        .unwrap_or_default();
+    let h = lines.len() as u16;
+    (lines, h)
+}
+
+fn build_spans(visual: &[(Option<usize>, Line)]) -> Vec<(usize, usize, usize)> {
+    let mut spans: Vec<(usize, usize, usize)> = Vec::new();
+    for (pos, (idx, _)) in visual.iter().enumerate() {
+        let Some(idx) = idx else { continue };
+        match spans.last_mut() {
+            Some(last) if last.0 == *idx => last.2 += 1,
+            _ => spans.push((*idx, pos, 1)),
+        }
+    }
+    spans
+}
+
+fn selection_offset(
+    spans: &[(usize, usize, usize)],
+    selected: usize,
+    scroll: usize,
+    view_rows: usize,
+    max_scroll: usize,
+) -> usize {
+    let mut s = scroll;
+    if let Some((_, sel_start, sel_h)) = spans.iter().find(|(idx, _, _)| *idx == selected) {
+        if *sel_start < s {
+            s = *sel_start;
+        } else if *sel_start + *sel_h > s + view_rows {
+            s = (*sel_start + *sel_h).saturating_sub(view_rows);
+        }
+    }
+    s.min(max_scroll)
+}
+
+fn register_rows(
+    app: &mut App,
+    rows_area: Rect,
+    spans: &[(usize, usize, usize)],
+    offset: usize,
+    view_rows: usize,
+    make: impl Fn(usize) -> HitAction,
+) {
+    for (idx, entry_start, h) in spans {
+        let from = (*entry_start).max(offset);
+        let to = (*entry_start + *h).min(offset + view_rows);
+        if from < to {
+            app.hitmap.add(
+                Rect::new(
+                    rows_area.x,
+                    rows_area.y + (from - offset) as u16,
+                    rows_area.width,
+                    (to - from) as u16,
+                ),
+                make(*idx),
+            );
+        }
+    }
+}
+
+fn format_size(bytes: u64) -> String {
+    if bytes >= 1024 * 1024 {
+        format!("{:.1}M", bytes as f64 / (1024.0 * 1024.0))
+    } else if bytes >= 1024 {
+        format!("{}K", bytes / 1024)
+    } else {
+        format!("{}B", bytes)
+    }
+}
+
+fn filter_bar(app: &App) -> Vec<Line<'static>> {
+    let active = app.kernel.filter_editing || !app.kernel.filter.value().is_empty();
+    if !active {
+        return Vec::new();
+    }
+    let label = if app.kernel.filter_editing {
+        "Filter (editing): "
+    } else {
+        "Filter: "
+    };
+    vec![Line::from(vec![
+        Span::styled(label, theme::accent()),
+        Span::styled(app.kernel.filter.value().to_string(), theme::bold()),
+    ])]
+}
+
+fn render_sysctl(frame: &mut Frame, area: Rect, app: &mut App) {
+    let rows = app.sysctl_rows();
+    let block = frame_block(&format!("Sysctl ({})", rows.len()), app);
+    let inner = padded_inner(&block, area);
+    frame.render_widget(block, area);
+    if inner.width == 0 || inner.height == 0 {
+        return;
+    }
+    let width = inner.width as usize;
+    let filter_lines = filter_bar(app);
+    let (msg_lines, msg_h) = message_lines(app, width);
+    let filter_h = filter_lines.len() as u16;
+    let chunks = Layout::vertical([
+        Constraint::Length(filter_h),
+        Constraint::Min(0),
+        Constraint::Length(msg_h),
+        Constraint::Length(1),
+    ])
+    .split(inner);
+    if filter_h > 0 {
+        frame.render_widget(Paragraph::new(filter_lines).style(theme::base()), chunks[0]);
+    }
+    let body = chunks[1];
+    let mut visual: Vec<(Option<usize>, Line)> = Vec::new();
+    if rows.is_empty() {
+        let text = if !app.kernel.sysctl_loaded && app.kernel.sysctl_rx.is_some() {
+            "Reading kernel sysctl values"
+        } else if !app.kernel.filter.value().trim().is_empty() {
+            "No matching sysctl keys."
+        } else {
+            "No sysctl values loaded."
+        };
+        visual.push((None, Line::from(Span::styled(text, theme::muted()))));
+    } else {
+        let selected = app.kernel.sysctl_selected.min(rows.len().saturating_sub(1));
+        for (idx, row) in rows.iter().enumerate() {
+            let value = row.display_value();
+            let lines = if idx == selected {
+                value_lines_selected(&row.key, &value, width)
+            } else {
+                value_lines(&row.key, &value, width)
+            };
+            visual.extend(lines.into_iter().map(|line| (Some(idx), line)));
+        }
+    }
+    let spans = build_spans(&visual);
+    let view_rows = body.height as usize;
+    let max_scroll = visual.len().saturating_sub(view_rows);
+    let selected = app.kernel.sysctl_selected.min(rows.len().saturating_sub(1));
+    if !rows.is_empty() && app.kernel.sysctl_last_selected != Some(selected) {
+        app.kernel.sysctl_scroll = selection_offset(
+            &spans,
+            selected,
+            app.kernel.sysctl_scroll,
+            view_rows,
+            max_scroll,
+        );
+        app.kernel.sysctl_last_selected = Some(selected);
+    }
+    app.kernel.sysctl_scroll = app.kernel.sysctl_scroll.min(max_scroll);
+    let offset = app.kernel.sysctl_scroll;
+    app.scroll_max.insert(ScrollArea::KernelSysctl, max_scroll);
+    app.hitmap.add_scroll(body, ScrollArea::KernelSysctl);
+    register_rows(app, body, &spans, offset, view_rows, HitAction::SysctlRow);
+    let lines: Vec<Line> = visual
+        .into_iter()
+        .skip(offset)
+        .take(view_rows)
+        .map(|(_, line)| line)
+        .collect();
+    frame.render_widget(Paragraph::new(lines).style(theme::base()), body);
+    if msg_h > 0 {
+        frame.render_widget(Paragraph::new(msg_lines).style(theme::base()), chunks[2]);
+    }
+    render_action_bar(
+        frame,
+        chunks[3],
+        app,
+        &[
+            ("[Enter] Edit", "Enter"),
+            ("[a] Add key", "a"),
+            ("[r] Refresh", "r"),
+        ],
+    );
+}
+
+fn render_modules(frame: &mut Frame, area: Rect, app: &mut App) {
+    let rows = app.module_rows();
+    let block = frame_block(&format!("Modules ({})", rows.len()), app);
+    let inner = padded_inner(&block, area);
+    frame.render_widget(block, area);
+    if inner.width == 0 || inner.height == 0 {
+        return;
+    }
+    let width = inner.width as usize;
+    let filter_lines = filter_bar(app);
+    let (msg_lines, msg_h) = message_lines(app, width);
+    let filter_h = filter_lines.len() as u16;
+    let chunks = Layout::vertical([
+        Constraint::Length(filter_h),
+        Constraint::Min(0),
+        Constraint::Length(msg_h),
+        Constraint::Length(1),
+    ])
+    .split(inner);
+    if filter_h > 0 {
+        frame.render_widget(Paragraph::new(filter_lines).style(theme::base()), chunks[0]);
+    }
+    let body = chunks[1];
+    let mut visual: Vec<(Option<usize>, Line)> = Vec::new();
+    if rows.is_empty() {
+        let text = if !app.kernel.modules_loaded && app.kernel.modules_rx.is_some() {
+            "Reading loaded kernel modules"
+        } else if !app.kernel.filter.value().trim().is_empty() {
+            "No matching modules."
+        } else {
+            "No loaded kernel modules."
+        };
+        visual.push((None, Line::from(Span::styled(text, theme::muted()))));
+    } else {
+        let selected = app
+            .kernel
+            .modules_selected
+            .min(rows.len().saturating_sub(1));
+        for (idx, module) in rows.iter().enumerate() {
+            let value = format!(
+                "size {}  used_by {}",
+                format_size(module.size),
+                module.used_by
+            );
+            let lines = if idx == selected {
+                value_lines_selected(&module.name, &value, width)
+            } else {
+                value_lines(&module.name, &value, width)
+            };
+            visual.extend(lines.into_iter().map(|line| (Some(idx), line)));
+        }
+    }
+    let spans = build_spans(&visual);
+    let view_rows = body.height as usize;
+    let max_scroll = visual.len().saturating_sub(view_rows);
+    let selected = app
+        .kernel
+        .modules_selected
+        .min(rows.len().saturating_sub(1));
+    if !rows.is_empty() && app.kernel.modules_last_selected != Some(selected) {
+        app.kernel.modules_scroll = selection_offset(
+            &spans,
+            selected,
+            app.kernel.modules_scroll,
+            view_rows,
+            max_scroll,
+        );
+        app.kernel.modules_last_selected = Some(selected);
+    }
+    app.kernel.modules_scroll = app.kernel.modules_scroll.min(max_scroll);
+    let offset = app.kernel.modules_scroll;
+    app.scroll_max.insert(ScrollArea::KernelModules, max_scroll);
+    app.hitmap.add_scroll(body, ScrollArea::KernelModules);
+    register_rows(
+        app,
+        body,
+        &spans,
+        offset,
+        view_rows,
+        HitAction::KernelModuleRow,
+    );
+    let lines: Vec<Line> = visual
+        .into_iter()
+        .skip(offset)
+        .take(view_rows)
+        .map(|(_, line)| line)
+        .collect();
+    frame.render_widget(Paragraph::new(lines).style(theme::base()), body);
+    if msg_h > 0 {
+        frame.render_widget(Paragraph::new(msg_lines).style(theme::base()), chunks[2]);
+    }
+    render_action_bar(
+        frame,
+        chunks[3],
+        app,
+        &[("[l] Load module", "l"), ("[r] Refresh", "r")],
+    );
+}
+
+fn limits_lines(app: &App, width: usize) -> Vec<Line<'static>> {
+    let mut lines: Vec<Line> = Vec::new();
+    let Some(snapshot) = app.kernel.limits.as_ref() else {
+        lines.push(Line::from(Span::styled(
+            if app.kernel.limits_rx.is_some() {
+                "Reading limits and tuned profile"
+            } else {
+                "No limits loaded."
+            },
+            theme::muted(),
+        )));
+        return lines;
+    };
+    lines.push(Line::from(Span::styled("Kernel", theme::accent())));
+    let osrelease = if snapshot.osrelease.is_empty() {
+        "unknown"
+    } else {
+        snapshot.osrelease.as_str()
+    };
+    lines.extend(value_lines("Kernel release", osrelease, width));
+    let cmdline = if snapshot.cmdline.is_empty() {
+        "(empty)"
+    } else {
+        snapshot.cmdline.as_str()
+    };
+    lines.extend(value_lines("Kernel cmdline", cmdline, width));
+    lines.push(Line::from(""));
+    lines.push(Line::from(Span::styled("Tuned", theme::accent())));
+    lines.extend(value_lines("Active profile", &snapshot.tuned, width));
+    lines.push(Line::from(""));
+    lines.push(Line::from(Span::styled("Limits", theme::accent())));
+    if snapshot.limits.is_empty() {
+        lines.push(Line::from(Span::styled(
+            "No limits configured.",
+            theme::muted(),
+        )));
+    } else {
+        for (label, value) in &snapshot.limits {
+            lines.extend(value_lines(label, value, width));
+        }
+    }
+    lines
+}
+
+fn render_limits(frame: &mut Frame, area: Rect, app: &mut App) {
+    let block = frame_block("Limits", app);
+    let inner = padded_inner(&block, area);
+    frame.render_widget(block, area);
+    if inner.width == 0 || inner.height == 0 {
+        return;
+    }
+    let width = inner.width as usize;
+    let (msg_lines, msg_h) = message_lines(app, width);
+    let chunks = Layout::vertical([
+        Constraint::Min(0),
+        Constraint::Length(msg_h),
+        Constraint::Length(1),
+    ])
+    .split(inner);
+    let body = chunks[0];
+    let lines = limits_lines(app, width);
+    let view_rows = body.height as usize;
+    let max_scroll = lines.len().saturating_sub(view_rows);
+    app.kernel.limits_scroll = app.kernel.limits_scroll.min(max_scroll);
+    let offset = app.kernel.limits_scroll;
+    app.scroll_max.insert(ScrollArea::KernelLimits, max_scroll);
+    app.hitmap.add_scroll(body, ScrollArea::KernelLimits);
+    let shown: Vec<Line> = lines.into_iter().skip(offset).take(view_rows).collect();
+    frame.render_widget(Paragraph::new(shown).style(theme::base()), body);
+    if msg_h > 0 {
+        frame.render_widget(Paragraph::new(msg_lines).style(theme::base()), chunks[1]);
+    }
+    render_action_bar(frame, chunks[2], app, &[("[r] Refresh", "r")]);
+}
+
+pub fn render(frame: &mut Frame, area: Rect, app: &mut App) {
+    match app.kernel_sub {
+        0 => render_sysctl(frame, area, app),
+        1 => render_modules(frame, area, app),
+        _ => render_limits(frame, area, app),
+    }
+}

@@ -445,6 +445,8 @@ fn subtab_specs(app: &App) -> Vec<SubTab> {
         Section::Storage => (&["Disks", "Swap", "Cleanup"], app.storage_sub),
         Section::Cron => (&["Cron", "Timers"], app.cron_sub),
         Section::Containers => (&["Stacks", "Containers", "Runtime"], app.containers_sub),
+        Section::Packages => (&["Updates", "Installed", "Repos"], app.packages_sub),
+        Section::Kernel => (&["Sysctl", "Modules", "Limits"], app.kernel_sub),
         Section::Ports => (&["Listening", "Connections"], app.ports_sub),
         Section::DnsHosts => (&["DNS", "Hosts"], app.dns_sub),
         Section::Ssh => (&["Config", "Logins"], app.ssh_sub),
@@ -1257,12 +1259,16 @@ fn render_help(frame: &mut Frame, area: Rect, app: &mut App, modal: &crate::tui:
         "SIDEBAR VIEWS / ABOUT",
         "  Sidebar: F2 focuses; ↑↓ move, Space/←/→ collapse or expand, Enter opens",
         "  MONITOR: Dashboard, Diagnostics (Health|Triage|Hardware), Processes, Logs",
-        "  SYSTEM: Host, Storage (Disks|Swap|Cleanup), Services, Cron (Cron|Timers), Containers",
+        "  SYSTEM: Host, Packages (Updates|Installed|Repos), Storage (Disks|Swap|Cleanup), Services, Cron (Cron|Timers), Containers (Stacks|Containers|Runtime), Kernel (Sysctl|Modules|Limits)",
         "  NETWORK: Interfaces, Ports (Listening|Connections), DNS & Hosts, Proxy, VPN",
         "  SECURITY: Firewall, Fail2ban, SSH (Config|Logins), Users, Certs, Audit",
         "  TEMPER: Setup, Presets (export/import), Revert, State (Config|Manifest|Activity)",
         "  Processes: ↑↓/PgUp/PgDn select, / filter, o sort, k Term, K Kill, h HUP, n Renice, r refresh",
         "  Host: ↑↓ select, Space/Enter edit, s sync clock, r refresh",
+        "  Packages: ←/→ Updates|Installed|Repos; Updates: u upgrade, U upgrade all, i install, r refresh cache",
+        "  Installed: / filter, i install, x remove, r refresh | Repos: ↑↓/PgUp/PgDn scroll, r refresh",
+        "  Kernel: ←/→ Sysctl|Modules|Limits; Sysctl: / filter, Enter edit, a add key, r refresh",
+        "  Modules: / filter, l load module, r refresh | Limits: ↑↓/PgUp/PgDn scroll, r refresh",
         "  Storage: ←/→ sub-tabs, ↑↓/PgUp/PgDn scroll; Cleanup uses Space/a/n/Enter/r",
         "  Cron: ←/→ Cron|Timers; Cron: a new, e edit, t toggle, R run now, x delete, r refresh",
         "  Timers: s start/stop, e enable/disable, R trigger, r refresh",
@@ -2422,6 +2428,8 @@ mod tests {
             Section::DnsHosts,
             Section::State,
             Section::Containers,
+            Section::Packages,
+            Section::Kernel,
             Section::Ssh,
         ] {
             app.switch_section(section);
@@ -2429,6 +2437,45 @@ mod tests {
         }
         app.switch_section(Section::Interfaces);
         assert_eq!(subtabs_height(&app), 0);
+    }
+
+    #[test]
+    fn packages_and_kernel_sit_in_system_with_three_subtabs() {
+        let mut app = test_app();
+        let system = crate::tui::app::SIDEBAR_GROUPS
+            .iter()
+            .find(|(title, _)| *title == "SYSTEM")
+            .unwrap()
+            .1;
+        let host_pos = system.iter().position(|s| *s == Section::Host).unwrap();
+        let pk_pos = system.iter().position(|s| *s == Section::Packages).unwrap();
+        assert_eq!(pk_pos, host_pos + 1);
+        let ctr_pos = system
+            .iter()
+            .position(|s| *s == Section::Containers)
+            .unwrap();
+        let kn_pos = system.iter().position(|s| *s == Section::Kernel).unwrap();
+        assert_eq!(kn_pos, ctr_pos + 1);
+        for section in [Section::Packages, Section::Kernel] {
+            assert!(display_width(section.title()) <= 11, "{:?}", section);
+            assert_eq!(section.group(), "SYSTEM", "{:?}", section);
+        }
+        assert_eq!(Section::Packages.short(), "Pk");
+        assert_eq!(Section::Kernel.short(), "Kn");
+        app.switch_section(Section::Packages);
+        assert_eq!(subtabs_height(&app), 3);
+        let labels: Vec<String> = subtab_specs(&app)
+            .into_iter()
+            .map(|spec| spec.label)
+            .collect();
+        assert_eq!(labels, vec!["Updates", "Installed", "Repos"]);
+        app.switch_section(Section::Kernel);
+        assert_eq!(subtabs_height(&app), 3);
+        let labels: Vec<String> = subtab_specs(&app)
+            .into_iter()
+            .map(|spec| spec.label)
+            .collect();
+        assert_eq!(labels, vec!["Sysctl", "Modules", "Limits"]);
     }
 
     #[test]

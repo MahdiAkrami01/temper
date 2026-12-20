@@ -450,6 +450,8 @@ pub fn render(frame: &mut Frame, area: Rect, app: &mut App) {
         Some(ToolKind::Users) => crate::tui::views::users::render(frame, area, app),
         Some(ToolKind::Stacks) => crate::tui::views::containers::render(frame, area, app),
         Some(ToolKind::Fail2ban) => crate::tui::views::fail2ban::render(frame, area, app),
+        Some(ToolKind::Packages) => crate::tui::views::packages::render(frame, area, app),
+        Some(ToolKind::Kernel) => crate::tui::views::kernel::render(frame, area, app),
         Some(ToolKind::Vpn) => crate::tui::views::vpn::render(frame, area, app),
         Some(ToolKind::Storage) => crate::tui::views::storage::render(frame, area, app),
         Some(ToolKind::DnsHosts) => crate::tui::views::dns_hosts::render(frame, area, app),
