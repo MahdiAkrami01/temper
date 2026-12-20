@@ -10,6 +10,16 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Paragraph};
 use ratatui::Frame;
 
+fn redact(url: &str) -> String {
+    if let Some(scheme) = url.find("://") {
+        let rest = &url[scheme + 3..];
+        if let Some(at) = rest.find('@') {
+            return format!("{}://***@{}", &url[..scheme], &rest[at + 1..]);
+        }
+    }
+    url.to_string()
+}
+
 pub fn render(frame: &mut Frame, area: Rect, app: &mut App) {
     let block = Block::default()
         .borders(Borders::ALL)
@@ -25,6 +35,7 @@ pub fn render(frame: &mut Frame, area: Rect, app: &mut App) {
     let width = inner.width as usize;
     let on = is_truthy(&app.settings.proxy_enabled);
     let mut lines: Vec<Line> = Vec::new();
+    let detected = redact(&app.proxy_view.detected);
     lines.extend(value_lines(
         "Status",
         &format!(
@@ -33,7 +44,7 @@ pub fn render(frame: &mut Frame, area: Rect, app: &mut App) {
             if app.proxy_view.detected.is_empty() {
                 "none"
             } else {
-                &app.proxy_view.detected
+                &detected
             }
         ),
         width,

@@ -26,7 +26,32 @@ pub fn collect_storage() -> (Vec<String>, Vec<String>) {
     disks.push("Mounted filesystems".to_string());
     if let Ok(out) = Command::new("df").arg("-PTh").output() {
         for line in String::from_utf8_lossy(&out.stdout).lines().skip(1) {
-            disks.push(line.to_string());
+            let cols: Vec<&str> = line.split_whitespace().collect();
+            if cols.len() > 1
+                && matches!(
+                    cols[1],
+                    "tmpfs"
+                        | "devtmpfs"
+                        | "overlay"
+                        | "squashfs"
+                        | "proc"
+                        | "sysfs"
+                        | "cgroup"
+                        | "cgroup2"
+                        | "efivarfs"
+                        | "autofs"
+                        | "devpts"
+                        | "fusectl"
+                        | "pstore"
+                        | "bpf"
+                        | "tracefs"
+                        | "debugfs"
+                        | "securityfs"
+                )
+            {
+                continue;
+            }
+            disks.push(line.replace('\t', " "));
         }
     }
     disks.push("Inode usage".to_string());
@@ -44,8 +69,27 @@ pub fn collect_storage() -> (Vec<String>, Vec<String>) {
     swap.push(live.swap_title());
     swap.push("Active swap devices".to_string());
     if let Ok(text) = std::fs::read_to_string("/proc/swaps") {
-        for line in text.lines() {
-            swap.push(line.to_string());
+        for line in text.lines().skip(1) {
+            let cols: Vec<&str> = line.split_whitespace().collect();
+            if cols.len() >= 5 {
+                let fmt = |kb: u64| {
+                    if kb >= 1_048_576 {
+                        format!("{:.1} GiB", kb as f64 / 1_048_576.0)
+                    } else {
+                        format!("{:.0} MiB", kb as f64 / 1024.0)
+                    }
+                };
+                let size = cols[2].parse::<u64>().unwrap_or(0);
+                let used = cols[3].parse::<u64>().unwrap_or(0);
+                swap.push(format!(
+                    "{:<22} {:<8} {:>10} {:>10} {:>4}",
+                    cols[0],
+                    cols[1],
+                    fmt(size),
+                    fmt(used),
+                    cols[4]
+                ));
+            }
         }
     }
     swap.push("ZRAM & kernel".to_string());
@@ -54,7 +98,7 @@ pub fn collect_storage() -> (Vec<String>, Vec<String>) {
         .output()
     {
         for line in String::from_utf8_lossy(&out.stdout).lines() {
-            swap.push(format!("zram: {}", line.trim()));
+            swap.push(format!("zram: {}", line.trim().replace('\t', " ")));
         }
     } else if let Ok(bytes) = std::fs::read_to_string("/sys/block/zram0/disksize") {
         if let Ok(bytes) = bytes.trim().parse::<u64>() {
