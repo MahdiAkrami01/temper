@@ -193,11 +193,11 @@ fn render_updates(frame: &mut Frame, area: Rect, app: &mut App) {
         app,
         &[
             ("[u] Upgrade", "u"),
-            ("[U] Upgrade All", "U"),
+            ("[U] All", "U"),
             ("[a] Install", "a"),
             ("[s] Search", "s"),
             ("[v] Info", "v"),
-            ("[r] Refresh Cache", "r"),
+            ("[r] Refresh", "r"),
         ],
     );
 }
@@ -318,7 +318,7 @@ fn render_installed(frame: &mut Frame, area: Rect, app: &mut App) {
             (if held { "[h] Unhold" } else { "[h] Hold" }, "h"),
             ("[v] Info", "v"),
             ("[s] Search", "s"),
-            ("[x] Remove", "x"),
+            ("[x] Del", "x"),
             ("[r] Refresh", "r"),
         ],
     );

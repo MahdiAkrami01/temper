@@ -138,9 +138,9 @@ Views:
   and active login sessions. Actions cover password (stdin only),
   lock/unlock, shell, SSH keys, groups, sudo policy, delete, create and
   toggle linger (`loginctl enable-linger`/`disable-linger`).
-- Every column-header table (`Services`, `Ports`, `Firewall`, `Audit`,
-  `Packages`, `Kernel`) is clickable: clicking a column sorts by it with its
-  natural direction and clicking the active column flips `▲/▼`.
+- Every column-header table (`Services`, `Ports`, `Firewall`, `Audit`) is
+  clickable: clicking a column sorts by it with its natural direction and
+  clicking the active column flips `▲/▼`.
 - `Services`: `/` filters inline (swallowing global keys; `Esc` clears it),
   `f` cycles the state filter (`All | Active | Failed | Inactive`);
   `↑/↓`/`PgUp`/`PgDn`/`Home`/`End` select; `s` starts or stops, `e` enables or

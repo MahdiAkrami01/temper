@@ -244,6 +244,16 @@ fn capture(program: &str, args: &[&str]) -> Option<String> {
         .map(|o| String::from_utf8_lossy(&o.stdout).to_string())
 }
 
+/// Like `capture`, but only for successful commands with non-empty output.
+fn capture_checked(program: &str, args: &[&str]) -> Option<String> {
+    let out = Command::new(program).args(args).output().ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&out.stdout).to_string();
+    (!text.trim().is_empty()).then_some(text)
+}
+
 fn mgr_for_env(ctx: &Ctx) -> Option<&'static str> {
     match ctx.env.pkg_mgr.as_str() {
         "apt" => Some("apt"),
@@ -287,18 +297,6 @@ pub fn parse_apt_holds(text: &str) -> BTreeSet<String> {
         .collect()
 }
 
-fn strip_dnf_arch(name: &str) -> &str {
-    const ARCHES: &[&str] = &[
-        "x86_64", "aarch64", "noarch", "i686", "i386", "armv7hl", "ppc64le", "s390x",
-    ];
-    for arch in ARCHES {
-        if let Some(rest) = name.strip_suffix(&format!(".{}", arch)) {
-            return rest;
-        }
-    }
-    name
-}
-
 /// Extract locked package names from `dnf versionlock list` output, e.g.
 /// `0:nginx-1.24.0-1.el9.x86_64` or `python3-3.9.18-3.el9.*`.
 pub fn parse_dnf_versionlocks(text: &str) -> BTreeSet<String> {
@@ -308,6 +306,17 @@ pub fn parse_dnf_versionlocks(text: &str) -> BTreeSet<String> {
         if line.is_empty() || line.starts_with('#') || line.starts_with('!') {
             continue;
         }
+        // dnf5 prints a block format with an explicit `Package name:` line.
+        if let Some(rest) = line.strip_prefix("Package name:") {
+            let name = rest.trim();
+            if !name.is_empty() {
+                out.insert(name.to_string());
+            }
+            continue;
+        }
+        if line.contains(" : ") || line.starts_with("Version") || line.starts_with("Release") {
+            continue;
+        }
         let mut entry = line;
         if let Some((epoch, rest)) = entry.split_once(':') {
             if !epoch.is_empty() && epoch.chars().all(|c| c.is_ascii_digit()) {
@@ -315,23 +324,16 @@ pub fn parse_dnf_versionlocks(text: &str) -> BTreeSet<String> {
             }
         }
         let entry = entry.trim_end_matches('*').trim_end_matches('.');
-        let mut name_parts: Vec<&str> = Vec::new();
-        for token in entry.split('-') {
-            let starts_version = token
-                .chars()
-                .next()
-                .map(|c| c.is_ascii_digit())
-                .unwrap_or(false);
-            if !name_parts.is_empty() && starts_version {
-                break;
-            }
-            name_parts.push(token);
+        let entry = strip_arch_suffix(entry);
+        // `<name>-<version>-<release>`: drop exactly the last two segments so
+        // hyphen-digit names like java-17-openjdk survive.
+        let parts: Vec<&str> = entry.split('-').collect();
+        if parts.len() < 3 {
+            continue;
         }
-        if !name_parts.is_empty() {
-            let name = strip_dnf_arch(&name_parts.join("-")).to_string();
-            if !name.is_empty() {
-                out.insert(name);
-            }
+        let name = parts[..parts.len() - 2].join("-");
+        if !name.is_empty() {
+            out.insert(name);
         }
     }
     out
@@ -343,7 +345,7 @@ fn installed_holds() -> BTreeSet<String> {
             .map(|t| parse_apt_holds(&t))
             .unwrap_or_default()
     } else if have("dnf") {
-        capture("dnf", &["versionlock", "list"])
+        capture("dnf", &["-q", "versionlock", "list"])
             .map(|t| parse_dnf_versionlocks(&t))
             .unwrap_or_default()
     } else {
@@ -388,6 +390,20 @@ pub fn collect_installed() -> Vec<InstalledPkg> {
 pub fn toggle_hold_pkg(ctx: &mut Ctx, name: &str, hold: bool) -> Result<String> {
     let name = name.trim();
     validate_pkg_name(name).map_err(|e| anyhow!(e))?;
+    if ctx.dry_run {
+        audit::append(
+            "packages",
+            if hold { "hold" } else { "unhold" },
+            name,
+            true,
+            "dry-run",
+        );
+        return Ok(format!(
+            "[dry-run] would {} {}",
+            if hold { "hold" } else { "unhold" },
+            name
+        ));
+    }
     let result = if have("apt-mark") {
         ctx.run_cmd(
             &format!("{} package {}", if hold { "Hold" } else { "Unhold" }, name),
@@ -433,30 +449,37 @@ pub fn inspect_pkg(name: &str) -> Result<String> {
     validate_pkg_name(name).map_err(|e| anyhow!(e))?;
     let mut out = String::new();
     if have("apt-cache") {
-        if let Some(text) = capture("apt-cache", &["show", name]) {
+        if let Some(text) = capture_checked("apt-cache", &["show", name]) {
             out.push_str(&text);
         }
     } else if have("rpm") {
-        if let Some(text) = capture("rpm", &["-qi", name]) {
+        if let Some(text) = capture_checked("rpm", &["-qi", name]) {
             out.push_str(&text);
         }
     }
+    // Only enrich a package we could actually identify.
+    if out.trim().is_empty() {
+        return Err(anyhow!("no metadata found for '{}'", name));
+    }
     let files = if have("dpkg") {
-        capture("dpkg", &["-L", name])
+        capture_checked("dpkg", &["-L", name])
     } else if have("rpm") {
-        capture("rpm", &["-ql", name])
+        capture_checked("rpm", &["-ql", name])
     } else {
         None
     };
     if let Some(files) = files {
-        out.push_str("\nInstalled files:\n");
-        for line in files.lines().take(40) {
-            out.push_str(line);
-            out.push('\n');
+        let lines: Vec<&str> = files.lines().filter(|l| !l.trim().is_empty()).collect();
+        if !lines.is_empty() {
+            out.push_str("\nInstalled files:\n");
+            for line in lines.iter().take(40) {
+                out.push_str(line);
+                out.push('\n');
+            }
+            if lines.len() > 40 {
+                out.push_str("... (truncated)\n");
+            }
         }
-    }
-    if out.trim().is_empty() {
-        return Err(anyhow!("no metadata found for '{}'", name));
     }
     Ok(out)
 }
@@ -483,8 +506,22 @@ pub fn parse_search_output(text: &str) -> Vec<(String, String)> {
             || line.starts_with("=====")
             || line.starts_with("Name")
             || line.starts_with("Sort:")
+            || line.starts_with("Matched ")
+            || line.starts_with("No matches found")
         {
             continue;
+        }
+        // DNF: `name.arch : summary` (split before apt's `name - summary`).
+        if let Some((name, summary)) = line.split_once(" : ") {
+            let name = name.trim();
+            if !name.is_empty() && !name.contains(char::is_whitespace) && !summary.trim().is_empty()
+            {
+                out.push((
+                    strip_arch_suffix(name).to_string(),
+                    summary.trim().to_string(),
+                ));
+                continue;
+            }
         }
         if let Some((name, summary)) = line.split_once(" - ") {
             let name = name.trim();
@@ -1121,11 +1158,13 @@ oldbash.x86_64   4.4-1.el9   baseos
         assert!(holds.contains("openssl"));
         assert_eq!(holds.len(), 2);
 
-        let dnf = "0:nginx-1.24.0-1.el9.x86_64\npython3-3.9.18-3.el9.*\nmy-pkg-2.0-1.fc39.noarch\n!excluded-1.0-1.x86_64\n";
+        let dnf = "0:nginx-1.24.0-1.el9.x86_64\npython3-3.9.18-3.el9.*\nmy-pkg-2.0-1.fc39.noarch\njava-17-openjdk-17.0.10-1.el9.x86_64\n!excluded-1.0-1.x86_64\nPackage name: httpd\nVersion     : 2.4.62\n";
         let locks = parse_dnf_versionlocks(dnf);
         assert!(locks.contains("nginx"), "{:?}", locks);
         assert!(locks.contains("python3"), "{:?}", locks);
         assert!(locks.contains("my-pkg"), "{:?}", locks);
+        assert!(locks.contains("java-17-openjdk"), "{:?}", locks);
+        assert!(locks.contains("httpd"), "{:?}", locks);
         assert!(!locks.contains("excluded"));
         assert!(parse_dnf_versionlocks("").is_empty());
     }
@@ -1137,10 +1176,12 @@ oldbash.x86_64   4.4-1.el9   baseos
         assert_eq!(rows.len(), 2);
         assert_eq!(rows[0].0, "nginx");
         assert_eq!(rows[0].1, "small, powerful, scalable web/proxy server");
-        let dnf = "Last metadata expiration check: 0:00:01 ago.\nnginx.x86_64 : A high performance web server\npython3.11.x86_64 : Python language interpreter\n";
+        let dnf = "Last metadata expiration check: 0:00:01 ago.\nMatched fields: name (exact)\nnginx.x86_64 : A high performance web server\npython3.11.x86_64 : Python language interpreter\nNo matches found for: zzz\n";
         let rows = parse_search_output(dnf);
         assert_eq!(rows.len(), 2);
         assert_eq!(rows[0].0, "nginx");
+        assert_eq!(rows[0].1, "A high performance web server");
+        assert!(!rows[0].1.starts_with(':'));
         assert_eq!(rows[1].0, "python3.11");
         assert!(parse_search_output("").is_empty());
     }
@@ -1148,8 +1189,14 @@ oldbash.x86_64   4.4-1.el9   baseos
     #[test]
     fn hold_toggle_validates_and_honors_dry_run() {
         let mut ctx = Ctx::new(crate::config::Settings::default(), false, true, false);
-        assert!(toggle_hold_pkg(&mut ctx, "nginx", true).is_ok());
-        assert!(toggle_hold_pkg(&mut ctx, "nginx", false).is_ok());
+        assert_eq!(
+            toggle_hold_pkg(&mut ctx, "nginx", true).unwrap(),
+            "[dry-run] would hold nginx"
+        );
+        assert_eq!(
+            toggle_hold_pkg(&mut ctx, "nginx", false).unwrap(),
+            "[dry-run] would unhold nginx"
+        );
         assert!(toggle_hold_pkg(&mut ctx, "bad name", true).is_err());
         assert!(toggle_hold_pkg(&mut ctx, "-y", true).is_err());
         assert!(search_repos("nginx").is_ok());
@@ -1158,6 +1205,7 @@ oldbash.x86_64   4.4-1.el9   baseos
         assert!(search_repos("bad;rm").is_err());
         assert!(search_repos(&"x".repeat(65)).is_err());
         assert!(inspect_pkg("bad name").is_err());
+        assert!(inspect_pkg("temper-no-such-package-xyz").is_err());
     }
 
     #[test]

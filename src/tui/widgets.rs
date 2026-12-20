@@ -1331,7 +1331,7 @@ fn render_help(frame: &mut Frame, area: Rect, app: &mut App, modal: &crate::tui:
         "  SECURITY: Firewall, Fail2ban, SSH (Config|Logins), Users, Certs, Audit",
         "  TEMPER: Setup, Presets (export/import), Revert, State (Config|Manifest|Activity)",
         "  Table headers: click a column to sort (▲/▼); o/O cycles & flips",
-        "  Packages: ←/→ Updates|Installed|Repos; Updates: u upgrade, U upgrade all, a install, r refresh cache",
+        "  Packages: ←/→ Updates|Installed|Repos; Updates: u upgrade, U all, a install, s search, v info, r refresh",
         "  Installed: / filter, a install, h hold, v info, s search, x remove, r refresh | Repos: ↑↓/PgUp/PgDn scroll, r refresh",
         "  Kernel: ←/→ Sysctl|Modules|Limits; Sysctl: / filter, Enter edit, a add key, r refresh",
         "  Modules: / filter, l load module, r refresh | Limits: ↑↓/PgUp/PgDn scroll, r refresh",
@@ -1436,28 +1436,39 @@ fn render_confirm(
         home_hint = Some((lines.len(), text.clone()));
         lines.push(Line::from(Span::styled(text, theme::warn())));
     }
-    lines.push(Line::from(""));
-    let hint = "[Enter] Confirm    [Esc] Cancel";
-    let hint_idx = lines.len();
-    lines.push(Line::from(Span::styled(hint, theme::accent())));
-    let height = ((lines.len() as u16) + 2).max(8).min(area.height.max(1));
+    let height = ((lines.len() as u16) + 2)
+        .max(8)
+        .min(area.height.saturating_sub(4).max(8));
     let modal_rect = centered_rect(area, width.min(area.width), height);
     let inner = draw_modal_block(frame, modal_rect, &modal.title, theme::border_focus(), app);
-    let max_scroll = lines.len().saturating_sub(inner.height as usize);
+    if inner.height == 0 || inner.width == 0 {
+        return;
+    }
+    // The action hint is pinned on the bottom row and stays clickable even
+    // when long output scrolls.
+    let split = Layout::vertical([Constraint::Min(0), Constraint::Length(1)]).split(inner);
+    let content_area = split[0];
+    let hint_area = split[1];
+    let noop = matches!(modal.action, crate::tui::app::ConfirmAction::Noop);
+    let hint = if noop {
+        "[Esc] Close"
+    } else {
+        "[Enter] Confirm    [Esc] Cancel"
+    };
+    let max_scroll = lines.len().saturating_sub(content_area.height as usize);
     app.scroll_max.insert(ScrollArea::Modal, max_scroll);
-    app.hitmap.add_scroll(inner, ScrollArea::Modal);
+    app.hitmap.add_scroll(content_area, ScrollArea::Modal);
     let scroll = modal.scroll.min(max_scroll) as u16;
-    register_hint_buttons(
-        app,
-        inner,
-        hint_idx.saturating_sub(scroll as usize),
-        hint,
-        &[("[Enter] Confirm", "Enter"), ("[Esc] Cancel", "Esc")],
-    );
+    let buttons: &[(&str, &str)] = if noop {
+        &[("[Esc] Close", "Esc")]
+    } else {
+        &[("[Enter] Confirm", "Enter"), ("[Esc] Cancel", "Esc")]
+    };
+    register_hint_buttons(app, hint_area, 0, hint, buttons);
     if let Some((idx, text)) = home_hint {
         register_hint_buttons(
             app,
-            inner,
+            content_area,
             idx.saturating_sub(scroll as usize),
             &text,
             &[("Remove home directory", "Space")],
@@ -1467,7 +1478,11 @@ fn render_confirm(
         Paragraph::new(on_panel_lines(lines))
             .style(theme::panel())
             .scroll((scroll, 0)),
-        inner,
+        content_area,
+    );
+    frame.render_widget(
+        Paragraph::new(Line::from(Span::styled(hint, theme::accent()))).style(theme::panel()),
+        hint_area,
     );
 }
 

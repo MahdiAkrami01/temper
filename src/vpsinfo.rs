@@ -112,12 +112,20 @@ pub fn collect_temperatures_from(hwmon_root: &Path, thermal_root: &Path) -> Vec<
                 .collect();
             inputs.sort();
             for input in inputs {
+                if out.len() >= 12 {
+                    break;
+                }
                 let Ok(raw) = fs::read_to_string(&input) else {
                     continue;
                 };
                 let Ok(milli) = raw.trim().parse::<i64>() else {
                     continue;
                 };
+                let temp = milli as f32 / 1000.0;
+                // Bogus sentinel readings (for example -273150) are ignored.
+                if !(-50.0..=150.0).contains(&temp) {
+                    continue;
+                }
                 let label = input
                     .file_name()
                     .and_then(|n| n.to_str())
@@ -130,7 +138,7 @@ pub fn collect_temperatures_from(hwmon_root: &Path, thermal_root: &Path) -> Vec<
                 } else {
                     format!("{} ({})", chip, label)
                 };
-                out.push((name, milli as f32 / 1000.0));
+                out.push((name, temp));
             }
         }
     }
@@ -148,12 +156,19 @@ pub fn collect_temperatures_from(hwmon_root: &Path, thermal_root: &Path) -> Vec<
                 .collect();
             zones.sort();
             for zone in zones {
+                if out.len() >= 12 {
+                    break;
+                }
                 let Ok(raw) = fs::read_to_string(zone.join("temp")) else {
                     continue;
                 };
                 let Ok(milli) = raw.trim().parse::<i64>() else {
                     continue;
                 };
+                let temp = milli as f32 / 1000.0;
+                if !(-50.0..=150.0).contains(&temp) {
+                    continue;
+                }
                 let zone_type = fs::read_to_string(zone.join("type"))
                     .map(|s| s.trim().to_string())
                     .unwrap_or_else(|_| {
@@ -161,7 +176,7 @@ pub fn collect_temperatures_from(hwmon_root: &Path, thermal_root: &Path) -> Vec<
                             .map(|n| n.to_string_lossy().to_string())
                             .unwrap_or_default()
                     });
-                out.push((zone_type, milli as f32 / 1000.0));
+                out.push((zone_type, temp));
             }
         }
     }
@@ -311,6 +326,20 @@ mod tests {
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].0, "x86_pkg_temp");
         assert!((rows[0].1 - 40.0).abs() < f32::EPSILON);
+        // Sentinel readings are dropped and the list is capped at 12.
+        for i in 0..20 {
+            fs::write(
+                hwmon.join(format!("hwmon0/temp{}_input", i + 10)),
+                if i == 0 { "-273150\n" } else { "30000\n" },
+            )
+            .unwrap();
+        }
+        let rows = collect_temperatures_from(&hwmon, &thermal);
+        assert_eq!(rows.len(), 12);
+        assert!(rows.iter().all(|(_, t)| (-50.0..=150.0).contains(t)));
+        assert!(!rows
+            .iter()
+            .any(|(_, t)| (*t - (-273.15)).abs() < f32::EPSILON));
         let _ = fs::remove_dir_all(&root);
     }
 

@@ -7493,10 +7493,14 @@ impl App {
         }
         if let Some(res) = backup_done {
             match res {
-                Ok((path, count)) => self.set_status(
-                    format!("Backed up {} file(s) to {}", count, path),
-                    StatusKind::Ok,
-                ),
+                Ok((path, count)) => {
+                    let msg = if self.dry_run {
+                        format!("[dry-run] would back up {} file(s) to {}", count, path)
+                    } else {
+                        format!("Backed up {} file(s) to {}", count, path)
+                    };
+                    self.set_status(msg, StatusKind::Ok);
+                }
                 Err(e) => self.set_status(format!("Backup failed: {}", e), StatusKind::Error),
             }
         }
@@ -10300,30 +10304,82 @@ impl App {
                 }
                 _ => self.overlay = Some(Overlay::Plan(modal)),
             },
-            Overlay::Confirm(mut modal) => match key.code {
-                KeyCode::Char(' ') if matches!(modal.action, ConfirmAction::UserDelete { .. }) => {
-                    self.delete_home = !self.delete_home;
-                    self.overlay = Some(Overlay::Confirm(modal));
-                }
-                KeyCode::Char('y') | KeyCode::Char('Y') | KeyCode::Enter | KeyCode::Char(' ') => {
-                    self.execute_confirm(modal.action);
-                }
-                KeyCode::Char('n') | KeyCode::Char('N') | KeyCode::Esc => {
-                    if modal.action == ConfirmAction::ApplyImport {
-                        self.sync_view.pending_import = None;
+            Overlay::Confirm(mut modal) => {
+                let max_scroll = self
+                    .scroll_max
+                    .get(&ScrollArea::Modal)
+                    .copied()
+                    .unwrap_or(0);
+                modal.scroll = modal.scroll.min(max_scroll);
+                if matches!(modal.action, ConfirmAction::Noop) {
+                    let mut keep = true;
+                    match key.code {
+                        KeyCode::Esc | KeyCode::Char('q') | KeyCode::Enter => keep = false,
+                        KeyCode::Up | KeyCode::Char('k') => {
+                            modal.scroll = modal.scroll.saturating_sub(1)
+                        }
+                        KeyCode::Down | KeyCode::Char('j') => {
+                            modal.scroll = (modal.scroll + 1).min(max_scroll)
+                        }
+                        KeyCode::PageUp => modal.scroll = modal.scroll.saturating_sub(10),
+                        KeyCode::PageDown | KeyCode::Char(' ') => {
+                            modal.scroll = (modal.scroll + 10).min(max_scroll)
+                        }
+                        KeyCode::Home => modal.scroll = 0,
+                        KeyCode::End => modal.scroll = max_scroll,
+                        _ => {}
                     }
-                    self.set_status("Cancelled", StatusKind::Info);
+                    if keep {
+                        self.overlay = Some(Overlay::Confirm(modal));
+                    }
+                    return;
                 }
-                KeyCode::Up => {
-                    modal.scroll = modal.scroll.saturating_sub(1);
-                    self.overlay = Some(Overlay::Confirm(modal));
+                match key.code {
+                    KeyCode::Char(' ')
+                        if matches!(modal.action, ConfirmAction::UserDelete { .. }) =>
+                    {
+                        self.delete_home = !self.delete_home;
+                        self.overlay = Some(Overlay::Confirm(modal));
+                    }
+                    KeyCode::Char('y')
+                    | KeyCode::Char('Y')
+                    | KeyCode::Enter
+                    | KeyCode::Char(' ') => {
+                        self.execute_confirm(modal.action);
+                    }
+                    KeyCode::Char('n') | KeyCode::Char('N') | KeyCode::Esc => {
+                        if modal.action == ConfirmAction::ApplyImport {
+                            self.sync_view.pending_import = None;
+                        }
+                        self.set_status("Cancelled", StatusKind::Info);
+                    }
+                    KeyCode::Up | KeyCode::Char('k') => {
+                        modal.scroll = modal.scroll.saturating_sub(1);
+                        self.overlay = Some(Overlay::Confirm(modal));
+                    }
+                    KeyCode::Down | KeyCode::Char('j') => {
+                        modal.scroll = (modal.scroll + 1).min(max_scroll);
+                        self.overlay = Some(Overlay::Confirm(modal));
+                    }
+                    KeyCode::PageUp => {
+                        modal.scroll = modal.scroll.saturating_sub(10);
+                        self.overlay = Some(Overlay::Confirm(modal));
+                    }
+                    KeyCode::PageDown => {
+                        modal.scroll = (modal.scroll + 10).min(max_scroll);
+                        self.overlay = Some(Overlay::Confirm(modal));
+                    }
+                    KeyCode::Home => {
+                        modal.scroll = 0;
+                        self.overlay = Some(Overlay::Confirm(modal));
+                    }
+                    KeyCode::End => {
+                        modal.scroll = max_scroll;
+                        self.overlay = Some(Overlay::Confirm(modal));
+                    }
+                    _ => self.overlay = Some(Overlay::Confirm(modal)),
                 }
-                KeyCode::Down => {
-                    modal.scroll = modal.scroll.saturating_add(1);
-                    self.overlay = Some(Overlay::Confirm(modal));
-                }
-                _ => self.overlay = Some(Overlay::Confirm(modal)),
-            },
+            }
             Overlay::SshGuard(mut modal) => {
                 if modal.status == SshGuardStatus::Active {
                     match key.code {
@@ -11305,12 +11361,6 @@ impl App {
             } else {
                 self.health.scroll = self.health.scroll.saturating_add(delta as usize);
             }
-        } else if self.system_state.subview == 3 {
-            if delta < 0 {
-                self.triage.scroll = self.triage.scroll.saturating_sub((-delta) as usize);
-            } else {
-                self.triage.scroll = self.triage.scroll.saturating_add(delta as usize);
-            }
         } else if delta < 0 {
             self.system_state.scroll = self.system_state.scroll.saturating_sub((-delta) as usize);
         } else {
@@ -11321,7 +11371,6 @@ impl App {
     fn scroll_system_to(&mut self, value: usize) {
         match self.system_state.subview {
             1 => self.health.scroll = value,
-            3 => self.triage.scroll = value,
             _ => self.system_state.scroll = value,
         }
     }

@@ -1331,7 +1331,8 @@ mod tests {
         assert!(text.contains("Updates (2)"), "{text}");
         assert!(text.contains("curl"), "{text}");
         assert!(text.contains("[SECURITY]"), "{text}");
-        assert!(text.contains("[U] Upgrade All"), "{text}");
+        assert!(text.contains("[U] All"), "{text}");
+        assert!(text.contains("[r] Refresh"), "{text}");
         assert!(!text.contains('…'), "{text}");
 
         app.set_active_sub(1);
@@ -1350,7 +1351,8 @@ mod tests {
         assert!(text.contains("[h] Unhold"), "{text}");
         assert!(text.contains("[v] Info"), "{text}");
         assert!(text.contains("[s] Search"), "{text}");
-        assert!(text.contains("[x] Remove"), "{text}");
+        assert!(text.contains("[x] Del"), "{text}");
+        assert!(text.contains("[r] Refresh"), "{text}");
         assert!(!text.contains('…'), "{text}");
 
         app.set_active_sub(2);
@@ -2136,6 +2138,57 @@ mod tests {
         );
         let text = frame_text(&mut app, 110, 30);
         assert!(text.contains("TIME ▲"), "{text}");
+    }
+
+    #[test]
+    fn noop_confirm_pins_close_hint_and_clamps_scroll() {
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+        let mut app = test_app();
+        app.overlay = Some(app::Overlay::Confirm(app::ConfirmModal {
+            title: "Process PID 1234".into(),
+            lines: (0..120)
+                .map(|i| format!("line {} of a long read-only output", i))
+                .collect(),
+            action: app::ConfirmAction::Noop,
+            scroll: 0,
+        }));
+        let rows = frame_lines(&mut app, 100, 20);
+        let hint_idx = rows
+            .iter()
+            .position(|r| r.contains("[Esc] Close"))
+            .expect("pinned [Esc] Close hint");
+        // The hint sits inside the bordered modal, above its bottom border.
+        assert!(
+            rows.iter().skip(hint_idx + 1).any(|r| r.contains('┘')),
+            "{:?}",
+            rows
+        );
+        let max = app
+            .scroll_max
+            .get(&crate::tui::hitmap::ScrollArea::Modal)
+            .copied()
+            .unwrap_or(0);
+        assert!(max > 0);
+        app.handle_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
+        match &app.overlay {
+            Some(app::Overlay::Confirm(modal)) => assert_eq!(modal.scroll, 1),
+            other => panic!("modal closed after Down: {other:?}"),
+        }
+        for _ in 0..200 {
+            app.handle_key(KeyEvent::new(KeyCode::PageDown, KeyModifiers::NONE));
+        }
+        match &app.overlay {
+            Some(app::Overlay::Confirm(modal)) => assert_eq!(modal.scroll, max),
+            other => panic!("modal closed after PageDown: {other:?}"),
+        }
+        app.status = None;
+        app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        assert!(app.overlay.is_none());
+        assert!(
+            app.status.is_none(),
+            "Esc must close silently: {:?}",
+            app.status
+        );
     }
 
     #[test]

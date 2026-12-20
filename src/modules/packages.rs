@@ -522,8 +522,7 @@ pub fn summary(ctx: &Ctx) -> String {
     if !s.extra_packages.trim().is_empty() {
         out.push_str(&format!("Extra packages: {}\n", s.extra_packages));
     }
-    let lsd_on =
-        crate::pkglist::parse_selected(&s.packages).contains("lsd") || is_truthy(&s.install_lsd);
+    let lsd_on = lsd_requested(ctx);
     out.push_str(&format!(
         "lsd: {} (custom config {}; global config {})\nGlobal aliases: {} ({})",
         lsd_on, s.lsd_custom_config, LSD_CONFIG_CANONICAL, s.install_aliases, s.aliases_file

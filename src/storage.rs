@@ -213,10 +213,11 @@ pub fn parse_mdstat(text: &str) -> Vec<RaidArray> {
                 .copied()
                 .unwrap_or("")
                 .to_string();
+            let level_ref = level.as_str();
             let members: Vec<&str> = tokens
                 .iter()
                 .skip(1)
-                .filter(|t| !t.starts_with("raid"))
+                .filter(|t| !t.starts_with("raid") && **t != level_ref)
                 .copied()
                 .collect();
             let detail = members.join(" ");
@@ -887,6 +888,12 @@ unused devices: <none>
         assert!(arrays[0].detail.contains("1046528 blocks"));
         assert_eq!(arrays[1].device, "md1");
         assert_eq!(arrays[1].level, "raid6");
+
+        let linear = "md2 : active linear sdf[0]\n";
+        let arrays = parse_mdstat(linear);
+        assert_eq!(arrays[0].level, "linear");
+        assert_eq!(arrays[0].detail, "sdf[0]");
+        assert!(!arrays[0].detail.contains("linear"));
 
         let lvs = "\
   vg0|root|20.00g|-wi-ao----

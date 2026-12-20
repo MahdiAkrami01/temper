@@ -87,6 +87,7 @@ All contributors and coding agents MUST follow this file strictly across every p
 - [x] **W5 polish `v0.5.0-pre.2`:** Shared clickable sortable headers (`▲/▼`), table alignment fixes and W5 bugfixes.
 - [x] **W6 `v0.6.0-pre.1`:** Core Server Manager upgrades (service mask/unit view, user linger/sessions), lsd normalized as a regular package and the file manager removed. Web/database management stays out of core scope.
 - [x] **W6 config focus `v0.6.0-pre.2`:** Processes UI removed (admins use `htop`/`btop`), LVM/software RAID/thermal sensors, package hold/info/repo search and safe `/etc` config backup snapshots.
+- [x] **W6 fix pass `v0.6.0-pre.3`:** Symlink-safe atomic `/etc` backups, hardened package parsers/inspect, pinned read-only modal hints, compact package action bars and low-severity sysfs/mdstat hardening.
 - [ ] **Stable `v1.0.0`:** Strictly gated on explicit maintainer sign-off.
 
 ## 7. A2A_BRIDGE_V1 Protocol

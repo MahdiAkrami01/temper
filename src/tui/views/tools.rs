@@ -347,6 +347,7 @@ pub fn render_vps(frame: &mut Frame, area: Rect, app: &mut App) {
     let max_scroll = lines.len().saturating_sub(height);
     app.scroll_max.insert(ScrollArea::ToolsBody, max_scroll);
     let scroll = app.tools.vps.scroll.min(max_scroll);
+    app.tools.vps.scroll = scroll;
     frame.render_widget(
         Paragraph::new(lines)
             .style(theme::base())

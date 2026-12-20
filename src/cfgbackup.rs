@@ -64,16 +64,50 @@ fn collect_files(path: &Path, out: &mut Vec<PathBuf>) {
         for entry in entries {
             collect_files(&entry, out);
         }
-    } else if meta.is_file() || meta.file_type().is_symlink() {
+        return;
+    }
+    // Resolve files and symlinks: a link named innocently can still point at
+    // a secret, so the canonical target decides. Broken links, directories
+    // and excluded targets are skipped.
+    let Ok(canonical) = fs::canonicalize(path) else {
+        return;
+    };
+    if canonical.is_file() && is_safe_config_backup_entry(&canonical) {
         out.push(path.to_path_buf());
     }
+}
+
+fn unique_dest(dest_dir: &Path, stamp: &str) -> PathBuf {
+    let base = dest_dir.join(format!("temper-etc-{}.tar.gz", stamp));
+    if !base.exists() {
+        return base;
+    }
+    let with_pid = dest_dir.join(format!(
+        "temper-etc-{}-{}.tar.gz",
+        stamp,
+        std::process::id()
+    ));
+    if !with_pid.exists() {
+        return with_pid;
+    }
+    for n in 2..10_000 {
+        let candidate = dest_dir.join(format!(
+            "temper-etc-{}-{}-{}.tar.gz",
+            stamp,
+            std::process::id(),
+            n
+        ));
+        if !candidate.exists() {
+            return candidate;
+        }
+    }
+    base
 }
 
 /// Create a timestamped `temper-etc-<stamp>.tar.gz` (mode `0600`) under
 /// `dest_dir`. In dry-run it only reports how many files would be archived.
 pub fn create_etc_backup(ctx: &mut Ctx, dest_dir: &Path) -> Result<(PathBuf, usize)> {
-    let stamp = chrono::Local::now().format("%Y%m%d-%H%M%S");
-    let dest = dest_dir.join(format!("temper-etc-{}.tar.gz", stamp));
+    let stamp = chrono::Local::now().format("%Y%m%d-%H%M%S").to_string();
     let mut files: Vec<PathBuf> = Vec::new();
     for raw in CONFIG_BACKUP_PATHS {
         collect_files(Path::new(raw), &mut files);
@@ -83,8 +117,9 @@ pub fn create_etc_backup(ctx: &mut Ctx, dest_dir: &Path) -> Result<(PathBuf, usi
     // Never let an unreadable root-only file abort the snapshot.
     files.retain(|path| fs::File::open(path).is_ok());
     let count = files.len();
-    let target = dest.to_string_lossy().to_string();
     if ctx.dry_run {
+        let dest = unique_dest(dest_dir, &stamp);
+        let target = dest.to_string_lossy().to_string();
         ctx.log.info(&format!(
             "[dry-run] would archive {} file(s) from /etc into {}",
             count, target
@@ -92,24 +127,46 @@ pub fn create_etc_backup(ctx: &mut Ctx, dest_dir: &Path) -> Result<(PathBuf, usi
         audit::append("config-backup", "etc", &target, true, "dry-run");
         return Ok((dest, count));
     }
-    fs::create_dir_all(dest_dir)?;
-    let file = fs::OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .mode(0o600)
-        .open(&dest)?;
-    let encoder = GzEncoder::new(file, Compression::default());
-    let mut builder = tar::Builder::new(encoder);
-    for path in &files {
-        let Ok(relative) = path.strip_prefix("/") else {
-            continue;
-        };
-        builder.append_path_with_name(path, relative)?;
+    if let Err(e) = fs::create_dir_all(dest_dir) {
+        audit::append(
+            "config-backup",
+            "etc",
+            dest_dir.to_string_lossy().as_ref(),
+            false,
+            e.to_string(),
+        );
+        return Err(e.into());
     }
-    let encoder = builder.into_inner()?;
-    encoder.finish()?;
-    fs::set_permissions(&dest, fs::Permissions::from_mode(0o600))?;
+    let dest = unique_dest(dest_dir, &stamp);
+    let target = dest.to_string_lossy().to_string();
+    let tmp = dest_dir.join(format!(".temper-etc-{}-{}.tmp", std::process::id(), stamp));
+    let result: Result<()> = (|| {
+        let file = fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(&tmp)?;
+        let encoder = GzEncoder::new(file, Compression::default());
+        let mut builder = tar::Builder::new(encoder);
+        builder.follow_symlinks(false);
+        for path in &files {
+            let Ok(relative) = path.strip_prefix("/") else {
+                continue;
+            };
+            builder.append_path_with_name(path, relative)?;
+        }
+        let encoder = builder.into_inner()?;
+        encoder.finish()?;
+        fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600))?;
+        fs::rename(&tmp, &dest)?;
+        Ok(())
+    })();
+    if let Err(e) = result {
+        let _ = fs::remove_file(&tmp);
+        audit::append("config-backup", "etc", &target, false, e.to_string());
+        return Err(e);
+    }
     audit::append(
         "config-backup",
         "etc",
@@ -174,13 +231,17 @@ mod tests {
         fs::create_dir_all(&dir).unwrap();
 
         let mut dry = Ctx::new(crate::config::Settings::default(), false, true, false);
-        let (path, count) = create_etc_backup(&mut dry, &dir).unwrap();
-        assert!(count > 0, "expected at least /etc/hosts to be archivable");
-        assert!(!path.exists(), "dry-run must not write the archive");
+        let (dry_path, dry_count) = create_etc_backup(&mut dry, &dir).unwrap();
+        assert!(
+            dry_count > 0,
+            "expected at least /etc/hosts to be archivable"
+        );
+        assert!(!dry_path.exists(), "dry-run must not write the archive");
 
         let mut ctx = Ctx::new(crate::config::Settings::default(), false, false, false);
         let (path, count) = create_etc_backup(&mut ctx, &dir).unwrap();
-        assert_eq!(count, count);
+        assert_eq!(count, dry_count);
+        assert!(count > 0);
         assert!(path.exists());
         let mode = fs::metadata(&path).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode, 0o600);
@@ -190,6 +251,64 @@ mod tests {
             .to_string_lossy()
             .starts_with("temper-etc-"));
         assert!(path.extension().map(|e| e == "gz").unwrap_or(false));
+
+        // A same-second repeat must never overwrite the earlier archive.
+        let (second, _) = create_etc_backup(&mut ctx, &dir).unwrap();
+        assert_ne!(path, second);
+        assert!(second.exists());
+        let leftovers: Vec<String> = fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().to_string())
+            .filter(|n| n.ends_with(".tmp"))
+            .collect();
+        assert!(leftovers.is_empty(), "{:?}", leftovers);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn symlinks_to_secrets_are_never_collected() {
+        let dir = std::env::temp_dir().join(format!(
+            "temper-etcbackup-links-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("nested")).unwrap();
+        fs::write(dir.join("safe.conf"), "safe\n").unwrap();
+        fs::write(dir.join("nested/also-safe.conf"), "safe\n").unwrap();
+        fs::write(dir.join("secret.key"), "secret\n").unwrap();
+        fs::write(dir.join("id_rsa"), "secret\n").unwrap();
+        std::os::unix::fs::symlink(dir.join("secret.key"), dir.join("innocent-link")).unwrap();
+        std::os::unix::fs::symlink(dir.join("id_rsa"), dir.join("id-link")).unwrap();
+        std::os::unix::fs::symlink("/etc/shadow", dir.join("shadow-link")).unwrap();
+        std::os::unix::fs::symlink(dir.join("missing"), dir.join("broken-link")).unwrap();
+        std::os::unix::fs::symlink(&dir, dir.join("dir-link")).unwrap();
+        let mut out: Vec<PathBuf> = Vec::new();
+        collect_files(&dir, &mut out);
+        let names: Vec<String> = out
+            .iter()
+            .map(|p| p.file_name().unwrap().to_string_lossy().to_string())
+            .collect();
+        assert!(names.contains(&"safe.conf".to_string()), "{:?}", names);
+        assert!(names.contains(&"also-safe.conf".to_string()), "{:?}", names);
+        for bad in [
+            "innocent-link",
+            "id-link",
+            "shadow-link",
+            "broken-link",
+            "dir-link",
+        ] {
+            assert!(
+                !names.contains(&bad.to_string()),
+                "{} leaked: {:?}",
+                bad,
+                names
+            );
+        }
         let _ = fs::remove_dir_all(&dir);
     }
 }
