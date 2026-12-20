@@ -169,6 +169,18 @@ fn ssh_effective() -> BTreeMap<String, String> {
     parse_ssh_config(&text)
 }
 
+fn ssh_value_detail(name: &str, value: &str) -> String {
+    if value.is_empty() {
+        if unsafe { libc::geteuid() } != 0 {
+            format!("{} is unknown (requires root for sshd -T)", name)
+        } else {
+            format!("{} is 'unknown'", name)
+        }
+    } else {
+        format!("{} is '{}'", name, value)
+    }
+}
+
 fn ssh_checks(settings: &Settings) -> Vec<AuditCheck> {
     let _ = settings;
     let eff = ssh_effective();
@@ -185,10 +197,7 @@ fn ssh_checks(settings: &Settings) -> Vec<AuditCheck> {
         "PermitRootLogin",
         root_status,
         20,
-        format!(
-            "PermitRootLogin is '{}'",
-            if root.is_empty() { "unknown" } else { &root }
-        ),
+        ssh_value_detail("PermitRootLogin", &root),
         None,
     ));
     let pw = eff
@@ -205,15 +214,19 @@ fn ssh_checks(settings: &Settings) -> Vec<AuditCheck> {
             AuditStatus::Warn
         },
         12,
-        format!(
-            "PasswordAuthentication is '{}'{}",
-            if pw.is_empty() { "unknown" } else { &pw },
-            if pw.eq_ignore_ascii_case("yes") {
-                " (prefer key-only auth)"
-            } else {
-                ""
-            }
-        ),
+        if pw.is_empty() {
+            ssh_value_detail("PasswordAuthentication", "")
+        } else {
+            format!(
+                "PasswordAuthentication is '{}{}'",
+                pw,
+                if pw.eq_ignore_ascii_case("yes") {
+                    " (prefer key-only auth)"
+                } else {
+                    ""
+                }
+            )
+        },
         None,
     ));
     let empty = eff.get("permitemptypasswords").cloned().unwrap_or_default();
@@ -227,10 +240,7 @@ fn ssh_checks(settings: &Settings) -> Vec<AuditCheck> {
             AuditStatus::Pass
         },
         18,
-        format!(
-            "PermitEmptyPasswords is '{}'",
-            if empty.is_empty() { "unknown" } else { &empty }
-        ),
+        ssh_value_detail("PermitEmptyPasswords", &empty),
         None,
     ));
     let tries: u32 = eff

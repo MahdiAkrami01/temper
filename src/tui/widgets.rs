@@ -361,6 +361,8 @@ pub fn render_sidebar(frame: &mut Frame, area: Rect, app: &mut App) {
     app.hitmap.add_scroll(inner, ScrollArea::Sidebar);
     let start = app.sidebar_scroll;
     let width = inner.width as usize;
+    let has_scrollbar = rows.len() > height && inner.width > 2;
+    let text_width = width.saturating_sub(if has_scrollbar { 2 } else { 0 });
     let mut lines: Vec<Line> = Vec::new();
     for (row_idx, (is_group, label, section)) in rows.iter().enumerate().skip(start).take(height) {
         let y = inner.y + (row_idx - start) as u16;
@@ -373,7 +375,7 @@ pub fn render_sidebar(frame: &mut Frame, area: Rect, app: &mut App) {
             } else {
                 g.tree_open()
             };
-            let text = truncate_width(&format!("{} {}", arrow, label), width);
+            let text = truncate_width(&format!("{} {}", arrow, label), text_width);
             let style = if cursor {
                 theme::selected()
             } else {
@@ -409,7 +411,7 @@ pub fn render_sidebar(frame: &mut Frame, area: Rect, app: &mut App) {
             let prefix = sidebar_child_prefix(g, last_child);
             let title = truncate_width(
                 section.title(),
-                width.saturating_sub(display_width(&prefix)),
+                text_width.saturating_sub(display_width(&prefix)),
             );
             lines.push(Line::from(vec![
                 Span::styled(prefix, connector_style),
@@ -1797,7 +1799,7 @@ fn render_service_wizard(
         fields_area = panes[0];
         preview_area = Some(panes[2]);
         let divider: Vec<Line> = (0..panes[1].height)
-            .map(|_| Line::from(Span::styled("│", theme::dim())))
+            .map(|_| Line::from(Span::styled("│", theme::on_panel(theme::dim()))))
             .collect();
         frame.render_widget(Paragraph::new(divider).style(theme::panel()), panes[1]);
     } else {
@@ -1881,8 +1883,11 @@ fn render_service_wizard(
         let chunks =
             Layout::vertical([Constraint::Length(1), Constraint::Min(0)]).split(preview_area);
         frame.render_widget(
-            Paragraph::new(Line::from(Span::styled("Unit preview", theme::bold())))
-                .style(theme::panel()),
+            Paragraph::new(Line::from(Span::styled(
+                "Unit preview",
+                theme::on_panel(theme::bold()),
+            )))
+            .style(theme::panel()),
             chunks[0],
         );
         let unit = crate::services::render_unit_file(&modal.spec());

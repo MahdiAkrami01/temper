@@ -158,7 +158,9 @@ pub fn render(frame: &mut Frame, area: Rect, app: &mut App) {
         .take(view_rows)
         .map(|(_, line)| line)
         .collect();
-    frame.render_widget(Paragraph::new(lines).style(theme::base()), chunks[0]);
+    if !app.ssl_view.certs.is_empty() {
+        frame.render_widget(Paragraph::new(lines).style(theme::base()), chunks[0]);
+    }
 
     if let Some(message) = &app.ssl_view.message {
         frame.render_widget(
