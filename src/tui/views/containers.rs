@@ -331,7 +331,11 @@ fn runtime_lines(snapshot: &RuntimeSnapshot, width: usize) -> Vec<Line<'static>>
     for runtime in [&snapshot.docker, &snapshot.podman] {
         lines.push(Line::from(Span::styled(
             runtime.name.clone(),
-            theme::accent(),
+            if runtime.name == "Docker" {
+                theme::tag_docker()
+            } else {
+                theme::tag_podman()
+            },
         )));
         if !runtime.installed {
             lines.push(Line::from(Span::styled(
@@ -348,7 +352,7 @@ fn runtime_lines(snapshot: &RuntimeSnapshot, width: usize) -> Vec<Line<'static>>
         }
         lines.push(Line::from(""));
     }
-    lines.push(Line::from(Span::styled("Compose", theme::accent())));
+    lines.push(Line::from(Span::styled("Compose", theme::badge_info())));
     if snapshot.compose.is_empty() {
         lines.push(Line::from(Span::styled(
             "No compose binary detected.",

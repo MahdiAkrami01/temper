@@ -30,22 +30,52 @@ fetch_stdout() {
   fi
 }
 if [ "$tag" = "latest" ]; then
-  probe=""
-  if command -v curl >/dev/null 2>&1; then
-    probe="$(curl -sSL -o /dev/null -w '%{url_effective}' --retry 3 --connect-timeout 15 "https://github.com/$repo/releases/latest" 2>/dev/null || true)"
-    probe="${probe##*/}"
-  elif command -v wget >/dev/null 2>&1; then
-    probe="$(wget -q -S --spider "https://github.com/$repo/releases/latest" 2>&1 | sed -n 's/.*[Ll]ocation:[[:space:]]*//p' | tail -n 1 | tr -d '\r' | sed 's#.*/##' || true)"
-  fi
-  case "$probe" in
-    "" | latest | releases | download) probe="" ;;
+  prerelease="${TEMPER_PRERELEASE:-0}"
+  case "${TEMPER_CHANNEL:-}" in
+    beta | pre | prerelease) prerelease=1 ;;
   esac
+  case "$prerelease" in
+    1 | true | yes | on) prerelease=1 ;;
+    *) prerelease=0 ;;
+  esac
+  probe=""
+  if [ "$prerelease" != "1" ]; then
+    if command -v curl >/dev/null 2>&1; then
+      probe="$(curl -sSL -o /dev/null -w '%{url_effective}' --retry 3 --connect-timeout 15 "https://github.com/$repo/releases/latest" 2>/dev/null || true)"
+      probe="${probe##*/}"
+    elif command -v wget >/dev/null 2>&1; then
+      probe="$(wget -q -S --spider "https://github.com/$repo/releases/latest" 2>&1 | sed -n 's/.*[Ll]ocation:[[:space:]]*//p' | tail -n 1 | tr -d '\r' | sed 's#.*/##' || true)"
+    fi
+    case "$probe" in
+      "" | latest | releases | download) probe="" ;;
+    esac
+  fi
+  # releases.atom is served from github.com (no 60 req/h API limit) and is
+  # newest-first including pre-releases.
   if [ -z "$probe" ]; then
-    body="$(fetch_stdout "https://api.github.com/repos/$repo/releases?per_page=1" || true)"
+    atom="$(fetch_stdout "https://github.com/$repo/releases.atom" 2>/dev/null || true)"
+    probe="$(printf '%s\n' "$atom" | sed -n 's#.*/releases/tag/\([^"]*\)".*#\1#p' | head -n 1)"
+  fi
+  if [ -z "$probe" ]; then
+    api="https://api.github.com/repos/$repo/releases?per_page=1"
+    body=""
+    if command -v curl >/dev/null 2>&1; then
+      if [ -n "${GITHUB_TOKEN:-}" ]; then
+        body="$(curl -fsSL -H 'Accept: application/vnd.github+json' -H 'User-Agent: temper' -H "Authorization: Bearer $GITHUB_TOKEN" "$api" 2>/dev/null || true)"
+      else
+        body="$(curl -fsSL -H 'Accept: application/vnd.github+json' -H 'User-Agent: temper' "$api" 2>/dev/null || true)"
+      fi
+    elif command -v wget >/dev/null 2>&1; then
+      if [ -n "${GITHUB_TOKEN:-}" ]; then
+        body="$(wget -q --header='Accept: application/vnd.github+json' --header='User-Agent: temper' --header="Authorization: Bearer $GITHUB_TOKEN" -O - "$api" 2>/dev/null || true)"
+      else
+        body="$(wget -q --header='Accept: application/vnd.github+json' --header='User-Agent: temper' -O - "$api" 2>/dev/null || true)"
+      fi
+    fi
     probe="$(printf '%s\n' "$body" | sed -n 's/.*"tag_name"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' | head -n 1)"
   fi
   if [ -z "$probe" ]; then
-    printf 'temper: could not resolve the latest release tag for %s\n' "$repo" >&2
+    printf 'temper: could not resolve the latest release tag for %s (set TEMPER_RELEASE_TAG=vX.Y.Z)\n' "$repo" >&2
     exit 1
   fi
   tag="$probe"

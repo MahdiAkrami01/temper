@@ -130,21 +130,21 @@ fn render_updates(frame: &mut Frame, area: Rect, app: &mut App) {
             .update_selected
             .min(updates.len().saturating_sub(1));
         for (idx, pkg) in updates.iter().enumerate() {
-            let label = if pkg.security {
-                format!("{}  [SECURITY]", pkg.name)
-            } else {
-                pkg.name.clone()
-            };
-            let value = if pkg.current.is_empty() {
-                format!("{}  [{}]", pkg.candidate, pkg.repo)
-            } else {
-                format!("{} -> {}  [{}]", pkg.current, pkg.candidate, pkg.repo)
-            };
-            let lines = if idx == selected {
-                value_lines_selected(&label, &value, width)
-            } else {
-                value_lines(&label, &value, width)
-            };
+            let mut spans: Vec<Span> = Vec::new();
+            if pkg.security {
+                spans.push(Span::styled("[SECURITY] ".to_string(), theme::badge_err()));
+            }
+            if !pkg.current.is_empty() {
+                spans.push(Span::styled(pkg.current.clone(), theme::muted()));
+                spans.push(Span::styled(" -> ".to_string(), theme::dim()));
+            }
+            spans.push(Span::styled(pkg.candidate.clone(), theme::ok()));
+            spans.push(Span::styled(
+                format!("  [{}]", pkg.repo),
+                theme::badge_info(),
+            ));
+            let lines =
+                crate::tui::widgets::styled_value_lines(&pkg.name, spans, width, idx == selected);
             visual.extend(lines.into_iter().map(|line| (Some(idx), line)));
         }
     }

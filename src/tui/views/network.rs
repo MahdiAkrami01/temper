@@ -21,11 +21,58 @@ fn subview_label(idx: usize) -> &'static str {
     }
 }
 
+type ColumnStyle = (usize, usize, Style);
+type TableRow = (String, Style, Vec<ColumnStyle>);
+
 struct TableShell {
     header: String,
     columns: Option<Vec<(&'static str, usize)>>,
     sort: Option<(usize, crate::tui::hitmap::SortDir)>,
-    lines: Vec<(String, Style)>,
+    lines: Vec<TableRow>,
+}
+
+/// Split a plain row into styled column segments (start/end in chars).
+fn colorize(text: &str, cols: &[(usize, usize, Style)]) -> Vec<Span<'static>> {
+    let chars: Vec<char> = text.chars().collect();
+    let mut spans: Vec<Span<'static>> = Vec::new();
+    let mut pos = 0usize;
+    for (start, end, style) in cols {
+        let start = (*start).max(pos).min(chars.len());
+        let end = (*end).min(chars.len());
+        if start > pos {
+            spans.push(Span::styled(
+                chars[pos..start].iter().collect::<String>(),
+                theme::base(),
+            ));
+        }
+        if start < end {
+            spans.push(Span::styled(
+                chars[start..end].iter().collect::<String>(),
+                *style,
+            ));
+        }
+        pos = end.max(pos);
+    }
+    if pos < chars.len() {
+        spans.push(Span::styled(
+            chars[pos..].iter().collect::<String>(),
+            theme::base(),
+        ));
+    }
+    spans
+}
+
+fn col_starts(widths: &[usize]) -> Vec<usize> {
+    let mut starts = Vec::new();
+    let mut x = 0usize;
+    for (i, w) in widths.iter().enumerate() {
+        if i > 0 {
+            x += 2;
+        }
+        starts.push(x);
+        x += w;
+    }
+    starts
 }
 
 fn col_widths(rows: &[Vec<String>], headers: &[&str]) -> Vec<usize> {
@@ -122,7 +169,7 @@ pub fn render(frame: &mut Frame, area: Rect, app: &mut App) {
                 } else {
                     theme::muted()
                 };
-                rows.push((parts.join("  "), style));
+                rows.push((parts.join("  "), style, Vec::new()));
             }
             TableShell {
                 header: "IFACE  STATE  MTU  MAC  ADDRESSES  RX/TX".to_string(),
@@ -163,6 +210,7 @@ pub fn render(frame: &mut Frame, area: Rect, app: &mut App) {
                 })
                 .collect();
             let widths = col_widths(&cells, &headers);
+            let starts = col_starts(&widths);
             let mut rows = Vec::new();
             for (idx, row) in cells.iter().enumerate() {
                 let style = if idx == selected {
@@ -170,7 +218,45 @@ pub fn render(frame: &mut Frame, area: Rect, app: &mut App) {
                 } else {
                     theme::base()
                 };
-                rows.push((format_cols(row, &widths), style));
+                let bind = row.get(2).map(String::as_str).unwrap_or("");
+                let bind_style = if bind == "0.0.0.0" || bind == "::" || bind == "*" {
+                    theme::warn()
+                } else {
+                    theme::ok()
+                };
+                let verdict = row
+                    .get(5)
+                    .map(|v| v.to_ascii_uppercase())
+                    .unwrap_or_default();
+                let verdict_style = if verdict.contains("ALLOW") {
+                    theme::ok()
+                } else if verdict.contains("DENY")
+                    || verdict.contains("BLOCK")
+                    || verdict.contains("REJECT")
+                {
+                    theme::err()
+                } else if verdict.contains("LIMIT") {
+                    theme::warn()
+                } else {
+                    theme::muted()
+                };
+                let cols = vec![
+                    (starts[0], starts[0] + widths[0], theme::iface()),
+                    (starts[1], starts[1] + widths[1], theme::muted()),
+                    (starts[2], starts[2] + widths[2], bind_style),
+                    (starts[3], starts[3] + widths[3], theme::base()),
+                    (
+                        starts[4],
+                        starts[4] + widths[4],
+                        if row.get(4).map(|v| v == "-").unwrap_or(true) {
+                            theme::muted()
+                        } else {
+                            theme::tag_podman()
+                        },
+                    ),
+                    (starts[5], starts[5] + widths[5], verdict_style),
+                ];
+                rows.push((format_cols(row, &widths), style, cols));
             }
             TableShell {
                 header: String::new(),
@@ -209,6 +295,7 @@ pub fn render(frame: &mut Frame, area: Rect, app: &mut App) {
                 })
                 .collect();
             let widths = col_widths(&cells, &headers);
+            let starts = col_starts(&widths);
             let mut rows = Vec::new();
             for (idx, remote) in remotes.iter().enumerate() {
                 let style = if idx == selected {
@@ -220,7 +307,20 @@ pub fn render(frame: &mut Frame, area: Rect, app: &mut App) {
                         crate::netinfo::FloodLevel::Normal => theme::base(),
                     }
                 };
-                rows.push((format_cols(&cells[idx], &widths), style));
+                let level_style = match remote.level {
+                    crate::netinfo::FloodLevel::Flood => theme::err(),
+                    crate::netinfo::FloodLevel::High => theme::warn(),
+                    crate::netinfo::FloodLevel::Normal => theme::ok(),
+                };
+                let cols = vec![
+                    (starts[0], starts[0] + widths[0], theme::ipv4()),
+                    (starts[1], starts[1] + widths[1], theme::base()),
+                    (starts[2], starts[2] + widths[2], theme::base()),
+                    (starts[3], starts[3] + widths[3], theme::base()),
+                    (starts[4], starts[4] + widths[4], theme::base()),
+                    (starts[5], starts[5] + widths[5], level_style),
+                ];
+                rows.push((format_cols(&cells[idx], &widths), style, cols));
             }
             TableShell {
                 header: String::new(),
@@ -275,7 +375,42 @@ pub fn render(frame: &mut Frame, area: Rect, app: &mut App) {
                 } else {
                     theme::warn()
                 };
-                rows.push((text, style));
+                let used_start = num_w + action_w + to_w + from_w + 4 * 2;
+                let action_style = if rule.allows() {
+                    theme::ok()
+                } else if rule.action.to_ascii_uppercase().contains("LIMIT") {
+                    theme::warn()
+                } else {
+                    theme::err()
+                };
+                let used_style = if used.to_ascii_lowercase().contains("unused") {
+                    theme::muted()
+                } else if used.starts_with("ctr:") {
+                    theme::tag_podman()
+                } else {
+                    theme::accent()
+                };
+                let from_style = if crate::firewall::is_blanket(&rule.from) {
+                    theme::warn()
+                } else {
+                    theme::ipv4()
+                };
+                let cols = vec![
+                    (0, num_w, theme::dim()),
+                    (num_w + 2, num_w + 2 + action_w, action_style),
+                    (
+                        num_w + 2 + action_w + 2,
+                        num_w + 2 + action_w + 2 + to_w,
+                        theme::iface(),
+                    ),
+                    (
+                        num_w + 2 + action_w + 2 + to_w + 2,
+                        num_w + 2 + action_w + 2 + to_w + 2 + from_w,
+                        from_style,
+                    ),
+                    (used_start, used_start + used.chars().count(), used_style),
+                ];
+                rows.push((text, style, cols));
             }
             let header = format!(
                 "Firewall: {}  [{}]  IPv6: {}  Ping: {}  {}  ({} rule(s))",
@@ -318,7 +453,7 @@ pub fn render(frame: &mut Frame, area: Rect, app: &mut App) {
                 } else {
                     theme::err()
                 };
-                rows.push((text, style));
+                rows.push((text, style, Vec::new()));
             }
             let mut summary = String::new();
             for (label, value) in &snap.ssh_summary {
@@ -351,7 +486,14 @@ pub fn render(frame: &mut Frame, area: Rect, app: &mut App) {
     let view_rows = inner_h.saturating_sub(reserved).max(1);
     // Every entry becomes one or more visual lines; hit rects span them all.
     let mut visual: Vec<(usize, Line)> = Vec::new();
-    for (idx, (text, style)) in table.lines.iter().enumerate() {
+    for (idx, (text, style, cols)) in table.lines.iter().enumerate() {
+        if *style != theme::selected()
+            && !cols.is_empty()
+            && display_width(text) <= width.saturating_sub(2).max(1)
+        {
+            visual.push((idx, Line::from(colorize(text, cols))));
+            continue;
+        }
         for (i, part) in crate::tui::widgets::wrap_text(text, width.saturating_sub(2).max(1))
             .into_iter()
             .enumerate()

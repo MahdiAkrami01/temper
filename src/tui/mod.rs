@@ -213,7 +213,7 @@ mod tests {
             .collect();
         assert!(text.contains("temper v"), "{text}");
         assert!(text.contains("MONITOR"), "{text}");
-        assert!(text.contains("├─ Dashboard"), "{text}");
+        assert!(text.contains("├─ ◉ Dashboard"), "{text}");
         assert!(text.contains("[i] About"), "{text}");
         assert!(text.contains("CPU ["), "{text}");
         // The dashboard is a single sidebar item: no sub-tab bar.
@@ -317,7 +317,7 @@ mod tests {
 
         app.switch_section(app::Section::Presets);
         let text = frame_text(&mut app, 110, 30);
-        assert!(text.contains("Preset & Format"), "{text}");
+        assert!(text.contains("Import / Export"), "{text}");
         assert!(text.contains("Preset"), "{text}");
         assert!(text.contains("JSON"), "{text}");
         assert!(!text.contains('…'), "{text}");
@@ -2189,6 +2189,88 @@ mod tests {
             "Esc must close silently: {:?}",
             app.status
         );
+    }
+
+    #[test]
+    fn renamed_sections_keep_stable_ids() {
+        for (id, section) in [
+            ("presets", app::Section::Presets),
+            ("cron", app::Section::Cron),
+            ("host", app::Section::Host),
+        ] {
+            assert_eq!(app::Section::from_id(id), Some(section), "{}", id);
+            assert_eq!(section.id(), id, "{:?}", section);
+        }
+        assert_eq!(app::Section::Presets.title(), "Import/Exp");
+        assert_eq!(app::Section::Cron.title(), "Schedules");
+        assert_eq!(app::Section::Host.title(), "Host & Time");
+        assert!(crate::tui::widgets::display_width(app::Section::Host.title()) <= 11);
+    }
+
+    #[test]
+    fn interfaces_blocks_use_semantic_colors_and_separators() {
+        use ratatui::backend::TestBackend;
+        use ratatui::Terminal;
+        let mut app = test_app();
+        app.switch_section(app::Section::Interfaces);
+        app.network.snapshot = Some(crate::netinfo::NetworkSnapshot {
+            interfaces: vec![
+                crate::netinfo::Iface {
+                    name: "eth0".into(),
+                    up: true,
+                    ipv4: vec!["192.168.1.5".into()],
+                    ipv6: vec!["fe80::1".into()],
+                    mac: "aa:bb:cc:dd:ee:ff".into(),
+                    mtu: 1500,
+                    rx_bytes: 2048,
+                    tx_bytes: 4096,
+                },
+                crate::netinfo::Iface {
+                    name: "eth1".into(),
+                    up: false,
+                    ipv4: vec!["10.0.0.9".into()],
+                    ipv6: Vec::new(),
+                    mac: "11:22:33:44:55:66".into(),
+                    mtu: 1400,
+                    rx_bytes: 1,
+                    tx_bytes: 2,
+                },
+            ],
+            ..Default::default()
+        });
+        app.network.iface_last_selected = None;
+        let backend = TestBackend::new(120, 30);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal.draw(|f| draw(f, &mut app)).unwrap();
+        let buffer = terminal.backend().buffer();
+        let text: String = buffer.content().iter().map(|c| c.symbol()).collect();
+        assert!(!text.contains('…'), "{text}");
+        let char_index = |hay: &str, needle: &str| -> usize {
+            let byte = hay.find(needle).unwrap();
+            hay[..byte].chars().count()
+        };
+        let base_byte = text.find("eth0").expect("eth0 rendered");
+        let base = text[..base_byte].chars().count();
+        let up = base + char_index(&text[base_byte..], "UP");
+        assert_eq!(buffer.content()[up].fg, crate::tui::theme::OK);
+        let ipv4 = char_index(&text, "192.168.1.5");
+        assert_eq!(
+            buffer.content()[ipv4].fg,
+            crate::tui::theme::ipv4().fg.unwrap()
+        );
+        let mac = char_index(&text, "aa:bb:cc:dd:ee:ff");
+        assert_eq!(buffer.content()[mac].fg, crate::tui::theme::WARN);
+        let down = char_index(&text, "↓");
+        assert_eq!(buffer.content()[down].fg, crate::tui::theme::OK);
+        let up_rate = char_index(&text, "↑");
+        assert_eq!(buffer.content()[up_rate].fg, crate::tui::theme::ACCENT);
+        // Interface blocks are separated by a blank line.
+        let first = text.find("eth0").unwrap();
+        let second = text.find("eth1").unwrap();
+        assert!(second > first);
+        let rows = frame_lines(&mut app, 120, 30);
+        let row_of = |needle: &str| rows.iter().position(|r| r.contains(needle)).unwrap();
+        assert!(row_of("eth1") >= row_of("eth0") + 5);
     }
 
     #[test]

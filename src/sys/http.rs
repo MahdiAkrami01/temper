@@ -83,10 +83,17 @@ pub fn download_to(url: &str, dest: &Path, proxy_url: Option<&str>) -> Result<()
 
 fn github_get_json(url: &str, repo: &str, proxy_url: Option<&str>) -> Result<serde_json::Value> {
     let agent = build_agent(proxy_url)?;
-    let mut resp = agent
+    let mut request = agent
         .get(url)
         .header("Accept", "application/vnd.github+json")
-        .header("User-Agent", "temper")
+        .header("User-Agent", "temper");
+    if let Ok(token) = std::env::var("GITHUB_TOKEN") {
+        let token = token.trim();
+        if !token.is_empty() {
+            request = request.header("Authorization", format!("Bearer {}", token));
+        }
+    }
+    let mut resp = request
         .call()
         .with_context(|| format!("Failed to resolve latest release tag for {}", repo))?;
     let body = resp.body_mut().read_to_string()?;

@@ -90,6 +90,9 @@ pub fn collect_temperatures_from(hwmon_root: &Path, thermal_root: &Path) -> Vec<
         let mut dirs: Vec<std::path::PathBuf> = rd.flatten().map(|e| e.path()).collect();
         dirs.sort();
         for dir in dirs {
+            if out.len() >= 12 {
+                break;
+            }
             let chip = fs::read_to_string(dir.join("name"))
                 .map(|s| s.trim().to_string())
                 .unwrap_or_else(|_| {

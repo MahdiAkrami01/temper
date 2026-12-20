@@ -4,7 +4,7 @@ use crate::netcfg::{ArpRow, RouteRow};
 use crate::tui::app::App;
 use crate::tui::hitmap::{HitAction, ScrollArea};
 use crate::tui::theme;
-use crate::tui::widgets::{padded_inner, render_action_bar, value_lines, value_lines_selected};
+use crate::tui::widgets::{padded_inner, render_action_bar, wrap_styled_spans};
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Paragraph};
@@ -134,31 +134,69 @@ fn render_interfaces_tab(frame: &mut Frame, area: Rect, app: &mut App) {
             .iface_selected
             .min(ifaces.len().saturating_sub(1));
         for (idx, iface) in ifaces.iter().enumerate() {
-            let mut addr = iface.ipv4.clone();
-            addr.extend(iface.ipv6.clone());
-            let value = format!(
-                "{}  mtu {}  mac {}  {}  rx {}  tx {}",
-                if iface.up { "UP" } else { "DOWN" },
-                iface.mtu,
-                if iface.mac.is_empty() {
-                    "-"
-                } else {
-                    &iface.mac
-                },
-                if addr.is_empty() {
-                    "(no address)".to_string()
-                } else {
-                    addr.join(", ")
-                },
-                crate::netinfo::format_bytes(iface.rx_bytes),
-                crate::netinfo::format_bytes(iface.tx_bytes)
-            );
-            let lines = if idx == selected {
-                value_lines_selected(&iface.name, &value, width)
+            let name_style = if idx == selected {
+                theme::selected()
             } else {
-                value_lines(&iface.name, &value, width)
+                theme::iface()
             };
-            visual.extend(lines.into_iter().map(|line| (Some(idx), line)));
+            let mut head = vec![
+                Span::styled(iface.name.clone(), name_style),
+                Span::styled("  ".to_string(), theme::dim()),
+                Span::styled(
+                    if iface.up { "UP" } else { "DOWN" }.to_string(),
+                    if iface.up {
+                        theme::badge_ok()
+                    } else {
+                        theme::badge_err()
+                    },
+                ),
+                Span::styled(format!("  mtu {}", iface.mtu), theme::muted()),
+            ];
+            if !iface.mac.is_empty() {
+                head.push(Span::styled("  mac ".to_string(), theme::dim()));
+                head.push(Span::styled(iface.mac.clone(), theme::mac()));
+            }
+            visual.push((Some(idx), Line::from(head)));
+            if !iface.ipv4.is_empty() {
+                let mut spans = vec![Span::styled("  inet ".to_string(), theme::dim())];
+                for (i, ip) in iface.ipv4.iter().enumerate() {
+                    if i > 0 {
+                        spans.push(Span::styled(" ".to_string(), theme::dim()));
+                    }
+                    spans.push(Span::styled(ip.clone(), theme::ipv4()));
+                }
+                for line in wrap_styled_spans(spans, width) {
+                    visual.push((Some(idx), Line::from(line)));
+                }
+            }
+            if !iface.ipv6.is_empty() {
+                let mut spans = vec![Span::styled("  inet6 ".to_string(), theme::dim())];
+                for (i, ip) in iface.ipv6.iter().enumerate() {
+                    if i > 0 {
+                        spans.push(Span::styled(" ".to_string(), theme::dim()));
+                    }
+                    spans.push(Span::styled(ip.clone(), theme::ipv6()));
+                }
+                for line in wrap_styled_spans(spans, width) {
+                    visual.push((Some(idx), Line::from(line)));
+                }
+            }
+            let traffic = vec![
+                Span::styled("  traffic ".to_string(), theme::dim()),
+                Span::styled(
+                    format!("↓{}", crate::netinfo::format_bytes(iface.rx_bytes)),
+                    theme::ok(),
+                ),
+                Span::styled("  ".to_string(), theme::dim()),
+                Span::styled(
+                    format!("↑{}", crate::netinfo::format_bytes(iface.tx_bytes)),
+                    theme::accent(),
+                ),
+            ];
+            for line in wrap_styled_spans(traffic, width) {
+                visual.push((Some(idx), Line::from(line)));
+            }
+            visual.push((None, Line::from("")));
         }
     }
     let spans = build_spans(&visual);
@@ -245,35 +283,43 @@ fn render_routes_tab(frame: &mut Frame, area: Rect, app: &mut App) {
             .route_selected
             .min(routes.len().saturating_sub(1));
         for (idx, route) in routes.iter().enumerate() {
-            let value = format!(
-                "via {}  dev {}  proto {}  metric {}",
-                if route.via.is_empty() {
-                    "-"
+            let mut spans = vec![Span::styled(
+                route.dest.clone(),
+                if route.dest == "default" {
+                    theme::warn()
                 } else {
-                    &route.via
+                    theme::cidr()
                 },
-                if route.dev.is_empty() {
-                    "-"
-                } else {
-                    &route.dev
-                },
-                if route.proto.is_empty() {
-                    "-"
-                } else {
-                    &route.proto
-                },
-                if route.metric.is_empty() {
-                    "-"
-                } else {
-                    &route.metric
-                }
-            );
-            let lines = if idx == selected {
-                value_lines_selected(&route.dest, &value, width)
-            } else {
-                value_lines(&route.dest, &value, width)
-            };
-            visual.extend(lines.into_iter().map(|line| (Some(idx), line)));
+            )];
+            if !route.via.is_empty() {
+                spans.push(Span::styled("  via ".to_string(), theme::dim()));
+                spans.push(Span::styled(route.via.clone(), theme::ok()));
+            }
+            if !route.dev.is_empty() {
+                spans.push(Span::styled("  dev ".to_string(), theme::dim()));
+                spans.push(Span::styled(route.dev.clone(), theme::iface()));
+            }
+            if !route.proto.is_empty() {
+                spans.push(Span::styled(
+                    format!("  proto {}", route.proto),
+                    theme::muted(),
+                ));
+            }
+            if !route.metric.is_empty() {
+                spans.push(Span::styled(
+                    format!("  metric {}", route.metric),
+                    theme::muted(),
+                ));
+            }
+            if idx == selected {
+                spans = spans
+                    .into_iter()
+                    .map(|span| Span::styled(span.content.to_string(), theme::selected()))
+                    .collect();
+            }
+            for line in wrap_styled_spans(spans, width) {
+                visual.push((Some(idx), Line::from(line)));
+            }
         }
     }
     let spans = build_spans(&visual);
@@ -353,26 +399,35 @@ fn render_arp_tab(frame: &mut Frame, area: Rect, app: &mut App) {
     } else {
         let selected = app.network.arp_selected.min(arp.len().saturating_sub(1));
         for (idx, entry) in arp.iter().enumerate() {
-            let value = format!(
-                "dev {}  lladdr {}  {}",
-                if entry.dev.is_empty() {
-                    "-"
-                } else {
-                    &entry.dev
-                },
-                if entry.lladdr.is_empty() {
-                    "-"
-                } else {
-                    &entry.lladdr
-                },
-                entry.state
-            );
-            let lines = if idx == selected {
-                value_lines_selected(&entry.ip, &value, width)
-            } else {
-                value_lines(&entry.ip, &value, width)
+            let state_style = match entry.state.as_str() {
+                "REACHABLE" => theme::badge_ok(),
+                "STALE" | "DELAY" | "PROBE" => theme::badge_warn(),
+                "FAILED" | "INCOMPLETE" => theme::badge_err(),
+                _ => theme::badge_muted(),
             };
-            visual.extend(lines.into_iter().map(|line| (Some(idx), line)));
+            let spans = vec![
+                Span::styled(
+                    if idx == selected {
+                        "› ".to_string()
+                    } else {
+                        "  ".to_string()
+                    },
+                    if idx == selected {
+                        theme::selected()
+                    } else {
+                        theme::dim()
+                    },
+                ),
+                Span::styled(entry.ip.clone(), theme::ipv4()),
+                Span::styled("  dev ".to_string(), theme::dim()),
+                Span::styled(entry.dev.clone(), theme::iface()),
+                Span::styled("  lladdr ".to_string(), theme::dim()),
+                Span::styled(entry.lladdr.clone(), theme::mac()),
+                Span::styled(format!("  {}", entry.state), state_style),
+            ];
+            for line in wrap_styled_spans(spans, width) {
+                visual.push((Some(idx), Line::from(line)));
+            }
         }
     }
     let spans = build_spans(&visual);

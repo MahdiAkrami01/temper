@@ -317,6 +317,10 @@ pub fn parse_dnf_versionlocks(text: &str) -> BTreeSet<String> {
         if line.contains(" : ") || line.starts_with("Version") || line.starts_with("Release") {
             continue;
         }
+        // dnf5 emits `evr = ...`-style key/value lines: never treat them as locks.
+        if line.contains(char::is_whitespace) {
+            continue;
+        }
         let mut entry = line;
         if let Some((epoch, rest)) = entry.split_once(':') {
             if !epoch.is_empty() && epoch.chars().all(|c| c.is_ascii_digit()) {

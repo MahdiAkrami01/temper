@@ -14,7 +14,7 @@ fn render_controls(frame: &mut Frame, area: Rect, app: &mut App) {
         .borders(Borders::ALL)
         .border_style(app.content_border())
         .style(theme::base())
-        .title(Span::styled(" Preset & Format ", theme::accent()));
+        .title(Span::styled(" Import / Export ", theme::accent()));
     let inner = padded_inner(&block, area);
     frame.render_widget(block, area);
     if inner.height == 0 || inner.width == 0 {

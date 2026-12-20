@@ -90,13 +90,13 @@ shows CPU/RAM/Disk meters, load, network rates and `OS • hostname` right-align
 Sidebar groups:
 
 - `MONITOR`: Dashboard, Diagnostics (Health | Triage | Hardware), Logs
-- `SYSTEM`: Host, Packages (Updates | Installed | Repos), Storage
-  (Disks | Mounts | Swap | Cleanup), Services, Cron (Cron | Timers),
+- `SYSTEM`: Host & Time, Packages (Updates | Installed | Repos), Storage
+  (Disks | Mounts | Swap | Cleanup), Services, Schedules (Cron | Timers),
   Containers (Stacks | Containers | Images | Runtime), Kernel
   (Sysctl | Modules | Limits)
 - `NETWORK`: Interfaces, Ports (Listening | Connections), DNS & Hosts, Proxy, VPN
 - `SECURITY`: Firewall, Fail2ban, SSH (Config | Logins), Users, Certs, Audit
-- `TEMPER`: Setup, Presets, Revert, State (Config | Manifest | Activity)
+- `TEMPER`: Setup, Import/Exp, Revert, State (Config | Manifest | Activity)
 
 Global keys:
 
@@ -115,7 +115,7 @@ Views:
 - `Dashboard` / `Diagnostics`: live views; `r` refreshes and
   `↑/↓`/`PgUp`/`PgDn` scroll. Triage pins CPU steal/I/O wait, inode usage,
   OOM history and TCP socket states with OK/WARN/CRIT badges.
-- `Cron`: `Cron | Timers` sub-tabs switched with `←/→` or `Tab`. The `Cron`
+- `Schedules`: `Cron | Timers` sub-tabs switched with `←/→` or `Tab`. The `Cron`
   tab manages `/etc/cron.d/temper-<slug>` files (mode `0644`, dot-free slugs,
   validated five-field schedules or `@reboot|@hourly|@daily|@weekly|@monthly|@yearly`,
   `/etc/passwd` users and single-line commands): `a` creates, `e`/`Enter`
@@ -127,7 +127,7 @@ Views:
 - `Setup`: modules on the left, settings tree on the right. `Space` toggles or
   cycles, `Enter` edits, `←`/`→`/`c` handle groups, `/` filters, `p` presets,
   `k` packages, `t` proxy targets, `R` resets a module, `r` opens the plan.
-- `Host`: hostname, timezone, locale (`/etc/locale.conf` `LANG`, written with
+- `Host & Time`: hostname, timezone, locale (`/etc/locale.conf` `LANG`, written with
   `localectl set-locale` or atomically) and NTP. `Space`/`Enter` edits the
   highlighted field, `s` syncs the clock, `r` refreshes the cached values,
   `R` reboots and `P` powers off after confirmation (both honor `--dry-run`
@@ -275,7 +275,7 @@ Views:
   SSH-carrying interface is refused), `r` refreshes and the wheel scrolls.
 - `Revert`: `p` toggles package purge, `r` reviews the revert plan, `u`
   starts a full uninstall.
-- `Presets`: `n` edits the preset name, `1`/`2`/`3` or `f` switch
+- `Import / Export`: `n` edits the preset name, `1`/`2`/`3` or `f` switch
   JSON / curl+env / curl+base64, `t` opts into secrets, `c` copies via OSC 52,
   `w` saves a file and `p` imports (with a diff preview before applying).
 - `State`: three sub-tabs (`Config | Manifest | Activity`) switched with
@@ -357,6 +357,8 @@ are never deleted automatically.
 | `TEMPER_DRY_RUN` | `0` | Same as `--dry-run`. |
 | `TEMPER_VERBOSE` | `0` | Debug logging. |
 | `TEMPER_EXTRA_PACKAGES` | *(empty)* | Extra packages appended to the essentials list (space/comma separated). |
+| `TEMPER_PRERELEASE` | `0` | `1` opts into the newest release including pre-releases (resolved via `releases.atom`). `TEMPER_CHANNEL=beta\|pre` does the same. |
+| `GITHUB_TOKEN` | *(empty)* | Optional token used only by the GitHub API fallback when the Atom feed is unavailable. |
 
 ### Proxy (module 1 / `proxy`)
 

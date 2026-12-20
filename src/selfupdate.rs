@@ -159,12 +159,67 @@ pub fn sha256_hex(bytes: &[u8]) -> String {
     s
 }
 
+/// First release tag in a `releases.atom` feed (`.../releases/tag/<tag>`).
+/// The feed is served from github.com, newest-first and includes pre-releases,
+/// so it never hits the unauthenticated API rate limit.
+pub fn extract_atom_tag(text: &str) -> Option<String> {
+    let marker = "/releases/tag/";
+    let pos = text.find(marker)?;
+    let rest = &text[pos + marker.len()..];
+    let tag = rest.split('"').next()?.trim();
+    (!tag.is_empty()).then(|| tag.to_string())
+}
+
+/// `TEMPER_PRERELEASE=1` (or `TEMPER_CHANNEL=beta|pre`) opts into the newest
+/// release including pre-releases even after a stable release exists.
+pub fn prerelease_requested() -> bool {
+    let flag = std::env::var("TEMPER_PRERELEASE")
+        .map(|v| {
+            matches!(
+                v.trim().to_ascii_lowercase().as_str(),
+                "1" | "true" | "yes" | "on"
+            )
+        })
+        .unwrap_or(false);
+    let channel = std::env::var("TEMPER_CHANNEL")
+        .map(|v| {
+            matches!(
+                v.trim().to_ascii_lowercase().as_str(),
+                "beta" | "pre" | "prerelease"
+            )
+        })
+        .unwrap_or(false);
+    flag || channel
+}
+
+/// Resolve a release tag, preferring the stable endpoint unless a
+/// pre-release was requested, then the rate-limit-free Atom feed, and only
+/// then the GitHub API.
+pub fn resolve_release_tag(include_prerelease: bool, proxy: Option<&str>) -> Result<String> {
+    let want_prerelease = include_prerelease || prerelease_requested();
+    if !want_prerelease {
+        if let Ok(tag) = http::resolve_latest_tag_with(REPO, proxy, false) {
+            if !tag.trim().is_empty() {
+                return Ok(tag);
+            }
+        }
+    }
+    let atom_url = format!("https://github.com/{}/releases.atom", REPO);
+    if let Ok(body) = http::get_text(&atom_url, proxy) {
+        if let Some(tag) = extract_atom_tag(&body) {
+            return Ok(tag);
+        }
+    }
+    http::resolve_latest_tag_with(REPO, proxy, true)
+        .map_err(|e| anyhow!("{} (set TEMPER_RELEASE_TAG=vX.Y.Z to pin a release)", e))
+}
+
 /// Check GitHub for a newer release. Returns the new version tag (without the
 /// leading `v`) when one exists. On the pre-1.0 / pre-release channel it also
 /// considers pre-releases, because `/releases/latest` skips them.
 pub fn check_latest(current: &str, proxy: Option<&str>) -> Result<Option<String>> {
     let include_prerelease = uses_prerelease_channel(current);
-    let tag = http::resolve_latest_tag_with(REPO, proxy, include_prerelease)?;
+    let tag = resolve_release_tag(include_prerelease, proxy)?;
     let version = tag.trim().trim_start_matches(['v', 'V']).to_string();
     if is_newer(&version, current) {
         Ok(Some(version))
@@ -370,5 +425,28 @@ bbbb  temper-linux-arm64
             sha256_hex(b"abc"),
             "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
         );
+    }
+
+    #[test]
+    fn atom_feed_tag_extraction_includes_prereleases() {
+        let feed = r#"<?xml version="1.0" encoding="UTF-8"?>
+<feed xmlns="http://www.w3.org/2005/Atom">
+  <entry>
+    <title>v0.6.0-pre.4</title>
+    <link rel="alternate" type="text/html" href="https://github.com/MahdiAkrami01/temper/releases/tag/v0.6.0-pre.4"/>
+  </entry>
+  <entry>
+    <title>v0.6.0-pre.3</title>
+    <link rel="alternate" type="text/html" href="https://github.com/MahdiAkrami01/temper/releases/tag/v0.6.0-pre.3"/>
+  </entry>
+</feed>"#;
+        assert_eq!(extract_atom_tag(feed).as_deref(), Some("v0.6.0-pre.4"));
+        assert_eq!(
+            extract_atom_tag("<link href=\"https://github.com/x/y/releases/tag/v1.2.3\"/>")
+                .as_deref(),
+            Some("v1.2.3")
+        );
+        assert_eq!(extract_atom_tag("<feed></feed>"), None);
+        assert_eq!(extract_atom_tag("href=\"/releases/tag/\""), None);
     }
 }

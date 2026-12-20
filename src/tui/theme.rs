@@ -79,6 +79,58 @@ pub fn selected() -> Style {
         .add_modifier(Modifier::BOLD)
 }
 
+/// Semantic palette (Linux CLI conventions: `ip -c a`, `systemctl`, `btop`).
+pub fn iface() -> Style {
+    Style::default()
+        .fg(ACCENT)
+        .bg(BG)
+        .add_modifier(Modifier::BOLD)
+}
+
+pub fn ipv4() -> Style {
+    Style::default().fg(Color::Rgb(244, 114, 182)).bg(BG)
+}
+
+pub fn ipv6() -> Style {
+    Style::default().fg(Color::Rgb(96, 165, 250)).bg(BG)
+}
+
+pub fn mac() -> Style {
+    Style::default().fg(WARN).bg(BG)
+}
+
+pub fn cidr() -> Style {
+    Style::default().fg(ACCENT).bg(BG)
+}
+
+pub fn badge_ok() -> Style {
+    ok()
+}
+
+pub fn badge_warn() -> Style {
+    warn()
+}
+
+pub fn badge_err() -> Style {
+    err()
+}
+
+pub fn badge_info() -> Style {
+    Style::default().fg(ACCENT).bg(BG)
+}
+
+pub fn badge_muted() -> Style {
+    muted()
+}
+
+pub fn tag_docker() -> Style {
+    Style::default().fg(Color::Rgb(56, 189, 248)).bg(BG)
+}
+
+pub fn tag_podman() -> Style {
+    Style::default().fg(Color::Rgb(244, 114, 182)).bg(BG)
+}
+
 /// Force a style onto the modal panel surface. The highlighted row and the
 /// text cursor keep their own background.
 pub fn on_panel(style: Style) -> Style {

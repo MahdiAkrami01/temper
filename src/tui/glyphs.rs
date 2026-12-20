@@ -64,6 +64,101 @@ impl Glyphs {
         }
     }
 
+    pub fn brand(self) -> &'static str {
+        if self.utf8 {
+            "◆"
+        } else {
+            "*"
+        }
+    }
+
+    /// One-cell group icon for the sidebar headers.
+    pub fn group_icon(self, group: &str) -> &'static str {
+        if self.utf8 {
+            match group {
+                "MONITOR" => "◉",
+                "SYSTEM" => "⚙",
+                "NETWORK" => "⇄",
+                "SECURITY" => "◈",
+                "TEMPER" => "✦",
+                _ => "•",
+            }
+        } else {
+            match group {
+                "MONITOR" => "@",
+                "SYSTEM" => "#",
+                "NETWORK" => "~",
+                "SECURITY" => "!",
+                "TEMPER" => "*",
+                _ => "-",
+            }
+        }
+    }
+
+    /// One-cell icon for a sidebar destination.
+    pub fn section_icon(self, section: crate::tui::app::Section) -> &'static str {
+        use crate::tui::app::Section;
+        if self.utf8 {
+            match section {
+                Section::Dashboard => "◉",
+                Section::Diagnostics => "✚",
+                Section::Logs => "≡",
+                Section::Host => "⌂",
+                Section::Packages => "▣",
+                Section::Storage => "▤",
+                Section::Services => "⚙",
+                Section::Cron => "◷",
+                Section::Containers => "▦",
+                Section::Kernel => "✦",
+                Section::Interfaces => "⇄",
+                Section::Ports => "⇌",
+                Section::DnsHosts => "⌘",
+                Section::Proxy => "⇢",
+                Section::Vpn => "◇",
+                Section::Firewall => "▥",
+                Section::Fail2ban => "⊘",
+                Section::Ssh => "⌁",
+                Section::Users => "☺",
+                Section::Certs => "✿",
+                Section::Audit => "✓",
+                Section::Setup => "✎",
+                Section::Presets => "⇵",
+                Section::Revert => "↺",
+                Section::State => "▧",
+                Section::About => "ⓘ",
+            }
+        } else {
+            match section {
+                Section::Dashboard => "*",
+                Section::Diagnostics => "+",
+                Section::Logs => "=",
+                Section::Host => "h",
+                Section::Packages => "p",
+                Section::Storage => "s",
+                Section::Services => "&",
+                Section::Cron => "c",
+                Section::Containers => "o",
+                Section::Kernel => "k",
+                Section::Interfaces => "i",
+                Section::Ports => ":",
+                Section::DnsHosts => "d",
+                Section::Proxy => "x",
+                Section::Vpn => "v",
+                Section::Firewall => "f",
+                Section::Fail2ban => "w",
+                Section::Ssh => "b",
+                Section::Users => "u",
+                Section::Certs => "e",
+                Section::Audit => "a",
+                Section::Setup => "t",
+                Section::Presets => "g",
+                Section::Revert => "r",
+                Section::State => "z",
+                Section::About => "?",
+            }
+        }
+    }
+
     pub fn modified_dot(self) -> &'static str {
         if self.utf8 {
             "●"
@@ -123,6 +218,32 @@ mod tests {
         assert_eq!(ascii.tree_open(), "v");
         assert_eq!(ascii.branch_mid(), "|-");
         assert_eq!(ascii.radio_selected(), "(*)");
+    }
+
+    #[test]
+    fn semantic_icons_are_single_cell() {
+        use unicode_width::UnicodeWidthStr;
+        for g in [Glyphs { utf8: true }, Glyphs { utf8: false }] {
+            assert_eq!(UnicodeWidthStr::width(g.brand()), 1);
+            for group in ["MONITOR", "SYSTEM", "NETWORK", "SECURITY", "TEMPER"] {
+                assert_eq!(
+                    UnicodeWidthStr::width(g.group_icon(group)),
+                    1,
+                    "group {} utf8={}",
+                    group,
+                    g.utf8
+                );
+            }
+            for section in crate::tui::app::Section::ALL {
+                assert_eq!(
+                    UnicodeWidthStr::width(g.section_icon(section)),
+                    1,
+                    "section {:?} utf8={}",
+                    section,
+                    g.utf8
+                );
+            }
+        }
     }
 
     #[test]

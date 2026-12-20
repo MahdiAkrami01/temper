@@ -94,6 +94,17 @@ pub fn padded_inner(block: &Block<'_>, area: Rect) -> Rect {
     )
 }
 
+pub fn group_icon_style(group: &str) -> Style {
+    match group {
+        "MONITOR" => theme::accent(),
+        "SYSTEM" => theme::accent(),
+        "NETWORK" => theme::ipv6(),
+        "SECURITY" => theme::warn(),
+        "TEMPER" => theme::ipv4(),
+        _ => theme::accent(),
+    }
+}
+
 pub fn truncate_width(text: &str, max: usize) -> String {
     if display_width(text) <= max {
         return text.to_string();
@@ -204,6 +215,104 @@ pub fn value_lines_selected(label: &str, value: &str, width: usize) -> Vec<Line<
     value_lines_inner(label, value, width, true)
 }
 
+/// Wrap styled spans by display width, preserving each span's style. Never
+/// truncates with `…`.
+pub fn wrap_styled_spans(spans: Vec<Span<'static>>, width: usize) -> Vec<Vec<Span<'static>>> {
+    use unicode_width::UnicodeWidthChar;
+    let width = width.max(1);
+    let mut flat: Vec<(char, Style)> = Vec::new();
+    for span in spans {
+        let style = span.style;
+        for ch in span.content.chars() {
+            flat.push((ch, style));
+        }
+    }
+    let mut lines: Vec<Vec<(char, Style)>> = Vec::new();
+    let mut cur: Vec<(char, Style)> = Vec::new();
+    let mut cur_w = 0usize;
+    let mut last_space: Option<usize> = None;
+    for (ch, style) in flat {
+        let cw = UnicodeWidthChar::width(ch).unwrap_or(0);
+        if cur_w + cw > width && !cur.is_empty() {
+            if let Some(pos) = last_space {
+                let tail = cur.split_off(pos);
+                lines.push(cur);
+                cur = tail
+                    .into_iter()
+                    .filter(|(c, _)| !c.is_whitespace())
+                    .collect();
+            } else {
+                lines.push(cur);
+                cur = Vec::new();
+            }
+            cur_w = cur
+                .iter()
+                .map(|(c, _)| UnicodeWidthChar::width(*c).unwrap_or(0))
+                .sum();
+            last_space = None;
+        }
+        if ch == ' ' {
+            last_space = Some(cur.len());
+        }
+        cur_w += cw;
+        cur.push((ch, style));
+    }
+    if !cur.is_empty() || lines.is_empty() {
+        lines.push(cur);
+    }
+    lines
+        .into_iter()
+        .map(|line| {
+            let mut out: Vec<Span<'static>> = Vec::new();
+            for (ch, style) in line {
+                match out.last_mut() {
+                    Some(span) if span.style == style => {
+                        let mut text = span.content.to_string();
+                        text.push(ch);
+                        span.content = text.into();
+                    }
+                    _ => out.push(Span::styled(ch.to_string(), style)),
+                }
+            }
+            out
+        })
+        .collect()
+}
+
+/// `Label ── value` row whose value keeps per-span colors while wrapping.
+pub fn styled_value_lines(
+    label: &str,
+    value_spans: Vec<Span<'static>>,
+    width: usize,
+    selected: bool,
+) -> Vec<Line<'static>> {
+    let width = width.max(1);
+    let label = truncate_width(label, width.saturating_sub(4).max(1));
+    let prefix = format!("{} ── ", label);
+    let prefix_w = display_width(&prefix);
+    let avail = width.saturating_sub(prefix_w).max(1);
+    let wrapped = wrap_styled_spans(value_spans, avail);
+    let mut out = Vec::new();
+    for (idx, spans) in wrapped.into_iter().enumerate() {
+        let mut line_spans: Vec<Span<'static>> = Vec::new();
+        if idx == 0 {
+            line_spans.push(Span::styled(label.clone(), theme::muted()));
+            line_spans.push(Span::styled(" ── ".to_string(), theme::border()));
+        } else {
+            line_spans.push(Span::styled(" ".repeat(prefix_w), theme::border()));
+        }
+        line_spans.extend(spans);
+        if selected {
+            line_spans = line_spans
+                .into_iter()
+                .map(|span| Span::styled(span.content.to_string(), theme::selected()))
+                .collect();
+        }
+        out.push(Line::from(line_spans));
+    }
+    out
+}
+
 pub fn render_header(frame: &mut Frame, area: Rect, app: &mut App) {
     if area.width == 0 || area.height == 0 {
         return;
@@ -219,7 +328,7 @@ pub fn render_header(frame: &mut Frame, area: Rect, app: &mut App) {
     }
     let width = inner.width as usize;
     let g = app.glyphs;
-    let left = format!("temper v{}", env!("CARGO_PKG_VERSION"));
+    let left = format!("{} temper v{}", g.brand(), env!("CARGO_PKG_VERSION"));
     let crumb = format!("{} › {}", app.section.group(), app.section.title());
     let preset = app.settings.preset_name.trim().to_string();
     let preset_pill = if preset.is_empty() {
@@ -385,13 +494,24 @@ pub fn render_sidebar(frame: &mut Frame, area: Rect, app: &mut App) {
             } else {
                 g.tree_open()
             };
-            let text = truncate_width(&format!("{} {}", arrow, label), text_width);
+            let icon = g.group_icon(label);
             let style = if cursor {
                 theme::selected()
             } else {
                 theme::accent()
             };
-            lines.push(Line::from(Span::styled(text, style)));
+            let icon_style = if cursor {
+                style
+            } else {
+                group_icon_style(label)
+            };
+            let prefix_w = display_width(arrow) + 1 + display_width(icon) + 1;
+            let label_shown = truncate_width(label, text_width.saturating_sub(prefix_w));
+            lines.push(Line::from(vec![
+                Span::styled(format!("{} ", arrow), style),
+                Span::styled(format!("{} ", icon), icon_style),
+                Span::styled(label_shown, style),
+            ]));
             app.hitmap.add(
                 Rect::new(inner.x, y, inner.width, 1),
                 HitAction::SidebarGroup(label),
@@ -419,12 +539,22 @@ pub fn render_sidebar(frame: &mut Frame, area: Rect, app: &mut App) {
                 Style::default().fg(theme::ACCENT_DIM).bg(theme::BG)
             };
             let prefix = sidebar_child_prefix(g, last_child);
+            let icon = g.section_icon(*section);
+            let icon_part = format!("{} ", icon);
             let title = truncate_width(
                 section.title(),
-                text_width.saturating_sub(display_width(&prefix)),
+                text_width.saturating_sub(display_width(&prefix) + display_width(&icon_part)),
             );
             lines.push(Line::from(vec![
                 Span::styled(prefix, connector_style),
+                Span::styled(
+                    icon_part,
+                    if cursor {
+                        title_style
+                    } else {
+                        group_icon_style(section.group())
+                    },
+                ),
                 Span::styled(title, title_style),
             ]));
             app.hitmap.add(
@@ -1326,10 +1456,10 @@ fn render_help(frame: &mut Frame, area: Rect, app: &mut App, modal: &crate::tui:
         "SIDEBAR VIEWS / ABOUT",
         "  Sidebar: F2 focuses; ↑↓ move, Space/←/→ collapse or expand, Enter opens",
         "  MONITOR: Dashboard, Diagnostics (Health|Triage|Hardware), Logs",
-        "  SYSTEM: Host, Packages (Updates|Installed|Repos), Storage (Disks|Mounts|Swap|Cleanup), Services, Cron (Cron|Timers), Containers (Stacks|Containers|Images|Runtime), Kernel (Sysctl|Modules|Limits)",
+        "  SYSTEM: Host & Time, Packages (Updates|Installed|Repos), Storage (Disks|Mounts|Swap|Cleanup), Services, Schedules (Cron|Timers), Containers (Stacks|Containers|Images|Runtime), Kernel (Sysctl|Modules|Limits)",
         "  NETWORK: Interfaces, Ports (Listening|Connections), DNS & Hosts, Proxy, VPN",
         "  SECURITY: Firewall, Fail2ban, SSH (Config|Logins), Users, Certs, Audit",
-        "  TEMPER: Setup, Presets (export/import), Revert, State (Config|Manifest|Activity)",
+        "  TEMPER: Setup, Import/Exp (export/import), Revert, State (Config|Manifest|Activity)",
         "  Table headers: click a column to sort (▲/▼); o/O cycles & flips",
         "  Packages: ←/→ Updates|Installed|Repos; Updates: u upgrade, U all, a install, s search, v info, r refresh",
         "  Installed: / filter, a install, h hold, v info, s search, x remove, r refresh | Repos: ↑↓/PgUp/PgDn scroll, r refresh",
@@ -1338,8 +1468,8 @@ fn render_help(frame: &mut Frame, area: Rect, app: &mut App, modal: &crate::tui:
         "  Storage: ←/→ Disks|Mounts|Swap|Cleanup; Mounts: m mount/umount, a add fstab, r refresh",
         "  Swap: a new swapfile, s on/off, r refresh | Cleanup uses Space/a/n/Enter/r",
         "  Services: / filter, f state, s start/stop, e enable/disable, R restart, m mask, o override, l logs, v unit, n new, r refresh",
-        "  Host: ↑↓ select, Space/Enter edit, s sync clock, R reboot, P poweroff, r refresh",
-        "  Cron: ←/→ Cron|Timers; Cron: a new, e edit, t toggle, R run now, x delete, r refresh",
+        "  Host & Time: ↑↓ select, Space/Enter edit, s sync clock, R reboot, P poweroff, r refresh",
+        "  Schedules: ←/→ Cron|Timers; Cron: a new, e edit, t toggle, R run now, x delete, r refresh",
         "  Timers: s start/stop, e enable/disable, R trigger, r refresh",
         "  Containers: ←/→ Stacks|Containers|Images|Runtime; s start/stop, R restart, l logs, r refresh",
         "  Images: p pull, x remove, P prune dangling, r refresh | Runtime: ↑↓/PgUp/PgDn scroll, r refresh",
@@ -1354,7 +1484,7 @@ fn render_help(frame: &mut Frame, area: Rect, app: &mut App, modal: &crate::tui:
         "  Firewall: a add rule, d delete, b ban, u unban, t enable/disable, D default policy (deny|reject), p presets, s ping, g guard, r refresh",
         "  Ports: ←/→ Listening|Connections, a allow, x block/remove, k kill (guarded)",
 
-        "  Presets: n name, 1/2/3 or f format, t secrets, c copy, w save, p import",
+        "  Import/Export: n name, 1/2/3 or f format, t secrets, c copy, w save, p import",
         "  State: ←/→ Config|Manifest|Activity; Tab file, b backup /etc, n preset name, f filter, r refresh",
         "  VPN: ↑↓ peer, a add peer, x remove, g gen key, s up/down, r refresh",
         "  Certs: p probe, n issue, R renew, x delete (LE only), r rescan | Audit: f fix, r rescan | Revert: p/r/u",
@@ -2722,14 +2852,12 @@ mod tests {
             .map(|c| c.symbol())
             .collect();
         assert!(sidebar.contains("MONITOR"), "{sidebar}");
-        assert!(sidebar.contains("▼ MONITOR"), "{sidebar}");
+        assert!(sidebar.contains("▼ ◉ MONITOR"), "{sidebar}");
+        assert!(sidebar.contains("├─ ◉ Dashboard"), "{sidebar}");
         assert!(sidebar.contains("├─"), "{sidebar}");
         assert!(sidebar.contains("└─"), "{sidebar}");
+        assert!(sidebar.contains("⚙ SYSTEM"), "{sidebar}");
         assert!(!sidebar.contains("Navigation"), "{sidebar}");
-        assert!(
-            !sidebar.contains("▦"),
-            "decorative icons are gone: {sidebar}"
-        );
     }
 
     #[test]
