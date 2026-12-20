@@ -3,7 +3,9 @@
 use crate::tui::app::{App, ToolKind, QUICK_FIELDS};
 use crate::tui::hitmap::{HitAction, ScrollArea};
 use crate::tui::theme;
-use crate::tui::widgets::{padded_inner, render_action_bar, render_sortable_header};
+use crate::tui::widgets::{
+    pad_to_width, padded_inner, render_action_bar, render_sortable_header, truncate_width,
+};
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Paragraph};
@@ -367,14 +369,19 @@ pub fn render_audit(frame: &mut Frame, area: Rect, app: &mut App) {
     app.hitmap.add_scroll(list_area, ScrollArea::ToolsBody);
     let width = list_area.width.saturating_sub(1).max(1) as usize;
     let height = list_area.height as usize;
-    let fixed = 19 + 8 + 10 + 14 + 18 + 5 * 2;
-    let detail_w = width.saturating_sub(fixed).max(10);
+    let time_w = 19usize;
+    let status_w = 8usize;
+    let category_w = 10usize;
+    let action_w = 12usize;
+    let target_w = 12usize;
+    let fixed = time_w + status_w + category_w + action_w + target_w + 5 * 2;
+    let detail_w = width.saturating_sub(fixed).max(8);
     let columns: Vec<(&str, usize)> = vec![
-        ("TIME", 19),
-        ("STATUS", 8),
-        ("CATEGORY", 10),
-        ("ACTION", 14),
-        ("TARGET", 18),
+        ("TIME", time_w),
+        ("STATUS", status_w),
+        ("CATEGORY", category_w),
+        ("ACTION", action_w),
+        ("TARGET", target_w),
         ("DETAIL", detail_w),
     ];
     render_sortable_header(
@@ -404,16 +411,28 @@ pub fn render_audit(frame: &mut Frame, area: Rect, app: &mut App) {
             } else {
                 theme::err()
             };
-            let text = format!(
-                "{}  {}  {}  {}  {}  {}",
-                rec.timestamp, rec.status, rec.category, rec.action, rec.target, rec.detail,
+            let time = truncate_width(&rec.timestamp, time_w);
+            let status = truncate_width(&rec.status, status_w);
+            let category = truncate_width(&rec.category, category_w);
+            let action = truncate_width(&rec.action, action_w);
+            let target = truncate_width(&rec.target, target_w);
+            let detail_parts = crate::tui::widgets::wrap_text(&rec.detail, detail_w);
+            let first = detail_parts.first().cloned().unwrap_or_default();
+            let mut first_line = format!(
+                "{:<time_w$}  {:<status_w$}  {:<category_w$}  {:<action_w$}  {:<target_w$}  {}",
+                time, status, category, action, target, first
             );
-            for (i, part) in crate::tui::widgets::wrap_text(&text, width.saturating_sub(2).max(1))
-                .into_iter()
-                .enumerate()
-            {
-                let text = if i == 0 { part } else { format!("  {}", part) };
-                content.push((Some(idx), Line::from(Span::styled(text, style))));
+            if idx == selected {
+                first_line = pad_to_width(&first_line, width);
+            }
+            content.push((Some(idx), Line::from(Span::styled(first_line, style))));
+            let indent = " ".repeat(fixed.min(width.saturating_sub(1)));
+            for part in detail_parts.iter().skip(1) {
+                let mut cont = format!("{}{}", indent, part);
+                if idx == selected {
+                    cont = pad_to_width(&cont, width);
+                }
+                content.push((Some(idx), Line::from(Span::styled(cont, style))));
             }
         }
     }
@@ -442,10 +461,11 @@ pub fn render_audit(frame: &mut Frame, area: Rect, app: &mut App) {
                 .saturating_sub(view_rows)
                 .min(max_scroll)
         };
-        if app.tools.audit.scroll > max_scroll {
-            app.tools.audit.scroll = max_scroll;
+        if app.tools.audit.last_selected != Some(selected) {
+            app.tools.audit.scroll = start.min(max_scroll);
+            app.tools.audit.last_selected = Some(selected);
         }
-        app.tools.audit.scroll = start;
+        app.tools.audit.scroll = app.tools.audit.scroll.min(max_scroll);
     }
     let start = app.tools.audit.scroll.min(max_scroll);
     for (idx, entry_start, h) in spans_by_entry {
@@ -484,7 +504,6 @@ pub fn render(frame: &mut Frame, area: Rect, app: &mut App) {
         Some(ToolKind::Fail2ban) => crate::tui::views::fail2ban::render(frame, area, app),
         Some(ToolKind::Packages) => crate::tui::views::packages::render(frame, area, app),
         Some(ToolKind::Kernel) => crate::tui::views::kernel::render(frame, area, app),
-        Some(ToolKind::Files) => crate::tui::views::files::render(frame, area, app),
         Some(ToolKind::Vpn) => crate::tui::views::vpn::render(frame, area, app),
         Some(ToolKind::Storage) => crate::tui::views::storage::render(frame, area, app),
         Some(ToolKind::DnsHosts) => crate::tui::views::dns_hosts::render(frame, area, app),

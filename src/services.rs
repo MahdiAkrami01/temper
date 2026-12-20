@@ -193,6 +193,36 @@ impl ServiceRow {
     pub fn is_enabled(&self) -> bool {
         matches!(self.enabled.as_str(), "enabled" | "static" | "alias")
     }
+
+    pub fn is_masked(&self) -> bool {
+        self.load == "masked" || self.enabled == "masked"
+    }
+}
+
+/// Whether a verb needs an explicit confirmation for a critical unit
+/// (SSH/journal/dbus/logind can be stopped, disabled or masked).
+pub fn requires_confirmation_for(unit: &str, verb: &str) -> bool {
+    matches!(verb, "stop" | "disable" | "mask") && is_critical_unit(unit)
+}
+
+/// Read the effective unit definition (`systemctl cat --no-pager <unit>`).
+pub fn read_unit_file(unit: &str) -> Result<String> {
+    let unit = unit.trim();
+    if !valid_unit(unit) {
+        return Err(anyhow!("invalid unit name '{}'", unit));
+    }
+    let out = Command::new("systemctl")
+        .args(["cat", "--no-pager", unit])
+        .output()
+        .map_err(|e| anyhow!("could not run systemctl cat: {}", e))?;
+    if !out.status.success() {
+        return Err(anyhow!(
+            "systemctl cat {} failed: {}",
+            unit,
+            String::from_utf8_lossy(&out.stderr).trim()
+        ));
+    }
+    Ok(String::from_utf8_lossy(&out.stdout).to_string())
 }
 
 fn looks_like_unit(token: &str) -> bool {
@@ -426,7 +456,7 @@ pub fn valid_unit(unit: &str) -> bool {
 pub fn action(ctx: &mut Ctx, unit: &str, verb: &str) -> Result<()> {
     if !matches!(
         verb,
-        "start" | "stop" | "restart" | "enable" | "disable" | "reload"
+        "start" | "stop" | "restart" | "enable" | "disable" | "reload" | "mask" | "unmask"
     ) {
         return Err(anyhow!("unsupported service action '{}'", verb));
     }
@@ -540,6 +570,37 @@ apache2.service       disabled        disabled
         assert_eq!(ServiceStateFilter::ALL.len(), 4);
         let labels: Vec<&str> = ServiceStateFilter::ALL.iter().map(|f| f.label()).collect();
         assert_eq!(labels, vec!["All", "Active", "Failed", "Inactive"]);
+    }
+
+    #[test]
+    fn mask_unmask_are_dry_run_safe_and_critical_units_confirm() {
+        let mut ctx = Ctx::new(crate::config::Settings::default(), false, true, false);
+        assert!(action(&mut ctx, "cron.service", "mask").is_ok());
+        assert!(action(&mut ctx, "cron.service", "unmask").is_ok());
+        assert!(!requires_confirmation_for("cron.service", "mask"));
+        assert!(requires_confirmation_for("ssh.service", "mask"));
+        assert!(requires_confirmation_for(
+            "systemd-journald.service",
+            "mask"
+        ));
+        assert!(!requires_confirmation_for("ssh.service", "start"));
+        assert!(read_unit_file("bad unit").is_err());
+        assert!(action(&mut ctx, "bad unit", "mask").is_err());
+        assert!(action(&mut ctx, "cron.service", "explode").is_err());
+        let masked = ServiceRow {
+            unit: "cron.service".into(),
+            load: "masked".into(),
+            enabled: "masked".into(),
+            ..Default::default()
+        };
+        assert!(masked.is_masked());
+        let normal = ServiceRow {
+            unit: "cron.service".into(),
+            load: "loaded".into(),
+            enabled: "enabled".into(),
+            ..Default::default()
+        };
+        assert!(!normal.is_masked());
     }
 
     #[test]

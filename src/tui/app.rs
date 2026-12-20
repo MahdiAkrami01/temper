@@ -71,7 +71,6 @@ pub enum Section {
     Host,
     Packages,
     Storage,
-    Files,
     Services,
     Cron,
     Containers,
@@ -110,7 +109,6 @@ pub const SIDEBAR_GROUPS: &[(&str, &[Section])] = &[
             Section::Host,
             Section::Packages,
             Section::Storage,
-            Section::Files,
             Section::Services,
             Section::Cron,
             Section::Containers,
@@ -168,7 +166,6 @@ impl Section {
             Section::Host => "host",
             Section::Packages => "packages",
             Section::Storage => "storage",
-            Section::Files => "files",
             Section::Services => "services",
             Section::Cron => "cron",
             Section::Containers => "containers",
@@ -197,7 +194,7 @@ impl Section {
     }
 
     #[allow(dead_code)]
-    pub const ALL: [Section; 28] = [
+    pub const ALL: [Section; 27] = [
         Section::Dashboard,
         Section::Diagnostics,
         Section::Processes,
@@ -205,7 +202,6 @@ impl Section {
         Section::Host,
         Section::Packages,
         Section::Storage,
-        Section::Files,
         Section::Services,
         Section::Cron,
         Section::Containers,
@@ -237,7 +233,6 @@ impl Section {
             Section::Host => "Host",
             Section::Packages => "Packages",
             Section::Storage => "Storage",
-            Section::Files => "Files",
             Section::Services => "Services",
             Section::Cron => "Cron",
             Section::Containers => "Containers",
@@ -296,7 +291,6 @@ impl Section {
             Section::Host => "Ho",
             Section::Packages => "Pk",
             Section::Storage => "St",
-            Section::Files => "Fl",
             Section::Services => "Sv",
             Section::Cron => "Cr",
             Section::Containers => "Ct",
@@ -801,7 +795,6 @@ impl Command {
         Command::Section(Section::Host),
         Command::Section(Section::Packages),
         Command::Section(Section::Storage),
-        Command::Section(Section::Files),
         Command::Section(Section::Services),
         Command::Section(Section::Cron),
         Command::Section(Section::Containers),
@@ -985,10 +978,6 @@ pub enum ConfirmAction {
         path: String,
         enable: bool,
     },
-    FileDelete {
-        path: String,
-        recursive: bool,
-    },
     HostReboot,
     HostPoweroff,
     IfaceToggle {
@@ -1108,19 +1097,6 @@ enum NetAction {
 }
 
 #[derive(Debug, Clone)]
-enum FilesAction {
-    CreateFile(String),
-    CreateDir(String),
-    Rename(String, String),
-    Delete { path: String, recursive: bool },
-    Chmod(String, String),
-    Chown(String, String),
-    WriteText { path: String, content: String },
-    Archive(String, String),
-    Extract(String, String),
-}
-
-#[derive(Debug, Clone)]
 pub enum Overlay {
     Input(InputModal),
     Select(SelectModal),
@@ -1222,6 +1198,7 @@ pub struct SystemState {
     pub proc_filter_editing: bool,
     pub proc_message: Option<String>,
     pub proc_action_rx: Option<Receiver<Result<String, String>>>,
+    pub proc_detail_rx: Option<Receiver<crate::procs::ProcDetail>>,
 }
 
 #[derive(Debug, Default)]
@@ -1239,6 +1216,7 @@ pub struct ServicesState {
     pub action_rx: Option<Receiver<Result<(), String>>>,
     pub action_label: Option<String>,
     pub override_rx: Option<Receiver<Result<String, String>>>,
+    pub unit_view_rx: Option<Receiver<(String, Result<String, String>)>>,
     pub message: Option<String>,
 }
 
@@ -1337,7 +1315,6 @@ pub enum ToolKind {
     Fail2ban,
     Packages,
     Kernel,
-    Files,
     Storage,
     DnsHosts,
     Proxy,
@@ -1614,49 +1591,6 @@ pub struct StorageState {
     pub action_rx: Option<Receiver<Result<String, String>>>,
 }
 
-#[derive(Debug)]
-pub struct FilesState {
-    pub cwd: String,
-    pub entries: Vec<crate::files_mgr::FileEntry>,
-    pub rx: Option<Receiver<Result<Vec<crate::files_mgr::FileEntry>, String>>>,
-    pub loaded: bool,
-    pub selected: usize,
-    pub last_selected: Option<usize>,
-    pub scroll: usize,
-    pub show_hidden: bool,
-    pub filter: TextInput,
-    pub filter_editing: bool,
-    pub sort_col: usize,
-    pub sort_dir: crate::tui::hitmap::SortDir,
-    pub message: Option<String>,
-    pub action_rx: Option<Receiver<Result<String, String>>>,
-    pub read_rx: Option<Receiver<Result<(String, String), String>>>,
-    pub pending_path: Option<String>,
-}
-
-impl Default for FilesState {
-    fn default() -> Self {
-        Self {
-            cwd: "/".into(),
-            entries: Vec::new(),
-            rx: None,
-            loaded: false,
-            selected: 0,
-            last_selected: None,
-            scroll: 0,
-            show_hidden: false,
-            filter: TextInput::new(""),
-            filter_editing: false,
-            sort_col: 0,
-            sort_dir: crate::tui::hitmap::SortDir::Asc,
-            message: None,
-            action_rx: None,
-            read_rx: None,
-            pending_path: None,
-        }
-    }
-}
-
 #[derive(Debug, Default)]
 pub struct DnsHostsLoaded {
     pub snapshot: crate::dns::DnsSnapshot,
@@ -1849,6 +1783,7 @@ pub struct AuditState {
     pub scroll: usize,
     pub sort_col: usize,
     pub sort_dir: crate::tui::hitmap::SortDir,
+    pub last_selected: Option<usize>,
 }
 
 impl Default for AuditState {
@@ -1860,6 +1795,7 @@ impl Default for AuditState {
             scroll: 0,
             sort_col: 0,
             sort_dir: crate::tui::hitmap::SortDir::Asc,
+            last_selected: None,
         }
     }
 }
@@ -2007,7 +1943,6 @@ pub struct App {
     pub kernel: KernelState,
     pub triage: TriageState,
     pub storage: StorageState,
-    pub files: FilesState,
     pub dns_hosts: DnsHostsState,
     pub proxy_view: ProxyState,
     pub secaudit: SecAuditState,
@@ -2162,7 +2097,6 @@ impl App {
             kernel: KernelState::default(),
             triage: TriageState::default(),
             storage: StorageState::default(),
-            files: FilesState::default(),
             dns_hosts: DnsHostsState::default(),
             proxy_view: ProxyState::default(),
             secaudit: SecAuditState::default(),
@@ -2206,6 +2140,7 @@ impl App {
         };
         // CPU% Desc is the natural htop default; other tables default Asc.
         app.system_state.proc_sort_dir = crate::tui::hitmap::SortDir::Desc;
+        app.network.remote_sort_col = 1;
         app.network.remote_sort_dir = crate::tui::hitmap::SortDir::Desc;
         app.tools.audit.sort_dir = crate::tui::hitmap::SortDir::Desc;
         if !app.no_state {
@@ -3578,6 +3513,17 @@ impl App {
         )
     }
 
+    fn open_process_detail(&mut self, pid: u32) {
+        if self.system_state.proc_detail_rx.is_some() {
+            return;
+        }
+        let (tx, rx) = channel::<crate::procs::ProcDetail>();
+        self.system_state.proc_detail_rx = Some(rx);
+        std::thread::spawn(move || {
+            let _ = tx.send(crate::procs::collect_proc_detail(pid));
+        });
+    }
+
     fn spawn_process_signal(&mut self, pid: u32, command: String, sig: i32, label: String) {
         if self.system_state.proc_action_rx.is_some() {
             self.system_state.proc_message = Some("Another process action is still running".into());
@@ -3753,7 +3699,7 @@ impl App {
         });
     }
 
-    pub fn user_actions() -> [&'static str; 8] {
+    pub fn user_actions() -> [&'static str; 9] {
         [
             "Change password",
             "Lock / Unlock",
@@ -3763,6 +3709,7 @@ impl App {
             "Sudo policy",
             "Delete user",
             "Create user",
+            "Toggle linger",
         ]
     }
 
@@ -3897,7 +3844,7 @@ impl App {
                     scroll: 0,
                 }));
             }
-            _ => {
+            7 => {
                 self.overlay = Some(Overlay::Input(InputModal {
                     title: "Create user".into(),
                     prompt: "Lowercase login name (a-z, 0-9, _ and -, max 32).".into(),
@@ -3912,6 +3859,27 @@ impl App {
                     ),
                 }));
             }
+            8 => {
+                let enable = !acct.linger;
+                let mut ctx = self.make_action_ctx();
+                match crate::users::set_linger(&mut ctx, &acct.name, enable) {
+                    Ok(()) => {
+                        let msg = format!(
+                            "Linger {} for {}",
+                            if enable { "enabled" } else { "disabled" },
+                            acct.name
+                        );
+                        self.users.message = Some(msg.clone());
+                        self.set_status(msg, StatusKind::Ok);
+                    }
+                    Err(e) => {
+                        self.users.message = Some(format!("Linger change failed: {}", e));
+                        self.set_status(format!("Linger change failed: {}", e), StatusKind::Error);
+                    }
+                }
+                self.refresh_users();
+            }
+            _ => {}
         }
     }
 
@@ -5618,345 +5586,6 @@ impl App {
         });
     }
 
-    /// Filtered + sorted file listing for the current directory (no I/O).
-    pub fn file_rows(&self) -> Vec<crate::files_mgr::FileEntry> {
-        let q = self.files.filter.value().trim().to_ascii_lowercase();
-        let mut rows: Vec<crate::files_mgr::FileEntry> = self
-            .files
-            .entries
-            .iter()
-            .filter(|entry| q.is_empty() || entry.name.to_ascii_lowercase().contains(&q))
-            .cloned()
-            .collect();
-        let col = self.files.sort_col;
-        let dir = self.files.sort_dir;
-        rows.sort_by(|a, b| {
-            let ord = match col {
-                1 => a.mode.cmp(&b.mode),
-                2 => a.owner.cmp(&b.owner).then_with(|| a.group.cmp(&b.group)),
-                3 => a.size.cmp(&b.size),
-                4 => a.modified.cmp(&b.modified),
-                _ => a.name.to_lowercase().cmp(&b.name.to_lowercase()),
-            };
-            let ord = if dir == crate::tui::hitmap::SortDir::Desc {
-                ord.reverse()
-            } else {
-                ord
-            };
-            b.is_dir
-                .cmp(&a.is_dir)
-                .then_with(|| ord)
-                .then_with(|| a.name.cmp(&b.name))
-        });
-        rows
-    }
-
-    fn refresh_files(&mut self) {
-        if self.files.rx.is_some() {
-            return;
-        }
-        let cwd = self.files.cwd.clone();
-        let show_hidden = self.files.show_hidden;
-        let (tx, rx) = channel::<Result<Vec<crate::files_mgr::FileEntry>, String>>();
-        self.files.rx = Some(rx);
-        std::thread::spawn(move || {
-            let _ = tx.send(crate::files_mgr::list_dir(&cwd, show_hidden));
-        });
-    }
-
-    fn spawn_files_action(&mut self, action: FilesAction) {
-        if self.files.action_rx.is_some() {
-            self.files.message = Some("Another file action is still running".into());
-            return;
-        }
-        let mut ctx = self.make_action_ctx();
-        let (tx, rx) = channel::<Result<String, String>>();
-        self.files.action_rx = Some(rx);
-        std::thread::spawn(move || {
-            let res = match action {
-                FilesAction::CreateFile(path) => crate::files_mgr::create_file(&mut ctx, &path),
-                FilesAction::CreateDir(path) => crate::files_mgr::create_dir(&mut ctx, &path),
-                FilesAction::Rename(from, to) => {
-                    crate::files_mgr::rename_path(&mut ctx, &from, &to)
-                }
-                FilesAction::Delete { path, recursive } => {
-                    crate::files_mgr::delete_path(&mut ctx, &path, recursive)
-                }
-                FilesAction::Chmod(path, mode) => {
-                    crate::files_mgr::chmod_path(&mut ctx, &path, &mode)
-                }
-                FilesAction::Chown(path, spec) => {
-                    crate::files_mgr::chown_path(&mut ctx, &path, &spec)
-                }
-                FilesAction::WriteText { path, content } => {
-                    crate::files_mgr::write_text_file(&mut ctx, &path, &content)
-                }
-                FilesAction::Archive(src, dest) => {
-                    crate::files_mgr::archive_tar_gz(&mut ctx, &src, &dest)
-                }
-                FilesAction::Extract(archive, dest) => {
-                    crate::files_mgr::extract_tar_gz(&mut ctx, &archive, &dest)
-                }
-            }
-            .map_err(|e| e.to_string());
-            let _ = tx.send(res);
-        });
-    }
-
-    fn open_file_read(&mut self, path: String) {
-        if self.files.read_rx.is_some() {
-            self.files.message = Some("A file read is already running".into());
-            return;
-        }
-        let (tx, rx) = channel::<Result<(String, String), String>>();
-        self.files.read_rx = Some(rx);
-        std::thread::spawn(move || {
-            let res =
-                crate::files_mgr::read_text_file(&path).map(|content| (path.clone(), content));
-            let _ = tx.send(res);
-        });
-    }
-
-    fn key_files(&mut self, key: KeyEvent) {
-        if self.files.filter_editing {
-            match key.code {
-                KeyCode::Esc => {
-                    self.files.filter.clear();
-                    self.files.filter_editing = false;
-                    self.files.selected = 0;
-                    self.files.last_selected = None;
-                }
-                KeyCode::Enter => self.files.filter_editing = false,
-                _ => {
-                    let _ = self.files.filter.handle_key(key);
-                    self.files.selected = 0;
-                    self.files.last_selected = None;
-                }
-            }
-            return;
-        }
-        let rows = self.file_rows();
-        let len = rows.len();
-        if len > 0 {
-            self.files.selected = self.files.selected.min(len - 1);
-        } else {
-            self.files.selected = 0;
-        }
-        match key.code {
-            KeyCode::Up | KeyCode::Char('k') => {
-                self.files.selected = self.files.selected.saturating_sub(1);
-                self.files.last_selected = None;
-            }
-            KeyCode::Down | KeyCode::Char('j') => {
-                if len > 0 {
-                    self.files.selected = (self.files.selected + 1).min(len - 1);
-                    self.files.last_selected = None;
-                }
-            }
-            KeyCode::PageUp => {
-                self.files.selected = self.files.selected.saturating_sub(10);
-                self.files.last_selected = None;
-            }
-            KeyCode::PageDown => {
-                if len > 0 {
-                    self.files.selected = (self.files.selected + 10).min(len - 1);
-                    self.files.last_selected = None;
-                }
-            }
-            KeyCode::Home => {
-                self.files.selected = 0;
-                self.files.last_selected = None;
-            }
-            KeyCode::End => {
-                self.files.selected = len.saturating_sub(1);
-                self.files.last_selected = None;
-            }
-            KeyCode::Enter => {
-                if let Some(entry) = rows.get(self.files.selected).cloned() {
-                    if entry.is_dir {
-                        self.files.cwd = entry.path;
-                        self.files.loaded = false;
-                        self.files.rx = None;
-                        self.files.selected = 0;
-                        self.files.last_selected = None;
-                        self.files.scroll = 0;
-                        self.files.filter.clear();
-                        self.refresh_files();
-                    } else {
-                        self.open_file_read(entry.path);
-                    }
-                }
-            }
-            KeyCode::Backspace => {
-                let parent = std::path::Path::new(&self.files.cwd)
-                    .parent()
-                    .map(|p| p.to_string_lossy().to_string())
-                    .filter(|p| !p.is_empty())
-                    .unwrap_or_else(|| "/".into());
-                if parent != self.files.cwd {
-                    self.files.cwd = parent;
-                    self.files.loaded = false;
-                    self.files.rx = None;
-                    self.files.selected = 0;
-                    self.files.last_selected = None;
-                    self.files.scroll = 0;
-                    self.files.filter.clear();
-                    self.refresh_files();
-                }
-            }
-            KeyCode::Char('.') => {
-                self.files.show_hidden = !self.files.show_hidden;
-                self.files.loaded = false;
-                self.files.rx = None;
-                self.files.selected = 0;
-                self.files.last_selected = None;
-                self.files.scroll = 0;
-                self.refresh_files();
-            }
-            KeyCode::Char('/') => {
-                self.files.filter_editing = true;
-                self.files.selected = 0;
-                self.files.last_selected = None;
-            }
-            KeyCode::Char('n') => {
-                self.overlay = Some(Overlay::Input(InputModal {
-                    title: "New file".into(),
-                    prompt: format!("Name inside {}", self.files.cwd),
-                    input: TextInput::new(""),
-                    masked: false,
-                    multiline: false,
-                    key: "file-new".into(),
-                    env: None,
-                    default: None,
-                    hint: None,
-                }));
-            }
-            KeyCode::Char('N') => {
-                self.overlay = Some(Overlay::Input(InputModal {
-                    title: "New directory".into(),
-                    prompt: format!("Name inside {}", self.files.cwd),
-                    input: TextInput::new(""),
-                    masked: false,
-                    multiline: false,
-                    key: "file-newdir".into(),
-                    env: None,
-                    default: None,
-                    hint: None,
-                }));
-            }
-            KeyCode::Char('m') => {
-                if let Some(entry) = rows.get(self.files.selected).cloned() {
-                    self.files.pending_path = Some(entry.path.clone());
-                    self.overlay = Some(Overlay::Input(InputModal {
-                        title: "Rename / move".into(),
-                        prompt: "New absolute path or name relative to the current directory."
-                            .into(),
-                        input: TextInput::new(entry.path),
-                        masked: false,
-                        multiline: false,
-                        key: "file-move".into(),
-                        env: None,
-                        default: None,
-                        hint: None,
-                    }));
-                }
-            }
-            KeyCode::Char('p') => {
-                if let Some(entry) = rows.get(self.files.selected).cloned() {
-                    self.files.pending_path = Some(entry.path.clone());
-                    self.overlay = Some(Overlay::Input(InputModal {
-                        title: format!("Chmod {}", entry.name),
-                        prompt: "Octal mode 0000-7777 (for example 0644).".into(),
-                        input: TextInput::new(format!("{:04o}", entry.mode & 0o7777)),
-                        masked: false,
-                        multiline: false,
-                        key: "file-chmod".into(),
-                        env: None,
-                        default: None,
-                        hint: None,
-                    }));
-                }
-            }
-            KeyCode::Char('o') => {
-                if let Some(entry) = rows.get(self.files.selected).cloned() {
-                    self.files.pending_path = Some(entry.path.clone());
-                    self.overlay = Some(Overlay::Input(InputModal {
-                        title: format!("Chown {}", entry.name),
-                        prompt: "Owner as user[:group].".into(),
-                        input: TextInput::new(format!("{}:{}", entry.owner, entry.group)),
-                        masked: false,
-                        multiline: false,
-                        key: "file-chown".into(),
-                        env: None,
-                        default: None,
-                        hint: None,
-                    }));
-                }
-            }
-            KeyCode::Char('z') => {
-                if let Some(entry) = rows.get(self.files.selected).cloned() {
-                    if entry.name.ends_with(".tar.gz") || entry.name.ends_with(".tgz") {
-                        let dest = self.files.cwd.clone();
-                        self.spawn_files_action(FilesAction::Extract(entry.path, dest));
-                    } else {
-                        let base = entry.name.trim_end_matches('/');
-                        let dest = crate::files_mgr::join_cwd(
-                            &self.files.cwd,
-                            &format!("{}.tar.gz", base),
-                        );
-                        self.spawn_files_action(FilesAction::Archive(entry.path, dest));
-                    }
-                }
-            }
-            KeyCode::Char('x') => {
-                if let Some(entry) = rows.get(self.files.selected).cloned() {
-                    if crate::files_mgr::is_protected_path(&entry.path) {
-                        let msg = format!("Refusing to delete protected path '{}'", entry.path);
-                        self.files.message = Some(msg.clone());
-                        self.set_status(msg, StatusKind::Warn);
-                    } else {
-                        let recursive = entry.is_dir;
-                        self.overlay = Some(Overlay::Confirm(ConfirmModal {
-                            title: format!("Delete {}", entry.name),
-                            lines: vec![
-                                format!("Delete {}?", entry.path),
-                                if recursive {
-                                    "This directory and everything inside it will be removed."
-                                        .to_string()
-                                } else {
-                                    "This file will be removed.".to_string()
-                                },
-                                "This honors --dry-run and is recorded in the audit trail."
-                                    .to_string(),
-                            ],
-                            action: ConfirmAction::FileDelete {
-                                path: entry.path,
-                                recursive,
-                            },
-                            scroll: 0,
-                        }));
-                    }
-                }
-            }
-            KeyCode::Char('s') => {
-                self.files.sort_col = (self.files.sort_col + 1) % 5;
-                self.files.selected = 0;
-                self.files.last_selected = None;
-                self.files.scroll = 0;
-            }
-            KeyCode::Char('S') => {
-                self.files.sort_dir = self.files.sort_dir.toggle();
-                self.files.last_selected = None;
-            }
-            KeyCode::Char('r') => {
-                self.files.rx = None;
-                self.files.loaded = false;
-                self.refresh_files();
-            }
-            _ => {}
-        }
-    }
-
     fn refresh_dns_snapshot(&mut self) {
         if self.dns_hosts.rx.is_some() {
             return;
@@ -7399,94 +7028,6 @@ impl App {
                 }
             }
         }
-        let mut files_listed: Option<Result<Vec<crate::files_mgr::FileEntry>, String>> = None;
-        if let Some(rx) = &self.files.rx {
-            match rx.try_recv() {
-                Ok(res) => {
-                    files_listed = Some(res);
-                    self.files.rx = None;
-                }
-                Err(TryRecvError::Disconnected) => self.files.rx = None,
-                Err(TryRecvError::Empty) => {}
-            }
-        }
-        if let Some(res) = files_listed {
-            match res {
-                Ok(entries) => {
-                    self.files.entries = entries;
-                    self.files.loaded = true;
-                    self.files.selected = self
-                        .files
-                        .selected
-                        .min(self.files.entries.len().saturating_sub(1));
-                    self.files.last_selected = None;
-                }
-                Err(e) => {
-                    self.files.entries.clear();
-                    self.files.loaded = true;
-                    self.files.message = Some(format!("Cannot list directory: {}", e));
-                    self.set_status(format!("Cannot list directory: {}", e), StatusKind::Error);
-                }
-            }
-        }
-        let mut file_done: Option<Result<String, String>> = None;
-        if let Some(rx) = &self.files.action_rx {
-            match rx.try_recv() {
-                Ok(res) => {
-                    file_done = Some(res);
-                    self.files.action_rx = None;
-                }
-                Err(TryRecvError::Disconnected) => self.files.action_rx = None,
-                Err(TryRecvError::Empty) => {}
-            }
-        }
-        if let Some(res) = file_done {
-            match res {
-                Ok(msg) => {
-                    self.files.message = Some(msg.clone());
-                    self.set_status(msg, StatusKind::Ok);
-                    self.files.rx = None;
-                    self.files.loaded = false;
-                    self.refresh_files();
-                }
-                Err(e) => {
-                    self.files.message = Some(format!("File action failed: {}", e));
-                    self.set_status(format!("File action failed: {}", e), StatusKind::Error);
-                }
-            }
-        }
-        let mut file_read: Option<Result<(String, String), String>> = None;
-        if let Some(rx) = &self.files.read_rx {
-            match rx.try_recv() {
-                Ok(res) => {
-                    file_read = Some(res);
-                    self.files.read_rx = None;
-                }
-                Err(TryRecvError::Disconnected) => self.files.read_rx = None,
-                Err(TryRecvError::Empty) => {}
-            }
-        }
-        if let Some(res) = file_read {
-            match res {
-                Ok((path, content)) => {
-                    self.overlay = Some(Overlay::Input(InputModal {
-                        title: format!("Edit {}", path),
-                        prompt: path.clone(),
-                        input: TextInput::multiline(content),
-                        masked: false,
-                        multiline: true,
-                        key: format!("file-edit:{}", path),
-                        env: None,
-                        default: None,
-                        hint: None,
-                    }));
-                }
-                Err(e) => {
-                    self.files.message = Some(e.clone());
-                    self.set_status(e, StatusKind::Error);
-                }
-            }
-        }
         if let Some(rx) = &self.dns_hosts.rx {
             match rx.try_recv() {
                 Ok(loaded) => {
@@ -7553,6 +7094,67 @@ impl App {
                     self.system_state.proc_action_rx = None;
                 }
                 Err(TryRecvError::Disconnected) => self.system_state.proc_action_rx = None,
+                Err(TryRecvError::Empty) => {}
+            }
+        }
+        if let Some(rx) = &self.system_state.proc_detail_rx {
+            match rx.try_recv() {
+                Ok(detail) => {
+                    let info = self
+                        .system_state
+                        .processes
+                        .iter()
+                        .find(|p| p.pid == detail.pid)
+                        .cloned();
+                    let mut lines: Vec<String> = Vec::new();
+                    match &info {
+                        Some(info) => {
+                            lines.push(format!(
+                                "PID {}  PPID {}  User {}  State {}  CPU {:.1}%  MEM {:.1}%  RSS {}",
+                                info.pid,
+                                info.ppid,
+                                info.user,
+                                info.state,
+                                info.cpu_pct,
+                                info.mem_pct,
+                                crate::procs::format_rss(info.rss_kb)
+                            ));
+                            lines.push(format!("Exe: {}", detail.exe));
+                            lines.push(format!("Cwd: {}", detail.cwd));
+                            lines.push(String::new());
+                            lines.push("Full command:".to_string());
+                            lines.extend(crate::tui::widgets::wrap_text(&info.command, 80));
+                        }
+                        None => {
+                            lines.push(format!(
+                                "PID {}  Exe {}  Cwd {}",
+                                detail.pid, detail.exe, detail.cwd
+                            ));
+                        }
+                    }
+                    lines.push(String::new());
+                    lines.push(format!(
+                        "Open files & sockets ({}/{})",
+                        detail.fds.len(),
+                        detail.total_fds
+                    ));
+                    for (fd, target) in &detail.fds {
+                        lines.extend(crate::tui::widgets::wrap_text(
+                            &format!("  {} -> {}", fd, target),
+                            80,
+                        ));
+                    }
+                    self.overlay = Some(Overlay::Confirm(ConfirmModal {
+                        title: format!("Process PID {}", detail.pid),
+                        lines,
+                        action: ConfirmAction::Noop,
+                        scroll: 0,
+                    }));
+                    self.system_state.proc_detail_rx = None;
+                }
+                Err(TryRecvError::Disconnected) => {
+                    self.system_state.proc_detail_rx = None;
+                }
                 Err(TryRecvError::Empty) => {}
             }
         }
@@ -7961,6 +7563,38 @@ impl App {
                 }
             }
         }
+        let mut unit_view_done: Option<(String, Result<String, String>)> = None;
+        if let Some(rx) = &self.services.unit_view_rx {
+            match rx.try_recv() {
+                Ok(res) => {
+                    unit_view_done = Some(res);
+                    self.services.unit_view_rx = None;
+                }
+                Err(TryRecvError::Disconnected) => self.services.unit_view_rx = None,
+                Err(TryRecvError::Empty) => {}
+            }
+        }
+        if let Some((unit, res)) = unit_view_done {
+            match res {
+                Ok(text) => {
+                    let lines: Vec<String> = if text.trim().is_empty() {
+                        vec!["(empty unit file)".to_string()]
+                    } else {
+                        text.lines().map(str::to_string).collect()
+                    };
+                    self.overlay = Some(Overlay::Confirm(ConfirmModal {
+                        title: format!("Unit {}", unit),
+                        lines,
+                        action: ConfirmAction::Noop,
+                        scroll: 0,
+                    }));
+                }
+                Err(e) => {
+                    self.services.message = Some(format!("Could not read unit: {}", e));
+                    self.set_status(format!("Could not read unit: {}", e), StatusKind::Error);
+                }
+            }
+        }
         let mut override_done: Option<Result<String, String>> = None;
         if let Some(rx) = &self.services.override_rx {
             match rx.try_recv() {
@@ -8103,7 +7737,6 @@ impl App {
             }
             Section::Host => self.open_tool(ToolKind::Quick),
             Section::Storage => self.open_tool(ToolKind::Storage),
-            Section::Files => self.open_tool(ToolKind::Files),
             Section::Services => {
                 if self.services.rows.is_empty() && self.services.rx.is_none() {
                     self.refresh_services();
@@ -8497,12 +8130,6 @@ impl App {
             self.system_state.proc_last_selected = None;
             return;
         }
-        if self.overlay.is_none() && self.section == Section::Files && self.files.filter_editing {
-            self.files.filter.handle_paste(text);
-            self.files.selected = 0;
-            self.files.last_selected = None;
-            return;
-        }
         if self.overlay.is_none()
             && self.active_tab == Tab::Services
             && self.services.filter_editing
@@ -8588,7 +8215,6 @@ impl App {
             || (self.active_tab == Tab::Logs && self.logs.search_editing)
             || (self.active_tab == Tab::Services && self.services.filter_editing)
             || (self.section == Section::Processes && self.system_state.proc_filter_editing)
-            || (self.section == Section::Files && self.files.filter_editing)
             || (self.section == Section::Packages
                 && self.packages_sub == 1
                 && self.packages.filter_editing)
@@ -8602,7 +8228,6 @@ impl App {
                 Tab::Logs => self.key_logs(key),
                 _ => match self.section {
                     Section::Processes => self.key_system(key),
-                    Section::Files => self.key_files(key),
                     Section::Packages => self.key_packages(key),
                     Section::Kernel => self.key_kernel(key),
                     _ => {}
@@ -8739,12 +8364,6 @@ impl App {
                     self.kernel.modules_selected = 0;
                     self.kernel.modules_last_selected = None;
                 }
-                return;
-            }
-            if self.section == Section::Files && !self.files.filter.value().is_empty() {
-                self.files.filter.clear();
-                self.files.selected = 0;
-                self.files.last_selected = None;
                 return;
             }
             if self.active_tab == Tab::Services && !self.services.filter.value().is_empty() {
@@ -8992,12 +8611,6 @@ impl App {
             ScrollArea::KernelLimits => {
                 let next = self.scroll_clamped(self.kernel.limits_scroll, delta, area);
                 self.kernel.limits_scroll = next;
-            }
-            ScrollArea::FilesList => {
-                let len = self.file_rows().len();
-                if len > 0 {
-                    self.files.selected = step_index(self.files.selected, len, delta);
-                }
             }
             ScrollArea::StorageDisks => {
                 let next = self.scroll_clamped(self.storage.disks_scroll, delta, area);
@@ -9395,18 +9008,6 @@ impl App {
                 self.system_state.proc_selected = 0;
                 self.system_state.proc_last_selected = None;
             }
-            Section::Files => {
-                let idx = idx.min(4);
-                click_sort(
-                    &mut self.files.sort_col,
-                    &mut self.files.sort_dir,
-                    idx,
-                    |i| if i == 3 { SortDir::Desc } else { SortDir::Asc },
-                );
-                self.files.selected = 0;
-                self.files.last_selected = None;
-                self.files.scroll = 0;
-            }
             Section::Services => {
                 let idx = idx.min(3);
                 click_sort(
@@ -9518,7 +9119,6 @@ impl App {
                     | HitAction::PkgInstalledRow(_)
                     | HitAction::SysctlRow(_)
                     | HitAction::KernelModuleRow(_)
-                    | HitAction::FileRow(_)
                     | HitAction::MountRow(_)
                     | HitAction::SwapRow(_)
                     | HitAction::IfaceRow(_)
@@ -9743,12 +9343,6 @@ impl App {
                 if idx < self.module_rows().len() {
                     self.kernel.modules_selected = idx;
                     self.kernel.modules_last_selected = None;
-                }
-            }
-            HitAction::FileRow(idx) => {
-                if idx < self.file_rows().len() {
-                    self.files.selected = idx;
-                    self.files.last_selected = None;
                 }
             }
             HitAction::MountRow(idx) => {
@@ -10208,11 +9802,6 @@ impl App {
                             self.refresh_storage();
                         }
                     }
-                    Some(ToolKind::Files) => {
-                        self.files.rx = None;
-                        self.files.loaded = false;
-                        self.refresh_files();
-                    }
                     Some(ToolKind::DnsHosts) => self.refresh_dns_hosts(),
                     Some(ToolKind::Proxy) => self.refresh_proxy_view(),
                     Some(ToolKind::State) => {
@@ -10339,55 +9928,6 @@ impl App {
                         self.apply_cron_input(&raw, None);
                     } else if let Some(slug) = modal.key.strip_prefix("cron-edit:") {
                         self.apply_cron_input(&raw, Some(slug));
-                    } else if modal.key == "file-new" || modal.key == "file-newdir" {
-                        let name = raw.trim();
-                        if name.is_empty()
-                            || name.contains('/')
-                            || name.contains('\0')
-                            || name == "."
-                            || name == ".."
-                        {
-                            let msg = "Enter a plain file name (no slashes)".to_string();
-                            self.files.message = Some(msg.clone());
-                            self.set_status(msg, StatusKind::Error);
-                        } else {
-                            let path = crate::files_mgr::join_cwd(&self.files.cwd, name);
-                            if modal.key == "file-new" {
-                                self.spawn_files_action(FilesAction::CreateFile(path));
-                            } else {
-                                self.spawn_files_action(FilesAction::CreateDir(path));
-                            }
-                        }
-                    } else if modal.key == "file-move" {
-                        if let Some(from) = self.files.pending_path.take() {
-                            let to = crate::files_mgr::join_cwd(&self.files.cwd, &raw);
-                            self.spawn_files_action(FilesAction::Rename(from, to));
-                        }
-                    } else if modal.key == "file-chmod" {
-                        if let Some(path) = self.files.pending_path.take() {
-                            match crate::files_mgr::parse_chmod_mode(&raw) {
-                                Ok(mode) => self.spawn_files_action(FilesAction::Chmod(
-                                    path,
-                                    format!("{:04o}", mode),
-                                )),
-                                Err(e) => {
-                                    self.files.message = Some(e.clone());
-                                    self.set_status(e, StatusKind::Error);
-                                }
-                            }
-                        }
-                    } else if modal.key == "file-chown" {
-                        if let Some(path) = self.files.pending_path.take() {
-                            self.spawn_files_action(FilesAction::Chown(path, raw));
-                        }
-                    } else if let Some(path) = modal.key.strip_prefix("file-edit:") {
-                        let path = path.to_string();
-                        let content = if raw.is_empty() {
-                            raw
-                        } else {
-                            format!("{}\n", raw)
-                        };
-                        self.spawn_files_action(FilesAction::WriteText { path, content });
                     } else if modal.key == "fstab-add" {
                         match crate::storage::validate_fstab_line(&raw) {
                             Ok(()) => self.spawn_storage_action(StorageAction::AddFstab(raw)),
@@ -11534,9 +11074,6 @@ impl App {
             ConfirmAction::SwapToggle { path, enable } => {
                 self.spawn_storage_action(StorageAction::SwapToggle(path, enable));
             }
-            ConfirmAction::FileDelete { path, recursive } => {
-                self.spawn_files_action(FilesAction::Delete { path, recursive });
-            }
             ConfirmAction::HostReboot => {
                 let mut ctx = self.make_action_ctx();
                 match crate::quick::reboot(&mut ctx) {
@@ -11989,28 +11526,7 @@ impl App {
             }
             KeyCode::Enter => {
                 if let Some(row) = rows.get(self.system_state.proc_selected) {
-                    let info = &row.info;
-                    let mut lines = vec![
-                        format!(
-                            "PID {}  PPID {}  User {}  State {}",
-                            info.pid, info.ppid, info.user, info.state
-                        ),
-                        format!(
-                            "CPU {:.1}%  MEM {:.1}%  RSS {}",
-                            info.cpu_pct,
-                            info.mem_pct,
-                            crate::procs::format_rss(info.rss_kb)
-                        ),
-                        String::new(),
-                        "Full command:".to_string(),
-                    ];
-                    lines.extend(crate::tui::widgets::wrap_text(&info.command, 80));
-                    self.overlay = Some(Overlay::Confirm(ConfirmModal {
-                        title: format!("Process PID {}", info.pid),
-                        lines,
-                        action: ConfirmAction::Noop,
-                        scroll: 0,
-                    }));
+                    self.open_process_detail(row.info.pid);
                 }
             }
             KeyCode::Char('/') => {
@@ -12286,9 +11802,20 @@ impl App {
                     }));
                 }
             }
+            KeyCode::Char('m') => {
+                if let Some(row) = rows.get(self.services.selected) {
+                    let verb = if row.is_masked() { "unmask" } else { "mask" };
+                    self.service_action(verb);
+                }
+            }
             KeyCode::Char('l') => {
                 if let Some(row) = rows.get(self.services.selected) {
                     self.open_service_logs(row.unit.clone());
+                }
+            }
+            KeyCode::Char('v') => {
+                if let Some(row) = rows.get(self.services.selected) {
+                    self.spawn_unit_view(row.unit.clone());
                 }
             }
             KeyCode::Char('n') => self.open_service_wizard(),
@@ -12338,6 +11865,19 @@ impl App {
         self.set_status(format!("Loading logs for {}", unit), StatusKind::Info);
     }
 
+    fn spawn_unit_view(&mut self, unit: String) {
+        if self.services.unit_view_rx.is_some() {
+            self.services.message = Some("A unit view is already loading".into());
+            return;
+        }
+        let (tx, rx) = channel::<(String, Result<String, String>)>();
+        self.services.unit_view_rx = Some(rx);
+        std::thread::spawn(move || {
+            let res = crate::services::read_unit_file(&unit).map_err(|e| e.to_string());
+            let _ = tx.send((unit, res));
+        });
+    }
+
     fn spawn_service_override(&mut self, unit: String, content: String) {
         if self.services.override_rx.is_some() {
             self.services.message = Some("Another override save is still running".into());
@@ -12371,7 +11911,7 @@ impl App {
         }
         // One keystroke must not be able to lock the operator out of SSH or
         // blind the journal without an explicit confirmation.
-        if matches!(verb, "stop" | "disable") && crate::services::is_critical_unit(&row.unit) {
+        if crate::services::requires_confirmation_for(&row.unit, verb) {
             let warn = if crate::sys::current_ssh_client_ip().is_some() {
                 "You are connected over SSH right now: this can drop your session."
             } else {
@@ -13041,7 +12581,6 @@ impl App {
         };
         match kind {
             ToolKind::Quick => self.key_quick(key),
-            ToolKind::Files => self.key_files(key),
             ToolKind::Cron => self.key_cron(key),
             ToolKind::Cleanup => self.key_cleanup(key),
             ToolKind::Vps => self.key_vps(key),
@@ -13072,16 +12611,6 @@ impl App {
                 self.quick_prefill_selected();
                 self.refresh_quick_values();
                 self.tools.quick.last_selected = None;
-            }
-            ToolKind::Files => {
-                self.files.selected = 0;
-                self.files.last_selected = None;
-                self.files.scroll = 0;
-                self.files.filter.clear();
-                self.files.filter_editing = false;
-                if !self.files.loaded {
-                    self.refresh_files();
-                }
             }
             ToolKind::Cron => {
                 self.tools.cron.scroll = 0;

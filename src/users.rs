@@ -247,6 +247,72 @@ pub struct UserAccount {
     pub keys: Vec<SshKey>,
     pub is_root: bool,
     pub is_current: bool,
+    pub linger: bool,
+    pub sessions: Vec<String>,
+}
+
+/// Parse `loginctl list-sessions --no-legend` (`SESSION UID USER SEAT TTY
+/// REMOTE`) or `who` (`USER TTY DATE TIME (DISPLAY)`), returning
+/// `(user, detail)` pairs.
+pub fn parse_sessions_output(text: &str) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    for raw in text.lines() {
+        let line = raw.trim();
+        if line.is_empty() || line.starts_with("SESSION") {
+            continue;
+        }
+        let cols: Vec<&str> = line.split_whitespace().collect();
+        if cols.len() < 2 {
+            continue;
+        }
+        if cols[1].chars().all(|c| c.is_ascii_digit()) && cols.len() >= 3 {
+            out.push((cols[2].to_string(), cols[3..].join(" ")));
+        } else {
+            out.push((cols[0].to_string(), cols[1..].join(" ")));
+        }
+    }
+    out
+}
+
+fn collect_sessions() -> Vec<(String, String)> {
+    let text = Command::new("loginctl")
+        .args(["list-sessions", "--no-legend"])
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| String::from_utf8_lossy(&o.stdout).to_string())
+        .or_else(|| {
+            Command::new("who")
+                .output()
+                .ok()
+                .map(|o| String::from_utf8_lossy(&o.stdout).to_string())
+        })
+        .unwrap_or_default();
+    parse_sessions_output(&text)
+}
+
+pub fn set_linger(ctx: &mut Ctx, user: &str, enable: bool) -> Result<()> {
+    if !valid_username(user) {
+        bail!("invalid username '{}'", user);
+    }
+    let verb = if enable {
+        "enable-linger"
+    } else {
+        "disable-linger"
+    };
+    let result = ctx.run_cmd(&format!("{} for {}", verb, user), &["loginctl", verb, user]);
+    audit::append(
+        "users",
+        verb,
+        user,
+        result.is_ok(),
+        result
+            .as_ref()
+            .err()
+            .map(|e| e.to_string())
+            .unwrap_or_else(|| "ok".into()),
+    );
+    result
 }
 
 pub fn current_user() -> String {
@@ -306,6 +372,8 @@ pub fn collect_accounts(show_system: bool) -> Vec<UserAccount> {
     let groups = parse_group(&group_text);
     let shadow = fs::read_to_string("/etc/shadow").ok();
     let current = current_user();
+    let sessions = collect_sessions();
+    let linger_dir = Path::new("/var/lib/systemd/linger");
     let mut out = Vec::new();
     for entry in parse_passwd(&passwd) {
         if matches!(entry.name.as_str(), "nobody" | "nfsnobody") {
@@ -322,6 +390,12 @@ pub fn collect_accounts(show_system: bool) -> Vec<UserAccount> {
             .unwrap_or(false);
         let user_groups = groups_for(&entry.name, entry.gid, &groups);
         out.push(UserAccount {
+            linger: linger_dir.join(&entry.name).exists(),
+            sessions: sessions
+                .iter()
+                .filter(|(user, _)| *user == entry.name)
+                .map(|(_, detail)| detail.clone())
+                .collect(),
             locked,
             sudo: detect_sudo(&entry.name, &user_groups),
             keys: read_keys(&entry.home),
@@ -850,6 +924,33 @@ mod tests {
         if me != "root" {
             assert!(delete_user(&mut ctx, &me, false).is_err());
         }
+    }
+
+    #[test]
+    fn sessions_parse_loginctl_and_who_output() {
+        let loginctl = "2 1000 mahdi seat0 tty2 -\n3 0 root - tty1 -\n";
+        assert_eq!(
+            parse_sessions_output(loginctl),
+            vec![
+                ("mahdi".to_string(), "seat0 tty2 -".to_string()),
+                ("root".to_string(), "- tty1 -".to_string())
+            ]
+        );
+        let who = "mahdi    tty2         2026-12-20 10:00 (:0)\n";
+        let parsed = parse_sessions_output(who);
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed[0].0, "mahdi");
+        assert!(parsed[0].1.contains("tty2"));
+        assert!(parse_sessions_output("").is_empty());
+    }
+
+    #[test]
+    fn set_linger_validates_and_honors_dry_run() {
+        let mut ctx = test_ctx();
+        assert!(set_linger(&mut ctx, "root", true).is_ok());
+        assert!(set_linger(&mut ctx, "root", false).is_ok());
+        assert!(set_linger(&mut ctx, "bad user", true).is_err());
+        assert!(set_linger(&mut ctx, "user;rm", false).is_err());
     }
 
     #[test]

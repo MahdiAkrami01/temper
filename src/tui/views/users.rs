@@ -149,6 +149,18 @@ fn render_details(frame: &mut Frame, area: Rect, app: &mut App) {
             ),
             ("Sudo", a.sudo.label().to_string()),
             ("Locked", if a.locked { "yes" } else { "no" }.to_string()),
+            (
+                "Linger",
+                if a.linger { "enabled" } else { "disabled" }.to_string(),
+            ),
+            (
+                "Active sessions",
+                if a.sessions.is_empty() {
+                    "(none)".to_string()
+                } else {
+                    a.sessions.join("; ")
+                },
+            ),
             ("SSH keys", format!("{} key(s)", a.keys.len())),
         ] {
             lines.extend(crate::tui::widgets::value_lines(label, &value, width));

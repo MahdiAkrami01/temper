@@ -7,7 +7,6 @@ pub mod cron;
 pub mod diagnostics;
 pub mod dns_hosts;
 pub mod fail2ban;
-pub mod files;
 pub mod health;
 pub mod interfaces;
 pub mod kernel;

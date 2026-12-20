@@ -618,7 +618,7 @@ fn render_processes(frame: &mut Frame, area: Rect, app: &mut App) {
     let cpu_w = 7usize;
     let mem_w = 7usize;
     let rss_w = 8usize;
-    let fixed = pid_w + user_w + cpu_w + mem_w + rss_w + 5;
+    let fixed = pid_w + user_w + cpu_w + mem_w + rss_w + 10;
     let command_w = width.saturating_sub(fixed).max(8);
     let columns: Vec<(&str, usize)> = vec![
         ("PID", pid_w),
@@ -672,10 +672,11 @@ fn render_processes(frame: &mut Frame, area: Rect, app: &mut App) {
         let info = &row.info;
         let padded_cmd = format!("{}{}", row.tree_prefix, info.command);
         let cmd = crate::tui::widgets::truncate_width(&padded_cmd, command_w);
+        let user = crate::tui::widgets::truncate_width(&info.user, user_w);
         let mut text = format!(
-            "{:<pid_w$} {:<user_w$} {:>cpu_w$.1} {:>mem_w$.1} {:>rss_w$} {}",
+            "{:<pid_w$}  {:<user_w$}  {:>cpu_w$.1}  {:>mem_w$.1}  {:>rss_w$}  {}",
             info.pid,
-            info.user,
+            user,
             info.cpu_pct,
             info.mem_pct,
             format_rss(info.rss_kb),

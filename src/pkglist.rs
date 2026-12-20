@@ -153,6 +153,11 @@ pub const GROUPS: &[PackageGroup] = &[
                 label: "less",
                 binary: "less",
             },
+            PackageItem {
+                name: "lsd",
+                label: "Modern ls replacement",
+                binary: "lsd",
+            },
         ],
     },
 ];
@@ -223,6 +228,18 @@ mod tests {
             assert!(is_known(name), "{} missing from checklist", name);
         }
         assert_eq!(parse_selected(defaults).len(), 18);
+    }
+
+    #[test]
+    fn lsd_is_a_regular_checklist_item() {
+        let item = all_items()
+            .into_iter()
+            .find(|i| i.name == "lsd")
+            .expect("lsd missing from the package checklist");
+        assert_eq!(item.binary, "lsd");
+        assert_eq!(item.label, "Modern ls replacement");
+        assert!(is_known("lsd"));
+        assert!(parse_selected("curl,lsd").contains("lsd"));
     }
 
     #[test]

@@ -91,7 +91,7 @@ Sidebar groups:
 
 - `MONITOR`: Dashboard, Diagnostics (Health | Triage | Hardware), Processes, Logs
 - `SYSTEM`: Host, Packages (Updates | Installed | Repos), Storage
-  (Disks | Mounts | Swap | Cleanup), Files, Services, Cron (Cron | Timers),
+  (Disks | Mounts | Swap | Cleanup), Services, Cron (Cron | Timers),
   Containers (Stacks | Containers | Images | Runtime), Kernel
   (Sysctl | Modules | Limits)
 - `NETWORK`: Interfaces, Ports (Listening | Connections), DNS & Hosts, Proxy, VPN
@@ -122,7 +122,9 @@ Views:
   column, `O` flips direction, `t`/`F5` toggles Tree/Flat, `Space` folds the
   selected parent in Tree mode, `Enter` opens the full-command modal,
   `k`/`K`/`h` send SIGTERM/SIGKILL/SIGHUP after confirmation, `n` opens a
-  renice input (`renice -n <v> -p <pid>`, -20..=19), and `r` refreshes. The
+  renice input (`renice -n <v> -p <pid>`, -20..=19), and `r` refreshes.
+  `Enter` opens the process inspector (exe, cwd, full command and up to 40
+  open files/sockets read from `/proc`). The
   guard always refuses PID 1, kernel threads, the temper process and sshd;
   every action honors `--dry-run` and is audited.
 - `Cron`: `Cron | Timers` sub-tabs switched with `←/→` or `Tab`. The `Cron`
@@ -144,10 +146,12 @@ Views:
   and are audited). DNS and `/etc/hosts` live in `DNS & Hosts`.
 - `Users & Access`: accounts on the left, details and actions on the right.
   `Tab`/`←`/`→` switch panes, `↑/↓` select, `s` shows/hides system accounts.
-  Actions cover password (stdin only), lock/unlock, shell, SSH keys, groups,
-  sudo policy, delete and create.
-- Every column-header table (`Processes`, `Services`, `Files`, `Ports`,
-  `Firewall`, `Audit`) is clickable: clicking a column sorts by it with its
+  The detail pane shows groups, sudo policy, lock state, systemd `linger`
+  and active login sessions. Actions cover password (stdin only),
+  lock/unlock, shell, SSH keys, groups, sudo policy, delete, create and
+  toggle linger (`loginctl enable-linger`/`disable-linger`).
+- Every column-header table (`Processes`, `Services`, `Ports`, `Firewall`,
+  `Audit`) is clickable: clicking a column sorts by it with its
   natural direction and clicking the active column flips `▲/▼`.
 - `Services`: `/` filters inline (swallowing global keys; `Esc` clears it),
   `f` cycles the state filter (`All | Active | Failed | Inactive`);
@@ -156,8 +160,9 @@ Views:
   `/etc/systemd/system/<unit>.d/override.conf` (mode `0644`, `daemon-reload`),
   `l` jumps to `Logs` focused on the unit's journal, `n` opens the
   new-service wizard (name, description, ExecStart, working directory, user,
-  restart policy, environment file, enable-now, live unit preview) and `r`
-  refreshes.
+  restart policy, environment file, enable-now, live unit preview), `m`
+  masks/unmasks (critical units require confirmation), `v` opens the full unit
+  file (`systemctl cat`) and `r` refreshes.
 - `Containers`: `Stacks | Containers | Images | Runtime` sub-tabs switched
   with `←/→` or `Tab`. `Stacks` is the two-pane compose manager: `Tab`/`←`/`→`
   switch, `↑/↓` select, `Enter` runs the highlighted action (`up`, `stop`,
@@ -202,20 +207,6 @@ Views:
   validated module via `modprobe` and `r` refreshes. `Limits` shows the active
   `tuned` profile, kernel release/cmdline and `/etc/security/limits.conf` plus
   `limits.d/*.conf` entries with clamped wheel scroll and `r` refresh.
-- `Files`: single-view manager (`SYSTEM > Files`). The header shows the current
-  path breadcrumb plus an inline `/` filter (swallows global keys; `Esc`
-  clears it) and a compact one-line sortable table
-  (`NAME | MODE | OWNER | SIZE | MODIFIED`); the selected entry's full path is
-  pinned below the list. `↑/↓` select rows, `s`/`S` cycle/flip the sort
-  column, `Enter` opens a directory or edits a
-  UTF-8 text file (refuses files over 256 KiB or containing NUL bytes),
-  `Backspace` goes to the parent, `.` toggles hidden entries, `/` filters,
-  `n`/`N` create a file/directory, `m` renames or moves, `p` validates octal
-  chmod (`0000-7777`), `o` validates `user[:group]` chown, `z` archives the
-  selection to `.tar.gz` or extracts a `.tar.gz` (zip-slip guard rejects
-  absolute and `..` members), `x` deletes after confirmation (protected system
-  directories are always refused) and `r` refreshes. All mutations honor
-  `--dry-run` and are audited.
 - `Storage`: `Disks | Mounts | Swap | Cleanup` sub-tabs switched with `←/→` or
   `Tab`. `Disks` shows `lsblk` block devices, best-effort SMART health and
   top-level directory usage. `Mounts` merges `/proc/mounts` with `/etc/fstab`:
@@ -402,14 +393,15 @@ are never deleted automatically.
 | `TEMPER_LOCALE` | `en_US.UTF-8` | UTF-8 locale to generate and configure; empty skips. |
 | `TEMPER_QEMU_AGENT` | `auto` | `auto` installs/starts `qemu-guest-agent` on KVM/QEMU/Proxmox DMI; `yes`/`no` force. |
 
-### Packages, lsd & aliases (module 3 / `packages`)
+### Packages, shell & aliases (module 3 / `packages`)
 
 | Variable | Default | Description |
 | --- | --- | --- |
 | `TEMPER_PACKAGES` | `curl,wget,git,jq,tmux,htop,btop,ncdu,mtr,rsync,unzip,ca-certificates,gnupg,dnsutils,iproute2,zstd,lsof,tcpdump` | Essentials list (mapped per distro; `btop` best-effort). A failed batch is retried package by package. The Setup `k` checklist edits this same comma-separated value; unknown/custom package names are preserved. |
-| `TEMPER_INSTALL_LSD` | `1` | Install `lsd`, deploy the shared config and user symlinks. |
-| `TEMPER_LSD_VERSION` | `latest` | `latest` or a pinned release tag (for example `v1.2.0`) for the verified GitHub fallback binary. |
-| `TEMPER_LSD_CONFIG_PATH` | `/etc/lsd/config.yaml` | Canonical lsd config path (also written to `/etc/xdg/lsd/config.yaml`). |
+| `TEMPER_INSTALL_LSD` | `0` | Legacy flag kept for old configs/presets (`1` still requests lsd); `lsd` is normally selected as a regular item in the Packages checklist. |
+| `TEMPER_LSD_CUSTOM_CONFIG` | `1` | Deploy temper's default `config.yaml` and user symlinks when `lsd` is installed (`0` skips). |
+| `TEMPER_LSD_VERSION` | `latest` | Legacy: `latest` or a pinned release tag for the verified GitHub fallback binary. |
+| `TEMPER_LSD_CONFIG_PATH` | `/etc/lsd/config.yaml` | Legacy: canonical lsd config path (also written to `/etc/xdg/lsd/config.yaml`). |
 | `TEMPER_INSTALL_ALIASES` | `1` | Deploy global aliases and zsh hook. |
 | `TEMPER_ALIASES_FILE` | `/etc/profile.d/aliases.sh` | Global aliases file. |
 

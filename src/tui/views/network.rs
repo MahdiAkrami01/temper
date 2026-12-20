@@ -265,7 +265,7 @@ pub fn render(frame: &mut Frame, area: Rect, app: &mut App) {
             for (idx, rule) in rules.iter().enumerate() {
                 let used = crate::netinfo::usage_for_rule(rule, &snap.ports);
                 let text = format!(
-                    "{:<num_w$} {:<action_w$} {:<to_w$} {:<from_w$} {}",
+                    "{:<num_w$}  {:<action_w$}  {:<to_w$}  {:<from_w$}  {}",
                     rule.num, rule.action, rule.to, rule.from, used
                 );
                 let style = if idx == selected {
@@ -278,18 +278,17 @@ pub fn render(frame: &mut Frame, area: Rect, app: &mut App) {
                 rows.push((text, style));
             }
             let header = format!(
-                "Firewall: {}  [{}]  IPv6: {}  Ping: {}  {}  ({} rule(s))\n{:<num_w$} {:<action_w$} {:<to_w$} {:<from_w$} {}",
+                "Firewall: {}  [{}]  IPv6: {}  Ping: {}  {}  ({} rule(s))",
                 snap.firewall_status,
                 snap.firewall_backend,
                 if snap.ipv6_enabled { "on" } else { "off" },
-                if snap.ping_disabled { "blocked" } else { "allowed" },
+                if snap.ping_disabled {
+                    "blocked"
+                } else {
+                    "allowed"
+                },
                 snap.docker_guard,
                 rules.len(),
-                "#",
-                "ACTION",
-                "TO",
-                "FROM",
-                "USED"
             );
             TableShell {
                 header,
@@ -347,7 +346,7 @@ pub fn render(frame: &mut Frame, area: Rect, app: &mut App) {
     if sortable_row.is_some() {
         header.push(Line::from(""));
     }
-    let bar_row = matches!(subview, 1 | 3) && inner_h > header.len() + 2;
+    let bar_row = matches!(subview, 1..=3) && inner_h > header.len() + 2;
     let reserved = header.len() + usize::from(bar_row);
     let view_rows = inner_h.saturating_sub(reserved).max(1);
     // Every entry becomes one or more visual lines; hit rects span them all.
@@ -456,6 +455,18 @@ pub fn render(frame: &mut Frame, area: Rect, app: &mut App) {
                     ("[a] Allow", "a"),
                     ("[x] Block", "x"),
                     ("[k] Kill", "k"),
+                    ("[r] Refresh", "r"),
+                ],
+            );
+        } else if subview == 2 {
+            render_action_bar(
+                frame,
+                bar_area,
+                app,
+                &[
+                    ("[b] Ban", "b"),
+                    ("[o] Sort", "o"),
+                    ("[O] Dir", "O"),
                     ("[r] Refresh", "r"),
                 ],
             );

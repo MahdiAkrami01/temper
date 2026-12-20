@@ -211,6 +211,65 @@ pub fn list_processes() -> Vec<ProcInfo> {
     out
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ProcDetail {
+    pub pid: u32,
+    pub exe: String,
+    pub cwd: String,
+    pub fds: Vec<(u32, String)>,
+    pub total_fds: usize,
+}
+
+fn io_note(e: &std::io::Error) -> String {
+    if e.kind() == std::io::ErrorKind::PermissionDenied {
+        "(permission denied)".to_string()
+    } else {
+        "(unreadable)".to_string()
+    }
+}
+
+/// Read exe, cwd and open fds straight from `/proc` (no lsof, no subprocess).
+pub fn collect_proc_detail(pid: u32) -> ProcDetail {
+    let base = format!("/proc/{}", pid);
+    let exe = match fs::read_link(format!("{}/exe", base)) {
+        Ok(path) => path.to_string_lossy().to_string(),
+        Err(e) => io_note(&e),
+    };
+    let cwd = match fs::read_link(format!("{}/cwd", base)) {
+        Ok(path) => path.to_string_lossy().to_string(),
+        Err(e) => io_note(&e),
+    };
+    let mut fds: Vec<(u32, String)> = Vec::new();
+    let mut total_fds = 0usize;
+    match fs::read_dir(format!("{}/fd", base)) {
+        Ok(rd) => {
+            let mut numbers: Vec<u32> = rd
+                .flatten()
+                .filter_map(|entry| entry.file_name().to_str().and_then(|s| s.parse().ok()))
+                .collect();
+            numbers.sort_unstable();
+            total_fds = numbers.len();
+            for fd in numbers.into_iter().take(40) {
+                let target = match fs::read_link(format!("{}/fd/{}", base, fd)) {
+                    Ok(path) => path.to_string_lossy().to_string(),
+                    Err(e) => io_note(&e),
+                };
+                fds.push((fd, target));
+            }
+        }
+        Err(e) => {
+            fds.push((0, io_note(&e)));
+        }
+    }
+    ProcDetail {
+        pid,
+        exe,
+        cwd,
+        fds,
+        total_fds,
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ProcSortCol {
     Pid,
@@ -791,6 +850,21 @@ mod tests {
         );
         let pids: Vec<u32> = filtered.iter().map(|r| r.info.pid).collect();
         assert_eq!(pids, vec![1, 10, 12]);
+    }
+
+    #[test]
+    fn proc_detail_reads_self_from_proc_without_subprocesses() {
+        let detail = collect_proc_detail(std::process::id());
+        assert_eq!(detail.pid, std::process::id());
+        assert!(!detail.exe.is_empty());
+        assert_ne!(detail.exe, "(unreadable)");
+        assert!(!detail.cwd.is_empty());
+        assert!(detail.total_fds > 0);
+        assert!(!detail.fds.is_empty());
+        assert!(detail.fds.len() <= 40);
+        // A process that does not exist degrades gracefully.
+        let missing = collect_proc_detail(4_000_000_000);
+        assert!(missing.exe.contains("unreadable") || missing.exe.contains("denied"));
     }
 
     #[test]

@@ -82,8 +82,10 @@ pub fn render(frame: &mut Frame, area: Rect, app: &mut App) {
                 ("[s] Start/Stop", "s"),
                 ("[e] Enable/Disable", "e"),
                 ("[R] Restart", "R"),
+                ("[m] Mask", "m"),
                 ("[o] Override", "o"),
                 ("[l] Logs", "l"),
+                ("[v] Unit", "v"),
                 ("[n] New", "n"),
                 ("[r] Refresh", "r"),
             ],
@@ -94,7 +96,7 @@ pub fn render(frame: &mut Frame, area: Rect, app: &mut App) {
     let sub_w = 9usize;
     let enabled_w = 9usize;
     let unit_w = width
-        .saturating_sub(active_w + sub_w + enabled_w + 3)
+        .saturating_sub(active_w + sub_w + enabled_w + 6)
         .max(8);
     let columns: Vec<(&str, usize)> = vec![
         ("UNIT", unit_w),
@@ -122,7 +124,7 @@ pub fn render(frame: &mut Frame, area: Rect, app: &mut App) {
                 .map(|(i, part)| {
                     let text = if i == 0 {
                         format!(
-                            "{:<unit_w$} {:<active_w$} {:<sub_w$} {:<enabled_w$}",
+                            "{:<unit_w$}  {:<active_w$}  {:<sub_w$}  {:<enabled_w$}",
                             part, row.active, row.sub, row.enabled
                         )
                     } else {
@@ -209,8 +211,10 @@ pub fn render(frame: &mut Frame, area: Rect, app: &mut App) {
             ("[s] Start/Stop", "s"),
             ("[e] Enable/Disable", "e"),
             ("[R] Restart", "R"),
+            ("[m] Mask", "m"),
             ("[o] Override", "o"),
             ("[l] Logs", "l"),
+            ("[v] Unit", "v"),
             ("[n] New", "n"),
             ("[r] Refresh", "r"),
         ],

@@ -9,7 +9,6 @@ mod containers;
 mod cronjobs;
 mod dns;
 mod fail2ban;
-mod files_mgr;
 mod firewall;
 mod health;
 mod kernel;

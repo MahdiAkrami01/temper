@@ -246,6 +246,15 @@ mod tests {
             .collect()
     }
 
+    fn content_part(row: &str) -> String {
+        row.split("│ │").nth(1).unwrap_or(row).to_string()
+    }
+
+    fn char_pos(row: &str, needle: &str) -> usize {
+        let byte = row.find(needle).unwrap();
+        row[..byte].chars().count()
+    }
+
     fn frame_lines(app: &mut App, width: u16, height: u16) -> Vec<String> {
         let backend = ratatui::backend::TestBackend::new(width, height);
         let mut terminal = ratatui::Terminal::new(backend).unwrap();
@@ -276,11 +285,15 @@ mod tests {
             keys: Vec::new(),
             is_root: true,
             is_current: true,
+            linger: false,
+            sessions: Vec::new(),
         }];
         let text = frame_text(&mut app, 110, 30);
         assert!(text.contains("Accounts"), "{text}");
         assert!(text.contains("root"), "{text}");
         assert!(text.contains("Change password"), "{text}");
+        assert!(text.contains("Linger"), "{text}");
+        assert!(text.contains("Active sessions"), "{text}");
         assert!(!text.contains('…'), "{text}");
 
         app.switch_section(app::Section::Logs);
@@ -443,6 +456,8 @@ mod tests {
             keys,
             is_root: false,
             is_current: false,
+            linger: false,
+            sessions: Vec::new(),
         }];
         app.users.focus = app::UsersFocus::Details;
         app.users.action = 7;
@@ -1474,53 +1489,9 @@ mod tests {
     }
 
     #[test]
-    fn files_storage_services_and_host_views_render_cleanly() {
+    fn storage_services_and_host_views_render_cleanly() {
         use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
         let mut app = test_app();
-
-        // Files: listing, filter swallow, and zero ellipsis.
-        app.switch_section(app::Section::Files);
-        app.files.loaded = true;
-        app.files.cwd = "/srv/app".into();
-        app.files.entries = vec![
-            crate::files_mgr::FileEntry {
-                name: "config".into(),
-                path: "/srv/app/config".into(),
-                is_dir: true,
-                is_symlink: false,
-                mode: 0o755,
-                owner: "root".into(),
-                group: "root".into(),
-                size: 0,
-                modified: "2026-12-20 10:00".into(),
-            },
-            crate::files_mgr::FileEntry {
-                name: "readme.txt".into(),
-                path: "/srv/app/readme.txt".into(),
-                is_dir: false,
-                is_symlink: false,
-                mode: 0o644,
-                owner: "root".into(),
-                group: "root".into(),
-                size: 2048,
-                modified: "2026-12-20 10:05".into(),
-            },
-        ];
-        app.files.last_selected = None;
-        let text = frame_text(&mut app, 110, 30);
-        assert!(text.contains("Files (2)"), "{text}");
-        assert!(text.contains("/srv/app"), "{text}");
-        assert!(text.contains("config/"), "{text}");
-        assert!(text.contains("[n] File"), "{text}");
-        assert!(!text.contains('…'), "{text}");
-        app.handle_key(KeyEvent::new(KeyCode::Char('/'), KeyModifiers::NONE));
-        assert!(app.files.filter_editing);
-        app.handle_key(KeyEvent::new(KeyCode::Char('q'), KeyModifiers::NONE));
-        assert!(!app.should_quit, "filter must swallow global q");
-        assert_eq!(app.files.filter.value(), "q");
-        app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
-        assert!(!app.files.filter_editing);
-        assert!(app.files.filter.value().is_empty());
 
         // Storage: Disks, Mounts and Swap tabs render with zero ellipsis.
         app.switch_section(app::Section::Storage);
@@ -1633,6 +1604,24 @@ mod tests {
                 assert!(modal.input.value().starts_with("[Service]"));
             }
             other => panic!("expected service override modal, got {other:?}"),
+        }
+        app.overlay = None;
+        // `v` loads the unit file on a worker thread.
+        app.handle_key(KeyEvent::new(KeyCode::Char('v'), KeyModifiers::NONE));
+        assert!(app.services.unit_view_rx.is_some());
+        app.services.unit_view_rx = None;
+        // Masking a critical unit asks first.
+        app.services.selected = app
+            .visible_services()
+            .iter()
+            .position(|r| r.unit == "ssh.service")
+            .unwrap();
+        app.handle_key(KeyEvent::new(KeyCode::Char('m'), KeyModifiers::NONE));
+        match &app.overlay {
+            Some(app::Overlay::Confirm(modal)) => {
+                assert!(modal.title.contains("mask"), "{:?}", modal.title);
+            }
+            other => panic!("expected critical mask confirmation, got {other:?}"),
         }
         app.overlay = None;
         app.handle_key(KeyEvent::new(KeyCode::Char('l'), KeyModifiers::NONE));
@@ -1860,6 +1849,116 @@ mod tests {
     }
 
     #[test]
+    fn firewall_has_one_header_line_and_columns_align_with_two_space_gaps() {
+        let mut app = test_app();
+        app.switch_section(app::Section::Firewall);
+        app.network.snapshot = Some(crate::netinfo::NetworkSnapshot {
+            firewall: vec![
+                crate::firewall::Rule {
+                    num: 1,
+                    to: "80/tcp".into(),
+                    action: "ALLOW IN".into(),
+                    from: "Anywhere".into(),
+                    kind: crate::firewall::RuleKind::Ufw,
+                },
+                crate::firewall::Rule {
+                    num: 2,
+                    to: "22/tcp".into(),
+                    action: "ALLOW IN".into(),
+                    from: "10.0.0.0/8".into(),
+                    kind: crate::firewall::RuleKind::Ufw,
+                },
+            ],
+            firewall_status: "Status: active".into(),
+            firewall_backend: "ufw".into(),
+            ..Default::default()
+        });
+        app.network.fw_sort_col = 0;
+        app.network.fw_sort_dir = crate::tui::hitmap::SortDir::Asc;
+        app.network.last_selected = usize::MAX;
+        let rows = frame_lines(&mut app, 130, 30);
+        let header_count = rows
+            .iter()
+            .filter(|r| {
+                r.contains("ACTION") && r.contains("TO") && r.contains("FROM") && r.contains("USED")
+            })
+            .count();
+        assert_eq!(header_count, 1, "duplicate firewall column header");
+        let header = rows
+            .iter()
+            .find(|r| r.contains("ACTION") && r.contains("USED"))
+            .unwrap();
+        let data = rows
+            .iter()
+            .find(|r| r.contains("80/tcp") && r.contains("ALLOW IN"))
+            .unwrap();
+        let hc = content_part(header);
+        let dc = content_part(data);
+        assert_eq!(char_pos(&dc, "ALLOW IN"), char_pos(&hc, "ACTION"));
+        assert_eq!(char_pos(&dc, "80/tcp"), char_pos(&hc, "TO"));
+        assert_eq!(char_pos(&dc, "Anywhere"), char_pos(&hc, "FROM"));
+        // Two-space gap between the num and action columns.
+        let num_end = char_pos(&hc, "ACTION");
+        assert!(num_end >= 3);
+    }
+
+    #[test]
+    fn processes_truncates_long_usernames_without_shifting_columns() {
+        let mut app = test_app();
+        app.switch_section(app::Section::Processes);
+        app.system_state.processes = vec![crate::procs::ProcInfo {
+            pid: 999,
+            ppid: 1,
+            user: "systemd-network".into(),
+            cpu_pct: 1.0,
+            mem_pct: 2.0,
+            rss_kb: 1024,
+            command: "short".into(),
+            state: 'S',
+        }];
+        app.system_state.proc_last_selected = None;
+        let rows = frame_lines(&mut app, 110, 30);
+        let header = rows
+            .iter()
+            .find(|r| r.contains("USER") && r.contains("CPU%"))
+            .unwrap();
+        let data = rows
+            .iter()
+            .find(|r| r.contains("systemd-n") && r.contains("1.0"))
+            .unwrap();
+        let hc = content_part(header);
+        let dc = content_part(data);
+        assert!(dc.contains('…'), "long username must be clipped: {dc}");
+        // The numeric column starts where the header says; the value is
+        // right-aligned inside its 7-char field.
+        let cpu_col = char_pos(&hc, "CPU%");
+        assert_eq!(char_pos(&dc, "1.0"), cpu_col + (7 - "1.0".len()));
+    }
+
+    #[test]
+    fn connections_defaults_to_total_desc_and_shows_ban_bar() {
+        let mut app = test_app();
+        assert_eq!(app.network.remote_sort_col, 1);
+        app.switch_section(app::Section::Ports);
+        app.set_active_sub(1);
+        app.network.snapshot = Some(crate::netinfo::NetworkSnapshot {
+            remotes: vec![crate::netinfo::RemoteActivity {
+                ip: "10.0.0.1".into(),
+                total: 2,
+                ..Default::default()
+            }],
+            ..Default::default()
+        });
+        app.network.last_selected = usize::MAX;
+        let text = frame_text(&mut app, 130, 30);
+        assert!(text.contains("TOTAL ▼"), "{text}");
+        assert!(text.contains("[b] Ban"), "{text}");
+        assert!(text.contains("[o] Sort"), "{text}");
+        assert!(text.contains("[O] Dir"), "{text}");
+        assert!(text.contains("[r] Refresh"), "{text}");
+    }
+
+    #[test]
     fn tab_cycles_ports_and_non_stacks_container_subtabs() {
         use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
         let mut app = test_app();
@@ -1947,10 +2046,23 @@ mod tests {
             .position(|r| r.info.pid == 4200)
             .unwrap();
         app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        for _ in 0..200 {
+            app.poll_background();
+            if app.overlay.is_some() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
         match &app.overlay {
             Some(app::Overlay::Confirm(modal)) => {
                 assert!(modal.title.contains("Process PID 4200"));
                 assert!(modal.lines.iter().any(|l| l.contains(long)));
+                assert!(modal.lines.iter().any(|l| l.contains("Exe:")));
+                assert!(modal.lines.iter().any(|l| l.contains("Cwd:")));
+                assert!(modal
+                    .lines
+                    .iter()
+                    .any(|l| l.contains("Open files & sockets")));
             }
             other => panic!("expected process detail modal, got {other:?}"),
         }
@@ -2001,7 +2113,7 @@ mod tests {
     }
 
     #[test]
-    fn sort_column_clicks_reorder_services_ports_firewall_files_and_audit() {
+    fn sort_column_clicks_reorder_services_ports_firewall_and_audit() {
         let mut app = test_app();
 
         app.switch_section(app::Section::Services);
@@ -2093,32 +2205,15 @@ mod tests {
         let text = frame_text(&mut app, 110, 30);
         assert!(text.contains("# ▼"), "{text}");
 
-        app.switch_section(app::Section::Files);
-        app.files.loaded = true;
-        app.files.entries = vec![
-            crate::files_mgr::FileEntry {
-                name: "small.txt".into(),
-                path: "/tmp/small.txt".into(),
-                size: 10,
-                owner: "root".into(),
-                group: "root".into(),
-                ..Default::default()
-            },
-            crate::files_mgr::FileEntry {
-                name: "big.log".into(),
-                path: "/tmp/big.log".into(),
-                size: 9000,
-                owner: "root".into(),
-                group: "root".into(),
-                ..Default::default()
-            },
-        ];
-        app.files.sort_col = 0;
-        app.files.sort_dir = crate::tui::hitmap::SortDir::Asc;
-        app.handle_hit(crate::tui::hitmap::HitAction::SortColumn(3));
-        assert_eq!(app.file_rows()[0].name, "big.log");
-        let text = frame_text(&mut app, 110, 30);
-        assert!(text.contains("SIZE ▼"), "{text}");
+        // Removed Files section: unknown ids fall back to the Dashboard.
+        assert_eq!(app::Section::from_id("files"), None);
+        let mut fallback = test_app();
+        fallback.restore_ui_state(&crate::uistate::UiState {
+            section: "files".into(),
+            sub: 0,
+            sidebar_collapsed: false,
+        });
+        assert_eq!(fallback.section, app::Section::Dashboard);
 
         app.switch_section(app::Section::State);
         app.set_active_sub(2);

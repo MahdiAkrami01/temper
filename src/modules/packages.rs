@@ -228,12 +228,19 @@ fn install_lsd_from_github(ctx: &mut Ctx, tag: &str) -> Result<()> {
     Ok(())
 }
 
+/// lsd is requested through the package checklist, with the legacy
+/// TEMPER_INSTALL_LSD flag still honoured for older configs/presets.
+fn lsd_requested(ctx: &Ctx) -> bool {
+    let selected = crate::pkglist::parse_selected(&ctx.settings.packages);
+    let in_extra = ctx
+        .settings
+        .extra_packages
+        .split(|c: char| c == ',' || c.is_whitespace())
+        .any(|token| token.trim() == "lsd");
+    selected.contains("lsd") || in_extra || is_truthy(&ctx.settings.install_lsd)
+}
+
 fn install_lsd(ctx: &mut Ctx) -> Result<()> {
-    if !is_truthy(&ctx.settings.install_lsd) {
-        ctx.log
-            .info("lsd installation disabled (TEMPER_INSTALL_LSD=0)");
-        return Ok(());
-    }
     if crate::sys::cmd::have("lsd") {
         let ver = Command::new("lsd")
             .arg("--version")
@@ -468,9 +475,17 @@ pub fn run(ctx: &mut Ctx) -> Result<()> {
     if let Err(e) = install_essentials(ctx) {
         failed = Some(e);
     }
-    if is_truthy(&ctx.settings.install_lsd) {
+    if lsd_requested(ctx) {
         match install_lsd(ctx) {
-            Ok(()) => deploy_lsd_config(ctx),
+            Ok(()) => {
+                if crate::sys::cmd::have("lsd") && is_truthy(&ctx.settings.lsd_custom_config) {
+                    deploy_lsd_config(ctx);
+                } else {
+                    ctx.log.info(
+                        "lsd custom config disabled (TEMPER_LSD_CUSTOM_CONFIG=0) or lsd not installed; skipping",
+                    );
+                }
+            }
             Err(e) => {
                 ctx.log
                     .warn("lsd installation failed; skipping lsd configuration");
@@ -496,9 +511,11 @@ pub fn summary(ctx: &Ctx) -> String {
     if !s.extra_packages.trim().is_empty() {
         out.push_str(&format!("Extra packages: {}\n", s.extra_packages));
     }
+    let lsd_on =
+        crate::pkglist::parse_selected(&s.packages).contains("lsd") || is_truthy(&s.install_lsd);
     out.push_str(&format!(
-        "lsd: {} (version {}, global config {})\nGlobal aliases: {} ({})",
-        s.install_lsd, s.lsd_version, LSD_CONFIG_CANONICAL, s.install_aliases, s.aliases_file
+        "lsd: {} (custom config {}; global config {})\nGlobal aliases: {} ({})",
+        lsd_on, s.lsd_custom_config, LSD_CONFIG_CANONICAL, s.install_aliases, s.aliases_file
     ));
     out
 }

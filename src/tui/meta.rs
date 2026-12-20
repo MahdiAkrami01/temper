@@ -67,8 +67,8 @@ pub const MODULE_INFOS: &[ModuleInfo] = &[
     ModuleInfo {
         key: "packages",
         short: "packages",
-        name: "Packages",
-        desc: "Essential tools, one lsd config for all users and global aliases.",
+        name: "Packages & shell",
+        desc: "Essential tools, optional lsd config and global aliases.",
     },
     ModuleInfo {
         key: "memory",
@@ -390,15 +390,6 @@ pub const GROUPS: &[GroupMeta] = &[
         None,
         None,
         "Essential and extra command-line tools.",
-    ),
-    g(
-        "packages",
-        "packages_lsd",
-        "lsd",
-        Some("install_lsd"),
-        None,
-        None,
-        "Install lsd and deploy the shared config.",
     ),
     g(
         "packages",
@@ -944,34 +935,14 @@ pub const METAS: &[SettingMeta] = &[
         "Space/comma-separated package names",
     ),
     m(
-        "install_lsd",
-        "TEMPER_INSTALL_LSD",
+        "lsd_custom_config",
+        "TEMPER_LSD_CUSTOM_CONFIG",
         "packages",
-        "packages_lsd",
-        "Install lsd",
-        "Install lsd and deploy one shared config for all users.",
+        "packages_aliases",
+        "Custom lsd config",
+        "Deploy temper's default config.yaml when lsd is selected in Packages",
         BOOL,
         "1/0",
-    ),
-    m(
-        "lsd_version",
-        "TEMPER_LSD_VERSION",
-        "packages",
-        "packages_lsd",
-        "lsd version",
-        "Latest or a pinned release tag for the verified GitHub binary.",
-        TEXT,
-        "latest or vX.Y.Z",
-    ),
-    m(
-        "lsd_config_path",
-        "TEMPER_LSD_CONFIG_PATH",
-        "packages",
-        "packages_lsd",
-        "lsd config path",
-        "Canonical lsd config path (also written to /etc/xdg/lsd).",
-        TEXT,
-        "Absolute path",
     ),
     m(
         "install_aliases",
@@ -2424,8 +2395,15 @@ mod tests {
 
     #[test]
     fn metadata_covers_every_setting() {
+        // Parsed silently for backward compatibility with older configs and
+        // presets; intentionally absent from the Setup tree.
+        const LEGACY_SILENT: [&str; 3] = ["install_lsd", "lsd_version", "lsd_config_path"];
         let defaults = Settings::default();
         for (env, field, _) in defaults.list_fields() {
+            if LEGACY_SILENT.contains(&field) {
+                assert!(setting_meta_by_key(field).is_none());
+                continue;
+            }
             let meta = setting_meta_by_key(field)
                 .unwrap_or_else(|| panic!("missing metadata for field {}", field));
             assert_eq!(meta.env, env);

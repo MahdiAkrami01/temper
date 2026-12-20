@@ -111,9 +111,10 @@ define_settings! {
     qemu_agent => "TEMPER_QEMU_AGENT": "auto",
 
     packages => "TEMPER_PACKAGES": "curl,wget,git,jq,tmux,htop,btop,ncdu,mtr,rsync,unzip,ca-certificates,gnupg,dnsutils,iproute2,zstd,lsof,tcpdump",
-    install_lsd => "TEMPER_INSTALL_LSD": "1",
+    install_lsd => "TEMPER_INSTALL_LSD": "0",
     lsd_version => "TEMPER_LSD_VERSION": "latest",
     lsd_config_path => "TEMPER_LSD_CONFIG_PATH": "/etc/lsd/config.yaml",
+    lsd_custom_config => "TEMPER_LSD_CUSTOM_CONFIG": "1",
     install_aliases => "TEMPER_INSTALL_ALIASES": "1",
     aliases_file => "TEMPER_ALIASES_FILE": "/etc/profile.d/aliases.sh",
 
@@ -635,6 +636,7 @@ mod tests {
         "TEMPER_INSTALL_LSD",
         "TEMPER_LSD_VERSION",
         "TEMPER_LSD_CONFIG_PATH",
+        "TEMPER_LSD_CUSTOM_CONFIG",
         "TEMPER_INSTALL_ALIASES",
         "TEMPER_ALIASES_FILE",
         "TEMPER_ZRAM",
@@ -744,6 +746,19 @@ mod tests {
             );
         }
         assert_eq!(Settings::all_meta().len(), ALL_ENV.len());
+    }
+
+    #[test]
+    fn lsd_custom_config_defaults_on_and_toggles_off() {
+        let mut s = Settings::default();
+        assert_eq!(s.lsd_custom_config, "1");
+        assert!(s.set_by_key("TEMPER_LSD_CUSTOM_CONFIG", "0".into()));
+        assert_eq!(s.lsd_custom_config, "0");
+        assert_eq!(s.get("TEMPER_LSD_CUSTOM_CONFIG"), "0");
+        // Legacy lsd keys still parse silently for older configs/presets.
+        assert!(s.set_by_key("TEMPER_LSD_VERSION", "v1.0.0".into()));
+        assert!(s.set_by_key("TEMPER_LSD_CONFIG_PATH", "/etc/lsd/config.yaml".into()));
+        assert!(s.set_by_key("TEMPER_INSTALL_LSD", "1".into()));
     }
 
     #[test]

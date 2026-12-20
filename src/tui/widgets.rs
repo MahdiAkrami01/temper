@@ -1326,20 +1326,19 @@ fn render_help(frame: &mut Frame, area: Rect, app: &mut App, modal: &crate::tui:
         "SIDEBAR VIEWS / ABOUT",
         "  Sidebar: F2 focuses; ↑↓ move, Space/←/→ collapse or expand, Enter opens",
         "  MONITOR: Dashboard, Diagnostics (Health|Triage|Hardware), Processes, Logs",
-        "  SYSTEM: Host, Packages (Updates|Installed|Repos), Storage (Disks|Mounts|Swap|Cleanup), Files, Services, Cron (Cron|Timers), Containers (Stacks|Containers|Images|Runtime), Kernel (Sysctl|Modules|Limits)",
+        "  SYSTEM: Host, Packages (Updates|Installed|Repos), Storage (Disks|Mounts|Swap|Cleanup), Services, Cron (Cron|Timers), Containers (Stacks|Containers|Images|Runtime), Kernel (Sysctl|Modules|Limits)",
         "  NETWORK: Interfaces, Ports (Listening|Connections), DNS & Hosts, Proxy, VPN",
         "  SECURITY: Firewall, Fail2ban, SSH (Config|Logins), Users, Certs, Audit",
         "  TEMPER: Setup, Presets (export/import), Revert, State (Config|Manifest|Activity)",
-        "  Processes: ↑↓/PgUp/PgDn select, / filter, o sort, O dir, t tree, Space fold, Enter full command, k Term, K Kill, h HUP, n Renice, r refresh",
-        "  Table headers: click a column to sort (▲/▼); o/O cycles & flips, Files uses s/S",
+        "  Processes: ↑↓/PgUp/PgDn select, / filter, o sort, O dir, t tree, Space fold, Enter inspector, k Term, K Kill, h HUP, n Renice, r refresh",
+        "  Table headers: click a column to sort (▲/▼); o/O cycles & flips",
         "  Packages: ←/→ Updates|Installed|Repos; Updates: u upgrade, U upgrade all, a install, r refresh cache",
         "  Installed: / filter, a install, x remove, r refresh | Repos: ↑↓/PgUp/PgDn scroll, r refresh",
         "  Kernel: ←/→ Sysctl|Modules|Limits; Sysctl: / filter, Enter edit, a add key, r refresh",
         "  Modules: / filter, l load module, r refresh | Limits: ↑↓/PgUp/PgDn scroll, r refresh",
         "  Storage: ←/→ Disks|Mounts|Swap|Cleanup; Mounts: m mount/umount, a add fstab, r refresh",
         "  Swap: a new swapfile, s on/off, r refresh | Cleanup uses Space/a/n/Enter/r",
-        "  Files: Enter open/edit, Backspace parent, . dots, / filter, s/S sort, n file, N dir, m move, p chmod, o chown, z tar, x delete, r refresh",
-        "  Services: / filter, f state, s start/stop, e enable/disable, R restart, o override, l logs, n new, r refresh",
+        "  Services: / filter, f state, s start/stop, e enable/disable, R restart, m mask, o override, l logs, v unit, n new, r refresh",
         "  Host: ↑↓ select, Space/Enter edit, s sync clock, R reboot, P poweroff, r refresh",
         "  Cron: ←/→ Cron|Timers; Cron: a new, e edit, t toggle, R run now, x delete, r refresh",
         "  Timers: s start/stop, e enable/disable, R trigger, r refresh",
@@ -1348,7 +1347,7 @@ fn render_help(frame: &mut Frame, area: Rect, app: &mut App, modal: &crate::tui:
         "  DNS & Hosts: ←/→ DNS|Hosts; DNS: a apply, P presets, F flush, r refresh; Hosts: a add, e edit, x delete",
         "  SSH: ←/→ Config|Logins; Config: Enter/Space edit/cycle, a apply safely, t sshd -t, r refresh; Logins: r refresh",
         "  Proxy: o ON, f OFF, u URL, n no_proxy, t targets, s scope",
-        "  Users: Tab/←/→ panes, ↑↓ select, Enter action, s system accounts",
+        "  Users: Tab/←/→ panes, ↑↓ select, Enter action, s system accounts, linger/sessions shown in details",
         "  Fail2ban: Tab/←/→ panes, b ban IP, u unban, r refresh",
         "  Logs: ↑↓ source, Tab/→ viewer, s/f severity, / search, L live follow, Esc back",
         "  Interfaces: ←/→ Interfaces|Routes|ARP; s up/down, a add IP, d del IP, r refresh",
@@ -2488,7 +2487,6 @@ mod tests {
             Section::Firewall,
             Section::Fail2ban,
             Section::Host,
-            Section::Files,
             Section::Revert,
             Section::Audit,
             Section::About,
@@ -2557,7 +2555,7 @@ mod tests {
     }
 
     #[test]
-    fn files_sits_in_system_without_subtabs_and_storage_has_four() {
+    fn storage_has_four_subtabs_and_files_is_gone() {
         let mut app = test_app();
         let system = crate::tui::app::SIDEBAR_GROUPS
             .iter()
@@ -2565,18 +2563,9 @@ mod tests {
             .unwrap()
             .1;
         let st_pos = system.iter().position(|s| *s == Section::Storage).unwrap();
-        let fl_pos = system.iter().position(|s| *s == Section::Files).unwrap();
         let sv_pos = system.iter().position(|s| *s == Section::Services).unwrap();
-        assert_eq!(fl_pos, st_pos + 1);
-        assert_eq!(sv_pos, fl_pos + 1);
-        assert_eq!(Section::Files.group(), "SYSTEM");
-        assert!(display_width(Section::Files.title()) <= 11);
-        assert_eq!(Section::Files.title(), "Files");
-        assert_eq!(Section::Files.id(), "files");
-        assert_eq!(Section::Files.short(), "Fl");
-        app.switch_section(Section::Files);
-        assert_eq!(subtabs_height(&app), 0);
-
+        assert_eq!(sv_pos, st_pos + 1);
+        assert_eq!(Section::from_id("files"), None);
         app.switch_section(Section::Storage);
         assert_eq!(subtabs_height(&app), 3);
         let labels: Vec<String> = subtab_specs(&app)
