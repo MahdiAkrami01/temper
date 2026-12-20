@@ -541,8 +541,7 @@ mod tests {
         assert!(text.contains("ctr:web (8080)"), "{text}");
         assert!(!text.contains('…'), "{text}");
 
-        app.switch_section(app::Section::Interfaces);
-        app.network.subview = 1;
+        app.switch_section(app::Section::Ports);
         app.network.snapshot = Some(snapshot);
         let text = frame_text(&mut app, 110, 30);
         assert!(text.contains("CONTAINER"), "{text}");
@@ -1647,6 +1646,105 @@ mod tests {
             other => panic!("expected poweroff confirm, got {other:?}"),
         }
         app.overlay = None;
+    }
+
+    #[test]
+    fn tab_cycles_storage_and_diagnostics_subtabs() {
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+        let mut app = test_app();
+        app.switch_section(app::Section::Storage);
+        for expected in [1usize, 2, 3, 0] {
+            app.handle_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE));
+            assert_eq!(app.storage_sub, expected);
+        }
+        app.switch_section(app::Section::Diagnostics);
+        for expected in [1usize, 2, 0] {
+            app.handle_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE));
+            assert_eq!(app.diagnostics_sub, expected);
+        }
+    }
+
+    #[test]
+    fn interfaces_vpn_and_certbot_views_render_cleanly() {
+        let mut app = test_app();
+        app.switch_section(app::Section::Interfaces);
+        app.network.snapshot = Some(crate::netinfo::NetworkSnapshot {
+            interfaces: vec![crate::netinfo::Iface {
+                name: "eth0".into(),
+                up: true,
+                ipv4: vec!["192.168.1.5".into()],
+                ipv6: vec!["fe80::1".into()],
+                mac: "aa:bb:cc:dd:ee:ff".into(),
+                mtu: 1500,
+                rx_bytes: 1024,
+                tx_bytes: 2048,
+            }],
+            ..Default::default()
+        });
+        for sub in 0..3 {
+            app.set_active_sub(sub);
+            if sub == 1 {
+                app.network.routes = vec![crate::netcfg::RouteRow {
+                    dest: "default".into(),
+                    via: "192.168.1.1".into(),
+                    dev: "eth0".into(),
+                    proto: "dhcp".into(),
+                    metric: "100".into(),
+                    raw: "default via 192.168.1.1 dev eth0 proto dhcp metric 100".into(),
+                }];
+            }
+            if sub == 2 {
+                app.network.arp = vec![crate::netcfg::ArpRow {
+                    ip: "192.168.1.1".into(),
+                    dev: "eth0".into(),
+                    lladdr: "aa:bb:cc:dd:ee:ff".into(),
+                    state: "REACHABLE".into(),
+                }];
+            }
+            let text = frame_text(&mut app, 110, 30);
+            assert!(!text.contains('…'), "sub {}: {}", sub, text);
+        }
+        let text = frame_text(&mut app, 110, 30);
+        assert!(text.contains("[f] Flush stale"), "{text}");
+
+        app.switch_section(app::Section::Vpn);
+        app.vpn.snapshot = Some(crate::vpn::VpnSnapshot {
+            wg: vec![crate::vpn::WgInterface {
+                name: "wg0".into(),
+                listen_port: 51820,
+                peers: vec![crate::vpn::WgPeer {
+                    public_key: "peer-public-key".into(),
+                    endpoint: "1.2.3.4:51820".into(),
+                    allowed_ips: "10.0.0.2/32".into(),
+                    latest_handshake: 1,
+                    rx_bytes: 1024,
+                    tx_bytes: 2048,
+                    persistent_keepalive: "25".into(),
+                    handshake: crate::vpn::Handshake::Online,
+                    age: "12s ago".into(),
+                }],
+            }],
+            ..Default::default()
+        });
+        app.vpn.last_selected = None;
+        let text = frame_text(&mut app, 110, 30);
+        assert!(text.contains("VPN / WireGuard"), "{text}");
+        assert!(text.contains("peer-public-key"), "{text}");
+        assert!(text.contains("[a] Add peer"), "{text}");
+        assert!(text.contains("[g] Gen key"), "{text}");
+        assert!(!text.contains('…'), "{text}");
+
+        app.switch_section(app::Section::Certs);
+        app.ssl_view.certbot = Some(crate::ssl::CertbotStatus {
+            installed: true,
+            timer_active: true,
+        });
+        let text = frame_text(&mut app, 110, 30);
+        assert!(text.contains("certbot: installed"), "{text}");
+        assert!(text.contains("timer: active"), "{text}");
+        assert!(text.contains("[n] Issue"), "{text}");
+        assert!(text.contains("[R] Renew"), "{text}");
+        assert!(!text.contains('…'), "{text}");
     }
 
     #[test]

@@ -4,7 +4,7 @@ use crate::ssl::Urgency;
 use crate::tui::app::App;
 use crate::tui::hitmap::{HitAction, ScrollArea};
 use crate::tui::theme;
-use crate::tui::widgets::{padded_inner, value_lines};
+use crate::tui::widgets::{padded_inner, render_action_bar, value_lines};
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::Style;
 use ratatui::text::{Line, Span};
@@ -36,20 +36,42 @@ pub fn render(frame: &mut Frame, area: Rect, app: &mut App) {
     let width = inner.width as usize;
     let status_h = u16::from(app.ssl_view.message.is_some());
     let chunks = Layout::vertical([
+        Constraint::Length(1),
         Constraint::Min(0),
         Constraint::Length(status_h),
         Constraint::Length(1),
     ])
     .split(inner);
+    let certbot_line = match app.ssl_view.certbot.as_ref() {
+        Some(status) => format!(
+            "certbot: {}  •  timer: {}",
+            if status.installed {
+                "installed"
+            } else {
+                "missing"
+            },
+            if status.timer_active {
+                "active"
+            } else {
+                "inactive"
+            }
+        ),
+        None => "certbot: checking".to_string(),
+    };
+    frame.render_widget(
+        Paragraph::new(Line::from(Span::styled(certbot_line, theme::muted()))).style(theme::base()),
+        chunks[0],
+    );
+    let content_area = chunks[1];
     if app.ssl_view.certs.is_empty() {
         let message = if app.ssl_view.rx.is_some() {
-            "Scanning Let's Encrypt, Caddy, Nginx and Apache certificate paths…"
+            "Scanning Let's Encrypt, Caddy, Nginx and Apache certificate paths"
         } else {
             "No local certificates found."
         };
         frame.render_widget(
             Paragraph::new(Line::from(Span::styled(message, theme::muted()))).style(theme::base()),
-            chunks[0],
+            content_area,
         );
     }
     let selected = app
@@ -115,10 +137,10 @@ pub fn render(frame: &mut Frame, area: Rect, app: &mut App) {
         }
         content.push((None, Line::from("")));
     }
-    let view_rows = chunks[0].height as usize;
+    let view_rows = content_area.height as usize;
     let max_scroll = content.len().saturating_sub(view_rows);
     app.scroll_max.insert(ScrollArea::ToolsBody, max_scroll);
-    app.hitmap.add_scroll(chunks[0], ScrollArea::ToolsBody);
+    app.hitmap.add_scroll(content_area, ScrollArea::ToolsBody);
     let sel_start = content
         .iter()
         .position(|(idx, _)| *idx == Some(selected))
@@ -142,9 +164,9 @@ pub fn render(frame: &mut Frame, area: Rect, app: &mut App) {
             if from < to {
                 app.hitmap.add(
                     Rect::new(
-                        chunks[0].x,
-                        chunks[0].y + (from - start) as u16,
-                        chunks[0].width,
+                        content_area.x,
+                        content_area.y + (from - start) as u16,
+                        content_area.width,
                         (to - from) as u16,
                     ),
                     HitAction::SslRow(*idx),
@@ -159,30 +181,26 @@ pub fn render(frame: &mut Frame, area: Rect, app: &mut App) {
         .map(|(_, line)| line)
         .collect();
     if !app.ssl_view.certs.is_empty() {
-        frame.render_widget(Paragraph::new(lines).style(theme::base()), chunks[0]);
+        frame.render_widget(Paragraph::new(lines).style(theme::base()), content_area);
     }
 
     if let Some(message) = &app.ssl_view.message {
         frame.render_widget(
             Paragraph::new(Line::from(Span::styled(message.clone(), theme::muted())))
                 .style(theme::base()),
-            chunks[1],
+            chunks[2],
         );
     }
-    let bar = "[p] Probe host  [r] Rescan";
-    let probe_w = crate::tui::widgets::display_width("[p] Probe host") as u16;
-    let rescan_w = crate::tui::widgets::display_width("[r] Rescan") as u16;
-    let bar_y = chunks[2].y;
-    app.hitmap.add(
-        Rect::new(chunks[2].x, bar_y, probe_w, 1),
-        HitAction::FooterKey("p".to_string()),
-    );
-    app.hitmap.add(
-        Rect::new(chunks[2].x + probe_w + 2, bar_y, rescan_w, 1),
-        HitAction::FooterKey("r".to_string()),
-    );
-    frame.render_widget(
-        Paragraph::new(Line::from(Span::styled(bar, theme::accent()))).style(theme::base()),
-        chunks[2],
+    render_action_bar(
+        frame,
+        chunks[3],
+        app,
+        &[
+            ("[p] Probe", "p"),
+            ("[n] Issue", "n"),
+            ("[R] Renew", "R"),
+            ("[x] Delete", "x"),
+            ("[r] Rescan", "r"),
+        ],
     );
 }

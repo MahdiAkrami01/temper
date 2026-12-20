@@ -209,7 +209,8 @@ pub fn collect_disks() -> StorageDisks {
         }
     }
     for dev in &mut devices {
-        if dev.dev_type == "disk" || dev.dev_type == "nvme" || dev.dev_type == "part" {
+        // SMART health only applies to whole disks; partitions share it.
+        if dev.dev_type == "disk" {
             dev.smart = smart_health(&dev.name);
         }
     }
@@ -340,7 +341,8 @@ pub fn validate_fstab_line(line: &str) -> Result<(), String> {
     if cols[0].is_empty() {
         return Err("fstab source is empty".into());
     }
-    if !cols[1].starts_with('/') || cols[1].contains('\0') {
+    let swap_target = cols[2] == "swap" && matches!(cols[1], "none" | "swap");
+    if !swap_target && (!cols[1].starts_with('/') || cols[1].contains('\0')) {
         return Err("fstab mount point must be an absolute path".into());
     }
     if !cols[2]
@@ -729,6 +731,10 @@ UUID=ghi /backup xfs defaults,noatime 0 2
         assert_eq!(fstab[2].options, "defaults,noatime");
         assert!(validate_fstab_line("UUID=123 /data ext4 defaults,noatime 0 2").is_ok());
         assert!(validate_fstab_line("tmpfs /tmp tmpfs defaults 0 0").is_ok());
+        assert!(append_fstab_line("", "/swapfile none swap sw 0 0").is_ok());
+        assert!(validate_fstab_line("/swapfile none swap sw 0 0").is_ok());
+        assert!(validate_fstab_line("/swapfile none ext4 sw 0 0").is_err());
+        assert!(validate_fstab_line("/dev/sdb1 data ext4 defaults 0 2").is_err());
         assert!(validate_fstab_line("/dev/sdb1 /data ext4 defaults 0").is_err());
         assert!(validate_fstab_line("UUID=123 data ext4 defaults 0 2").is_err());
         assert!(validate_fstab_line("UUID=123 /data ext4 defaults 0 2\nrm -rf /").is_err());

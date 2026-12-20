@@ -30,6 +30,9 @@ pub fn render(frame: &mut Frame, area: Rect, app: &mut App) {
     if app.section == crate::tui::app::Section::Ssh {
         return crate::tui::views::ssh::render(frame, area, app);
     }
+    if app.section == crate::tui::app::Section::Interfaces {
+        return crate::tui::views::interfaces::render(frame, area, app);
+    }
     let subview = app.network.subview;
     let block = Block::default()
         .borders(Borders::ALL)
@@ -354,6 +357,9 @@ pub fn render(frame: &mut Frame, area: Rect, app: &mut App) {
             ("[a] Add rule", "a"),
             ("[d] Delete", "d"),
             ("[b] Ban", "b"),
+            ("[u] Unban", "u"),
+            ("[t] Enable/Disable", "t"),
+            ("[D] Policy", "D"),
             ("[p] Presets", "p"),
             ("[s] Ping", "s"),
             ("[g] Guard", "g"),

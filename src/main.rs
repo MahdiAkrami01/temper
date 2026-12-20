@@ -16,6 +16,7 @@ mod kernel;
 mod logs;
 mod manifest;
 mod modules;
+mod netcfg;
 mod netinfo;
 mod packages;
 mod pkglist;

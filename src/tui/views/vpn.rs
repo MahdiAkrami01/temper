@@ -1,11 +1,11 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
 use crate::tui::app::App;
-use crate::tui::hitmap::ScrollArea;
+use crate::tui::hitmap::{HitAction, ScrollArea};
 use crate::tui::theme;
-use crate::tui::widgets::{padded_inner, value_lines};
+use crate::tui::widgets::{padded_inner, render_action_bar, value_lines};
 use crate::vpn::Handshake;
-use ratatui::layout::Rect;
+use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Paragraph};
@@ -30,19 +30,35 @@ pub fn render(frame: &mut Frame, area: Rect, app: &mut App) {
     if inner.height == 0 || inner.width == 0 {
         return;
     }
-    let width = inner.width as usize;
-    let Some(snap) = &app.vpn.snapshot else {
+    let chunks = Layout::vertical([Constraint::Min(0), Constraint::Length(1)]).split(inner);
+    let body = chunks[0];
+    let width = body.width as usize;
+    let Some(snap) = app.vpn.snapshot.clone() else {
         frame.render_widget(
             Paragraph::new(Line::from(Span::styled(
                 "Reading WireGuard, tunnel interfaces and VPN services…",
                 theme::muted(),
             )))
             .style(theme::base()),
-            inner,
+            body,
+        );
+        render_action_bar(
+            frame,
+            chunks[1],
+            app,
+            &[
+                ("[a] Add peer", "a"),
+                ("[x] Remove", "x"),
+                ("[g] Gen key", "g"),
+                ("[s] Up/Down", "s"),
+                ("[r] Refresh", "r"),
+            ],
         );
         return;
     };
+    let selected_peer = app.vpn.selected_peer;
     let mut lines: Vec<Line> = Vec::new();
+    let mut peer_blocks: Vec<(usize, usize, usize)> = Vec::new();
     lines.push(Line::from(Span::styled("WireGuard", theme::accent())));
     if snap.wg.is_empty() {
         lines.push(Line::from(Span::styled(
@@ -50,6 +66,7 @@ pub fn render(frame: &mut Frame, area: Rect, app: &mut App) {
             theme::muted(),
         )));
     }
+    let mut flat_idx = 0usize;
     for iface in &snap.wg {
         lines.extend(value_lines(
             &format!("Interface {}", iface.name),
@@ -57,9 +74,25 @@ pub fn render(frame: &mut Frame, area: Rect, app: &mut App) {
             width,
         ));
         for peer in &iface.peers {
+            let start = lines.len();
+            let is_selected = flat_idx == selected_peer;
             lines.push(Line::from(vec![
-                Span::styled("  peer ", theme::muted()),
-                Span::styled(peer.public_key.clone(), theme::bold()),
+                Span::styled(
+                    if is_selected { "› peer " } else { "  peer " },
+                    if is_selected {
+                        theme::selected()
+                    } else {
+                        theme::muted()
+                    },
+                ),
+                Span::styled(
+                    peer.public_key.clone(),
+                    if is_selected {
+                        theme::selected()
+                    } else {
+                        theme::bold()
+                    },
+                ),
             ]));
             for (label, value) in [
                 ("Endpoint", peer.endpoint.clone()),
@@ -89,6 +122,9 @@ pub fn render(frame: &mut Frame, area: Rect, app: &mut App) {
                     handshake_style(peer.handshake).add_modifier(Modifier::BOLD),
                 ),
             ]));
+            let height = lines.len() - start;
+            peer_blocks.push((flat_idx, start, height));
+            flat_idx += 1;
         }
     }
 
@@ -142,20 +178,55 @@ pub fn render(frame: &mut Frame, area: Rect, app: &mut App) {
     for service in &snap.services {
         lines.extend(value_lines(&service.unit, &service.active, width));
     }
+    if let Some(msg) = &app.vpn.message {
+        lines.push(Line::from(""));
+        for part in crate::tui::widgets::wrap_text(msg, width) {
+            lines.push(Line::from(Span::styled(part, theme::ok())));
+        }
+    }
     lines.push(Line::from(""));
     lines.push(Line::from(Span::styled(
         format!("Collected at {}", snap.collected),
         theme::dim(),
     )));
 
-    let max_scroll = lines.len().saturating_sub(inner.height as usize);
+    let max_scroll = lines.len().saturating_sub(body.height as usize);
     app.scroll_max.insert(ScrollArea::Vpn, max_scroll);
-    app.hitmap.add_scroll(inner, ScrollArea::Vpn);
+    app.hitmap.add_scroll(body, ScrollArea::Vpn);
     app.vpn.scroll = app.vpn.scroll.min(max_scroll);
+    let scroll = app.vpn.scroll;
+    let view_h = body.height as usize;
+    for (idx, start, height) in peer_blocks {
+        let from = start.max(scroll);
+        let to = (start + height).min(scroll + view_h);
+        if from < to {
+            app.hitmap.add(
+                Rect::new(
+                    body.x,
+                    body.y + (from - scroll) as u16,
+                    body.width,
+                    (to - from) as u16,
+                ),
+                HitAction::VpnPeerRow(idx),
+            );
+        }
+    }
     frame.render_widget(
         Paragraph::new(lines)
             .style(theme::base())
-            .scroll((app.vpn.scroll.min(u16::MAX as usize) as u16, 0)),
-        inner,
+            .scroll((scroll.min(u16::MAX as usize) as u16, 0)),
+        body,
+    );
+    render_action_bar(
+        frame,
+        chunks[1],
+        app,
+        &[
+            ("[a] Add peer", "a"),
+            ("[x] Remove", "x"),
+            ("[g] Gen key", "g"),
+            ("[s] Up/Down", "s"),
+            ("[r] Refresh", "r"),
+        ],
     );
 }

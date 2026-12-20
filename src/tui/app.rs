@@ -977,6 +977,34 @@ pub enum ConfirmAction {
     },
     HostReboot,
     HostPoweroff,
+    IfaceToggle {
+        iface: String,
+        up: bool,
+    },
+    RouteDelete {
+        raw: String,
+        dest: String,
+    },
+    ArpFlush,
+    FirewallToggle {
+        enable: bool,
+    },
+    FirewallPolicy {
+        policy: String,
+    },
+    CertbotRenew,
+    CertbotDelete {
+        name: String,
+    },
+    WgPeerRemove {
+        iface: String,
+        pubkey: String,
+    },
+    WgIfaceToggle {
+        iface: String,
+        up: bool,
+    },
+    Noop,
 }
 
 #[derive(Debug, Clone)]
@@ -1028,6 +1056,27 @@ enum StorageAction {
     AddFstab(String),
     CreateSwap(String, u64),
     SwapToggle(String, bool),
+}
+
+#[derive(Debug, Clone)]
+enum CertbotAction {
+    Issue {
+        domains: Vec<String>,
+        email: String,
+        mode: String,
+    },
+    Renew,
+    Delete(String),
+}
+
+#[derive(Debug, Clone)]
+enum NetAction {
+    Link { iface: String, up: bool },
+    AddIp { iface: String, cidr: String },
+    DelIp { iface: String, cidr: String },
+    AddRoute { spec: String },
+    DelRoute { route: crate::netcfg::RouteRow },
+    ArpFlush,
 }
 
 #[derive(Debug, Clone)]
@@ -1171,6 +1220,20 @@ pub struct NetworkState {
     /// Selection the scroll offset was last synced to; wheel scrolling leaves
     /// the selection alone, so the viewport must not snap back to it.
     pub last_selected: usize,
+    pub iface_selected: usize,
+    pub iface_last_selected: Option<usize>,
+    pub routes: Vec<crate::netcfg::RouteRow>,
+    pub routes_rx: Option<Receiver<Vec<crate::netcfg::RouteRow>>>,
+    pub route_selected: usize,
+    pub route_last_selected: Option<usize>,
+    pub route_scroll: usize,
+    pub arp: Vec<crate::netcfg::ArpRow>,
+    pub arp_rx: Option<Receiver<Vec<crate::netcfg::ArpRow>>>,
+    pub arp_selected: usize,
+    pub arp_last_selected: Option<usize>,
+    pub arp_scroll: usize,
+    pub net_action_rx: Option<Receiver<Result<String, String>>>,
+    pub message: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -1379,6 +1442,9 @@ pub struct SslState {
     pub selected: usize,
     pub scroll: usize,
     pub message: Option<String>,
+    pub certbot: Option<crate::ssl::CertbotStatus>,
+    pub certbot_rx: Option<Receiver<crate::ssl::CertbotStatus>>,
+    pub action_rx: Option<Receiver<Result<String, String>>>,
 }
 
 #[derive(Debug, Default)]
@@ -1386,6 +1452,11 @@ pub struct VpnState {
     pub snapshot: Option<crate::vpn::VpnSnapshot>,
     pub rx: Option<Receiver<crate::vpn::VpnSnapshot>>,
     pub scroll: usize,
+    pub selected_peer: usize,
+    pub last_selected: Option<usize>,
+    pub action_rx: Option<Receiver<Result<String, String>>>,
+    pub gen_rx: Option<Receiver<Result<(String, String), String>>>,
+    pub message: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -1918,6 +1989,7 @@ pub struct App {
     pub state_sub: usize,
     pub containers_sub: usize,
     pub cron_sub: usize,
+    pub interfaces_sub: usize,
     pub packages_sub: usize,
     pub kernel_sub: usize,
     pub ssh_sub: usize,
@@ -2071,6 +2143,7 @@ impl App {
             state_sub: 0,
             containers_sub: 0,
             cron_sub: 0,
+            interfaces_sub: 0,
             packages_sub: 0,
             kernel_sub: 0,
             ssh_sub: 0,
@@ -2164,7 +2237,8 @@ impl App {
             | Section::State
             | Section::Containers
             | Section::Packages
-            | Section::Kernel => Some(3),
+            | Section::Kernel
+            | Section::Interfaces => Some(3),
             Section::Ports | Section::DnsHosts | Section::Cron | Section::Ssh => Some(2),
             _ => None,
         }
@@ -2179,6 +2253,7 @@ impl App {
             Section::State => self.state_sub,
             Section::Containers => self.containers_sub,
             Section::Cron => self.cron_sub,
+            Section::Interfaces => self.interfaces_sub,
             Section::Packages => self.packages_sub,
             Section::Kernel => self.kernel_sub,
             Section::Ssh => self.ssh_sub,
@@ -2219,6 +2294,14 @@ impl App {
                 }
                 if idx < 3 && !self.storage.loaded && self.storage.rx.is_none() {
                     self.refresh_storage();
+                }
+            }
+            Section::Interfaces => {
+                self.interfaces_sub = idx;
+                match idx {
+                    0 => self.ensure_network(),
+                    1 => self.refresh_routes(),
+                    _ => self.refresh_arp(),
                 }
             }
             Section::Ports => {
@@ -2342,6 +2425,10 @@ impl App {
     }
 
     fn key_diagnostics(&mut self, key: KeyEvent) {
+        if key.code == KeyCode::Tab {
+            self.set_active_sub((self.diagnostics_sub + 1) % 3);
+            return;
+        }
         match self.diagnostics_sub {
             0 => match key.code {
                 KeyCode::Up => self.health.scroll = self.health.scroll.saturating_sub(1),
@@ -2385,6 +2472,10 @@ impl App {
     }
 
     fn key_storage(&mut self, key: KeyEvent) {
+        if key.code == KeyCode::Tab {
+            self.set_active_sub((self.storage_sub + 1) % 4);
+            return;
+        }
         if self.storage_sub == 3 {
             self.key_cleanup(key);
             return;
@@ -2639,6 +2730,261 @@ impl App {
                 }
             }
             _ => {}
+        }
+    }
+
+    fn key_interfaces(&mut self, key: KeyEvent) {
+        if key.code == KeyCode::Tab {
+            self.set_active_sub((self.interfaces_sub + 1) % 3);
+            return;
+        }
+        match self.interfaces_sub {
+            0 => {
+                let len = self
+                    .network
+                    .snapshot
+                    .as_ref()
+                    .map(|s| s.interfaces.len())
+                    .unwrap_or(0);
+                if len > 0 {
+                    self.network.iface_selected = self.network.iface_selected.min(len - 1);
+                } else {
+                    self.network.iface_selected = 0;
+                }
+                match key.code {
+                    KeyCode::Up | KeyCode::Char('k') => {
+                        self.network.iface_selected = self.network.iface_selected.saturating_sub(1);
+                        self.network.iface_last_selected = None;
+                    }
+                    KeyCode::Down | KeyCode::Char('j') => {
+                        if len > 0 {
+                            self.network.iface_selected =
+                                (self.network.iface_selected + 1).min(len - 1);
+                            self.network.iface_last_selected = None;
+                        }
+                    }
+                    KeyCode::Home => {
+                        self.network.iface_selected = 0;
+                        self.network.iface_last_selected = None;
+                    }
+                    KeyCode::End => {
+                        self.network.iface_selected = len.saturating_sub(1);
+                        self.network.iface_last_selected = None;
+                    }
+                    KeyCode::Char('s') => {
+                        let Some(iface) = self
+                            .network
+                            .snapshot
+                            .as_ref()
+                            .and_then(|s| s.interfaces.get(self.network.iface_selected))
+                            .cloned()
+                        else {
+                            return;
+                        };
+                        let up = !iface.up;
+                        if !up {
+                            let ssh_iface = crate::sys::current_ssh_client_ip()
+                                .and_then(|ip| crate::netcfg::ssh_interface(&ip));
+                            if let Err(e) = crate::netcfg::guard_interface_down(
+                                &iface.name,
+                                ssh_iface.as_deref(),
+                            ) {
+                                self.set_status(e.to_string(), StatusKind::Warn);
+                                return;
+                            }
+                        }
+                        self.overlay = Some(Overlay::Confirm(ConfirmModal {
+                            title: format!(
+                                "{} interface {}",
+                                if up { "Bring up" } else { "Bring down" },
+                                iface.name
+                            ),
+                            lines: vec![
+                                format!(
+                                    "Run: ip link set {} {}",
+                                    iface.name,
+                                    if up { "up" } else { "down" }
+                                ),
+                                if up {
+                                    "This enables the interface immediately.".to_string()
+                                } else {
+                                    "Traffic on this interface stops; SSH-carrying and loopback interfaces are refused."
+                                        .to_string()
+                                },
+                            ],
+                            action: ConfirmAction::IfaceToggle {
+                                iface: iface.name,
+                                up,
+                            },
+                            scroll: 0,
+                        }));
+                    }
+                    KeyCode::Char('a') => {
+                        if let Some(iface) = self
+                            .network
+                            .snapshot
+                            .as_ref()
+                            .and_then(|s| s.interfaces.get(self.network.iface_selected))
+                        {
+                            self.overlay = Some(Overlay::Input(InputModal {
+                                title: format!("Add IP to {}", iface.name),
+                                prompt: "Address with prefix, for example 10.0.0.5/24".into(),
+                                input: TextInput::new(""),
+                                masked: false,
+                                multiline: false,
+                                key: format!("iface-add-ip:{}", iface.name),
+                                env: None,
+                                default: None,
+                                hint: None,
+                            }));
+                        }
+                    }
+                    KeyCode::Char('d') => {
+                        if let Some(iface) = self
+                            .network
+                            .snapshot
+                            .as_ref()
+                            .and_then(|s| s.interfaces.get(self.network.iface_selected))
+                        {
+                            let first = iface
+                                .ipv4
+                                .first()
+                                .or_else(|| iface.ipv6.first())
+                                .cloned()
+                                .unwrap_or_default();
+                            self.overlay = Some(Overlay::Input(InputModal {
+                                title: format!("Delete IP from {}", iface.name),
+                                prompt: "Address with prefix (guarded against loopback and SSH)"
+                                    .into(),
+                                input: TextInput::new(first),
+                                masked: false,
+                                multiline: false,
+                                key: format!("iface-del-ip:{}", iface.name),
+                                env: None,
+                                default: None,
+                                hint: None,
+                            }));
+                        }
+                    }
+                    KeyCode::Char('r') => {
+                        self.network.rx = None;
+                        self.refresh_network();
+                    }
+                    _ => {}
+                }
+            }
+            1 => {
+                let len = self.network.routes.len();
+                if len > 0 {
+                    self.network.route_selected = self.network.route_selected.min(len - 1);
+                } else {
+                    self.network.route_selected = 0;
+                }
+                match key.code {
+                    KeyCode::Up | KeyCode::Char('k') => {
+                        self.network.route_selected = self.network.route_selected.saturating_sub(1);
+                        self.network.route_last_selected = None;
+                    }
+                    KeyCode::Down | KeyCode::Char('j') => {
+                        if len > 0 {
+                            self.network.route_selected =
+                                (self.network.route_selected + 1).min(len - 1);
+                            self.network.route_last_selected = None;
+                        }
+                    }
+                    KeyCode::Home => {
+                        self.network.route_selected = 0;
+                        self.network.route_last_selected = None;
+                    }
+                    KeyCode::End => {
+                        self.network.route_selected = len.saturating_sub(1);
+                        self.network.route_last_selected = None;
+                    }
+                    KeyCode::Char('a') => {
+                        self.overlay = Some(Overlay::Input(InputModal {
+                            title: "Add route".into(),
+                            prompt: "<dest_cidr> via <gateway_ip> [dev <iface>]".into(),
+                            input: TextInput::new(""),
+                            masked: false,
+                            multiline: false,
+                            key: "route-add".into(),
+                            env: None,
+                            default: None,
+                            hint: None,
+                        }));
+                    }
+                    KeyCode::Char('x') => {
+                        let Some(route) = self
+                            .network
+                            .routes
+                            .get(self.network.route_selected)
+                            .cloned()
+                        else {
+                            return;
+                        };
+                        if let Err(e) = crate::netcfg::guard_route_delete(&route) {
+                            self.set_status(e.to_string(), StatusKind::Warn);
+                            return;
+                        }
+                        self.overlay = Some(Overlay::Confirm(ConfirmModal {
+                            title: format!("Delete route {}", route.dest),
+                            lines: vec![
+                                format!("Run: ip route del {}", route.raw),
+                                "This can cut connectivity; the default route is refused while connected over SSH."
+                                    .to_string(),
+                            ],
+                            action: ConfirmAction::RouteDelete {
+                                raw: route.raw,
+                                dest: route.dest,
+                            },
+                            scroll: 0,
+                        }));
+                    }
+                    KeyCode::Char('r') => {
+                        self.network.routes_rx = None;
+                        self.refresh_routes();
+                    }
+                    _ => {}
+                }
+            }
+            _ => {
+                let len = self.network.arp.len();
+                if len > 0 {
+                    self.network.arp_selected = self.network.arp_selected.min(len - 1);
+                } else {
+                    self.network.arp_selected = 0;
+                }
+                match key.code {
+                    KeyCode::Up | KeyCode::Char('k') => {
+                        self.network.arp_selected = self.network.arp_selected.saturating_sub(1);
+                        self.network.arp_last_selected = None;
+                    }
+                    KeyCode::Down | KeyCode::Char('j') => {
+                        if len > 0 {
+                            self.network.arp_selected =
+                                (self.network.arp_selected + 1).min(len - 1);
+                            self.network.arp_last_selected = None;
+                        }
+                    }
+                    KeyCode::Char('f') => {
+                        self.overlay = Some(Overlay::Confirm(ConfirmModal {
+                            title: "Flush stale ARP entries".into(),
+                            lines: vec![
+                                "Run: ip neigh flush nud stale".to_string(),
+                                "Only STALE neighbour entries are dropped; active ones stay."
+                                    .to_string(),
+                            ],
+                            action: ConfirmAction::ArpFlush,
+                            scroll: 0,
+                        }));
+                    }
+                    KeyCode::Char('r') => {
+                        self.network.arp_rx = None;
+                        self.refresh_arp();
+                    }
+                    _ => {}
+                }
+            }
         }
     }
 
@@ -2929,6 +3275,7 @@ impl App {
             Tab::Network => match self.section {
                 Section::Ports => self.ports_sub == 0,
                 Section::Ssh => self.ssh_sub == 0,
+                Section::Interfaces => self.interfaces_sub == 0,
                 _ => true,
             },
             Tab::Logs => self.logs.focus == LogsFocus::Sources,
@@ -4981,6 +5328,52 @@ impl App {
         });
     }
 
+    fn refresh_routes(&mut self) {
+        if self.network.routes_rx.is_some() {
+            return;
+        }
+        let (tx, rx) = channel::<Vec<crate::netcfg::RouteRow>>();
+        self.network.routes_rx = Some(rx);
+        std::thread::spawn(move || {
+            let _ = tx.send(crate::netcfg::collect_routes());
+        });
+    }
+
+    fn refresh_arp(&mut self) {
+        if self.network.arp_rx.is_some() {
+            return;
+        }
+        let (tx, rx) = channel::<Vec<crate::netcfg::ArpRow>>();
+        self.network.arp_rx = Some(rx);
+        std::thread::spawn(move || {
+            let _ = tx.send(crate::netcfg::collect_arp());
+        });
+    }
+
+    fn spawn_net_action(&mut self, action: NetAction) {
+        if self.network.net_action_rx.is_some() {
+            self.network.message = Some("Another network action is still running".into());
+            return;
+        }
+        let mut ctx = self.make_action_ctx();
+        let (tx, rx) = channel::<Result<String, String>>();
+        self.network.net_action_rx = Some(rx);
+        std::thread::spawn(move || {
+            let res = match action {
+                NetAction::Link { iface, up } => {
+                    crate::netcfg::set_link_state(&mut ctx, &iface, up)
+                }
+                NetAction::AddIp { iface, cidr } => crate::netcfg::add_ip(&mut ctx, &iface, &cidr),
+                NetAction::DelIp { iface, cidr } => crate::netcfg::del_ip(&mut ctx, &iface, &cidr),
+                NetAction::AddRoute { spec } => crate::netcfg::add_route(&mut ctx, &spec),
+                NetAction::DelRoute { route } => crate::netcfg::del_route(&mut ctx, &route),
+                NetAction::ArpFlush => crate::netcfg::flush_stale_arp(&mut ctx),
+            }
+            .map_err(|e| e.to_string());
+            let _ = tx.send(res);
+        });
+    }
+
     fn spawn_storage_action(&mut self, action: StorageAction) {
         if self.storage.action_rx.is_some() {
             self.storage.message = Some("Another storage action is still running".into());
@@ -5377,6 +5770,7 @@ impl App {
     }
 
     fn refresh_ssl(&mut self) {
+        self.refresh_certbot_status();
         if self.ssl_view.rx.is_some() {
             return;
         }
@@ -5384,6 +5778,40 @@ impl App {
         self.ssl_view.rx = Some(rx);
         std::thread::spawn(move || {
             let _ = tx.send(crate::ssl::discover_certificates());
+        });
+    }
+
+    fn refresh_certbot_status(&mut self) {
+        if self.ssl_view.certbot_rx.is_some() {
+            return;
+        }
+        let (tx, rx) = channel::<crate::ssl::CertbotStatus>();
+        self.ssl_view.certbot_rx = Some(rx);
+        std::thread::spawn(move || {
+            let _ = tx.send(crate::ssl::collect_certbot_status());
+        });
+    }
+
+    fn spawn_certbot_action(&mut self, action: CertbotAction) {
+        if self.ssl_view.action_rx.is_some() {
+            self.ssl_view.message = Some("Another certificate action is still running".into());
+            return;
+        }
+        let mut ctx = self.make_action_ctx();
+        let (tx, rx) = channel::<Result<String, String>>();
+        self.ssl_view.action_rx = Some(rx);
+        std::thread::spawn(move || {
+            let res = match action {
+                CertbotAction::Issue {
+                    domains,
+                    email,
+                    mode,
+                } => crate::ssl::certbot_issue(&mut ctx, &domains, &email, &mode),
+                CertbotAction::Renew => crate::ssl::certbot_renew(&mut ctx),
+                CertbotAction::Delete(name) => crate::ssl::certbot_delete(&mut ctx, &name),
+            }
+            .map_err(|e| e.to_string());
+            let _ = tx.send(res);
         });
     }
 
@@ -5398,13 +5826,186 @@ impl App {
         });
     }
 
+    pub fn vpn_peers(&self) -> Vec<(String, crate::vpn::WgPeer)> {
+        self.vpn
+            .snapshot
+            .as_ref()
+            .map(|s| {
+                s.wg.iter()
+                    .flat_map(|iface| {
+                        iface
+                            .peers
+                            .iter()
+                            .map(move |peer| (iface.name.clone(), peer.clone()))
+                    })
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    fn spawn_wg_peer_op(
+        &mut self,
+        add: bool,
+        iface: String,
+        pubkey: String,
+        allowed: String,
+        endpoint: Option<String>,
+    ) {
+        if self.vpn.action_rx.is_some() {
+            self.vpn.message = Some("Another VPN action is still running".into());
+            return;
+        }
+        let mut ctx = self.make_action_ctx();
+        let (tx, rx) = channel::<Result<String, String>>();
+        self.vpn.action_rx = Some(rx);
+        std::thread::spawn(move || {
+            let res = if add {
+                crate::vpn::wg_add_peer(&mut ctx, &iface, &pubkey, &allowed, endpoint.as_deref())
+            } else {
+                crate::vpn::wg_remove_peer(&mut ctx, &iface, &pubkey)
+            }
+            .map_err(|e| e.to_string());
+            let _ = tx.send(res);
+        });
+    }
+
+    fn spawn_wg_iface_op(&mut self, iface: String, up: bool) {
+        if self.vpn.action_rx.is_some() {
+            self.vpn.message = Some("Another VPN action is still running".into());
+            return;
+        }
+        let mut ctx = self.make_action_ctx();
+        let (tx, rx) = channel::<Result<String, String>>();
+        self.vpn.action_rx = Some(rx);
+        std::thread::spawn(move || {
+            let res = crate::vpn::wg_set_iface(&mut ctx, &iface, up).map_err(|e| e.to_string());
+            let _ = tx.send(res);
+        });
+    }
+
+    fn spawn_wg_genkey(&mut self) {
+        if self.vpn.gen_rx.is_some() {
+            self.vpn.message = Some("Key generation is already running".into());
+            return;
+        }
+        let (tx, rx) = channel::<Result<(String, String), String>>();
+        self.vpn.gen_rx = Some(rx);
+        std::thread::spawn(move || {
+            let res = crate::vpn::wg_generate_keypair().map_err(|e| e.to_string());
+            let _ = tx.send(res);
+        });
+    }
+
     fn key_vpn(&mut self, key: KeyEvent) {
+        let peers = self.vpn_peers();
+        let len = peers.len();
+        if len > 0 {
+            self.vpn.selected_peer = self.vpn.selected_peer.min(len - 1);
+        } else {
+            self.vpn.selected_peer = 0;
+        }
         match key.code {
-            KeyCode::Up => self.vpn.scroll = self.vpn.scroll.saturating_sub(1),
-            KeyCode::Down => self.vpn.scroll = self.vpn.scroll.saturating_add(1),
-            KeyCode::PageUp => self.vpn.scroll = self.vpn.scroll.saturating_sub(10),
-            KeyCode::PageDown => self.vpn.scroll = self.vpn.scroll.saturating_add(10),
-            KeyCode::Home => self.vpn.scroll = 0,
+            KeyCode::Up | KeyCode::Char('k') => {
+                self.vpn.selected_peer = self.vpn.selected_peer.saturating_sub(1);
+                self.vpn.last_selected = None;
+            }
+            KeyCode::Down | KeyCode::Char('j') => {
+                if len > 0 {
+                    self.vpn.selected_peer = (self.vpn.selected_peer + 1).min(len - 1);
+                    self.vpn.last_selected = None;
+                }
+            }
+            KeyCode::PageUp => {
+                self.vpn.selected_peer = self.vpn.selected_peer.saturating_sub(10);
+                self.vpn.last_selected = None;
+            }
+            KeyCode::PageDown => {
+                if len > 0 {
+                    self.vpn.selected_peer = (self.vpn.selected_peer + 10).min(len - 1);
+                    self.vpn.last_selected = None;
+                }
+            }
+            KeyCode::Home => {
+                self.vpn.selected_peer = 0;
+                self.vpn.last_selected = None;
+            }
+            KeyCode::End => {
+                self.vpn.selected_peer = len.saturating_sub(1);
+                self.vpn.last_selected = None;
+            }
+            KeyCode::Char('a') => {
+                self.overlay = Some(Overlay::Input(InputModal {
+                    title: "Add WireGuard peer".into(),
+                    prompt: "<iface> | <pubkey> | <allowed_ips> [| <endpoint>]".into(),
+                    input: TextInput::new(""),
+                    masked: false,
+                    multiline: false,
+                    key: "wg-add-peer".into(),
+                    env: None,
+                    default: None,
+                    hint: None,
+                }));
+            }
+            KeyCode::Char('x') => {
+                if let Some((iface, peer)) = peers.get(self.vpn.selected_peer).cloned() {
+                    self.overlay = Some(Overlay::Confirm(ConfirmModal {
+                        title: format!("Remove peer from {}", iface),
+                        lines: vec![
+                            format!("Peer: {}", peer.public_key),
+                            format!("Allowed IPs: {}", peer.allowed_ips),
+                            "Remove this WireGuard peer?".to_string(),
+                        ],
+                        action: ConfirmAction::WgPeerRemove {
+                            iface,
+                            pubkey: peer.public_key,
+                        },
+                        scroll: 0,
+                    }));
+                }
+            }
+            KeyCode::Char('g') => self.spawn_wg_genkey(),
+            KeyCode::Char('s') => {
+                if let Some((iface, _)) = peers.get(self.vpn.selected_peer).cloned() {
+                    let unit = format!("wg-quick@{}.service", iface);
+                    let active = self
+                        .vpn
+                        .snapshot
+                        .as_ref()
+                        .map(|s| {
+                            s.services
+                                .iter()
+                                .any(|svc| svc.unit == unit && svc.active == "active")
+                        })
+                        .unwrap_or(false);
+                    let up = !active;
+                    if !up {
+                        let ssh_iface = crate::sys::current_ssh_client_ip()
+                            .and_then(|ip| crate::netcfg::ssh_interface(&ip));
+                        if let Err(e) = crate::vpn::guard_wg_down(&iface, ssh_iface.as_deref()) {
+                            self.set_status(e.to_string(), StatusKind::Warn);
+                            return;
+                        }
+                    }
+                    self.overlay = Some(Overlay::Confirm(ConfirmModal {
+                        title: format!(
+                            "{} WireGuard interface {}",
+                            if up { "Bring up" } else { "Bring down" },
+                            iface
+                        ),
+                        lines: vec![
+                            format!("Run: wg-quick {} {}", if up { "up" } else { "down" }, iface),
+                            if up {
+                                "This starts the interface and its peers.".to_string()
+                            } else {
+                                "Everything tunnelled through it stops; the SSH-carrying interface is refused."
+                                    .to_string()
+                            },
+                        ],
+                        action: ConfirmAction::WgIfaceToggle { iface, up },
+                        scroll: 0,
+                    }));
+                }
+            }
             KeyCode::Char('r') => {
                 self.vpn.rx = None;
                 self.refresh_vpn();
@@ -5502,6 +6103,54 @@ impl App {
                     default: None,
                     hint: Some("5 second connect/read timeout.".into()),
                 }));
+            }
+            KeyCode::Char('n') => {
+                self.overlay = Some(Overlay::Input(InputModal {
+                    title: "Issue certificate".into(),
+                    prompt: "<domains> | <email> | <standalone|nginx|apache|/webroot>".into(),
+                    input: TextInput::new(""),
+                    masked: false,
+                    multiline: false,
+                    key: "certbot-issue".into(),
+                    env: None,
+                    default: None,
+                    hint: Some("Comma-separated domains; certbot must be installed.".into()),
+                }));
+            }
+            KeyCode::Char('R') => {
+                self.overlay = Some(Overlay::Confirm(ConfirmModal {
+                    title: "Renew certificates".into(),
+                    lines: vec![
+                        "Run certbot renew --non-interactive?".to_string(),
+                        "Only certificates near expiry are renewed.".to_string(),
+                    ],
+                    action: ConfirmAction::CertbotRenew,
+                    scroll: 0,
+                }));
+            }
+            KeyCode::Char('x') => {
+                let cert_name = self
+                    .ssl_view
+                    .certs
+                    .get(self.ssl_view.selected)
+                    .and_then(|cert| crate::ssl::letsencrypt_cert_name(&cert.source));
+                match cert_name {
+                    Some(name) => {
+                        self.overlay = Some(Overlay::Confirm(ConfirmModal {
+                            title: format!("Delete certificate {}", name),
+                            lines: vec![
+                                format!("Delete the Let's Encrypt certificate '{}'?", name),
+                                "certbot delete removes its renewal configuration.".to_string(),
+                            ],
+                            action: ConfirmAction::CertbotDelete { name },
+                            scroll: 0,
+                        }));
+                    }
+                    None => {
+                        self.ssl_view.message =
+                            Some("Selected certificate is not managed by Let's Encrypt".into());
+                    }
+                }
             }
             KeyCode::Char('r') => {
                 self.ssl_view.rx = None;
@@ -6174,6 +6823,63 @@ impl App {
                 }
             }
         }
+        if let Some(rx) = &self.network.routes_rx {
+            match rx.try_recv() {
+                Ok(rows) => {
+                    self.network.routes = rows;
+                    self.network.routes_rx = None;
+                    self.network.route_selected = self
+                        .network
+                        .route_selected
+                        .min(self.network.routes.len().saturating_sub(1));
+                }
+                Err(TryRecvError::Disconnected) => self.network.routes_rx = None,
+                Err(TryRecvError::Empty) => {}
+            }
+        }
+        if let Some(rx) = &self.network.arp_rx {
+            match rx.try_recv() {
+                Ok(rows) => {
+                    self.network.arp = rows;
+                    self.network.arp_rx = None;
+                    self.network.arp_selected = self
+                        .network
+                        .arp_selected
+                        .min(self.network.arp.len().saturating_sub(1));
+                }
+                Err(TryRecvError::Disconnected) => self.network.arp_rx = None,
+                Err(TryRecvError::Empty) => {}
+            }
+        }
+        let mut net_done: Option<Result<String, String>> = None;
+        if let Some(rx) = &self.network.net_action_rx {
+            match rx.try_recv() {
+                Ok(res) => {
+                    net_done = Some(res);
+                    self.network.net_action_rx = None;
+                }
+                Err(TryRecvError::Disconnected) => self.network.net_action_rx = None,
+                Err(TryRecvError::Empty) => {}
+            }
+        }
+        if let Some(res) = net_done {
+            match res {
+                Ok(msg) => {
+                    self.network.message = Some(msg.clone());
+                    self.set_status(msg, StatusKind::Ok);
+                    self.network.rx = None;
+                    self.refresh_network();
+                    self.network.routes_rx = None;
+                    self.refresh_routes();
+                    self.network.arp_rx = None;
+                    self.refresh_arp();
+                }
+                Err(e) => {
+                    self.network.message = Some(format!("Network action failed: {}", e));
+                    self.set_status(format!("Network action failed: {}", e), StatusKind::Error);
+                }
+            }
+        }
         if let Some(rx) = &self.packages.updates_rx {
             match rx.try_recv() {
                 Ok(rows) => {
@@ -6657,6 +7363,44 @@ impl App {
                 Err(TryRecvError::Empty) => {}
             }
         }
+        if let Some(rx) = &self.ssl_view.certbot_rx {
+            match rx.try_recv() {
+                Ok(status) => {
+                    self.ssl_view.certbot = Some(status);
+                    self.ssl_view.certbot_rx = None;
+                }
+                Err(TryRecvError::Disconnected) => self.ssl_view.certbot_rx = None,
+                Err(TryRecvError::Empty) => {}
+            }
+        }
+        let mut cert_done: Option<Result<String, String>> = None;
+        if let Some(rx) = &self.ssl_view.action_rx {
+            match rx.try_recv() {
+                Ok(res) => {
+                    cert_done = Some(res);
+                    self.ssl_view.action_rx = None;
+                }
+                Err(TryRecvError::Disconnected) => self.ssl_view.action_rx = None,
+                Err(TryRecvError::Empty) => {}
+            }
+        }
+        if let Some(res) = cert_done {
+            match res {
+                Ok(msg) => {
+                    self.ssl_view.message = Some(msg.clone());
+                    self.set_status(msg, StatusKind::Ok);
+                    self.ssl_view.rx = None;
+                    self.refresh_ssl();
+                }
+                Err(e) => {
+                    self.ssl_view.message = Some(format!("Certificate action failed: {}", e));
+                    self.set_status(
+                        format!("Certificate action failed: {}", e),
+                        StatusKind::Error,
+                    );
+                }
+            }
+        }
         if let Some(rx) = &self.ssl_view.rx {
             match rx.try_recv() {
                 Ok(certs) => {
@@ -6706,9 +7450,68 @@ impl App {
                 Ok(snapshot) => {
                     self.vpn.snapshot = Some(snapshot);
                     self.vpn.rx = None;
+                    let len = self.vpn_peers().len();
+                    self.vpn.selected_peer = self.vpn.selected_peer.min(len.saturating_sub(1));
                 }
                 Err(TryRecvError::Disconnected) => self.vpn.rx = None,
                 Err(TryRecvError::Empty) => {}
+            }
+        }
+        let mut vpn_done: Option<Result<String, String>> = None;
+        if let Some(rx) = &self.vpn.action_rx {
+            match rx.try_recv() {
+                Ok(res) => {
+                    vpn_done = Some(res);
+                    self.vpn.action_rx = None;
+                }
+                Err(TryRecvError::Disconnected) => self.vpn.action_rx = None,
+                Err(TryRecvError::Empty) => {}
+            }
+        }
+        if let Some(res) = vpn_done {
+            match res {
+                Ok(msg) => {
+                    self.vpn.message = Some(msg.clone());
+                    self.set_status(msg, StatusKind::Ok);
+                    self.vpn.rx = None;
+                    self.refresh_vpn();
+                }
+                Err(e) => {
+                    self.vpn.message = Some(format!("VPN action failed: {}", e));
+                    self.set_status(format!("VPN action failed: {}", e), StatusKind::Error);
+                }
+            }
+        }
+        let mut key_done: Option<Result<(String, String), String>> = None;
+        if let Some(rx) = &self.vpn.gen_rx {
+            match rx.try_recv() {
+                Ok(res) => {
+                    key_done = Some(res);
+                    self.vpn.gen_rx = None;
+                }
+                Err(TryRecvError::Disconnected) => self.vpn.gen_rx = None,
+                Err(TryRecvError::Empty) => {}
+            }
+        }
+        if let Some(res) = key_done {
+            match res {
+                Ok((public, private)) => {
+                    // One-shot display only; nothing is written to disk or logs.
+                    self.overlay = Some(Overlay::Confirm(ConfirmModal {
+                        title: "Generated WireGuard keypair".into(),
+                        lines: vec![
+                            format!("Public key:  {}", public),
+                            format!("Private key: {}", private),
+                            "Shown once. Copy the private key now; it is never logged.".to_string(),
+                        ],
+                        action: ConfirmAction::Noop,
+                        scroll: 0,
+                    }));
+                }
+                Err(e) => {
+                    self.vpn.message = Some(format!("Key generation failed: {}", e));
+                    self.set_status(format!("Key generation failed: {}", e), StatusKind::Error);
+                }
             }
         }
         if let Some(rx) = &self.tools.cleanup.rx {
@@ -7011,7 +7814,11 @@ impl App {
                 self.network.subview = 0;
                 self.network.selected = 0;
                 self.network.scroll = 0;
-                self.ensure_network();
+                match self.interfaces_sub {
+                    0 => self.ensure_network(),
+                    1 => self.refresh_routes(),
+                    _ => self.refresh_arp(),
+                }
             }
             Section::Ports => {
                 self.network.subview = 1 + self.ports_sub;
@@ -7693,6 +8500,7 @@ impl App {
                 Section::Storage => self.key_storage(key),
                 Section::Ports => self.key_network(key),
                 Section::DnsHosts => self.key_dns_hosts(key),
+                Section::Interfaces => self.key_interfaces(key),
                 Section::State => self.key_state(key),
                 Section::Containers => self.key_containers(key),
                 Section::Cron => self.key_cron(key),
@@ -7806,6 +8614,31 @@ impl App {
                     .unwrap_or(0);
                 if len > 0 {
                     self.fail2ban.ip_selected = step_index(self.fail2ban.ip_selected, len, delta);
+                }
+            }
+            ScrollArea::NetInterfaces => {
+                let len = self
+                    .network
+                    .snapshot
+                    .as_ref()
+                    .map(|s| s.interfaces.len())
+                    .unwrap_or(0);
+                if len > 0 {
+                    self.network.iface_selected =
+                        step_index(self.network.iface_selected, len, delta);
+                }
+            }
+            ScrollArea::NetRoutes => {
+                let len = self.network.routes.len();
+                if len > 0 {
+                    self.network.route_selected =
+                        step_index(self.network.route_selected, len, delta);
+                }
+            }
+            ScrollArea::NetArp => {
+                let len = self.network.arp.len();
+                if len > 0 {
+                    self.network.arp_selected = step_index(self.network.arp_selected, len, delta);
                 }
             }
             ScrollArea::PkgUpdates => {
@@ -8281,6 +9114,10 @@ impl App {
                     | HitAction::FileRow(_)
                     | HitAction::MountRow(_)
                     | HitAction::SwapRow(_)
+                    | HitAction::IfaceRow(_)
+                    | HitAction::RouteRow(_)
+                    | HitAction::ArpRow(_)
+                    | HitAction::VpnPeerRow(_)
                     | HitAction::SecAuditRow(_)
                     | HitAction::SslRow(_)
                     | HitAction::SubView(_)
@@ -8521,6 +9358,42 @@ impl App {
                 if idx < len {
                     self.storage.swap_selected = idx;
                     self.storage.swap_last_selected = None;
+                }
+            }
+            HitAction::IfaceRow(idx) => {
+                let len = self
+                    .network
+                    .snapshot
+                    .as_ref()
+                    .map(|s| s.interfaces.len())
+                    .unwrap_or(0);
+                if idx < len {
+                    self.network.iface_selected = idx;
+                    self.network.iface_last_selected = None;
+                }
+            }
+            HitAction::RouteRow(idx) => {
+                if idx < self.network.routes.len() {
+                    self.network.route_selected = idx;
+                    self.network.route_last_selected = None;
+                }
+            }
+            HitAction::ArpRow(idx) => {
+                if idx < self.network.arp.len() {
+                    self.network.arp_selected = idx;
+                    self.network.arp_last_selected = None;
+                }
+            }
+            HitAction::VpnPeerRow(idx) => {
+                let len: usize = self
+                    .vpn
+                    .snapshot
+                    .as_ref()
+                    .map(|s| s.wg.iter().map(|w| w.peers.len()).sum())
+                    .unwrap_or(0);
+                if idx < len {
+                    self.vpn.selected_peer = idx;
+                    self.vpn.last_selected = None;
                 }
             }
             HitAction::UserAction(idx) => {
@@ -8798,6 +9671,21 @@ impl App {
                         } else {
                             self.network.rx = None;
                             self.refresh_network();
+                        }
+                    } else if self.section == Section::Interfaces {
+                        match self.interfaces_sub {
+                            0 => {
+                                self.network.rx = None;
+                                self.refresh_network();
+                            }
+                            1 => {
+                                self.network.routes_rx = None;
+                                self.refresh_routes();
+                            }
+                            _ => {
+                                self.network.arp_rx = None;
+                                self.refresh_arp();
+                            }
                         }
                     } else {
                         self.network.rx = None;
@@ -9115,6 +10003,42 @@ impl App {
                             format!("{}\n", raw)
                         };
                         self.spawn_service_override(unit, content);
+                    } else if modal.key == "certbot-issue" {
+                        match crate::ssl::parse_issue_input(&raw) {
+                            Ok((domains, email, mode)) => {
+                                self.spawn_certbot_action(CertbotAction::Issue {
+                                    domains,
+                                    email,
+                                    mode,
+                                })
+                            }
+                            Err(e) => {
+                                self.ssl_view.message = Some(format!("Invalid input: {}", e));
+                                self.set_status(format!("Invalid input: {}", e), StatusKind::Error);
+                            }
+                        }
+                    } else if modal.key == "wg-add-peer" {
+                        match crate::vpn::parse_peer_input(&raw) {
+                            Ok((iface, pubkey, allowed, endpoint)) => {
+                                self.spawn_wg_peer_op(true, iface, pubkey, allowed, endpoint)
+                            }
+                            Err(e) => {
+                                self.vpn.message = Some(format!("Invalid peer: {}", e));
+                                self.set_status(format!("Invalid peer: {}", e), StatusKind::Error);
+                            }
+                        }
+                    } else if let Some(iface) = modal.key.strip_prefix("iface-add-ip:") {
+                        self.spawn_net_action(NetAction::AddIp {
+                            iface: iface.to_string(),
+                            cidr: raw,
+                        });
+                    } else if let Some(iface) = modal.key.strip_prefix("iface-del-ip:") {
+                        self.spawn_net_action(NetAction::DelIp {
+                            iface: iface.to_string(),
+                            cidr: raw,
+                        });
+                    } else if modal.key == "route-add" {
+                        self.spawn_net_action(NetAction::AddRoute { spec: raw });
                     } else if modal.key == "pkg-install" {
                         match crate::packages::validate_pkg_name(&raw) {
                             Ok(()) => self.spawn_packages_action(PackagesAction::Install(raw)),
@@ -9327,22 +10251,45 @@ impl App {
                             ),
                         }
                     } else if modal.key == "fw-add-rule" {
-                        let (port, proto) = raw.split_once('/').unwrap_or((&raw, "tcp"));
+                        match crate::firewall::parse_rule_spec(&raw) {
+                            Ok(spec) => {
+                                let mut ctx = self.make_action_ctx();
+                                match crate::firewall::apply_rule_spec(&mut ctx, &spec) {
+                                    Ok(()) => {
+                                        self.set_status(
+                                            format!(
+                                                "Firewall rule applied: {} {}",
+                                                spec.action.word(),
+                                                spec.port
+                                            ),
+                                            StatusKind::Ok,
+                                        );
+                                        self.network.snapshot = None;
+                                        self.network.rx = None;
+                                        self.refresh_network();
+                                    }
+                                    Err(e) => self.set_status(
+                                        format!("Could not add rule: {}", e),
+                                        StatusKind::Error,
+                                    ),
+                                }
+                            }
+                            Err(e) => {
+                                self.set_status(format!("Invalid rule: {}", e), StatusKind::Error)
+                            }
+                        }
+                    } else if modal.key == "fw-unban" {
                         let mut ctx = self.make_action_ctx();
-                        match crate::firewall::add_rule(&mut ctx, port.trim(), proto.trim(), None) {
+                        match crate::firewall::unban_ip(&mut ctx, &raw) {
                             Ok(()) => {
-                                self.set_status(
-                                    format!("Allowed {}/{}", port.trim(), proto.trim()),
-                                    StatusKind::Ok,
-                                );
+                                self.set_status(format!("Unbanned {}", raw), StatusKind::Ok);
                                 self.network.snapshot = None;
                                 self.network.rx = None;
                                 self.refresh_network();
                             }
-                            Err(e) => self.set_status(
-                                format!("Could not add rule: {}", e),
-                                StatusKind::Error,
-                            ),
+                            Err(e) => {
+                                self.set_status(format!("Unban failed: {}", e), StatusKind::Error)
+                            }
                         }
                     } else if modal.key == "sync-import" {
                         let payload = if !raw.starts_with('{')
@@ -10138,6 +11085,76 @@ impl App {
                     Err(e) => self.set_status(format!("Reboot failed: {}", e), StatusKind::Error),
                 }
             }
+            ConfirmAction::IfaceToggle { iface, up } => {
+                self.spawn_net_action(NetAction::Link { iface, up });
+            }
+            ConfirmAction::RouteDelete { raw, dest } => {
+                let route = crate::netcfg::RouteRow {
+                    dest,
+                    raw,
+                    ..crate::netcfg::RouteRow::default()
+                };
+                if let Err(e) = crate::netcfg::guard_route_delete(&route) {
+                    self.set_status(e.to_string(), StatusKind::Warn);
+                } else {
+                    self.spawn_net_action(NetAction::DelRoute { route });
+                }
+            }
+            ConfirmAction::ArpFlush => {
+                self.spawn_net_action(NetAction::ArpFlush);
+            }
+            ConfirmAction::FirewallToggle { enable } => {
+                let ssh_port = if self.settings.ssh_port.trim().is_empty() {
+                    "22".to_string()
+                } else {
+                    self.settings.ssh_port.trim().to_string()
+                };
+                let mut ctx = self.make_action_ctx();
+                match crate::firewall::set_firewall_enabled(&mut ctx, enable, &ssh_port) {
+                    Ok(()) => self.set_status(
+                        if enable {
+                            "Firewall enabled"
+                        } else {
+                            "Firewall disabled"
+                        },
+                        StatusKind::Ok,
+                    ),
+                    Err(e) => {
+                        self.set_status(format!("Firewall change failed: {}", e), StatusKind::Error)
+                    }
+                }
+                self.network.snapshot = None;
+                self.network.rx = None;
+                self.refresh_network();
+            }
+            ConfirmAction::FirewallPolicy { policy } => {
+                let mut ctx = self.make_action_ctx();
+                match crate::firewall::set_default_incoming(&mut ctx, &policy) {
+                    Ok(()) => self.set_status(
+                        format!("Default incoming policy: {}", policy),
+                        StatusKind::Ok,
+                    ),
+                    Err(e) => {
+                        self.set_status(format!("Policy change failed: {}", e), StatusKind::Error)
+                    }
+                }
+                self.network.snapshot = None;
+                self.network.rx = None;
+                self.refresh_network();
+            }
+            ConfirmAction::CertbotRenew => {
+                self.spawn_certbot_action(CertbotAction::Renew);
+            }
+            ConfirmAction::CertbotDelete { name } => {
+                self.spawn_certbot_action(CertbotAction::Delete(name));
+            }
+            ConfirmAction::WgPeerRemove { iface, pubkey } => {
+                self.spawn_wg_peer_op(false, iface, pubkey, String::new(), None);
+            }
+            ConfirmAction::WgIfaceToggle { iface, up } => {
+                self.spawn_wg_iface_op(iface, up);
+            }
+            ConfirmAction::Noop => {}
             ConfirmAction::HostPoweroff => {
                 let mut ctx = self.make_action_ctx();
                 match crate::quick::poweroff(&mut ctx) {
@@ -10859,14 +11876,72 @@ impl App {
             KeyCode::Char('a') if self.network.subview == 3 => {
                 self.overlay = Some(Overlay::Input(InputModal {
                     title: "Add firewall rule".into(),
-                    prompt: "Port with optional protocol: 443/tcp, 53/udp, 9000:9010/tcp".into(),
+                    prompt: "<port>[/proto] [from <src>], or deny/limit <port>[/proto]".into(),
                     input: TextInput::new(""),
                     masked: false,
                     multiline: false,
                     key: "fw-add-rule".into(),
                     env: None,
                     default: None,
-                    hint: Some("Protocol defaults to tcp.".into()),
+                    hint: Some(
+                        "Examples: 443/tcp, deny 8080/tcp, limit 22/tcp, 5432/tcp from 10.0.0.0/24"
+                            .into(),
+                    ),
+                }));
+            }
+            KeyCode::Char('u') if self.network.subview == 3 => {
+                self.overlay = Some(Overlay::Input(InputModal {
+                    title: "Unban IP".into(),
+                    prompt: "Remove the deny/drop rule for this address.".into(),
+                    input: TextInput::new(""),
+                    masked: false,
+                    multiline: false,
+                    key: "fw-unban".into(),
+                    env: None,
+                    default: None,
+                    hint: None,
+                }));
+            }
+            KeyCode::Char('t') if self.network.subview == 3 => {
+                let enable = !crate::firewall::is_active();
+                let ssh_port = if self.settings.ssh_port.trim().is_empty() {
+                    "22".to_string()
+                } else {
+                    self.settings.ssh_port.trim().to_string()
+                };
+                self.overlay = Some(Overlay::Confirm(ConfirmModal {
+                    title: if enable {
+                        "Enable firewall".into()
+                    } else {
+                        "Disable firewall".into()
+                    },
+                    lines: vec![
+                        if enable {
+                            format!(
+                                "Enable the firewall? SSH port {}/tcp is allowed first.",
+                                ssh_port
+                            )
+                        } else {
+                            "Disable the firewall? All rules stop being enforced.".to_string()
+                        },
+                        "This is audited and honours --dry-run.".to_string(),
+                    ],
+                    action: ConfirmAction::FirewallToggle { enable },
+                    scroll: 0,
+                }));
+            }
+            KeyCode::Char('D') if self.network.subview == 3 => {
+                self.overlay = Some(Overlay::Confirm(ConfirmModal {
+                    title: "Default incoming policy".into(),
+                    lines: vec![
+                        "Set the default incoming policy to reject?".to_string(),
+                        "Existing allow rules keep working; unmatched traffic is rejected."
+                            .to_string(),
+                    ],
+                    action: ConfirmAction::FirewallPolicy {
+                        policy: "reject".into(),
+                    },
+                    scroll: 0,
                 }));
             }
             KeyCode::Char('s') if self.network.subview == 3 => {
@@ -12577,6 +13652,7 @@ impl App {
                     Section::State => self.state_sub,
                     Section::Containers => self.containers_sub,
                     Section::Cron => self.cron_sub,
+                    Section::Interfaces => self.interfaces_sub,
                     Section::Packages => self.packages_sub,
                     Section::Kernel => self.kernel_sub,
                     Section::Ssh => self.ssh_sub,

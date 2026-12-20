@@ -447,6 +447,7 @@ fn subtab_specs(app: &App) -> Vec<SubTab> {
         Section::Containers => (&["Stacks", "Containers", "Runtime"], app.containers_sub),
         Section::Packages => (&["Updates", "Installed", "Repos"], app.packages_sub),
         Section::Kernel => (&["Sysctl", "Modules", "Limits"], app.kernel_sub),
+        Section::Interfaces => (&["Interfaces", "Routes", "ARP"], app.interfaces_sub),
         Section::Ports => (&["Listening", "Connections"], app.ports_sub),
         Section::DnsHosts => (&["DNS", "Hosts"], app.dns_sub),
         Section::Ssh => (&["Config", "Logins"], app.ssh_sub),
@@ -1282,11 +1283,15 @@ fn render_help(frame: &mut Frame, area: Rect, app: &mut App, modal: &crate::tui:
         "  Users: Tab/←/→ panes, ↑↓ select, Enter action, s system accounts",
         "  Fail2ban: Tab/←/→ panes, b ban IP, u unban, r refresh",
         "  Logs: ↑↓ source, Tab/→ viewer, s/f severity, / search, L live follow, Esc back",
+        "  Interfaces: ←/→ Interfaces|Routes|ARP; s up/down, a add IP, d del IP, r refresh",
+        "  Routes: a add, x delete (default route guarded over SSH) | ARP: f flush stale, r refresh",
+        "  Firewall: a add rule, d delete, b ban, u unban, t enable/disable, D policy, p presets, s ping, g guard, r refresh",
         "  Ports: ←/→ Listening|Connections, a allow, x block/remove, k kill (guarded)",
 
         "  Presets: n name, 1/2/3 or f format, t secrets, c copy, w save, p import",
         "  State: ←/→ Config|Manifest|Activity; Tab file, n preset name, f filter, r refresh",
-        "  Certs: p probe host, r rescan | Audit: f fix, r rescan | Revert: p/r/u",
+        "  VPN: ↑↓ peer, a add peer, x remove, g gen key, s up/down, r refresh",
+        "  Certs: p probe, n issue, R renew, x delete (LE only), r rescan | Audit: f fix, r rescan | Revert: p/r/u",
         "  About: u check for updates, U install available update",
         "",
         "SSH VERIFICATION COUNTDOWN",
@@ -2434,12 +2439,13 @@ mod tests {
             Section::Containers,
             Section::Packages,
             Section::Kernel,
+            Section::Interfaces,
             Section::Ssh,
         ] {
             app.switch_section(section);
             assert_eq!(subtabs_height(&app), 3, "{:?}", section);
         }
-        app.switch_section(Section::Interfaces);
+        app.switch_section(Section::Dashboard);
         assert_eq!(subtabs_height(&app), 0);
     }
 
@@ -2510,6 +2516,18 @@ mod tests {
             .map(|spec| spec.label)
             .collect();
         assert_eq!(labels, vec!["Disks", "Mounts", "Swap", "Cleanup"]);
+    }
+
+    #[test]
+    fn interfaces_has_three_subtabs() {
+        let mut app = test_app();
+        app.switch_section(Section::Interfaces);
+        assert_eq!(subtabs_height(&app), 3);
+        let labels: Vec<String> = subtab_specs(&app)
+            .into_iter()
+            .map(|spec| spec.label)
+            .collect();
+        assert_eq!(labels, vec!["Interfaces", "Routes", "ARP"]);
     }
 
     #[test]

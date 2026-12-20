@@ -492,6 +492,325 @@ pub fn add_rule(ctx: &mut Ctx, port: &str, proto: &str, from: Option<&str>) -> R
     result
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FwAction {
+    Allow,
+    Deny,
+    Limit,
+}
+
+impl FwAction {
+    pub fn word(self) -> &'static str {
+        match self {
+            FwAction::Allow => "allow",
+            FwAction::Deny => "deny",
+            FwAction::Limit => "limit",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RuleSpec {
+    pub action: FwAction,
+    pub port: String,
+    pub proto: String,
+    pub from: Option<String>,
+}
+
+pub fn valid_ip_or_cidr(text: &str) -> bool {
+    if let Some((ip, prefix)) = text.split_once('/') {
+        match (ip.parse::<std::net::IpAddr>(), prefix.parse::<u8>()) {
+            (Ok(std::net::IpAddr::V4(_)), Ok(p)) => p <= 32,
+            (Ok(std::net::IpAddr::V6(_)), Ok(p)) => p <= 128,
+            _ => false,
+        }
+    } else {
+        text.parse::<std::net::IpAddr>().is_ok()
+    }
+}
+
+/// Parse `<port>[/proto]`, `<port>[/proto] from <src>`, `deny <port>[/proto]`
+/// or `limit <port>[/proto]`, with strict port/range/proto/CIDR validation.
+pub fn parse_rule_spec(text: &str) -> Result<RuleSpec, String> {
+    let tokens: Vec<&str> = text.split_whitespace().collect();
+    if tokens.is_empty() {
+        return Err("empty rule".into());
+    }
+    let mut idx = 0usize;
+    let action = match tokens[0].to_ascii_lowercase().as_str() {
+        "allow" => {
+            idx = 1;
+            FwAction::Allow
+        }
+        "deny" | "reject" | "drop" => {
+            idx = 1;
+            FwAction::Deny
+        }
+        "limit" => {
+            idx = 1;
+            FwAction::Limit
+        }
+        _ => FwAction::Allow,
+    };
+    let Some(target) = tokens.get(idx) else {
+        return Err("missing port (for example 443/tcp)".into());
+    };
+    let (port, proto) = match target.split_once('/') {
+        Some((p, proto)) => (p.trim(), proto.trim()),
+        None => (*target, "tcp"),
+    };
+    if !valid_rule_target(port, proto) {
+        return Err(format!(
+            "invalid port '{}' or protocol '{}' (use e.g. 80/tcp, 9000:9010/udp)",
+            port, proto
+        ));
+    }
+    idx += 1;
+    let mut from = None;
+    if idx < tokens.len() {
+        if tokens[idx] != "from" || idx + 2 != tokens.len() {
+            return Err("expected optional 'from <src_ip_or_cidr>'".into());
+        }
+        let src = tokens[idx + 1];
+        if !valid_ip_or_cidr(src) {
+            return Err(format!("invalid source address '{}'", src));
+        }
+        from = Some(src.to_string());
+    }
+    Ok(RuleSpec {
+        action,
+        port: port.to_string(),
+        proto: proto.to_string(),
+        from,
+    })
+}
+
+fn audit_firewall(action: &str, target: &str, result: &Result<()>, dry_run: bool) {
+    let detail = match result {
+        Ok(()) => {
+            if dry_run {
+                "dry-run".to_string()
+            } else {
+                "ok".to_string()
+            }
+        }
+        Err(e) => e.to_string(),
+    };
+    audit::append("firewall", action, target, result.is_ok(), detail);
+}
+
+/// Apply one parsed rule through UFW or firewalld.
+pub fn apply_rule_spec(ctx: &mut Ctx, spec: &RuleSpec) -> Result<()> {
+    let target = format!(
+        "{} {}/{}{}",
+        spec.action.word(),
+        spec.port,
+        spec.proto,
+        spec.from
+            .as_deref()
+            .map(|f| format!(" from {}", f))
+            .unwrap_or_default()
+    );
+    let result: Result<()> = if have("ufw") {
+        let ports = normalize_ufw_ports(&spec.port);
+        let mut argv: Vec<String> = vec!["ufw".into(), spec.action.word().into()];
+        if let Some(from) = &spec.from {
+            argv.extend([
+                "from".into(),
+                from.clone(),
+                "to".into(),
+                "any".into(),
+                "port".into(),
+                ports,
+                "proto".into(),
+                spec.proto.clone(),
+            ]);
+        } else {
+            argv.push(format!("{}/{}", ports, spec.proto));
+        }
+        ctx.run_cmd(&format!("Firewall: {}", target), &argv)
+    } else if have("firewall-cmd") {
+        if spec.action == FwAction::Allow && spec.from.is_none() {
+            let mut argv: Vec<String> = vec!["firewall-cmd".into(), "--permanent".into()];
+            for port_spec in firewalld_port_specs(&spec.port, &spec.proto) {
+                argv.push(format!("--add-port={}", port_spec));
+            }
+            ctx.run_cmd(&format!("Firewall: {}", target), &argv)
+                .and_then(|_| {
+                    ctx.run_cmd("Reload firewalld", &["firewall-cmd", "--reload"])
+                        .map(|_| ())
+                })
+        } else {
+            let family = spec.from.as_deref().map(firewalld_family).unwrap_or("ipv4");
+            let source = spec
+                .from
+                .as_deref()
+                .map(|f| format!(" source address=\"{}\"", f))
+                .unwrap_or_default();
+            let mut argv: Vec<String> = vec!["firewall-cmd".into(), "--permanent".into()];
+            for port_spec in firewalld_port_specs(&spec.port, &spec.proto) {
+                let port = port_spec.split('/').next().unwrap_or(&port_spec);
+                let tail = match spec.action {
+                    FwAction::Allow => "accept".to_string(),
+                    FwAction::Deny => "drop".to_string(),
+                    FwAction::Limit => "limit value=\"6/m\" accept".to_string(),
+                };
+                argv.push(format!(
+                    "--add-rich-rule=rule family=\"{}\"{} port port=\"{}\" protocol=\"{}\" {}",
+                    family, source, port, spec.proto, tail
+                ));
+            }
+            ctx.run_cmd(&format!("Firewall: {}", target), &argv)
+                .and_then(|_| {
+                    ctx.run_cmd("Reload firewalld", &["firewall-cmd", "--reload"])
+                        .map(|_| ())
+                })
+        }
+    } else {
+        Err(anyhow!("no supported firewall frontend found"))
+    };
+    audit_firewall("rule", &target, &result, ctx.dry_run);
+    result
+}
+
+/// UFW command plan for enabling: the SSH port is always allowed first.
+pub fn enable_ufw_commands(ssh_port: &str) -> Vec<Vec<String>> {
+    vec![
+        vec!["ufw".into(), "allow".into(), format!("{}/tcp", ssh_port)],
+        vec!["ufw".into(), "--force".into(), "enable".into()],
+    ]
+}
+
+/// Enable/disable the active firewall. UFW is pre-allowed for SSH before the
+/// enable so a single keystroke can never lock the operator out.
+pub fn set_firewall_enabled(ctx: &mut Ctx, enable: bool, ssh_port: &str) -> Result<()> {
+    let result: Result<()> = if have("ufw") {
+        if enable {
+            let mut res = Ok(());
+            for argv in enable_ufw_commands(ssh_port) {
+                let is_enable = argv.iter().any(|a| a == "--force");
+                let desc = if is_enable {
+                    "Enable UFW (SSH already allowed)".to_string()
+                } else {
+                    format!("Pre-allow SSH port {}/tcp in UFW", ssh_port)
+                };
+                res = ctx.run_cmd(&desc, &argv);
+                if res.is_err() {
+                    break;
+                }
+            }
+            res
+        } else {
+            ctx.run_cmd("Disable UFW", &["ufw", "disable"])
+        }
+    } else if have("firewall-cmd") {
+        if enable {
+            ctx.run_cmd(
+                "Enable and start firewalld",
+                &["systemctl", "enable", "--now", "firewalld"],
+            )
+            .and_then(|_| {
+                ctx.run_cmd(
+                    &format!("Pre-allow SSH port {}/tcp in firewalld", ssh_port),
+                    &[
+                        "firewall-cmd",
+                        "--permanent",
+                        &format!("--add-port={}/tcp", ssh_port),
+                    ],
+                )
+            })
+            .and_then(|_| ctx.run_cmd("Reload firewalld", &["firewall-cmd", "--reload"]))
+        } else {
+            ctx.run_cmd("Stop firewalld", &["systemctl", "stop", "firewalld"])
+        }
+    } else {
+        Err(anyhow!("no supported firewall frontend found"))
+    };
+    audit_firewall(
+        if enable { "enable" } else { "disable" },
+        "firewall",
+        &result,
+        ctx.dry_run,
+    );
+    result
+}
+
+/// Set the default incoming policy (`deny` or `reject`).
+pub fn set_default_incoming(ctx: &mut Ctx, policy: &str) -> Result<()> {
+    let policy = policy.trim().to_ascii_lowercase();
+    if !matches!(policy.as_str(), "deny" | "reject") {
+        return Err(anyhow!("policy must be deny or reject"));
+    }
+    let result: Result<()> = if have("ufw") {
+        ctx.run_cmd(
+            &format!("Set UFW default incoming {}", policy),
+            &["ufw", "default", &policy, "incoming"],
+        )
+    } else if have("firewall-cmd") {
+        let zone = Command::new("firewall-cmd")
+            .arg("--get-default-zone")
+            .output()
+            .ok()
+            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+            .filter(|z| !z.is_empty())
+            .unwrap_or_else(|| "public".to_string());
+        let target = if policy == "reject" {
+            "%%REJECT%%"
+        } else {
+            "DROP"
+        };
+        ctx.run_cmd(
+            &format!("Set firewalld {} target {}", zone, target),
+            &[
+                "firewall-cmd",
+                "--permanent",
+                &format!("--zone={}", zone),
+                &format!("--set-target={}", target),
+            ],
+        )
+        .and_then(|_| {
+            ctx.run_cmd("Reload firewalld", &["firewall-cmd", "--reload"])
+                .map(|_| ())
+        })
+    } else {
+        Err(anyhow!("no supported firewall frontend found"))
+    };
+    audit_firewall("default-incoming", &policy, &result, ctx.dry_run);
+    result
+}
+
+/// Remove a ban/drop rule for one address (UFW deny rule or firewalld rich drop).
+pub fn unban_ip(ctx: &mut Ctx, ip: &str) -> Result<()> {
+    let ip = normalise_ip(ip);
+    if !valid_ip(&ip) {
+        return Err(anyhow!("'{}' is not a valid IP address", ip));
+    }
+    let result: Result<()> = if have("ufw") {
+        ctx.run_cmd(
+            &format!("Unban {}", ip),
+            &["ufw", "delete", "deny", "from", &ip],
+        )
+    } else if have("firewall-cmd") {
+        let rich = firewalld_ban_rule(&ip)?;
+        ctx.run_cmd(
+            &format!("Unban {} in firewalld", ip),
+            &[
+                "firewall-cmd",
+                "--permanent",
+                &format!("--remove-rich-rule={}", rich),
+            ],
+        )
+        .and_then(|_| {
+            ctx.run_cmd("Reload firewalld", &["firewall-cmd", "--reload"])
+                .map(|_| ())
+        })
+    } else {
+        Err(anyhow!("no supported firewall frontend found"))
+    };
+    audit_firewall("unban", &ip, &result, ctx.dry_run);
+    result
+}
+
 pub fn firewalld_family(ip: &str) -> &'static str {
     if ip
         .parse::<std::net::IpAddr>()
@@ -914,6 +1233,60 @@ Status: active
             kind: RuleKind::Ufw,
         };
         assert!(guard_delete(&rule, "22", Some("192.0.2.10")).is_err());
+    }
+
+    #[test]
+    fn rule_spec_parses_actions_sources_and_rejects_injection() {
+        let allow = parse_rule_spec("443/tcp").unwrap();
+        assert_eq!(allow.action, FwAction::Allow);
+        assert_eq!(allow.port, "443");
+        assert_eq!(allow.proto, "tcp");
+        assert!(allow.from.is_none());
+        let allow = parse_rule_spec("443").unwrap();
+        assert_eq!(allow.proto, "tcp");
+        let src = parse_rule_spec("5432/tcp from 10.0.0.0/24").unwrap();
+        assert_eq!(src.from.as_deref(), Some("10.0.0.0/24"));
+        let limit = parse_rule_spec("limit 22/tcp").unwrap();
+        assert_eq!(limit.action, FwAction::Limit);
+        let deny = parse_rule_spec("deny 8080/tcp").unwrap();
+        assert_eq!(deny.action, FwAction::Deny);
+        let range = parse_rule_spec("9000:9010/udp from 2001:db8::/64").unwrap();
+        assert_eq!(range.port, "9000:9010");
+        assert_eq!(range.proto, "udp");
+        assert!(parse_rule_spec("").is_err());
+        assert!(parse_rule_spec("99999/tcp").is_err());
+        assert!(parse_rule_spec("22/sctp").is_err());
+        assert!(parse_rule_spec("22/tcp from not-an-ip").is_err());
+        assert!(parse_rule_spec("22/tcp from 10.0.0.0/33").is_err());
+        assert!(parse_rule_spec("22/tcp; rm -rf /").is_err());
+        assert!(parse_rule_spec("22/tcp from 10.0.0.1 extra").is_err());
+        assert!(valid_ip_or_cidr("10.0.0.5"));
+        assert!(valid_ip_or_cidr("10.0.0.0/8"));
+        assert!(valid_ip_or_cidr("2001:db8::1"));
+        assert!(!valid_ip_or_cidr("10.0.0.0/33"));
+    }
+
+    #[test]
+    fn enabling_ufw_always_pre_allows_the_ssh_port() {
+        let plan = enable_ufw_commands("2222");
+        assert_eq!(plan.len(), 2);
+        assert_eq!(
+            plan[0],
+            vec!["ufw".to_string(), "allow".into(), "2222/tcp".into()]
+        );
+        assert!(plan[1].contains(&"--force".to_string()));
+        assert!(plan[1].contains(&"enable".to_string()));
+        let mut ctx = Ctx::new(crate::config::Settings::default(), false, true, false);
+        if have("ufw") {
+            assert!(set_firewall_enabled(&mut ctx, true, "2222").is_ok());
+        }
+        if have("firewall-cmd") {
+            assert!(set_firewall_enabled(&mut ctx, true, "2222").is_ok());
+            assert!(set_default_incoming(&mut ctx, "reject").is_ok());
+        }
+        assert!(set_default_incoming(&mut ctx, "allow").is_err());
+        assert!(unban_ip(&mut ctx, "203.0.113.9").is_ok() || !available());
+        assert!(unban_ip(&mut ctx, "not-an-ip").is_err());
     }
 
     #[test]

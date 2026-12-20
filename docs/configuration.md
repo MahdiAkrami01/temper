@@ -213,10 +213,14 @@ Views:
   to fstab), `s` toggles swap on/off after confirmation, `r` refreshes.
   `Cleanup` keeps `Space` toggle, `a`/`n` select all/none, `Enter`
   review/apply and `r` rescan.
-- `Firewall`: dedicated sidebar item with no sub-tabs. `d` deletes a firewall
-  rule (guarded), `b` bans a remote IP (guarded), `s` toggles ICMP ping, `g`
-  restarts the container port guard and `r` refreshes. Firewall rules show a
-  `USED` badge with the owning process/container or `Unused`.
+- `Firewall`: dedicated sidebar item with no sub-tabs, supporting both `ufw`
+  and `firewalld`. `a` adds a rule (`<port>[/proto] [from <src>]`, or
+  `deny`/`limit <port>[/proto]`), `d` deletes a rule (guarded), `b` bans a
+  remote IP (guarded), `u` unbans an IP, `t` enables/disables the firewall
+  (SSH is always pre-allowed before enabling UFW), `D` sets the default
+  incoming policy to reject, `p` opens firewall presets, `s` toggles ICMP
+  ping, `g` restarts the container port guard and `r` refreshes. Firewall
+  rules show a `USED` badge with the owning process/container or `Unused`.
 - `SSH`: `Config | Logins` sub-tabs switched with `←/→` or `Tab`. `Config`
   shows the effective `sshd` configuration (from `sshd -T`, falling back to
   sorted `/etc/ssh/sshd_config.d/*.conf` + `/etc/ssh/sshd_config`,
@@ -235,6 +239,16 @@ Views:
   against loopback and the active SSH client), `u` unbans the selected IP
   after confirmation, `r` refreshes. Every action honors `--dry-run` and is
   recorded in the audit trail.
+- `Interfaces`: `Interfaces | Routes | ARP` sub-tabs switched with `←/→` or
+  `Tab`. `Interfaces` lists every link with state, MTU, MAC, addresses and
+  traffic: `s` brings it up/down after confirmation (loopback and the
+  SSH-carrying interface are refused), `a`/`d` add or delete an address (the
+  SSH/loopback guards apply) and `r` refreshes. `Routes` lists IPv4+IPv6
+  routes: `a` adds `<dest_cidr> via <gw> [dev <iface>]`, `x` deletes after
+  confirmation (the default route is refused while connected over SSH) and
+  `r` refreshes. `ARP` lists neighbours: `f` flushes STALE entries after
+  confirmation and `r` refreshes. All writes honour `--dry-run` and are
+  audited.
 - `Ports`: `Listening | Connections` sub-tabs showing `PORT PROTO BIND PROCESS
   CONTAINER FIREWALL`; `a` allows, `x` blocks/removes and `k` kills (all
   guarded).
@@ -250,10 +264,18 @@ Views:
 - `Audit`: weighted score with PASS/WARN/FAIL checks, `↑/↓` select,
   `f` applies the selected safe fix after confirmation, `r` rescans.
 - `Certs`: local certificates sorted by expiry with CN, SANs, issuer,
-  source and days left; `p` probes a live host (5s timeout), `r` rescans.
-- `VPN`: WireGuard interfaces and peers (handshake age, transfer),
-  tunnel interfaces (including custom names with `tun_flags`) and VPN services;
-  `↑/↓`/`PgUp`/`PgDn` scroll, `r` refreshes.
+  source and days left, plus a certbot status line (installed, renewal timer).
+  `p` probes a live host (5s timeout), `n` issues a certificate
+  (`<domains> | <email> | <standalone|nginx|apache|/webroot>`), `R` renews,
+  `x` deletes the selected Let's Encrypt certificate after confirmation and
+  `r` rescans. Certificate mutations honour `--dry-run` and are audited.
+- `VPN`: WireGuard interfaces and selectable peers (handshake age,
+  transfer), tunnel interfaces (including custom names with `tun_flags`) and
+  VPN services. `↑/↓` selects a peer, `a` adds one
+  (`<iface> | <pubkey> | <allowed_ips> [| <endpoint>]`), `x` removes it after
+  confirmation, `g` generates a one-shot keypair (public + private shown once,
+  never logged), `s` brings the interface up/down after confirmation (the
+  SSH-carrying interface is refused), `r` refreshes and the wheel scrolls.
 - `Revert`: `p` toggles package purge, `r` reviews the revert plan, `u`
   starts a full uninstall.
 - `Presets`: `n` edits the preset name, `1`/`2`/`3` or `f` switch
