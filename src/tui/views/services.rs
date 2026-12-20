@@ -3,7 +3,7 @@
 use crate::tui::app::App;
 use crate::tui::hitmap::{HitAction, ScrollArea};
 use crate::tui::theme;
-use crate::tui::widgets::{padded_inner, render_action_bar, wrap_text};
+use crate::tui::widgets::{pad_to_width, padded_inner, render_action_bar, wrap_text};
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Paragraph};
@@ -126,6 +126,11 @@ pub fn render(frame: &mut Frame, area: Rect, app: &mut App) {
                         )
                     } else {
                         format!("  {}", part)
+                    };
+                    let text = if idx == selected {
+                        pad_to_width(&text, width)
+                    } else {
+                        text
                     };
                     Line::from(Span::styled(text, style))
                 })

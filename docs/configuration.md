@@ -151,16 +151,19 @@ Views:
   new-service wizard (name, description, ExecStart, working directory, user,
   restart policy, environment file, enable-now, live unit preview) and `r`
   refreshes.
-- `Containers`: `Stacks | Containers | Runtime` sub-tabs switched with
-  `←/→` or `Tab`. `Stacks` is the two-pane compose manager: `Tab`/`←`/`→`
+- `Containers`: `Stacks | Containers | Images | Runtime` sub-tabs switched
+  with `←/→` or `Tab`. `Stacks` is the two-pane compose manager: `Tab`/`←`/`→`
   switch, `↑/↓` select, `Enter` runs the highlighted action (`up`, `stop`,
   `restart`, `pull`, `down` without volumes, logs or `.env` editing), `r`
   rediscovers. `Containers` lists every Docker and Podman container with
   state colors; `↑/↓` select, `s` starts or stops (stop is confirmed and
   never removes volumes), `R` restarts, `l` opens the log drawer
-  (`logs --tail 200`) and `r` refreshes. `Runtime` reads Docker/Podman
-  versions, service state, daemon and registry configuration, Compose
-  binaries and `system df` disk usage.
+  (`logs --tail 200`) and `r` refreshes. `Images` lists Docker and Podman
+  images: `p` pulls (`<runtime> <image:tag>`), `x` removes after
+  confirmation, `P` prunes DANGLING images only (`image prune -f`, never
+  `-a` or volumes) after confirmation and `r` refreshes. `Runtime` reads
+  Docker/Podman versions, service state, daemon and registry configuration,
+  Compose binaries and `system df` disk usage.
 - `DNS & Hosts`: two sub-tabs (`DNS | Hosts`) switched with `←/→` or `Tab`,
   each with a pinned action bar and clamped wheel scrolling. The `DNS` tab
   shows live `resolvectl status`/`statistics` (backend, upstreams, per-link
@@ -218,7 +221,7 @@ Views:
   `deny`/`limit <port>[/proto]`), `d` deletes a rule (guarded), `b` bans a
   remote IP (guarded), `u` unbans an IP, `t` enables/disables the firewall
   (SSH is always pre-allowed before enabling UFW), `D` sets the default
-  incoming policy to reject, `p` opens firewall presets, `s` toggles ICMP
+  incoming policy (`deny` or `reject`), `p` opens firewall presets, `s` toggles ICMP
   ping, `g` restarts the container port guard and `r` refreshes. Firewall
   rules show a `USED` badge with the owning process/container or `Unused`.
 - `SSH`: `Config | Logins` sub-tabs switched with `←/→` or `Tab`. `Config`

@@ -4,7 +4,9 @@ use crate::containers::{ContainerRow, RuntimeSnapshot};
 use crate::tui::app::App;
 use crate::tui::hitmap::{HitAction, ScrollArea};
 use crate::tui::theme;
-use crate::tui::widgets::{padded_inner, render_action_bar, value_lines, wrap_text};
+use crate::tui::widgets::{
+    padded_inner, render_action_bar, value_lines, value_lines_selected, wrap_text,
+};
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::Style;
 use ratatui::text::{Line, Span};
@@ -196,6 +198,134 @@ fn render_list(frame: &mut Frame, area: Rect, app: &mut App) {
     render_action_bar(frame, chunks[2], app, &entries);
 }
 
+fn render_images(frame: &mut Frame, area: Rect, app: &mut App) {
+    let rows = app.containers.images.clone();
+    let selected = app
+        .containers
+        .image_selected
+        .min(rows.len().saturating_sub(1));
+    let message = app.containers.message.clone();
+    let block = frame_block(&format!("Images ({})", rows.len()), app);
+    let inner = padded_inner(&block, area);
+    frame.render_widget(block, area);
+    if inner.width == 0 || inner.height == 0 {
+        return;
+    }
+    let message_lines: Vec<String> = message
+        .as_deref()
+        .map(|msg| {
+            wrap_text(msg, inner.width as usize)
+                .into_iter()
+                .take(3)
+                .collect()
+        })
+        .unwrap_or_default();
+    let msg_h = message_lines.len() as u16;
+    let chunks = Layout::vertical([
+        Constraint::Min(0),
+        Constraint::Length(msg_h),
+        Constraint::Length(1),
+    ])
+    .split(inner);
+    let list_area = chunks[0];
+    let width = list_area.width as usize;
+    app.hitmap
+        .add_scroll(list_area, ScrollArea::ContainersImages);
+    if rows.is_empty() {
+        frame.render_widget(
+            Paragraph::new(Line::from(Span::styled(
+                if !app.containers.images_loaded && app.containers.images_rx.is_some() {
+                    "Querying Docker and Podman images"
+                } else {
+                    "No container images found."
+                },
+                theme::muted(),
+            )))
+            .style(theme::base()),
+            list_area,
+        );
+    } else {
+        let rendered: Vec<(usize, Vec<Line>)> = rows
+            .iter()
+            .enumerate()
+            .map(|(idx, row)| {
+                let label = if row.is_dangling() {
+                    format!("{}  (dangling)", row.short_id())
+                } else {
+                    row.reference()
+                };
+                let value = format!("{}  {}  {}  {}", row.runtime, row.size, row.created, row.id);
+                let lines = if idx == selected {
+                    value_lines_selected(&label, &value, width)
+                } else {
+                    value_lines(&label, &value, width)
+                };
+                (idx, lines)
+            })
+            .collect();
+        let heights: Vec<usize> = rendered.iter().map(|(_, l)| l.len()).collect();
+        let total: usize = heights.iter().sum();
+        let view = list_area.height as usize;
+        let sel_start: usize = heights.iter().take(selected).sum();
+        let sel_h = heights.get(selected).copied().unwrap_or(1);
+        if app.containers.image_last_selected != Some(selected) {
+            let mut s = app.containers.image_scroll;
+            if sel_start < s {
+                s = sel_start;
+            } else if sel_start + sel_h > s + view {
+                s = (sel_start + sel_h).saturating_sub(view);
+            }
+            app.containers.image_scroll = s.min(total.saturating_sub(view));
+            app.containers.image_last_selected = Some(selected);
+        }
+        let max_scroll = total.saturating_sub(view);
+        app.containers.image_scroll = app.containers.image_scroll.min(max_scroll);
+        let start = app.containers.image_scroll;
+        let mut entry_start = 0usize;
+        for (idx, h) in heights.iter().enumerate() {
+            let from = entry_start.max(start);
+            let to = (entry_start + h).min(start + view);
+            if from < to {
+                app.hitmap.add(
+                    Rect::new(
+                        list_area.x,
+                        list_area.y + (from - start) as u16,
+                        list_area.width,
+                        (to - from) as u16,
+                    ),
+                    HitAction::ImageRow(idx),
+                );
+            }
+            entry_start += h;
+        }
+        let lines: Vec<Line> = rendered
+            .into_iter()
+            .flat_map(|(_, l)| l)
+            .skip(start)
+            .take(view)
+            .collect();
+        frame.render_widget(Paragraph::new(lines).style(theme::base()), list_area);
+    }
+    if msg_h > 0 {
+        let msg_lines: Vec<Line> = message_lines
+            .iter()
+            .map(|line| Line::from(Span::styled(line.clone(), theme::ok())))
+            .collect();
+        frame.render_widget(Paragraph::new(msg_lines).style(theme::base()), chunks[1]);
+    }
+    render_action_bar(
+        frame,
+        chunks[2],
+        app,
+        &[
+            ("[p] Pull", "p"),
+            ("[x] Remove", "x"),
+            ("[P] Prune dangling", "P"),
+            ("[r] Refresh", "r"),
+        ],
+    );
+}
+
 fn runtime_lines(snapshot: &RuntimeSnapshot, width: usize) -> Vec<Line<'static>> {
     let mut lines: Vec<Line> = Vec::new();
     for runtime in [&snapshot.docker, &snapshot.podman] {
@@ -301,6 +431,7 @@ pub fn render(frame: &mut Frame, area: Rect, app: &mut App) {
     match app.containers_sub {
         0 => crate::tui::views::stacks::render(frame, area, app),
         1 => render_list(frame, area, app),
+        2 => render_images(frame, area, app),
         _ => render_runtime(frame, area, app),
     }
 }

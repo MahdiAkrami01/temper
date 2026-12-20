@@ -73,6 +73,16 @@ pub fn display_width(text: &str) -> usize {
 }
 
 /// Inset a block's inner rect by uniform horizontal padding (1 cell left & right).
+/// Pad a line with spaces up to `width` display columns (never truncates).
+pub fn pad_to_width(text: &str, width: usize) -> String {
+    let used = display_width(text);
+    if used >= width {
+        text.to_string()
+    } else {
+        format!("{}{}", text, " ".repeat(width - used))
+    }
+}
+
 pub fn padded_inner(block: &Block<'_>, area: Rect) -> Rect {
     let inner = block.inner(area);
     let h = if inner.width >= 4 { 1 } else { 0 };
@@ -444,7 +454,10 @@ fn subtab_specs(app: &App) -> Vec<SubTab> {
         Section::Diagnostics => (&["Health", "Triage", "Hardware"], app.diagnostics_sub),
         Section::Storage => (&["Disks", "Mounts", "Swap", "Cleanup"], app.storage_sub),
         Section::Cron => (&["Cron", "Timers"], app.cron_sub),
-        Section::Containers => (&["Stacks", "Containers", "Runtime"], app.containers_sub),
+        Section::Containers => (
+            &["Stacks", "Containers", "Images", "Runtime"],
+            app.containers_sub,
+        ),
         Section::Packages => (&["Updates", "Installed", "Repos"], app.packages_sub),
         Section::Kernel => (&["Sysctl", "Modules", "Limits"], app.kernel_sub),
         Section::Interfaces => (&["Interfaces", "Routes", "ARP"], app.interfaces_sub),
@@ -1276,7 +1289,8 @@ fn render_help(frame: &mut Frame, area: Rect, app: &mut App, modal: &crate::tui:
         "  Host: ↑↓ select, Space/Enter edit, s sync clock, R reboot, P poweroff, r refresh",
         "  Cron: ←/→ Cron|Timers; Cron: a new, e edit, t toggle, R run now, x delete, r refresh",
         "  Timers: s start/stop, e enable/disable, R trigger, r refresh",
-        "  Containers: ←/→ Stacks|Containers|Runtime; s start/stop, R restart, l logs, r refresh",
+        "  Containers: ←/→ Stacks|Containers|Images|Runtime; s start/stop, R restart, l logs, r refresh",
+        "  Images: p pull, x remove, P prune dangling, r refresh | Runtime: ↑↓/PgUp/PgDn scroll, r refresh",
         "  DNS & Hosts: ←/→ DNS|Hosts; DNS: a apply, P presets, F flush, r refresh; Hosts: a add, e edit, x delete",
         "  SSH: ←/→ Config|Logins; Config: Enter/Space edit/cycle, a apply safely, t sshd -t, r refresh; Logins: r refresh",
         "  Proxy: o ON, f OFF, u URL, n no_proxy, t targets, s scope",
@@ -1285,7 +1299,7 @@ fn render_help(frame: &mut Frame, area: Rect, app: &mut App, modal: &crate::tui:
         "  Logs: ↑↓ source, Tab/→ viewer, s/f severity, / search, L live follow, Esc back",
         "  Interfaces: ←/→ Interfaces|Routes|ARP; s up/down, a add IP, d del IP, r refresh",
         "  Routes: a add, x delete (default route guarded over SSH) | ARP: f flush stale, r refresh",
-        "  Firewall: a add rule, d delete, b ban, u unban, t enable/disable, D policy, p presets, s ping, g guard, r refresh",
+        "  Firewall: a add rule, d delete, b ban, u unban, t enable/disable, D default policy (deny|reject), p presets, s ping, g guard, r refresh",
         "  Ports: ←/→ Listening|Connections, a allow, x block/remove, k kill (guarded)",
 
         "  Presets: n name, 1/2/3 or f format, t secrets, c copy, w save, p import",
@@ -2550,7 +2564,7 @@ mod tests {
     }
 
     #[test]
-    fn containers_has_three_subtabs_and_fail2ban_sits_in_security() {
+    fn containers_has_four_subtabs_and_fail2ban_sits_in_security() {
         let mut app = test_app();
         app.switch_section(Section::Containers);
         assert_eq!(subtabs_height(&app), 3);
@@ -2558,7 +2572,13 @@ mod tests {
             .into_iter()
             .map(|spec| spec.label)
             .collect();
-        assert_eq!(labels, vec!["Stacks", "Containers", "Runtime"]);
+        assert_eq!(labels, vec!["Stacks", "Containers", "Images", "Runtime"]);
+        let system = crate::tui::app::SIDEBAR_GROUPS
+            .iter()
+            .find(|(title, _)| *title == "SYSTEM")
+            .unwrap()
+            .1;
+        assert!(system.contains(&Section::Containers));
         assert!(display_width(Section::Fail2ban.title()) <= 11);
         let security = crate::tui::app::SIDEBAR_GROUPS
             .iter()

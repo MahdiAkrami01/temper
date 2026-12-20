@@ -3,7 +3,7 @@
 use crate::tui::app::App;
 use crate::tui::hitmap::{HitAction, ScrollArea};
 use crate::tui::theme;
-use crate::tui::widgets::padded_inner;
+use crate::tui::widgets::{display_width, pad_to_width, padded_inner, render_action_bar};
 use ratatui::layout::Rect;
 use ratatui::style::Style;
 use ratatui::text::{Line, Span};
@@ -24,6 +24,41 @@ fn subview_label(idx: usize) -> &'static str {
 struct TableShell {
     header: String,
     lines: Vec<(String, Style)>,
+}
+
+fn col_widths(rows: &[Vec<String>], headers: &[&str]) -> Vec<usize> {
+    headers
+        .iter()
+        .enumerate()
+        .map(|(i, header)| {
+            rows.iter()
+                .map(|row| row.get(i).map(|v| display_width(v)).unwrap_or(0))
+                .max()
+                .unwrap_or(0)
+                .max(display_width(header))
+        })
+        .collect()
+}
+
+fn format_cols(cells: &[String], widths: &[usize]) -> String {
+    cells
+        .iter()
+        .enumerate()
+        .map(|(i, cell)| {
+            let width = widths.get(i).copied().unwrap_or(0);
+            if i + 1 == cells.len() {
+                cell.clone()
+            } else {
+                format!("{:<width$}", cell, width = width)
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("  ")
+}
+
+fn header_row(headers: &[&str], widths: &[usize]) -> String {
+    let cells: Vec<String> = headers.iter().map(|h| (*h).to_string()).collect();
+    format_cols(&cells, widths)
 }
 
 pub fn render(frame: &mut Frame, area: Rect, app: &mut App) {
@@ -98,49 +133,77 @@ pub fn render(frame: &mut Frame, area: Rect, app: &mut App) {
             }
         }
         1 => {
+            let headers = [
+                "PORT",
+                "PROTO",
+                "BIND",
+                "PROCESS (PID)",
+                "CONTAINER",
+                "FIREWALL",
+            ];
+            let cells: Vec<Vec<String>> = snap
+                .ports
+                .iter()
+                .map(|port| {
+                    vec![
+                        port.port.to_string(),
+                        port.proto.clone(),
+                        port.bind.clone(),
+                        if port.process.is_empty() {
+                            "-".to_string()
+                        } else {
+                            port.process.clone()
+                        },
+                        if port.container.is_empty() {
+                            "-".to_string()
+                        } else {
+                            port.container.clone()
+                        },
+                        port.firewall.clone(),
+                    ]
+                })
+                .collect();
+            let widths = col_widths(&cells, &headers);
             let mut rows = Vec::new();
-            for (idx, port) in snap.ports.iter().enumerate() {
-                let text = format!(
-                    "{}  {}  {}  {}  {}  {}",
-                    port.port,
-                    port.proto,
-                    port.bind,
-                    if port.process.is_empty() {
-                        "-"
-                    } else {
-                        &port.process
-                    },
-                    if port.container.is_empty() {
-                        "-"
-                    } else {
-                        &port.container
-                    },
-                    port.firewall
-                );
+            for (idx, row) in cells.iter().enumerate() {
                 let style = if idx == selected {
                     theme::selected()
                 } else {
                     theme::base()
                 };
-                rows.push((text, style));
+                rows.push((format_cols(row, &widths), style));
             }
             TableShell {
-                header: "PORT  PROTO  BIND  PROCESS (PID)  CONTAINER  FIREWALL".to_string(),
+                header: header_row(&headers, &widths),
                 lines: rows,
             }
         }
         2 => {
+            let headers = [
+                "REMOTE IP",
+                "TOTAL",
+                "ESTAB",
+                "SYN_RECV",
+                "TIME_WAIT",
+                "STATUS",
+            ];
+            let cells: Vec<Vec<String>> = snap
+                .remotes
+                .iter()
+                .map(|remote| {
+                    vec![
+                        remote.ip.clone(),
+                        remote.total.to_string(),
+                        remote.established.to_string(),
+                        remote.syn_recv.to_string(),
+                        remote.time_wait.to_string(),
+                        remote.level.label().to_string(),
+                    ]
+                })
+                .collect();
+            let widths = col_widths(&cells, &headers);
             let mut rows = Vec::new();
             for (idx, remote) in snap.remotes.iter().enumerate() {
-                let text = format!(
-                    "{}  total {}  estab {}  syn {}  tw {}  {}",
-                    remote.ip,
-                    remote.total,
-                    remote.established,
-                    remote.syn_recv,
-                    remote.time_wait,
-                    remote.level.label()
-                );
                 let style = if idx == selected {
                     theme::selected()
                 } else {
@@ -150,10 +213,10 @@ pub fn render(frame: &mut Frame, area: Rect, app: &mut App) {
                         crate::netinfo::FloodLevel::Normal => theme::base(),
                     }
                 };
-                rows.push((text, style));
+                rows.push((format_cols(&cells[idx], &widths), style));
             }
             TableShell {
-                header: "REMOTE IP  TOTAL  ESTAB  SYN_RECV  TIME_WAIT  STATUS".to_string(),
+                header: header_row(&headers, &widths),
                 lines: rows,
             }
         }
@@ -168,21 +231,21 @@ pub fn render(frame: &mut Frame, area: Rect, app: &mut App) {
             let action_w = snap
                 .firewall
                 .iter()
-                .map(|r| crate::tui::widgets::display_width(&r.action))
+                .map(|r| display_width(&r.action))
                 .max()
                 .unwrap_or(8)
                 .clamp(8, 18);
             let to_w = snap
                 .firewall
                 .iter()
-                .map(|r| crate::tui::widgets::display_width(&r.to))
+                .map(|r| display_width(&r.to))
                 .max()
                 .unwrap_or(10)
                 .clamp(10, 30);
             let from_w = snap
                 .firewall
                 .iter()
-                .map(|r| crate::tui::widgets::display_width(&r.from))
+                .map(|r| display_width(&r.from))
                 .max()
                 .unwrap_or(10)
                 .clamp(10, 30);
@@ -258,9 +321,8 @@ pub fn render(frame: &mut Frame, area: Rect, app: &mut App) {
             header.push(Line::from(Span::styled(part, theme::bold())));
         }
     }
-    let presets_row = subview == 3 && inner_h > header.len() + 2;
-    let ports_actions = subview == 1 && inner_h > header.len() + 2;
-    let reserved = header.len() + usize::from(presets_row) + usize::from(ports_actions);
+    let bar_row = matches!(subview, 1 | 3) && inner_h > header.len() + 2;
+    let reserved = header.len() + usize::from(bar_row);
     let view_rows = inner_h.saturating_sub(reserved).max(1);
     // Every entry becomes one or more visual lines; hit rects span them all.
     let mut visual: Vec<(usize, Line)> = Vec::new();
@@ -270,6 +332,11 @@ pub fn render(frame: &mut Frame, area: Rect, app: &mut App) {
             .enumerate()
         {
             let text = if i == 0 { part } else { format!("  {}", part) };
+            let text = if *style == theme::selected() {
+                pad_to_width(&text, width)
+            } else {
+                text
+            };
             visual.push((idx, Line::from(Span::styled(text, *style))));
         }
     }
@@ -328,70 +395,48 @@ pub fn render(frame: &mut Frame, area: Rect, app: &mut App) {
                 .map(|(_, l)| l),
         );
     }
-    if ports_actions {
-        let y = inner.y + inner.height.saturating_sub(1);
-        let items = [("[a] Allow", "a"), ("[x] Block", "x"), ("[k] Kill", "k")];
-        let mut spans: Vec<Span> = Vec::new();
-        let mut col = 0u16;
-        for (label, key) in items {
-            let piece = format!("{} ", label);
-            let w = crate::tui::widgets::display_width(&piece) as u16;
-            if col + w > inner.width {
-                break;
-            }
-            app.hitmap.add(
-                Rect::new(inner.x + col, y, w, 1),
-                HitAction::FooterKey(key.to_string()),
-            );
-            spans.push(Span::styled(piece, theme::accent()));
-            col += w;
-        }
-        frame.render_widget(
-            Paragraph::new(Line::from(spans)).style(theme::base()),
-            Rect::new(inner.x, y, inner.width, 1),
-        );
-    }
-    if presets_row {
-        let y = inner.y + inner.height.saturating_sub(1);
-        let items = [
-            ("[a] Add rule", "a"),
-            ("[d] Delete", "d"),
-            ("[b] Ban", "b"),
-            ("[u] Unban", "u"),
-            ("[t] Enable/Disable", "t"),
-            ("[D] Policy", "D"),
-            ("[p] Presets", "p"),
-            ("[s] Ping", "s"),
-            ("[g] Guard", "g"),
-        ];
-        let mut spans: Vec<Span> = Vec::new();
-        let mut col = 0u16;
-        for (label, key) in items {
-            let piece = format!("{} ", label);
-            let w = crate::tui::widgets::display_width(&piece) as u16;
-            if col + w > inner.width {
-                break;
-            }
-            app.hitmap.add(
-                Rect::new(inner.x + col, y, w, 1),
-                HitAction::FooterKey(key.to_string()),
-            );
-            spans.push(Span::styled(piece, theme::accent()));
-            col += w;
-        }
-        frame.render_widget(
-            Paragraph::new(Line::from(spans)).style(theme::base()),
-            Rect::new(inner.x, y, inner.width, 1),
-        );
-    }
-    let reserved_bar = ports_actions || presets_row;
+    let content_height = inner.height.saturating_sub(u16::from(bar_row));
     frame.render_widget(
         Paragraph::new(lines).style(theme::base()),
-        Rect::new(
-            inner.x,
-            inner.y,
-            inner.width,
-            inner.height.saturating_sub(u16::from(reserved_bar)),
-        ),
+        Rect::new(inner.x, inner.y, inner.width, content_height),
     );
+    if bar_row {
+        let bar_area = Rect::new(
+            inner.x,
+            inner.y + inner.height.saturating_sub(1),
+            inner.width,
+            1,
+        );
+        if subview == 1 {
+            render_action_bar(
+                frame,
+                bar_area,
+                app,
+                &[
+                    ("[a] Allow", "a"),
+                    ("[x] Block", "x"),
+                    ("[k] Kill", "k"),
+                    ("[r] Refresh", "r"),
+                ],
+            );
+        } else {
+            render_action_bar(
+                frame,
+                bar_area,
+                app,
+                &[
+                    ("[a] Add rule", "a"),
+                    ("[d] Delete", "d"),
+                    ("[b] Ban", "b"),
+                    ("[u] Unban", "u"),
+                    ("[t] Enable/Disable", "t"),
+                    ("[D] Policy", "D"),
+                    ("[p] Presets", "p"),
+                    ("[s] Ping", "s"),
+                    ("[g] Guard", "g"),
+                    ("[r] Refresh", "r"),
+                ],
+            );
+        }
+    }
 }

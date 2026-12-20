@@ -1004,6 +1004,13 @@ pub enum ConfirmAction {
         iface: String,
         up: bool,
     },
+    ImageRemove {
+        runtime: String,
+        id: String,
+    },
+    ImagePrune {
+        runtime: String,
+    },
     Noop,
 }
 
@@ -1056,6 +1063,13 @@ enum StorageAction {
     AddFstab(String),
     CreateSwap(String, u64),
     SwapToggle(String, bool),
+}
+
+#[derive(Debug, Clone)]
+enum ImageAction {
+    Pull { runtime: String, reference: String },
+    Remove { row: crate::containers::ImageRow },
+    Prune { runtime: String },
 }
 
 #[derive(Debug, Clone)]
@@ -1222,6 +1236,7 @@ pub struct NetworkState {
     pub last_selected: usize,
     pub iface_selected: usize,
     pub iface_last_selected: Option<usize>,
+    pub iface_scroll: usize,
     pub routes: Vec<crate::netcfg::RouteRow>,
     pub routes_rx: Option<Receiver<Vec<crate::netcfg::RouteRow>>>,
     pub route_selected: usize,
@@ -1413,6 +1428,13 @@ pub struct ContainersState {
     pub message: Option<String>,
     pub action_rx: Option<Receiver<Result<String, String>>>,
     pub pending_logs: bool,
+    pub images: Vec<crate::containers::ImageRow>,
+    pub images_rx: Option<Receiver<Vec<crate::containers::ImageRow>>>,
+    pub images_loaded: bool,
+    pub image_selected: usize,
+    pub image_last_selected: Option<usize>,
+    pub image_scroll: usize,
+    pub image_action_rx: Option<Receiver<Result<String, String>>>,
     pub runtime: Option<crate::containers::RuntimeSnapshot>,
     pub runtime_rx: Option<Receiver<crate::containers::RuntimeSnapshot>>,
     pub runtime_scroll: usize,
@@ -2232,10 +2254,9 @@ impl App {
 
     fn subview_len(&self) -> Option<usize> {
         match self.section {
-            Section::Storage => Some(4),
+            Section::Storage | Section::Containers => Some(4),
             Section::Diagnostics
             | Section::State
-            | Section::Containers
             | Section::Packages
             | Section::Kernel
             | Section::Interfaces => Some(3),
@@ -2348,6 +2369,10 @@ impl App {
                     1 => {
                         self.containers.scroll = 0;
                         self.refresh_containers();
+                    }
+                    2 => {
+                        self.containers.image_scroll = 0;
+                        self.refresh_images();
                     }
                     _ => self.refresh_runtime(),
                 }
@@ -4141,6 +4166,155 @@ impl App {
         });
     }
 
+    fn refresh_images(&mut self) {
+        if self.containers.images_rx.is_some() {
+            return;
+        }
+        let admin = self.admin_user();
+        let (tx, rx) = channel::<Vec<crate::containers::ImageRow>>();
+        self.containers.images_rx = Some(rx);
+        std::thread::spawn(move || {
+            let _ = tx.send(crate::containers::collect_images(&admin));
+        });
+    }
+
+    fn spawn_image_action(&mut self, action: ImageAction) {
+        if self.containers.image_action_rx.is_some() {
+            self.containers.message = Some("Another image action is still running".into());
+            return;
+        }
+        let admin = self.admin_user();
+        let mut ctx = self.make_action_ctx();
+        let (tx, rx) = channel::<Result<String, String>>();
+        self.containers.image_action_rx = Some(rx);
+        std::thread::spawn(move || {
+            let res = match action {
+                ImageAction::Pull { runtime, reference } => {
+                    crate::containers::pull_image(&mut ctx, &runtime, &reference, &admin)
+                }
+                ImageAction::Remove { row } => {
+                    crate::containers::remove_image(&mut ctx, &row, &admin)
+                }
+                ImageAction::Prune { runtime } => {
+                    crate::containers::prune_dangling_images(&mut ctx, &runtime, &admin)
+                }
+            }
+            .map_err(|e| e.to_string());
+            let _ = tx.send(res);
+        });
+    }
+
+    fn key_container_images(&mut self, key: KeyEvent) {
+        let rows = self.containers.images.clone();
+        let len = rows.len();
+        if len > 0 {
+            self.containers.image_selected = self.containers.image_selected.min(len - 1);
+        } else {
+            self.containers.image_selected = 0;
+        }
+        match key.code {
+            KeyCode::Up | KeyCode::Char('k') => {
+                self.containers.image_selected = self.containers.image_selected.saturating_sub(1);
+                self.containers.image_last_selected = None;
+            }
+            KeyCode::Down | KeyCode::Char('j') => {
+                if len > 0 {
+                    self.containers.image_selected =
+                        (self.containers.image_selected + 1).min(len - 1);
+                    self.containers.image_last_selected = None;
+                }
+            }
+            KeyCode::PageUp => {
+                self.containers.image_selected = self.containers.image_selected.saturating_sub(10);
+                self.containers.image_last_selected = None;
+            }
+            KeyCode::PageDown => {
+                if len > 0 {
+                    self.containers.image_selected =
+                        (self.containers.image_selected + 10).min(len - 1);
+                    self.containers.image_last_selected = None;
+                }
+            }
+            KeyCode::Home => {
+                self.containers.image_selected = 0;
+                self.containers.image_last_selected = None;
+            }
+            KeyCode::End => {
+                self.containers.image_selected = len.saturating_sub(1);
+                self.containers.image_last_selected = None;
+            }
+            KeyCode::Char('p') => {
+                let (runtime, reference) = rows
+                    .get(self.containers.image_selected)
+                    .map(|r| (r.runtime.clone(), r.reference()))
+                    .unwrap_or_else(|| {
+                        (
+                            if crate::sys::cmd::have("docker") {
+                                "docker".to_string()
+                            } else {
+                                "podman".to_string()
+                            },
+                            String::new(),
+                        )
+                    });
+                self.overlay = Some(Overlay::Input(InputModal {
+                    title: "Pull container image".into(),
+                    prompt: "<runtime> <image:tag>".into(),
+                    input: TextInput::new(format!("{} {}", runtime, reference).trim()),
+                    masked: false,
+                    multiline: false,
+                    key: "image-pull".into(),
+                    env: None,
+                    default: None,
+                    hint: None,
+                }));
+            }
+            KeyCode::Char('x') => {
+                if let Some(row) = rows.get(self.containers.image_selected).cloned() {
+                    self.overlay = Some(Overlay::Confirm(ConfirmModal {
+                        title: format!("Remove image {}", row.reference()),
+                        lines: vec![
+                            format!("Remove {} ({})?", row.reference(), row.short_id()),
+                            "Containers using this image must be removed first.".to_string(),
+                        ],
+                        action: ConfirmAction::ImageRemove {
+                            runtime: row.runtime,
+                            id: row.id,
+                        },
+                        scroll: 0,
+                    }));
+                }
+            }
+            KeyCode::Char('P') => {
+                let runtime = rows
+                    .get(self.containers.image_selected)
+                    .map(|r| r.runtime.clone())
+                    .unwrap_or_else(|| {
+                        if crate::sys::cmd::have("docker") {
+                            "docker".to_string()
+                        } else {
+                            "podman".to_string()
+                        }
+                    });
+                self.overlay = Some(Overlay::Confirm(ConfirmModal {
+                    title: format!("Prune dangling images ({})", runtime),
+                    lines: vec![
+                        "Remove DANGLING images only (`image prune -f`).".to_string(),
+                        "Tagged images and volumes are never touched.".to_string(),
+                    ],
+                    action: ConfirmAction::ImagePrune { runtime },
+                    scroll: 0,
+                }));
+            }
+            KeyCode::Char('r') => {
+                self.containers.images_rx = None;
+                self.containers.images_loaded = false;
+                self.refresh_images();
+            }
+            _ => {}
+        }
+    }
+
     fn selected_jail(&self) -> Option<&crate::fail2ban::JailStatus> {
         self.fail2ban
             .snapshot
@@ -4622,9 +4796,14 @@ impl App {
     }
 
     fn key_containers(&mut self, key: KeyEvent) {
+        if key.code == KeyCode::Tab && self.containers_sub != 0 {
+            self.set_active_sub((self.containers_sub + 1) % 4);
+            return;
+        }
         match self.containers_sub {
             0 => self.key_stacks(key),
             1 => self.key_container_list(key),
+            2 => self.key_container_images(key),
             _ => match key.code {
                 KeyCode::Up => {
                     self.containers.runtime_scroll =
@@ -5965,45 +6144,74 @@ impl App {
             }
             KeyCode::Char('g') => self.spawn_wg_genkey(),
             KeyCode::Char('s') => {
-                if let Some((iface, _)) = peers.get(self.vpn.selected_peer).cloned() {
-                    let unit = format!("wg-quick@{}.service", iface);
-                    let active = self
-                        .vpn
-                        .snapshot
-                        .as_ref()
-                        .map(|s| {
-                            s.services
-                                .iter()
-                                .any(|svc| svc.unit == unit && svc.active == "active")
-                        })
-                        .unwrap_or(false);
-                    let up = !active;
-                    if !up {
-                        let ssh_iface = crate::sys::current_ssh_client_ip()
-                            .and_then(|ip| crate::netcfg::ssh_interface(&ip));
-                        if let Err(e) = crate::vpn::guard_wg_down(&iface, ssh_iface.as_deref()) {
-                            self.set_status(e.to_string(), StatusKind::Warn);
-                            return;
+                let iface = peers
+                    .get(self.vpn.selected_peer)
+                    .map(|(iface, _)| iface.clone())
+                    .or_else(|| {
+                        self.vpn
+                            .snapshot
+                            .as_ref()
+                            .and_then(|s| s.wg.first().map(|w| w.name.clone()))
+                    });
+                match iface {
+                    Some(iface) => {
+                        let unit = format!("wg-quick@{}.service", iface);
+                        let active = self
+                            .vpn
+                            .snapshot
+                            .as_ref()
+                            .map(|s| {
+                                s.services
+                                    .iter()
+                                    .any(|svc| svc.unit == unit && svc.active == "active")
+                            })
+                            .unwrap_or(false);
+                        let up = !active;
+                        if !up {
+                            let ssh_iface = crate::sys::current_ssh_client_ip()
+                                .and_then(|ip| crate::netcfg::ssh_interface(&ip));
+                            if let Err(e) = crate::vpn::guard_wg_down(&iface, ssh_iface.as_deref())
+                            {
+                                self.set_status(e.to_string(), StatusKind::Warn);
+                                return;
+                            }
                         }
+                        self.overlay = Some(Overlay::Confirm(ConfirmModal {
+                            title: format!(
+                                "{} WireGuard interface {}",
+                                if up { "Bring up" } else { "Bring down" },
+                                iface
+                            ),
+                            lines: vec![
+                                format!(
+                                    "Run: wg-quick {} {}",
+                                    if up { "up" } else { "down" },
+                                    iface
+                                ),
+                                if up {
+                                    "This starts the interface and its peers.".to_string()
+                                } else {
+                                    "Everything tunnelled through it stops; the SSH-carrying interface is refused."
+                                        .to_string()
+                                },
+                            ],
+                            action: ConfirmAction::WgIfaceToggle { iface, up },
+                            scroll: 0,
+                        }));
                     }
-                    self.overlay = Some(Overlay::Confirm(ConfirmModal {
-                        title: format!(
-                            "{} WireGuard interface {}",
-                            if up { "Bring up" } else { "Bring down" },
-                            iface
-                        ),
-                        lines: vec![
-                            format!("Run: wg-quick {} {}", if up { "up" } else { "down" }, iface),
-                            if up {
-                                "This starts the interface and its peers.".to_string()
-                            } else {
-                                "Everything tunnelled through it stops; the SSH-carrying interface is refused."
-                                    .to_string()
-                            },
-                        ],
-                        action: ConfirmAction::WgIfaceToggle { iface, up },
-                        scroll: 0,
-                    }));
+                    None => {
+                        self.overlay = Some(Overlay::Input(InputModal {
+                            title: "WireGuard interface".into(),
+                            prompt: "<iface> up|down".into(),
+                            input: TextInput::new("wg0 up"),
+                            masked: false,
+                            multiline: false,
+                            key: "wg-iface-toggle".into(),
+                            env: None,
+                            default: None,
+                            hint: None,
+                        }));
+                    }
                 }
             }
             KeyCode::Char('r') => {
@@ -6721,6 +6929,47 @@ impl App {
                 Err(e) => self.containers.message = Some(format!("Container action failed: {}", e)),
             }
             self.containers.pending_logs = false;
+        }
+        if let Some(rx) = &self.containers.images_rx {
+            match rx.try_recv() {
+                Ok(rows) => {
+                    self.containers.images = rows;
+                    self.containers.images_loaded = true;
+                    self.containers.images_rx = None;
+                    self.containers.image_selected = self
+                        .containers
+                        .image_selected
+                        .min(self.containers.images.len().saturating_sub(1));
+                }
+                Err(TryRecvError::Disconnected) => self.containers.images_rx = None,
+                Err(TryRecvError::Empty) => {}
+            }
+        }
+        let mut image_done: Option<Result<String, String>> = None;
+        if let Some(rx) = &self.containers.image_action_rx {
+            match rx.try_recv() {
+                Ok(res) => {
+                    image_done = Some(res);
+                    self.containers.image_action_rx = None;
+                }
+                Err(TryRecvError::Disconnected) => self.containers.image_action_rx = None,
+                Err(TryRecvError::Empty) => {}
+            }
+        }
+        if let Some(res) = image_done {
+            match res {
+                Ok(msg) => {
+                    self.containers.message = Some(msg.clone());
+                    self.set_status(msg, StatusKind::Ok);
+                    self.containers.images_rx = None;
+                    self.containers.images_loaded = false;
+                    self.refresh_images();
+                }
+                Err(e) => {
+                    self.containers.message = Some(format!("Image action failed: {}", e));
+                    self.set_status(format!("Image action failed: {}", e), StatusKind::Error);
+                }
+            }
         }
         if let Some(rx) = &self.containers.runtime_rx {
             match rx.try_recv() {
@@ -7796,7 +8045,8 @@ impl App {
                 self.open_tool(ToolKind::Stacks);
                 match self.containers_sub {
                     1 => self.refresh_containers(),
-                    2 => self.refresh_runtime(),
+                    2 => self.refresh_images(),
+                    3 => self.refresh_runtime(),
                     _ => {}
                 }
             }
@@ -8617,28 +8867,22 @@ impl App {
                 }
             }
             ScrollArea::NetInterfaces => {
-                let len = self
-                    .network
-                    .snapshot
-                    .as_ref()
-                    .map(|s| s.interfaces.len())
-                    .unwrap_or(0);
-                if len > 0 {
-                    self.network.iface_selected =
-                        step_index(self.network.iface_selected, len, delta);
-                }
+                let next = self.scroll_clamped(self.network.iface_scroll, delta, area);
+                self.network.iface_scroll = next;
             }
             ScrollArea::NetRoutes => {
-                let len = self.network.routes.len();
-                if len > 0 {
-                    self.network.route_selected =
-                        step_index(self.network.route_selected, len, delta);
-                }
+                let next = self.scroll_clamped(self.network.route_scroll, delta, area);
+                self.network.route_scroll = next;
             }
             ScrollArea::NetArp => {
-                let len = self.network.arp.len();
+                let next = self.scroll_clamped(self.network.arp_scroll, delta, area);
+                self.network.arp_scroll = next;
+            }
+            ScrollArea::ContainersImages => {
+                let len = self.containers.images.len();
                 if len > 0 {
-                    self.network.arp_selected = step_index(self.network.arp_selected, len, delta);
+                    self.containers.image_selected =
+                        step_index(self.containers.image_selected, len, delta);
                 }
             }
             ScrollArea::PkgUpdates => {
@@ -9101,6 +9345,7 @@ impl App {
                     | HitAction::StackRow(_)
                     | HitAction::StackActionRow(_)
                     | HitAction::ContainerRow(_)
+                    | HitAction::ImageRow(_)
                     | HitAction::Fail2banJailRow(_)
                     | HitAction::Fail2banIpRow(_)
                     | HitAction::ProcessRow(_)
@@ -9250,6 +9495,12 @@ impl App {
                 if idx < self.containers.rows.len() {
                     self.containers.selected = idx;
                     self.containers.logs = None;
+                }
+            }
+            HitAction::ImageRow(idx) => {
+                if idx < self.containers.images.len() {
+                    self.containers.image_selected = idx;
+                    self.containers.image_last_selected = None;
                 }
             }
             HitAction::Fail2banJailRow(idx) => {
@@ -9733,6 +9984,11 @@ impl App {
                                     self.containers.rx = None;
                                     self.refresh_containers();
                                 }
+                                2 => {
+                                    self.containers.images_rx = None;
+                                    self.containers.images_loaded = false;
+                                    self.refresh_images();
+                                }
                                 _ => {
                                     self.containers.runtime_rx = None;
                                     self.refresh_runtime();
@@ -10003,6 +10259,44 @@ impl App {
                             format!("{}\n", raw)
                         };
                         self.spawn_service_override(unit, content);
+                    } else if modal.key == "wg-iface-toggle" {
+                        let tokens: Vec<&str> = raw.split_whitespace().collect();
+                        if tokens.len() != 2
+                            || !crate::vpn::valid_wg_iface(tokens[0])
+                            || !matches!(tokens[1], "up" | "down")
+                        {
+                            self.vpn.message = Some("Expected: <iface> up|down".to_string());
+                            self.set_status("Expected: <iface> up|down", StatusKind::Error);
+                        } else {
+                            let iface = tokens[0].to_string();
+                            let up = tokens[1] == "up";
+                            if !up {
+                                let ssh_iface = crate::sys::current_ssh_client_ip()
+                                    .and_then(|ip| crate::netcfg::ssh_interface(&ip));
+                                if let Err(e) =
+                                    crate::vpn::guard_wg_down(&iface, ssh_iface.as_deref())
+                                {
+                                    self.set_status(e.to_string(), StatusKind::Warn);
+                                } else {
+                                    self.spawn_wg_iface_op(iface, up);
+                                }
+                            } else {
+                                self.spawn_wg_iface_op(iface, up);
+                            }
+                        }
+                    } else if modal.key == "image-pull" {
+                        let mut parts = raw.splitn(2, char::is_whitespace);
+                        let runtime = parts.next().unwrap_or("").trim().to_string();
+                        let reference = parts.next().unwrap_or("").trim().to_string();
+                        if !matches!(runtime.as_str(), "docker" | "podman")
+                            || !crate::containers::valid_image_ref(&reference)
+                        {
+                            let msg = "Expected: docker|podman <valid image:tag>".to_string();
+                            self.containers.message = Some(msg.clone());
+                            self.set_status(msg, StatusKind::Error);
+                        } else {
+                            self.spawn_image_action(ImageAction::Pull { runtime, reference });
+                        }
                     } else if modal.key == "certbot-issue" {
                         match crate::ssl::parse_issue_input(&raw) {
                             Ok((domains, email, mode)) => {
@@ -10277,6 +10571,22 @@ impl App {
                             Err(e) => {
                                 self.set_status(format!("Invalid rule: {}", e), StatusKind::Error)
                             }
+                        }
+                    } else if modal.key == "fw-policy" {
+                        let policy = raw.trim().to_ascii_lowercase();
+                        if matches!(policy.as_str(), "deny" | "reject") {
+                            self.overlay = Some(Overlay::Confirm(ConfirmModal {
+                                title: "Default incoming policy".into(),
+                                lines: vec![
+                                    format!("Set the default incoming policy to {}?", policy),
+                                    "Existing allow rules keep working; unmatched traffic is affected."
+                                        .to_string(),
+                                ],
+                                action: ConfirmAction::FirewallPolicy { policy },
+                                scroll: 0,
+                            }));
+                        } else {
+                            self.set_status("Policy must be deny or reject", StatusKind::Error);
                         }
                     } else if modal.key == "fw-unban" {
                         let mut ctx = self.make_action_ctx();
@@ -11154,6 +11464,20 @@ impl App {
             ConfirmAction::WgIfaceToggle { iface, up } => {
                 self.spawn_wg_iface_op(iface, up);
             }
+            ConfirmAction::ImageRemove { runtime, id } => {
+                if let Some(row) = self
+                    .containers
+                    .images
+                    .iter()
+                    .find(|r| r.id == id && r.runtime == runtime)
+                    .cloned()
+                {
+                    self.spawn_image_action(ImageAction::Remove { row });
+                }
+            }
+            ConfirmAction::ImagePrune { runtime } => {
+                self.spawn_image_action(ImageAction::Prune { runtime });
+            }
             ConfirmAction::Noop => {}
             ConfirmAction::HostPoweroff => {
                 let mut ctx = self.make_action_ctx();
@@ -11931,17 +12255,16 @@ impl App {
                 }));
             }
             KeyCode::Char('D') if self.network.subview == 3 => {
-                self.overlay = Some(Overlay::Confirm(ConfirmModal {
+                self.overlay = Some(Overlay::Input(InputModal {
                     title: "Default incoming policy".into(),
-                    lines: vec![
-                        "Set the default incoming policy to reject?".to_string(),
-                        "Existing allow rules keep working; unmatched traffic is rejected."
-                            .to_string(),
-                    ],
-                    action: ConfirmAction::FirewallPolicy {
-                        policy: "reject".into(),
-                    },
-                    scroll: 0,
+                    prompt: "deny or reject".into(),
+                    input: TextInput::new("deny"),
+                    masked: false,
+                    multiline: false,
+                    key: "fw-policy".into(),
+                    env: None,
+                    default: None,
+                    hint: None,
                 }));
             }
             KeyCode::Char('s') if self.network.subview == 3 => {
@@ -11990,6 +12313,9 @@ impl App {
                         ),
                     }
                 }
+            }
+            KeyCode::Tab if self.section == Section::Ports && self.network.subview <= 2 => {
+                self.set_active_sub((self.ports_sub + 1) % 2);
             }
             KeyCode::Char('r') => {
                 self.network.rx = None;

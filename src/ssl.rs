@@ -644,10 +644,22 @@ pub fn valid_cert_name(name: &str) -> bool {
 
 /// Extract the Let's Encrypt certificate name from a live path such as
 /// `/etc/letsencrypt/live/<name>/fullchain.pem`.
-pub fn letsencrypt_cert_name(path: &str) -> Option<String> {
-    let rest = path.trim().strip_prefix("/etc/letsencrypt/live/")?;
-    let name = rest.split('/').next()?;
-    valid_cert_name(name).then(|| name.to_string())
+pub fn letsencrypt_cert_name(source: &str) -> Option<String> {
+    let source = source.trim();
+    for marker in ["/etc/letsencrypt/live/", "/etc/letsencrypt/archive/"] {
+        if let Some(pos) = source.find(marker) {
+            let rest = &source[pos + marker.len()..];
+            let name = rest
+                .split('/')
+                .next()
+                .unwrap_or("")
+                .trim_end_matches([')', ' ', '/']);
+            if valid_cert_name(name) {
+                return Some(name.to_string());
+            }
+        }
+    }
+    None
 }
 
 /// Detect certbot and its renewal timer. Runs subprocesses: call on a worker.
@@ -872,6 +884,23 @@ sYEfNX+MEoKpm/Kmcl4A8XHDKcloqPHN5wOi4SYd/lzQ860q6VCxlIo=
         assert_eq!(
             letsencrypt_cert_name("/etc/letsencrypt/live/../x/fullchain.pem"),
             None
+        );
+        assert_eq!(
+            letsencrypt_cert_name(
+                "letsencrypt (/etc/letsencrypt/archive/example.com/fullchain1.pem)"
+            )
+            .as_deref(),
+            Some("example.com")
+        );
+        assert_eq!(
+            letsencrypt_cert_name("letsencrypt (/etc/letsencrypt/live/example.com/fullchain.pem)")
+                .as_deref(),
+            Some("example.com")
+        );
+        assert_eq!(
+            letsencrypt_cert_name("/etc/letsencrypt/archive/demo.example.com/cert2.pem)")
+                .as_deref(),
+            Some("demo.example.com")
         );
         assert!(valid_cert_name("example.com-0001"));
         assert!(!valid_cert_name("-bad"));

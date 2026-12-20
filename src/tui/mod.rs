@@ -1141,9 +1141,24 @@ mod tests {
             status: "Up 2 hours".into(),
             ports: "0.0.0.0:80->80/tcp".into(),
         }];
-        for sub in 0..3 {
+        app.containers.images_loaded = true;
+        app.containers.images = vec![crate::containers::ImageRow {
+            runtime: "docker".into(),
+            id: "sha256:aaaa1111bbbb".into(),
+            repo: "nginx".into(),
+            tag: "1.27".into(),
+            size: "142MB".into(),
+            created: "2 weeks ago".into(),
+        }];
+        app.containers.image_last_selected = None;
+        for sub in 0..4 {
             app.set_active_sub(sub);
             if sub == 2 {
+                let text = frame_text(&mut app, 110, 30);
+                assert!(text.contains("nginx:1.27"), "{text}");
+                assert!(text.contains("[P] Prune dangling"), "{text}");
+            }
+            if sub == 3 {
                 app.containers.runtime = Some(crate::containers::RuntimeSnapshot {
                     docker: crate::containers::ContainerRuntime {
                         name: "Docker".into(),
@@ -1745,6 +1760,105 @@ mod tests {
         assert!(text.contains("[n] Issue"), "{text}");
         assert!(text.contains("[R] Renew"), "{text}");
         assert!(!text.contains('…'), "{text}");
+    }
+
+    #[test]
+    fn ports_columns_align_and_firewall_policy_opens_input() {
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+        let mut app = test_app();
+        app.switch_section(app::Section::Ports);
+        app.network.snapshot = Some(crate::netinfo::NetworkSnapshot {
+            ports: vec![
+                crate::netinfo::ListenPort {
+                    port: 443,
+                    proto: "tcp".into(),
+                    bind: "0.0.0.0".into(),
+                    process: "nginx (42)".into(),
+                    pid: 42,
+                    container: "web".into(),
+                    firewall: "ALLOW".into(),
+                },
+                crate::netinfo::ListenPort {
+                    port: 22,
+                    proto: "tcp".into(),
+                    bind: "127.0.0.1".into(),
+                    process: "sshd (812)".into(),
+                    pid: 812,
+                    container: String::new(),
+                    firewall: "ALLOW".into(),
+                },
+            ],
+            ..Default::default()
+        });
+        let rows = frame_lines(&mut app, 130, 30);
+        let header = rows
+            .iter()
+            .find(|r| r.contains("PROCESS (PID)"))
+            .expect("ports header");
+        let data = rows
+            .iter()
+            .find(|r| r.contains("nginx (42)"))
+            .expect("ports row");
+        for token in ["PROTO", "BIND", "PROCESS (PID)", "CONTAINER", "FIREWALL"] {
+            let h = header.find(token).unwrap();
+            let value = match token {
+                "PROTO" => "tcp",
+                "BIND" => "0.0.0.0",
+                "PROCESS (PID)" => "nginx (42)",
+                "CONTAINER" => "web",
+                _ => "ALLOW",
+            };
+            let d = data.find(value).unwrap();
+            assert_eq!(d, h, "column {} misaligned\n{}\n{}", token, header, data);
+        }
+        let text = frame_text(&mut app, 130, 30);
+        assert!(text.contains("[r] Refresh"), "{text}");
+        assert!(!text.contains('…'), "{text}");
+
+        // Firewall `D` opens the policy input, prefilled deny.
+        app.switch_section(app::Section::Firewall);
+        app.handle_key(KeyEvent::new(KeyCode::Char('D'), KeyModifiers::NONE));
+        match &app.overlay {
+            Some(app::Overlay::Input(modal)) => {
+                assert_eq!(modal.key, "fw-policy");
+                assert_eq!(modal.input.value(), "deny");
+            }
+            other => panic!("expected fw-policy input, got {other:?}"),
+        }
+        app.overlay = None;
+    }
+
+    #[test]
+    fn tab_cycles_ports_and_non_stacks_container_subtabs() {
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+        let mut app = test_app();
+        app.switch_section(app::Section::Ports);
+        app.handle_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE));
+        assert_eq!(app.ports_sub, 1);
+        app.handle_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE));
+        assert_eq!(app.ports_sub, 0);
+
+        app.switch_section(app::Section::Containers);
+        app.set_active_sub(1);
+        app.handle_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE));
+        assert_eq!(app.containers_sub, 2);
+        app.handle_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE));
+        assert_eq!(app.containers_sub, 3);
+        app.handle_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE));
+        assert_eq!(app.containers_sub, 0);
+        // On Stacks, Tab stays with the two-pane focus switch.
+        app.stacks.stacks = vec![crate::stacks::Stack {
+            name: "web".into(),
+            dir: "/opt/stacks/web".into(),
+            compose_file: "/opt/stacks/web/compose.yaml".into(),
+            runtime: "docker".into(),
+            status: "running".into(),
+            services: Vec::new(),
+            env_exists: false,
+        }];
+        app.handle_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE));
+        assert_eq!(app.containers_sub, 0);
+        assert_eq!(app.stacks.focus, app::StacksFocus::Details);
     }
 
     #[test]

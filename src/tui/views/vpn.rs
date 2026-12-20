@@ -191,12 +191,26 @@ pub fn render(frame: &mut Frame, area: Rect, app: &mut App) {
     )));
 
     let max_scroll = lines.len().saturating_sub(body.height as usize);
+    let view_h = body.height as usize;
+    if app.vpn.last_selected != Some(selected_peer) {
+        if let Some((_, start, height)) =
+            peer_blocks.iter().find(|(idx, _, _)| *idx == selected_peer)
+        {
+            let mut s = app.vpn.scroll;
+            if *start < s {
+                s = *start;
+            } else if *start + *height > s + view_h {
+                s = (*start + *height).saturating_sub(view_h);
+            }
+            app.vpn.scroll = s.min(max_scroll);
+        }
+        app.vpn.last_selected = Some(selected_peer);
+    }
     app.scroll_max.insert(ScrollArea::Vpn, max_scroll);
     app.hitmap.add_scroll(body, ScrollArea::Vpn);
     app.vpn.scroll = app.vpn.scroll.min(max_scroll);
     let scroll = app.vpn.scroll;
-    let view_h = body.height as usize;
-    for (idx, start, height) in peer_blocks {
+    for &(idx, start, height) in &peer_blocks {
         let from = start.max(scroll);
         let to = (start + height).min(scroll + view_h);
         if from < to {

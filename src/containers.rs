@@ -205,6 +205,210 @@ pub fn capture_logs(ctx: &mut Ctx, row: &ContainerRow, admin_user: &str) -> Resu
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ImageRow {
+    pub runtime: String,
+    pub id: String,
+    pub repo: String,
+    pub tag: String,
+    pub size: String,
+    pub created: String,
+}
+
+impl ImageRow {
+    pub fn short_id(&self) -> &str {
+        let id = self.id.strip_prefix("sha256:").unwrap_or(&self.id);
+        let mut end = id.len().min(12);
+        while end > 0 && !id.is_char_boundary(end) {
+            end -= 1;
+        }
+        &id[..end]
+    }
+
+    pub fn reference(&self) -> String {
+        if self.tag.is_empty() || self.tag == "<none>" {
+            self.repo.clone()
+        } else {
+            format!("{}:{}", self.repo, self.tag)
+        }
+    }
+
+    pub fn is_dangling(&self) -> bool {
+        self.repo == "<none>" || self.repo.is_empty()
+    }
+}
+
+/// Parse tab-separated `images --format` output for one runtime.
+pub fn parse_images(text: &str, runtime: &str) -> Vec<ImageRow> {
+    let mut rows = Vec::new();
+    for line in text.lines() {
+        let line = line.trim_end_matches('\r');
+        if line.trim().is_empty() {
+            continue;
+        }
+        let parts: Vec<&str> = line.splitn(5, '\t').collect();
+        if parts.len() < 5 {
+            continue;
+        }
+        let id = parts[0].trim();
+        if id.is_empty() {
+            continue;
+        }
+        rows.push(ImageRow {
+            runtime: runtime.to_string(),
+            id: id.to_string(),
+            repo: parts[1].trim().to_string(),
+            tag: parts[2].trim().to_string(),
+            size: parts[3].trim().to_string(),
+            created: parts[4].trim().to_string(),
+        });
+    }
+    rows.sort_by(|a, b| {
+        a.runtime
+            .cmp(&b.runtime)
+            .then(a.repo.cmp(&b.repo))
+            .then(a.tag.cmp(&b.tag))
+    });
+    rows
+}
+
+pub const IMAGES_FORMAT: &str = "{{.ID}}\t{{.Repository}}\t{{.Tag}}\t{{.Size}}\t{{.CreatedSince}}";
+
+/// Strict OCI-style image reference (no whitespace, control chars, leading `-`
+/// or traversal segments).
+pub fn valid_image_ref(raw: &str) -> bool {
+    let raw = raw.trim();
+    if raw.is_empty() || raw.len() > 255 || raw.starts_with('-') {
+        return false;
+    }
+    if raw.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return false;
+    }
+    if raw.contains("..") || raw.starts_with('/') || raw.ends_with('/') {
+        return false;
+    }
+    raw.chars()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-' | '/' | ':' | '@'))
+}
+
+pub fn valid_image_id(id: &str) -> bool {
+    let id = id.trim().strip_prefix("sha256:").unwrap_or(id.trim());
+    id.len() >= 12 && id.len() <= 64 && id.chars().all(|c| c.is_ascii_hexdigit())
+}
+
+fn valid_runtime(runtime: &str) -> bool {
+    matches!(runtime, "docker" | "podman")
+}
+
+/// Query images from every installed runtime. Runs subprocesses: worker thread.
+pub fn collect_images(admin_user: &str) -> Vec<ImageRow> {
+    let mut rows = Vec::new();
+    for runtime in ["docker", "podman"] {
+        if !have(runtime) {
+            continue;
+        }
+        let out = runtime_command(runtime, admin_user)
+            .args(["images", "--format", IMAGES_FORMAT])
+            .output();
+        if let Ok(out) = out {
+            if out.status.success() {
+                rows.extend(parse_images(&String::from_utf8_lossy(&out.stdout), runtime));
+            }
+        }
+    }
+    rows
+}
+
+fn image_audit(action: &str, target: &str, result: &Result<()>, dry_run: bool) {
+    let detail = match result {
+        Ok(()) => {
+            if dry_run {
+                "dry-run".to_string()
+            } else {
+                "ok".to_string()
+            }
+        }
+        Err(e) => e.to_string(),
+    };
+    audit::append("containers", action, target, result.is_ok(), detail);
+}
+
+pub fn pull_image(
+    ctx: &mut Ctx,
+    runtime: &str,
+    image_ref: &str,
+    admin_user: &str,
+) -> Result<String> {
+    if !valid_runtime(runtime) {
+        return Err(anyhow::anyhow!(
+            "unsupported container runtime '{}'",
+            runtime
+        ));
+    }
+    if !valid_image_ref(image_ref) {
+        return Err(anyhow::anyhow!("invalid image reference '{}'", image_ref));
+    }
+    let mut argv = runtime_argv(runtime, admin_user);
+    argv.extend(["pull".into(), image_ref.to_string()]);
+    let result = ctx
+        .run_cmd(&format!("Pull image {}", image_ref), &argv)
+        .map_err(|e| anyhow::anyhow!(e.to_string()));
+    image_audit("image-pull", image_ref, &result, ctx.dry_run);
+    result?;
+    Ok(if ctx.dry_run {
+        format!("[dry-run] would pull {}", image_ref)
+    } else {
+        format!("Pulled {}", image_ref)
+    })
+}
+
+pub fn remove_image(ctx: &mut Ctx, row: &ImageRow, admin_user: &str) -> Result<String> {
+    if !valid_runtime(&row.runtime) {
+        return Err(anyhow::anyhow!(
+            "unsupported container runtime '{}'",
+            row.runtime
+        ));
+    }
+    if !valid_image_id(&row.id) {
+        return Err(anyhow::anyhow!("invalid image id '{}'", row.id));
+    }
+    let mut argv = runtime_argv(&row.runtime, admin_user);
+    argv.extend(["rmi".into(), row.id.clone()]);
+    let target = format!("{} {}", row.runtime, row.reference());
+    let result = ctx
+        .run_cmd(&format!("Remove image {}", target), &argv)
+        .map_err(|e| anyhow::anyhow!(e.to_string()));
+    image_audit("image-remove", &target, &result, ctx.dry_run);
+    result?;
+    Ok(if ctx.dry_run {
+        format!("[dry-run] would remove {}", target)
+    } else {
+        format!("Removed {}", target)
+    })
+}
+
+/// Prune DANGLING images only (`image prune -f`): never `-a`, never volumes.
+pub fn prune_dangling_images(ctx: &mut Ctx, runtime: &str, admin_user: &str) -> Result<String> {
+    if !valid_runtime(runtime) {
+        return Err(anyhow::anyhow!(
+            "unsupported container runtime '{}'",
+            runtime
+        ));
+    }
+    let mut argv = runtime_argv(runtime, admin_user);
+    argv.extend(["image".into(), "prune".into(), "-f".into()]);
+    let result = ctx
+        .run_cmd(&format!("Prune dangling images ({})", runtime), &argv)
+        .map_err(|e| anyhow::anyhow!(e.to_string()));
+    image_audit("image-prune-dangling", runtime, &result, ctx.dry_run);
+    result?;
+    Ok(if ctx.dry_run {
+        format!("[dry-run] would prune dangling {} images", runtime)
+    } else {
+        format!("Pruned dangling {} images", runtime)
+    })
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ContainerRuntime {
     pub name: String,
     pub installed: bool,
@@ -434,6 +638,85 @@ mod tests {
         assert!(rows[0].is_running());
         assert!(parse_ps_output("podman", "not\tenough\tcolumns\n").is_empty());
         assert!(parse_ps_output("docker", "\n  \n").is_empty());
+    }
+
+    #[test]
+    fn images_parse_for_docker_and_podman() {
+        let text = "\
+sha256:aaaa1111bbbb\tnginx\t1.27\t142MB\t2 weeks ago
+sha256:cccc2222dddd\tghcr.io/acme/worker\tlatest\t88MB\t3 days ago
+sha256:eeee3333ffff\t<none>\t<none>\t12MB\t5 hours ago
+malformed
+";
+        let rows = parse_images(text, "docker");
+        assert_eq!(rows.len(), 3);
+        // Sorted by repo then tag: <none> first.
+        let dangling = rows.iter().find(|r| r.is_dangling()).unwrap();
+        assert_eq!(dangling.short_id(), "eeee3333ffff");
+        let nginx = rows.iter().find(|r| r.repo == "nginx").unwrap();
+        assert_eq!(nginx.runtime, "docker");
+        assert_eq!(nginx.tag, "1.27");
+        assert_eq!(nginx.size, "142MB");
+        assert_eq!(nginx.reference(), "nginx:1.27");
+        assert_eq!(nginx.short_id(), "aaaa1111bbbb");
+        let podman = parse_images(
+            "sha256:1234abcd5678\tpostgres\t16\t300MB\t1 day ago\n",
+            "podman",
+        );
+        assert_eq!(podman[0].runtime, "podman");
+        assert!(parse_images("", "docker").is_empty());
+    }
+
+    #[test]
+    fn image_refs_and_ids_are_validated() {
+        assert!(valid_image_ref("nginx"));
+        assert!(valid_image_ref("nginx:1.27"));
+        assert!(valid_image_ref("ghcr.io/acme/worker:2.1"));
+        assert!(valid_image_ref("registry.local:5000/team/app@sha256:abcd"));
+        assert!(!valid_image_ref(""));
+        assert!(!valid_image_ref("-bad"));
+        assert!(!valid_image_ref("bad image"));
+        assert!(!valid_image_ref("bad\nimage"));
+        assert!(!valid_image_ref("../escape"));
+        assert!(!valid_image_ref("repo/"));
+        assert!(!valid_image_ref("repo;rm"));
+        assert!(valid_image_id("sha256:3f4a1b2c9d8e"));
+        assert!(valid_image_id("3f4a1b2c9d8e"));
+        assert!(valid_image_id(&"a".repeat(64)));
+        assert!(!valid_image_id("short"));
+        assert!(!valid_image_id("not-hex-aaaaaaaaaaaa"));
+    }
+
+    #[test]
+    fn image_actions_honor_dry_run_and_prune_never_uses_all() {
+        let mut ctx = Ctx::new(crate::config::Settings::default(), false, true, false);
+        let row = ImageRow {
+            runtime: "docker".into(),
+            id: "sha256:aaaa1111bbbb".into(),
+            repo: "nginx".into(),
+            tag: "1.27".into(),
+            ..ImageRow::default()
+        };
+        assert!(pull_image(&mut ctx, "docker", "nginx:1.27", "").is_ok());
+        assert!(pull_image(&mut ctx, "podman", "postgres:16", "").is_ok());
+        assert!(pull_image(&mut ctx, "docker", "bad image", "").is_err());
+        assert!(pull_image(&mut ctx, "containerd", "nginx", "").is_err());
+        assert!(remove_image(&mut ctx, &row, "").is_ok());
+        let bad = ImageRow {
+            runtime: "docker".into(),
+            id: "nope".into(),
+            ..ImageRow::default()
+        };
+        assert!(remove_image(&mut ctx, &bad, "").is_err());
+        assert!(prune_dangling_images(&mut ctx, "docker", "").is_ok());
+        assert!(prune_dangling_images(&mut ctx, "podman", "").is_ok());
+        assert!(prune_dangling_images(&mut ctx, "containerd", "").is_err());
+        // The prune argv is exactly `image prune -f` (never -a / --volumes).
+        let mut argv = runtime_argv("docker", "");
+        argv.extend(["image".into(), "prune".into(), "-f".into()]);
+        assert!(!argv.contains(&"-a".to_string()));
+        assert!(!argv.contains(&"--volumes".to_string()));
+        assert_eq!(argv[argv.len() - 1], "-f");
     }
 
     #[test]

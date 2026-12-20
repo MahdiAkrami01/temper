@@ -51,6 +51,23 @@ fn selection_offset(
     s.min(max_scroll)
 }
 
+fn message_lines(app: &App, width: usize) -> (Vec<Line<'static>>, u16) {
+    let lines: Vec<Line<'static>> = app
+        .network
+        .message
+        .as_deref()
+        .map(|msg| {
+            crate::tui::widgets::wrap_text(msg, width)
+                .into_iter()
+                .take(3)
+                .map(|part| Line::from(Span::styled(part, theme::ok())))
+                .collect()
+        })
+        .unwrap_or_default();
+    let h = lines.len() as u16;
+    (lines, h)
+}
+
 fn register_rows(
     app: &mut App,
     rows_area: Rect,
@@ -90,7 +107,13 @@ fn render_interfaces_tab(frame: &mut Frame, area: Rect, app: &mut App) {
         return;
     }
     let width = inner.width as usize;
-    let chunks = Layout::vertical([Constraint::Min(0), Constraint::Length(1)]).split(inner);
+    let (msg_lines, msg_h) = message_lines(app, width);
+    let chunks = Layout::vertical([
+        Constraint::Min(0),
+        Constraint::Length(msg_h),
+        Constraint::Length(1),
+    ])
+    .split(inner);
     let body = chunks[0];
     let mut visual: Vec<(Option<usize>, Line)> = Vec::new();
     if ifaces.is_empty() {
@@ -146,9 +169,17 @@ fn render_interfaces_tab(frame: &mut Frame, area: Rect, app: &mut App) {
         .iface_selected
         .min(ifaces.len().saturating_sub(1));
     if !ifaces.is_empty() && app.network.iface_last_selected != Some(selected) {
+        app.network.iface_scroll = selection_offset(
+            &spans,
+            selected,
+            app.network.iface_scroll,
+            view_rows,
+            max_scroll,
+        );
         app.network.iface_last_selected = Some(selected);
     }
-    let offset = selection_offset(&spans, selected, 0, view_rows, max_scroll);
+    app.network.iface_scroll = app.network.iface_scroll.min(max_scroll);
+    let offset = app.network.iface_scroll;
     app.scroll_max.insert(ScrollArea::NetInterfaces, max_scroll);
     app.hitmap.add_scroll(body, ScrollArea::NetInterfaces);
     register_rows(app, body, &spans, offset, view_rows, HitAction::IfaceRow);
@@ -159,6 +190,12 @@ fn render_interfaces_tab(frame: &mut Frame, area: Rect, app: &mut App) {
         .map(|(_, line)| line)
         .collect();
     frame.render_widget(Paragraph::new(lines).style(theme::base()), body);
+    if msg_h > 0 {
+        frame.render_widget(
+            Paragraph::new(msg_lines.clone()).style(theme::base()),
+            chunks[1],
+        );
+    }
     render_action_bar(
         frame,
         chunks[1],
@@ -181,7 +218,13 @@ fn render_routes_tab(frame: &mut Frame, area: Rect, app: &mut App) {
         return;
     }
     let width = inner.width as usize;
-    let chunks = Layout::vertical([Constraint::Min(0), Constraint::Length(1)]).split(inner);
+    let (msg_lines, msg_h) = message_lines(app, width);
+    let chunks = Layout::vertical([
+        Constraint::Min(0),
+        Constraint::Length(msg_h),
+        Constraint::Length(1),
+    ])
+    .split(inner);
     let body = chunks[0];
     let mut visual: Vec<(Option<usize>, Line)> = Vec::new();
     if routes.is_empty() {
@@ -240,14 +283,18 @@ fn render_routes_tab(frame: &mut Frame, area: Rect, app: &mut App) {
         .network
         .route_selected
         .min(routes.len().saturating_sub(1));
-    let offset = selection_offset(
-        &spans,
-        selected,
-        app.network.route_scroll,
-        view_rows,
-        max_scroll,
-    );
-    app.network.route_scroll = offset;
+    if !routes.is_empty() && app.network.route_last_selected != Some(selected) {
+        app.network.route_scroll = selection_offset(
+            &spans,
+            selected,
+            app.network.route_scroll,
+            view_rows,
+            max_scroll,
+        );
+        app.network.route_last_selected = Some(selected);
+    }
+    app.network.route_scroll = app.network.route_scroll.min(max_scroll);
+    let offset = app.network.route_scroll;
     app.scroll_max.insert(ScrollArea::NetRoutes, max_scroll);
     app.hitmap.add_scroll(body, ScrollArea::NetRoutes);
     register_rows(app, body, &spans, offset, view_rows, HitAction::RouteRow);
@@ -258,9 +305,12 @@ fn render_routes_tab(frame: &mut Frame, area: Rect, app: &mut App) {
         .map(|(_, line)| line)
         .collect();
     frame.render_widget(Paragraph::new(lines).style(theme::base()), body);
+    if msg_h > 0 {
+        frame.render_widget(Paragraph::new(msg_lines).style(theme::base()), chunks[1]);
+    }
     render_action_bar(
         frame,
-        chunks[1],
+        chunks[2],
         app,
         &[
             ("[a] Add route", "a"),
@@ -279,7 +329,13 @@ fn render_arp_tab(frame: &mut Frame, area: Rect, app: &mut App) {
         return;
     }
     let width = inner.width as usize;
-    let chunks = Layout::vertical([Constraint::Min(0), Constraint::Length(1)]).split(inner);
+    let (msg_lines, msg_h) = message_lines(app, width);
+    let chunks = Layout::vertical([
+        Constraint::Min(0),
+        Constraint::Length(msg_h),
+        Constraint::Length(1),
+    ])
+    .split(inner);
     let body = chunks[0];
     let mut visual: Vec<(Option<usize>, Line)> = Vec::new();
     if arp.is_empty() {
@@ -323,14 +379,18 @@ fn render_arp_tab(frame: &mut Frame, area: Rect, app: &mut App) {
     let view_rows = body.height as usize;
     let max_scroll = visual.len().saturating_sub(view_rows);
     let selected = app.network.arp_selected.min(arp.len().saturating_sub(1));
-    let offset = selection_offset(
-        &spans,
-        selected,
-        app.network.arp_scroll,
-        view_rows,
-        max_scroll,
-    );
-    app.network.arp_scroll = offset;
+    if !arp.is_empty() && app.network.arp_last_selected != Some(selected) {
+        app.network.arp_scroll = selection_offset(
+            &spans,
+            selected,
+            app.network.arp_scroll,
+            view_rows,
+            max_scroll,
+        );
+        app.network.arp_last_selected = Some(selected);
+    }
+    app.network.arp_scroll = app.network.arp_scroll.min(max_scroll);
+    let offset = app.network.arp_scroll;
     app.scroll_max.insert(ScrollArea::NetArp, max_scroll);
     app.hitmap.add_scroll(body, ScrollArea::NetArp);
     register_rows(app, body, &spans, offset, view_rows, HitAction::ArpRow);
@@ -341,9 +401,12 @@ fn render_arp_tab(frame: &mut Frame, area: Rect, app: &mut App) {
         .map(|(_, line)| line)
         .collect();
     frame.render_widget(Paragraph::new(lines).style(theme::base()), body);
+    if msg_h > 0 {
+        frame.render_widget(Paragraph::new(msg_lines).style(theme::base()), chunks[1]);
+    }
     render_action_bar(
         frame,
-        chunks[1],
+        chunks[2],
         app,
         &[("[f] Flush stale", "f"), ("[r] Refresh", "r")],
     );
