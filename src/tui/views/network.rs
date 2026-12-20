@@ -13,10 +13,10 @@ use ratatui::Frame;
 fn subview_label(idx: usize) -> &'static str {
     match idx {
         0 => "Interfaces",
-        1 => "Ports",
-        2 => "Connections",
+        1 => "Ports — Listening",
+        2 => "Ports — Connections",
         3 => "Firewall",
-        4 => "SSH Logins",
+        4 => "SSH",
         _ => "",
     }
 }
@@ -33,7 +33,7 @@ pub fn render(frame: &mut Frame, area: Rect, app: &mut App) {
         .border_style(app.content_border())
         .style(theme::base())
         .title(Span::styled(
-            format!(" Network — {} ", subview_label(subview)),
+            format!(" {} ", subview_label(subview)),
             theme::accent(),
         ));
     let inner = padded_inner(&block, area);

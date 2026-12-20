@@ -101,13 +101,13 @@ Global keys:
 
 Views:
 
-- `Dashboard` / `Triage` / `Health` / `Processes`: read-only live views; `r`
+- `Dashboard` / `Diagnostics` / `Processes`: read-only live views; `r`
   refreshes and `↑/↓`/`PgUp`/`PgDn` scroll. Triage pins CPU steal/I/O wait,
   inode usage, OOM history and TCP socket states with OK/WARN/CRIT badges.
 - `Setup`: modules on the left, settings tree on the right. `Space` toggles or
   cycles, `Enter` edits, `←`/`→`/`c` handle groups, `/` filters, `p` presets,
   `k` packages, `t` proxy targets, `R` resets a module, `r` opens the plan.
-- `Host & Time`: hostname, `/etc/hosts`, DNS, timezone, NTP and admin password.
+- `Host`: hostname, `/etc/hosts`, DNS, timezone, NTP and admin password.
   `Space`/`Enter` edits the highlighted field, `s` syncs the clock, `r`
   refreshes the cached values.
 - `Users & Access`: accounts on the left, details and actions on the right.
@@ -137,23 +137,23 @@ Views:
   wrapped messages. Live Follow kills and reaps its child on every exit path.
 - `Disk Cleanup`: `Space` toggles, `a`/`n` select all/none, `Enter` reviews and
   applies, `r` rescans.
-- `VPS Diagnostics`: read-only host details; `↑/↓` scroll, `r` refreshes.
-- `Security Audit`: weighted score with PASS/WARN/FAIL checks, `↑/↓` select,
+- `Diagnostics -> Hardware`: read-only host details; `↑/↓` scroll, `r` refreshes.
+- `Audit`: weighted score with PASS/WARN/FAIL checks, `↑/↓` select,
   `f` applies the selected safe fix after confirmation, `r` rescans.
-- `SSL / TLS Radar`: local certificates sorted by expiry with CN, SANs, issuer,
+- `Certs`: local certificates sorted by expiry with CN, SANs, issuer,
   source and days left; `p` probes a live host (5s timeout), `r` rescans.
-- `VPN / WireGuard`: WireGuard interfaces and peers (handshake age, transfer),
+- `VPN`: WireGuard interfaces and peers (handshake age, transfer),
   tunnel interfaces (including custom names with `tun_flags`) and VPN services;
   `↑/↓`/`PgUp`/`PgDn` scroll, `r` refreshes.
-- `Revert / Uninstall`: `Space` toggles the module or package-purge option,
+- `Revert`: `Space` toggles the module or package-purge option,
   `p` toggles package purge, `r` reviews the revert plan, `u` starts a full
   uninstall.
-- `Export / Import`: `n` edits the preset name, `1`/`2`/`3` or `f` switch
+- `Presets`: `n` edits the preset name, `1`/`2`/`3` or `f` switch
   JSON / curl+env / curl+base64, `t` opts into secrets, `c` copies via OSC 52,
   `w` saves a file and `p` imports (with a diff preview before applying).
-- `Config & Manifest`: `Tab` switches `config.toml`/`manifest.toml`, `d`
+- `State`: `Tab` switches `config.toml`/`manifest.toml`, `d`
   resets saved config.
-- `Audit Trail`: `↑/↓` select, `f` cycles the status filter, `r` refreshes.
+- `State -> Activity`: `↑/↓` select, `f` cycles the status filter, `r` refreshes.
 - `About`: `u` checks for updates and `U` installs the available update.
 - Runner view: live wrapped logs, overall gauge, per-module status and elapsed
   time; `↑/↓`/`PgUp`/`PgDn` scroll, `End` follows the tail, `Home` jumps to top.

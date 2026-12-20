@@ -59,6 +59,8 @@ pub enum HitAction {
     UserAction(usize),
     SecAuditRow(usize),
     SslRow(usize),
+    DnsHostRow(usize),
+    ProxyTarget(usize),
     PresetOption(usize),
     PackageRow(usize),
     PackageAddCustom,

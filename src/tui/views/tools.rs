@@ -21,7 +21,7 @@ fn frame_block(title: &str, app: &App) -> Block<'static> {
 }
 
 fn render_quick(frame: &mut Frame, area: Rect, app: &mut App) {
-    let block = frame_block("Host & Time", app);
+    let block = frame_block("Host", app);
     let inner = padded_inner(&block, area);
     frame.render_widget(block, area);
     app.hitmap.add_scroll(inner, ScrollArea::ToolsBody);

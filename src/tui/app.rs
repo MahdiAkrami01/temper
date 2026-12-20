@@ -213,7 +213,11 @@ impl Section {
                 return title;
             }
         }
-        "TEMPER"
+        if self == Section::About {
+            "ABOUT"
+        } else {
+            "TEMPER"
+        }
     }
 
     pub fn tab(self) -> Tab {
@@ -1770,15 +1774,47 @@ impl App {
 
     fn set_active_sub(&mut self, idx: usize) {
         match self.section {
-            Section::Diagnostics => self.diagnostics_sub = idx,
-            Section::Storage => self.storage_sub = idx,
+            Section::Diagnostics => {
+                self.diagnostics_sub = idx;
+                match idx {
+                    0 if self.health.report.is_none() => self.refresh_health(),
+                    1 if self.triage.report.is_none() => self.refresh_triage(),
+                    2 if self.tools.vps.info.is_none() => self.refresh_vps(),
+                    _ => {}
+                }
+            }
+            Section::Storage => {
+                self.storage_sub = idx;
+                self.storage.scroll = 0;
+                if idx < 2 && self.storage.disks.is_empty() && self.storage.swap.is_empty() {
+                    self.refresh_storage();
+                }
+                if idx == 2 && self.tools.cleanup.plan.is_none() {
+                    self.refresh_cleanup();
+                }
+            }
             Section::Ports => {
                 self.ports_sub = idx;
                 self.network.subview = 1 + idx;
                 self.network.selected = 0;
                 self.network.scroll = 0;
+                self.ensure_network();
             }
-            Section::State => self.state_sub = idx,
+            Section::State => {
+                self.state_sub = idx;
+                match idx {
+                    0 | 1 => {
+                        self.config_view.file = if idx == 0 {
+                            ConfigFile::Config
+                        } else {
+                            ConfigFile::Manifest
+                        };
+                        self.config_view.scroll = 0;
+                        self.refresh_config_view();
+                    }
+                    _ => self.tools.audit.records = crate::audit::read(500),
+                }
+            }
             _ => {}
         }
     }
@@ -1986,6 +2022,10 @@ impl App {
     }
 
     fn key_state(&mut self, key: KeyEvent) {
+        if matches!(key.code, KeyCode::Tab | KeyCode::Char('m')) {
+            self.set_active_sub((self.state_sub + 1) % 3);
+            return;
+        }
         if self.state_sub == 2 {
             self.key_audit(key);
         } else {
@@ -3309,6 +3349,17 @@ impl App {
                 Err(e) => self.stacks.message = Some(format!("Stack action failed: {}", e)),
             }
         }
+        if let Some(rx) = &self.storage.rx {
+            match rx.try_recv() {
+                Ok((disks, swap)) => {
+                    self.storage.disks = disks;
+                    self.storage.swap = swap;
+                    self.storage.rx = None;
+                }
+                Err(TryRecvError::Disconnected) => self.storage.rx = None,
+                Err(TryRecvError::Empty) => {}
+            }
+        }
         if let Some(rx) = &self.users.rx {
             match rx.try_recv() {
                 Ok(accounts) => {
@@ -4396,92 +4447,99 @@ impl App {
                 self.logs.sources_scroll =
                     HitMap::scroll_delta(self.logs.sources_scroll, delta, max);
             }
-            ScrollArea::ToolsBody => match self.tools.active {
-                Some(ToolKind::Vps) => {
+            ScrollArea::ToolsBody => {
+                if self.section == Section::Diagnostics && self.diagnostics_sub == 2 {
                     let next = self.scroll_clamped(self.tools.vps.scroll, delta, area);
                     self.tools.vps.scroll = next;
+                    return;
                 }
-                Some(ToolKind::Config) => {
-                    let next = self.scroll_clamped(self.config_view.scroll, delta, area);
-                    self.config_view.scroll = next;
-                }
-                Some(ToolKind::Cleanup) => {
-                    let next = self.scroll_clamped(self.tools.cleanup.scroll, delta, area);
-                    self.tools.cleanup.scroll = next;
-                }
-                Some(ToolKind::Cron) => {
-                    let len = self.tools.cron.entries.len();
-                    if len > 0 {
+                match self.tools.active {
+                    Some(ToolKind::Vps) => {
+                        let next = self.scroll_clamped(self.tools.vps.scroll, delta, area);
+                        self.tools.vps.scroll = next;
+                    }
+                    Some(ToolKind::Config) => {
+                        let next = self.scroll_clamped(self.config_view.scroll, delta, area);
+                        self.config_view.scroll = next;
+                    }
+                    Some(ToolKind::Cleanup) => {
+                        let next = self.scroll_clamped(self.tools.cleanup.scroll, delta, area);
+                        self.tools.cleanup.scroll = next;
+                    }
+                    Some(ToolKind::Cron) => {
+                        let len = self.tools.cron.entries.len();
+                        if len > 0 {
+                            let next = if delta >= 0 {
+                                (self.tools.cron.selected + delta as usize).min(len - 1)
+                            } else {
+                                self.tools
+                                    .cron
+                                    .selected
+                                    .saturating_sub(delta.unsigned_abs())
+                            };
+                            self.tools.cron.selected = next;
+                        }
+                    }
+                    Some(ToolKind::Audit) => {
+                        let len = crate::audit::filter(
+                            &self.tools.audit.records,
+                            "",
+                            self.tools.audit.filter,
+                        )
+                        .len();
+                        if len > 0 {
+                            let next = if delta >= 0 {
+                                (self.tools.audit.selected + delta as usize).min(len - 1)
+                            } else {
+                                self.tools
+                                    .audit
+                                    .selected
+                                    .saturating_sub(delta.unsigned_abs())
+                            };
+                            self.tools.audit.selected = next;
+                        }
+                    }
+                    Some(ToolKind::Revert) => {
+                        let len = MODULE_ORDER.len() + 1;
                         let next = if delta >= 0 {
-                            (self.tools.cron.selected + delta as usize).min(len - 1)
+                            (self.revert.index + delta as usize).min(len - 1)
                         } else {
-                            self.tools
-                                .cron
-                                .selected
-                                .saturating_sub(delta.unsigned_abs())
+                            self.revert.index.saturating_sub(delta.unsigned_abs())
                         };
-                        self.tools.cron.selected = next;
+                        self.revert.index = next;
                     }
-                }
-                Some(ToolKind::Audit) => {
-                    let len = crate::audit::filter(
-                        &self.tools.audit.records,
-                        "",
-                        self.tools.audit.filter,
-                    )
-                    .len();
-                    if len > 0 {
-                        let next = if delta >= 0 {
-                            (self.tools.audit.selected + delta as usize).min(len - 1)
-                        } else {
-                            self.tools
-                                .audit
-                                .selected
-                                .saturating_sub(delta.unsigned_abs())
-                        };
-                        self.tools.audit.selected = next;
+                    Some(ToolKind::Quick) => {
+                        let next = self.scroll_clamped(self.tools.quick.scroll, delta, area);
+                        self.tools.quick.scroll = next;
                     }
-                }
-                Some(ToolKind::Revert) => {
-                    let len = MODULE_ORDER.len() + 1;
-                    let next = if delta >= 0 {
-                        (self.revert.index + delta as usize).min(len - 1)
-                    } else {
-                        self.revert.index.saturating_sub(delta.unsigned_abs())
-                    };
-                    self.revert.index = next;
-                }
-                Some(ToolKind::Quick) => {
-                    let next = self.scroll_clamped(self.tools.quick.scroll, delta, area);
-                    self.tools.quick.scroll = next;
-                }
-                Some(ToolKind::Users) => {
-                    let next = self.scroll_clamped(self.users.detail_scroll, delta, area);
-                    self.users.detail_scroll = next;
-                }
-                Some(ToolKind::Stacks) => {
-                    let next = self.scroll_clamped(self.stacks.detail_scroll, delta, area);
-                    self.stacks.detail_scroll = next;
-                }
-                Some(ToolKind::SecurityAudit) => {
-                    let len = self
-                        .secaudit
-                        .report
-                        .as_ref()
-                        .map(|r| r.checks.len())
-                        .unwrap_or(0);
-                    if len > 0 {
-                        self.secaudit.selected = step_index(self.secaudit.selected, len, delta);
+                    Some(ToolKind::Users) => {
+                        let next = self.scroll_clamped(self.users.detail_scroll, delta, area);
+                        self.users.detail_scroll = next;
                     }
-                }
-                Some(ToolKind::Ssl) => {
-                    let len = self.ssl_view.certs.len();
-                    if len > 0 {
-                        self.ssl_view.selected = step_index(self.ssl_view.selected, len, delta);
+                    Some(ToolKind::Stacks) => {
+                        let next = self.scroll_clamped(self.stacks.detail_scroll, delta, area);
+                        self.stacks.detail_scroll = next;
                     }
+                    Some(ToolKind::SecurityAudit) => {
+                        let len = self
+                            .secaudit
+                            .report
+                            .as_ref()
+                            .map(|r| r.checks.len())
+                            .unwrap_or(0);
+                        if len > 0 {
+                            self.secaudit.selected = step_index(self.secaudit.selected, len, delta);
+                        }
+                    }
+                    Some(ToolKind::Ssl) => {
+                        let len = self.ssl_view.certs.len();
+                        if len > 0 {
+                            self.ssl_view.selected = step_index(self.ssl_view.selected, len, delta);
+                        }
+                    }
+                    _ => {}
                 }
-                _ => {}
-            },
+            }
             ScrollArea::Modal => {
                 let checklist_len = match &self.overlay {
                     Some(Overlay::Checklist(m)) => m.len(&self.settings),
@@ -4611,6 +4669,9 @@ impl App {
                     | HitAction::StackActionRow(_)
                     | HitAction::SecAuditRow(_)
                     | HitAction::SslRow(_)
+                    | HitAction::SubView(_)
+                    | HitAction::DnsHostRow(_)
+                    | HitAction::ProxyTarget(_)
                     | HitAction::PackageRow(_)
                     | HitAction::PackageAddCustom
                     | HitAction::ChecklistRow(_)
@@ -4676,6 +4737,21 @@ impl App {
                     .unwrap_or(false)
                 {
                     self.secaudit.selected = idx;
+                }
+            }
+            HitAction::DnsHostRow(pos) => {
+                if pos < self.dns_hosts.entries.len() {
+                    self.dns_hosts.selected = pos;
+                }
+            }
+            HitAction::ProxyTarget(idx) => {
+                if let Some((key, _, _)) = PROXY_TARGET_KEYS.get(idx) {
+                    let next = if is_truthy(self.settings.get(key)) {
+                        "0"
+                    } else {
+                        "1"
+                    };
+                    self.settings.set(key, next);
                 }
             }
             HitAction::SslRow(idx) => {
@@ -4945,6 +5021,20 @@ impl App {
                 }
             }
             Command::Refresh => match self.active_tab {
+                Tab::System if self.section == Section::Diagnostics => match self.diagnostics_sub {
+                    0 => {
+                        self.health_rx = None;
+                        self.refresh_health();
+                    }
+                    1 => {
+                        self.triage.rx = None;
+                        self.refresh_triage();
+                    }
+                    _ => {
+                        self.tools.vps.rx = None;
+                        self.refresh_vps();
+                    }
+                },
                 Tab::System => self.refresh_system_force(),
                 Tab::Services => {
                     self.services.rx = None;
@@ -4980,6 +5070,24 @@ impl App {
                     Some(ToolKind::Stacks) => {
                         self.stacks.rx = None;
                         self.refresh_stacks();
+                    }
+                    Some(ToolKind::Storage) => {
+                        if self.storage_sub == 2 {
+                            self.tools.cleanup.rx = None;
+                            self.refresh_cleanup();
+                        } else {
+                            self.storage.rx = None;
+                            self.refresh_storage();
+                        }
+                    }
+                    Some(ToolKind::DnsHosts) => self.refresh_dns_hosts(),
+                    Some(ToolKind::Proxy) => self.refresh_proxy_view(),
+                    Some(ToolKind::State) => {
+                        if self.state_sub == 2 {
+                            self.tools.audit.records = crate::audit::read(500);
+                        } else {
+                            self.refresh_config_view();
+                        }
                     }
                     Some(ToolKind::Vpn) => {
                         self.vpn.rx = None;
@@ -6847,6 +6955,11 @@ impl App {
             ToolKind::DnsHosts => self.refresh_dns_hosts(),
             ToolKind::Proxy => self.refresh_proxy_view(),
             ToolKind::State => {
+                self.config_view.file = if self.state_sub == 1 {
+                    ConfigFile::Manifest
+                } else {
+                    ConfigFile::Config
+                };
                 self.refresh_config_view();
                 self.tools.audit.records = crate::audit::read(500);
             }

@@ -298,7 +298,20 @@ fn ssh_summary() -> Vec<(String, String)> {
         .map(|o| String::from_utf8_lossy(&o.stdout).to_string())
         .unwrap_or_default();
     if text.trim().is_empty() {
-        text = fs::read_to_string("/etc/ssh/sshd_config").unwrap_or_default();
+        let mut files: Vec<std::path::PathBuf> = fs::read_dir("/etc/ssh/sshd_config.d")
+            .map(|rd| {
+                rd.flatten()
+                    .map(|e| e.path())
+                    .filter(|p| p.extension().and_then(|e| e.to_str()) == Some("conf"))
+                    .collect()
+            })
+            .unwrap_or_default();
+        files.sort();
+        for file in files {
+            text.push_str(&fs::read_to_string(file).unwrap_or_default());
+            text.push('\n');
+        }
+        text.push_str(&fs::read_to_string("/etc/ssh/sshd_config").unwrap_or_default());
     }
     let get = |key: &str| -> String {
         text.lines()

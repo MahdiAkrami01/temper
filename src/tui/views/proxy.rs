@@ -2,10 +2,10 @@
 
 use crate::config::is_truthy;
 use crate::tui::app::{App, PROXY_TARGET_KEYS};
-use crate::tui::hitmap::ScrollArea;
+use crate::tui::hitmap::{HitAction, ScrollArea};
 use crate::tui::theme;
 use crate::tui::widgets::{padded_inner, value_lines};
-use ratatui::layout::Rect;
+use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Paragraph};
 use ratatui::Frame;
@@ -21,6 +21,7 @@ pub fn render(frame: &mut Frame, area: Rect, app: &mut App) {
     if inner.height == 0 || inner.width == 0 {
         return;
     }
+    let chunks = Layout::vertical([Constraint::Min(0), Constraint::Length(1)]).split(inner);
     let width = inner.width as usize;
     let on = is_truthy(&app.settings.proxy_enabled);
     let mut lines: Vec<Line> = Vec::new();
@@ -46,12 +47,18 @@ pub fn render(frame: &mut Frame, area: Rect, app: &mut App) {
     lines.extend(value_lines("no_proxy", &app.settings.no_proxy, width));
     lines.push(Line::from(""));
     lines.push(Line::from(Span::styled("Targets", theme::accent())));
-    for (key, label, _) in PROXY_TARGET_KEYS {
+    for (idx, (key, label, _)) in PROXY_TARGET_KEYS.iter().enumerate() {
         let mark = if is_truthy(app.settings.get(key)) {
             app.glyphs.box_checked()
         } else {
             app.glyphs.box_unchecked()
         };
+        if lines.len() < chunks[0].height as usize {
+            app.hitmap.add(
+                Rect::new(inner.x, inner.y + lines.len() as u16, inner.width, 1),
+                HitAction::ProxyTarget(idx),
+            );
+        }
         lines.push(Line::from(Span::styled(
             format!("{} {}  ({})", mark, label, key),
             theme::base(),
@@ -63,12 +70,7 @@ pub fn render(frame: &mut Frame, area: Rect, app: &mut App) {
             lines.push(Line::from(Span::styled(part, theme::warn())));
         }
     }
-    lines.push(Line::from(""));
-    lines.push(Line::from(Span::styled(
-        "[o] Proxy ON  [f] Proxy OFF  [u] URL  [n] no_proxy  [t] Targets  [s] Scope",
-        theme::accent(),
-    )));
-    let max_scroll = lines.len().saturating_sub(inner.height as usize);
+    let max_scroll = lines.len().saturating_sub(chunks[0].height as usize);
     app.scroll_max.insert(ScrollArea::ToolsBody, max_scroll);
     app.hitmap.add_scroll(inner, ScrollArea::ToolsBody);
     app.proxy_view.scroll = app.proxy_view.scroll.min(max_scroll);
@@ -76,6 +78,30 @@ pub fn render(frame: &mut Frame, area: Rect, app: &mut App) {
         Paragraph::new(lines)
             .style(theme::base())
             .scroll((app.proxy_view.scroll.min(u16::MAX as usize) as u16, 0)),
-        inner,
+        chunks[0],
+    );
+    let bar = "[o] Proxy ON  [f] Proxy OFF  [u] URL  [n] no_proxy  [t] Targets  [s] Scope";
+    let mut x = 0u16;
+    for (label, key) in [
+        ("[o] Proxy ON", "o"),
+        ("[f] Proxy OFF", "f"),
+        ("[u] URL", "u"),
+        ("[n] no_proxy", "n"),
+        ("[t] Targets", "t"),
+        ("[s] Scope", "s"),
+    ] {
+        let w = crate::tui::widgets::display_width(label) as u16;
+        if x + w > chunks[1].width {
+            break;
+        }
+        app.hitmap.add(
+            Rect::new(chunks[1].x + x, chunks[1].y, w, 1),
+            HitAction::FooterKey(key.to_string()),
+        );
+        x += w + 2;
+    }
+    frame.render_widget(
+        Paragraph::new(Line::from(Span::styled(bar, theme::accent()))).style(theme::base()),
+        chunks[1],
     );
 }

@@ -218,7 +218,7 @@ fn ssh_checks(settings: &Settings) -> Vec<AuditCheck> {
             ssh_value_detail("PasswordAuthentication", "")
         } else {
             format!(
-                "PasswordAuthentication is '{}{}'",
+                "PasswordAuthentication is '{}'{}",
                 pw,
                 if pw.eq_ignore_ascii_case("yes") {
                     " (prefer key-only auth)"

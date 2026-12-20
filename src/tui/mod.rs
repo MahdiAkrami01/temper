@@ -93,7 +93,7 @@ fn draw(frame: &mut ratatui::Frame, app: &mut App) {
     } else if area.width < 72 {
         0
     } else {
-        30
+        24
     };
     let body = if sidebar_width == 0 {
         Layout::horizontal([Constraint::Min(0)]).split(chunks[1])

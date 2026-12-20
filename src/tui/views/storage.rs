@@ -12,7 +12,7 @@ use std::process::Command;
 
 /// Collect disk and swap facts off the UI thread.
 pub fn collect_storage() -> (Vec<String>, Vec<String>) {
-    let mut disks = Vec::new();
+    let mut disks = vec!["Physical disks".to_string()];
     let info = crate::vpsinfo::collect();
     for disk in &info.disks {
         disks.push(format!(
@@ -23,11 +23,13 @@ pub fn collect_storage() -> (Vec<String>, Vec<String>) {
             if disk.rotational { "HDD" } else { "SSD" }
         ));
     }
+    disks.push("Mounted filesystems".to_string());
     if let Ok(out) = Command::new("df").arg("-PTh").output() {
         for line in String::from_utf8_lossy(&out.stdout).lines().skip(1) {
             disks.push(line.to_string());
         }
     }
+    disks.push("Inode usage".to_string());
     if let Ok(out) = Command::new("df").arg("-PTi").output() {
         for row in crate::triage::parse_df_inodes(&String::from_utf8_lossy(&out.stdout)) {
             disks.push(format!(
@@ -36,15 +38,17 @@ pub fn collect_storage() -> (Vec<String>, Vec<String>) {
             ));
         }
     }
-    let mut swap = Vec::new();
+    let mut swap = vec!["Memory & Swap".to_string()];
     let live = crate::sys::metrics::snapshot();
     swap.push(live.ram_title());
     swap.push(live.swap_title());
+    swap.push("Active swap devices".to_string());
     if let Ok(text) = std::fs::read_to_string("/proc/swaps") {
         for line in text.lines() {
             swap.push(line.to_string());
         }
     }
+    swap.push("ZRAM & kernel".to_string());
     if let Ok(out) = Command::new("zramctl")
         .args(["--noheadings", "--output", "NAME,ALGORITHM,DISKSIZE"])
         .output()
@@ -95,8 +99,21 @@ pub fn render(frame: &mut Frame, area: Rect, app: &mut App) {
         )));
     }
     for raw in lines_src {
+        let style = if matches!(
+            raw.as_str(),
+            "Physical disks"
+                | "Mounted filesystems"
+                | "Inode usage"
+                | "Memory & Swap"
+                | "Active swap devices"
+                | "ZRAM & kernel"
+        ) {
+            theme::accent()
+        } else {
+            theme::base()
+        };
         for part in wrap_text(raw, inner.width as usize) {
-            lines.push(Line::from(Span::styled(part, theme::base())));
+            lines.push(Line::from(Span::styled(part, style)));
         }
     }
     let max_scroll = lines.len().saturating_sub(inner.height as usize);
