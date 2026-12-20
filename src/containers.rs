@@ -1,0 +1,446 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+//! Container discovery, lifecycle actions and runtime diagnostics for both
+//! Docker and Podman. Every subprocess runs on a worker thread and every
+//! action honours `--dry-run` and lands in the audit trail.
+
+use crate::audit;
+use crate::sys::cmd::have;
+use crate::sys::Ctx;
+use anyhow::Result;
+use serde_json::Value;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+/// `ps --format` template shared by Docker and Podman.
+pub const PS_FORMAT: &str = "{{.ID}}\t{{.Names}}\t{{.Image}}\t{{.State}}\t{{.Status}}\t{{.Ports}}";
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ContainerRow {
+    pub runtime: String,
+    pub id: String,
+    pub name: String,
+    pub image: String,
+    pub state: String,
+    pub status: String,
+    pub ports: String,
+}
+
+impl ContainerRow {
+    pub fn short_id(&self) -> &str {
+        let mut end = self.id.len().min(12);
+        while end > 0 && !self.id.is_char_boundary(end) {
+            end -= 1;
+        }
+        &self.id[..end]
+    }
+
+    pub fn is_running(&self) -> bool {
+        self.state.eq_ignore_ascii_case("running")
+    }
+}
+
+/// Parse one runtime's `ps -a --format` output. Columns are tab separated;
+/// the ports column may itself contain spaces (and is kept whole).
+pub fn parse_ps_output(runtime: &str, text: &str) -> Vec<ContainerRow> {
+    let mut rows = Vec::new();
+    for line in text.lines() {
+        let line = line.trim_end_matches('\r');
+        if line.trim().is_empty() {
+            continue;
+        }
+        let parts: Vec<&str> = line.splitn(6, '\t').collect();
+        if parts.len() < 6 {
+            continue;
+        }
+        rows.push(ContainerRow {
+            runtime: runtime.to_string(),
+            id: parts[0].trim().to_string(),
+            name: parts[1].trim().to_string(),
+            image: parts[2].trim().to_string(),
+            state: parts[3].trim().to_string(),
+            status: parts[4].trim().to_string(),
+            ports: parts[5].trim().to_string(),
+        });
+    }
+    rows
+}
+
+fn is_root() -> bool {
+    unsafe { libc::geteuid() == 0 }
+}
+
+/// Base argv for a runtime. Rootless Podman belongs to the admin user, so
+/// when temper runs as root it drops to that account for every command.
+pub fn runtime_argv(runtime: &str, admin_user: &str) -> Vec<String> {
+    let user = admin_user.trim();
+    if runtime == "podman" && !user.is_empty() && is_root() && have("runuser") {
+        vec![
+            "runuser".into(),
+            "-u".into(),
+            user.to_string(),
+            "--".into(),
+            "podman".into(),
+        ]
+    } else {
+        vec![runtime.to_string()]
+    }
+}
+
+fn runtime_command(runtime: &str, admin_user: &str) -> Command {
+    let argv = runtime_argv(runtime, admin_user);
+    let mut cmd = Command::new(&argv[0]);
+    cmd.args(&argv[1..]);
+    cmd
+}
+
+/// Query every installed runtime. Runs subprocesses: call it on a worker.
+pub fn collect_containers(admin_user: &str) -> Vec<ContainerRow> {
+    let mut rows = Vec::new();
+    for runtime in ["docker", "podman"] {
+        if !have(runtime) {
+            continue;
+        }
+        let out = runtime_command(runtime, admin_user)
+            .args(["ps", "-a", "--format", PS_FORMAT])
+            .output();
+        if let Ok(out) = out {
+            if out.status.success() {
+                rows.extend(parse_ps_output(
+                    runtime,
+                    &String::from_utf8_lossy(&out.stdout),
+                ));
+            }
+        }
+    }
+    rows.sort_by(|a, b| a.runtime.cmp(&b.runtime).then(a.name.cmp(&b.name)));
+    rows
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ContainerAction {
+    Start,
+    Stop,
+    Restart,
+}
+
+impl ContainerAction {
+    pub fn label(self) -> &'static str {
+        match self {
+            ContainerAction::Start => "Start",
+            ContainerAction::Stop => "Stop",
+            ContainerAction::Restart => "Restart",
+        }
+    }
+
+    pub fn verb(self) -> &'static str {
+        match self {
+            ContainerAction::Start => "start",
+            ContainerAction::Stop => "stop",
+            ContainerAction::Restart => "restart",
+        }
+    }
+}
+
+fn record(action: &str, row: &ContainerRow, result: &Result<()>) -> Result<()> {
+    audit::append(
+        "containers",
+        action,
+        format!("{} ({})", row.name, row.short_id()),
+        result.is_ok(),
+        result
+            .as_ref()
+            .err()
+            .map(|e| e.to_string())
+            .unwrap_or_else(|| "ok".into()),
+    );
+    match result {
+        Ok(()) => Ok(()),
+        Err(e) => Err(anyhow::anyhow!(e.to_string())),
+    }
+}
+
+pub fn run_action(
+    ctx: &mut Ctx,
+    row: &ContainerRow,
+    action: ContainerAction,
+    admin_user: &str,
+) -> Result<String> {
+    let mut argv = runtime_argv(&row.runtime, admin_user);
+    argv.push(action.verb().to_string());
+    argv.push(row.id.clone());
+    let result = ctx
+        .run_cmd(&format!("{} container {}", action.label(), row.name), &argv)
+        .map_err(|e| anyhow::anyhow!(e.to_string()));
+    record(action.verb(), row, &result)?;
+    Ok(format!("{}: {} ok", row.name, action.label()))
+}
+
+pub fn capture_logs(ctx: &mut Ctx, row: &ContainerRow, admin_user: &str) -> Result<String> {
+    let mut argv = runtime_argv(&row.runtime, admin_user);
+    argv.extend(["logs".into(), "--tail".into(), "200".into(), row.id.clone()]);
+    if ctx.dry_run {
+        let text = format!("[dry-run] would run {}", argv.join(" "));
+        audit::append("containers", "logs", &row.name, true, "dry-run");
+        return Ok(text);
+    }
+    let out = Command::new(&argv[0]).args(&argv[1..]).output();
+    let result = out.map_err(|e| anyhow::anyhow!("could not read logs: {}", e));
+    let text = match &result {
+        Ok(out) => {
+            let mut text = String::from_utf8_lossy(&out.stdout).to_string();
+            text.push_str(&String::from_utf8_lossy(&out.stderr));
+            if text.trim().is_empty() {
+                "(no container logs)".into()
+            } else {
+                text
+            }
+        }
+        Err(e) => e.to_string(),
+    };
+    record("logs", row, &result.map(|_| ()))?;
+    Ok(text)
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ContainerRuntime {
+    pub name: String,
+    pub installed: bool,
+    pub version: String,
+    pub service: String,
+    pub settings: Vec<(String, String)>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RuntimeSnapshot {
+    pub docker: ContainerRuntime,
+    pub podman: ContainerRuntime,
+    pub compose: Vec<(String, String)>,
+    pub network: Vec<(String, String)>,
+    pub disk: Vec<String>,
+}
+
+fn capture(argv: &[&str]) -> Option<String> {
+    let out = Command::new(argv[0]).args(&argv[1..]).output().ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    (!text.is_empty()).then_some(text)
+}
+
+fn read_trim(path: &Path) -> Option<String> {
+    fs::read_to_string(path)
+        .ok()
+        .map(|t| t.trim().to_string())
+        .filter(|t| !t.is_empty())
+}
+
+fn service_state(unit: &str) -> String {
+    capture(&["systemctl", "is-active", unit]).unwrap_or_else(|| "unknown".into())
+}
+
+fn daemon_json(settings: &mut Vec<(String, String)>, network: &mut Vec<(String, String)>) {
+    let text = fs::read_to_string("/etc/docker/daemon.json").unwrap_or_default();
+    if text.trim().is_empty() {
+        return;
+    }
+    let value: Value = serde_json::from_str(&text).unwrap_or(Value::Null);
+    if let Some(v) = value.get("log-driver").and_then(Value::as_str) {
+        settings.push(("Log driver".into(), v.to_string()));
+    }
+    if let Some(v) = value.get("live-restore") {
+        let on = v.as_bool().unwrap_or_else(|| v.as_str() == Some("true"));
+        settings.push(("Live restore".into(), if on { "on" } else { "off" }.into()));
+    }
+    if let Some(Value::Array(mirrors)) = value.get("registry-mirrors") {
+        let list: Vec<String> = mirrors
+            .iter()
+            .filter_map(Value::as_str)
+            .map(str::to_string)
+            .collect();
+        if !list.is_empty() {
+            network.push(("Docker registry mirrors".into(), list.join(", ")));
+        }
+    }
+}
+
+fn containers_conf_value(key: &str) -> Option<String> {
+    let mut paths: Vec<PathBuf> = vec![PathBuf::from("/etc/containers/containers.conf")];
+    if let Some(home) = std::env::var_os("HOME") {
+        paths.push(
+            PathBuf::from(home)
+                .join(".config")
+                .join("containers")
+                .join("containers.conf"),
+        );
+    }
+    for path in paths {
+        let Ok(text) = fs::read_to_string(&path) else {
+            continue;
+        };
+        for line in text.lines() {
+            let line = line.split('#').next().unwrap_or("").trim();
+            if let Some((k, v)) = line.split_once('=') {
+                if k.trim() == key {
+                    let v = v.trim().trim_matches('"').to_string();
+                    if !v.is_empty() {
+                        return Some(v);
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+fn registry_mirrors() -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let mut paths: Vec<PathBuf> = Vec::new();
+    if let Ok(entries) = fs::read_dir("/etc/containers/registries.conf.d") {
+        let mut files: Vec<PathBuf> = entries
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| p.extension().map(|x| x == "conf").unwrap_or(false))
+            .collect();
+        files.sort();
+        paths.extend(files);
+    }
+    paths.push(PathBuf::from("/etc/containers/registries.conf"));
+    for path in paths {
+        let Ok(text) = fs::read_to_string(&path) else {
+            continue;
+        };
+        for line in text.lines() {
+            let line = line.split('#').next().unwrap_or("").trim();
+            if line.is_empty() {
+                continue;
+            }
+            if line.contains("mirror") || line.starts_with("prefix") {
+                let entry = line.to_string();
+                if !out.contains(&entry) {
+                    out.push(entry);
+                }
+            }
+        }
+    }
+    out
+}
+
+fn normalize_df(text: &str) -> Vec<String> {
+    text.lines()
+        .map(|line| line.replace('\t', "  ").trim_end().to_string())
+        .filter(|line| !line.trim().is_empty())
+        .collect()
+}
+
+/// Read runtime versions, service state, networking knobs and disk usage.
+/// Runs subprocesses: call it on a worker thread.
+pub fn collect_runtime(admin_user: &str) -> RuntimeSnapshot {
+    let mut snap = RuntimeSnapshot::default();
+    let mut network: Vec<(String, String)> = Vec::new();
+
+    let mut docker = ContainerRuntime {
+        name: "Docker".into(),
+        installed: have("docker"),
+        ..ContainerRuntime::default()
+    };
+    if docker.installed {
+        docker.version = capture(&["docker", "--version"]).unwrap_or_default();
+        docker.service = service_state("docker");
+        daemon_json(&mut docker.settings, &mut network);
+        snap.compose.push((
+            "docker compose".into(),
+            capture(&["docker", "compose", "version"]).unwrap_or_else(|| "not available".into()),
+        ));
+        if let Some(df) = capture(&["docker", "system", "df"]) {
+            snap.disk.extend(normalize_df(&df));
+        }
+    }
+    snap.docker = docker;
+
+    let mut podman = ContainerRuntime {
+        name: "Podman".into(),
+        installed: have("podman"),
+        ..ContainerRuntime::default()
+    };
+    if podman.installed {
+        let argv = runtime_argv("podman", admin_user);
+        let refs: Vec<&str> = argv.iter().map(String::as_str).collect();
+        let mut version_argv = refs.clone();
+        version_argv.push("--version");
+        podman.version = capture(&version_argv).unwrap_or_default();
+        podman.service = service_state("podman.socket");
+        podman.settings.push((
+            "Rootless port forwarder".into(),
+            containers_conf_value("rootless_port_forwarder").unwrap_or_else(|| "default".into()),
+        ));
+        podman.settings.push((
+            "Unprivileged ports start".into(),
+            read_trim(Path::new("/proc/sys/net/ipv4/ip_unprivileged_port_start"))
+                .unwrap_or_else(|| "unknown".into()),
+        ));
+        snap.compose.push((
+            "podman compose".into(),
+            capture(&["podman", "compose", "version"]).unwrap_or_else(|| "not available".into()),
+        ));
+        if let Some(df) = capture(&["podman", "system", "df"]) {
+            snap.disk.extend(normalize_df(&df));
+        }
+    }
+    snap.podman = podman;
+
+    for mirror in registry_mirrors() {
+        network.push(("Podman registry".into(), mirror));
+    }
+    snap.network = network;
+    snap
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const DOCKER_PS: &str = "3f4a1b2c9d8e\tweb-nginx\tnginx:1.27\trunning\tUp 2 hours (healthy)\t0.0.0.0:80->80/tcp, [::]:443->443/tcp\n\
+9a8b7c6d5e4f\tworker\tghcr.io/acme/worker:2.1\texited\tExited (1) 3 hours ago\t\n";
+
+    const PODMAN_PS: &str = "c0ffee123456\tlocal-db\tpostgres:16\tUp 5 minutes\tUp 5 minutes\t127.0.0.1:5432->5432/tcp\n";
+
+    #[test]
+    fn docker_ps_lines_parse_with_ports_and_states() {
+        let rows = parse_ps_output("docker", DOCKER_PS);
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].runtime, "docker");
+        assert_eq!(rows[0].name, "web-nginx");
+        assert_eq!(rows[0].image, "nginx:1.27");
+        assert!(rows[0].is_running());
+        assert!(rows[0].ports.contains("443->443/tcp"));
+        assert_eq!(rows[0].short_id(), "3f4a1b2c9d8e");
+        assert_eq!(rows[1].state, "exited");
+        assert_eq!(rows[1].status, "Exited (1) 3 hours ago");
+        assert!(!rows[1].is_running());
+        assert!(rows[1].ports.is_empty());
+    }
+
+    #[test]
+    fn podman_ps_lines_parse_and_malformed_rows_are_skipped() {
+        let rows = parse_ps_output("podman", PODMAN_PS);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].runtime, "podman");
+        assert_eq!(rows[0].name, "local-db");
+        assert_eq!(rows[0].ports, "127.0.0.1:5432->5432/tcp");
+        assert!(parse_ps_output("podman", "not\tenough\tcolumns\n").is_empty());
+        assert!(parse_ps_output("docker", "\n  \n").is_empty());
+    }
+
+    #[test]
+    fn system_df_is_normalized_without_tabs() {
+        let raw = "TYPE            TOTAL     ACTIVE    SIZE      RECLAIMABLE\nImages          12        4         1.2GB     800MB\n";
+        let lines = normalize_df(raw);
+        assert_eq!(lines.len(), 2);
+        assert!(lines.iter().all(|l| !l.contains('\t')));
+        assert!(lines[1].starts_with("Images"));
+        assert!(lines[1].contains("1.2GB"));
+    }
+}

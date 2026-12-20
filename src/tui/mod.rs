@@ -246,6 +246,19 @@ mod tests {
             .collect()
     }
 
+    fn frame_lines(app: &mut App, width: u16, height: u16) -> Vec<String> {
+        let backend = ratatui::backend::TestBackend::new(width, height);
+        let mut terminal = ratatui::Terminal::new(backend).unwrap();
+        terminal.draw(|f| draw(f, app)).unwrap();
+        terminal
+            .backend()
+            .buffer()
+            .content()
+            .chunks(width as usize)
+            .map(|row| row.iter().map(|c| c.symbol()).collect())
+            .collect()
+    }
+
     #[test]
     fn users_logs_and_sync_render_cleanly() {
         let mut app = test_app();
@@ -1065,5 +1078,123 @@ mod tests {
         app.dns_hosts.loaded_resolv = app.dns_hosts.resolv.clone();
         let text = frame_text(&mut app, 110, 30);
         assert!(!text.contains("● unsaved changes"), "{text}");
+    }
+
+    #[test]
+    fn fail2ban_and_containers_render_without_ellipsis() {
+        let mut app = test_app();
+        app.switch_section(app::Section::Fail2ban);
+        app.fail2ban.snapshot = Some(crate::fail2ban::Fail2banSnapshot {
+            installed: true,
+            active: true,
+            jails: vec![crate::fail2ban::JailStatus {
+                name: "sshd".into(),
+                currently_failed: 3,
+                total_failed: 9,
+                currently_banned: 1,
+                total_banned: 4,
+                banned_ips: vec!["203.0.113.9".into()],
+            }],
+        });
+        let text = frame_text(&mut app, 110, 30);
+        assert!(text.contains("Jails (1)"), "{text}");
+        assert!(text.contains("sshd"), "{text}");
+        assert!(text.contains("203.0.113.9"), "{text}");
+        assert!(text.contains("[b] Ban IP"), "{text}");
+        assert!(!text.contains('…'), "{text}");
+
+        app.handle_key(crossterm::event::KeyEvent::new(
+            crossterm::event::KeyCode::Char('b'),
+            crossterm::event::KeyModifiers::NONE,
+        ));
+        match &app.overlay {
+            Some(app::Overlay::Input(modal)) => {
+                assert!(modal.key.starts_with("fail2ban-ban:"));
+            }
+            other => panic!("ban modal not opened: {other:?}"),
+        }
+        app.overlay = None;
+
+        app.switch_section(app::Section::Containers);
+        app.containers.rows = vec![crate::containers::ContainerRow {
+            runtime: "docker".into(),
+            id: "3f4a1b2c9d8e".into(),
+            name: "web-nginx".into(),
+            image: "nginx:1.27".into(),
+            state: "running".into(),
+            status: "Up 2 hours".into(),
+            ports: "0.0.0.0:80->80/tcp".into(),
+        }];
+        for sub in 0..3 {
+            app.set_active_sub(sub);
+            if sub == 2 {
+                app.containers.runtime = Some(crate::containers::RuntimeSnapshot {
+                    docker: crate::containers::ContainerRuntime {
+                        name: "Docker".into(),
+                        installed: true,
+                        version: "Docker version 27.3.1".into(),
+                        service: "active".into(),
+                        settings: vec![("Log driver".into(), "json-file".into())],
+                    },
+                    podman: crate::containers::ContainerRuntime {
+                        name: "Podman".into(),
+                        ..Default::default()
+                    },
+                    compose: vec![("docker compose".into(), "2.29.7".into())],
+                    network: vec![(
+                        "Docker registry mirrors".into(),
+                        "https://mirror.example.com".into(),
+                    )],
+                    disk: vec!["Images  12  4  1.2GB  800MB".into()],
+                });
+            }
+            let text = frame_text(&mut app, 110, 30);
+            assert!(!text.contains('…'), "sub {}: {}", sub, text);
+        }
+        app.set_active_sub(1);
+        let text = frame_text(&mut app, 110, 30);
+        assert!(text.contains("web-nginx"), "{text}");
+        assert!(text.contains("[R] Restart"), "{text}");
+        // `s` on a running container asks before stopping it.
+        app.handle_key(crossterm::event::KeyEvent::new(
+            crossterm::event::KeyCode::Char('s'),
+            crossterm::event::KeyModifiers::NONE,
+        ));
+        match &app.overlay {
+            Some(app::Overlay::Confirm(modal)) => {
+                assert!(matches!(
+                    modal.action,
+                    app::ConfirmAction::ContainerStop { .. }
+                ));
+            }
+            other => panic!("stop confirmation not opened: {other:?}"),
+        }
+        app.overlay = None;
+
+        // The active sub-tab round-trips through the persisted UI state.
+        let mut restored = test_app();
+        restored.restore_ui_state(&crate::uistate::UiState {
+            section: "containers".into(),
+            sub: 2,
+            sidebar_collapsed: false,
+        });
+        assert_eq!(restored.section, app::Section::Containers);
+        assert_eq!(restored.containers_sub, 2);
+    }
+
+    #[test]
+    fn revert_action_bar_sits_inside_the_border_without_space_toggle() {
+        let mut app = test_app();
+        app.switch_section(app::Section::Revert);
+        let rows = frame_lines(&mut app, 110, 30);
+        let bar = rows
+            .iter()
+            .find(|row| row.contains("[r] Revert"))
+            .unwrap_or_else(|| panic!("no revert action bar in {:?}", rows));
+        assert!(bar.contains("[u] Uninstall"), "{bar}");
+        assert!(bar.contains("[p] Purge packages"), "{bar}");
+        assert!(!bar.contains("[Space] Toggle"), "{bar}");
+        assert!(bar.starts_with('│'), "action bar outside the frame: {bar}");
+        assert!(bar.ends_with('│'), "action bar outside the frame: {bar}");
     }
 }

@@ -90,9 +90,10 @@ shows CPU/RAM/Disk meters, load, network rates and `OS • hostname` right-align
 Sidebar groups:
 
 - `MONITOR`: Dashboard, Diagnostics (Health | Triage | Hardware), Processes, Logs
-- `SYSTEM`: Host, Storage (Disks | Swap | Cleanup), Services, Cron, Containers
+- `SYSTEM`: Host, Storage (Disks | Swap | Cleanup), Services, Cron,
+  Containers (Stacks | Containers | Runtime)
 - `NETWORK`: Interfaces, Ports (Listening | Connections), DNS & Hosts, Proxy, VPN
-- `SECURITY`: Firewall, SSH, Users, Certs, Audit
+- `SECURITY`: Firewall, Fail2ban, SSH, Users, Certs, Audit
 - `TEMPER`: Setup, Presets, Revert, State (Config | Manifest | Activity)
 
 Global keys:
@@ -126,9 +127,16 @@ Views:
   `e` enables or disables, `R` restarts, `n` opens the new-service wizard
   (name, description, ExecStart, working directory, user, restart policy,
   environment file, enable-now, live unit preview) and `r` refreshes.
-- `Compose Stacks`: two panes; `Tab`/`←`/`→` switch, `↑/↓` select,
-  `Enter` runs the highlighted action (`up`, `stop`, `restart`, `pull`,
-  `down` without volumes, logs or `.env` editing), `r` rediscovers.
+- `Containers`: `Stacks | Containers | Runtime` sub-tabs switched with
+  `←/→` or `Tab`. `Stacks` is the two-pane compose manager: `Tab`/`←`/`→`
+  switch, `↑/↓` select, `Enter` runs the highlighted action (`up`, `stop`,
+  `restart`, `pull`, `down` without volumes, logs or `.env` editing), `r`
+  rediscovers. `Containers` lists every Docker and Podman container with
+  state colors; `↑/↓` select, `s` starts or stops (stop is confirmed and
+  never removes volumes), `R` restarts, `l` opens the log drawer
+  (`logs --tail 200`) and `r` refreshes. `Runtime` reads Docker/Podman
+  versions, service state, daemon and registry configuration, Compose
+  binaries and `system df` disk usage.
 - `DNS & Hosts`: two sub-tabs (`DNS | Hosts`) switched with `←/→` or `Tab`,
   each with a pinned action bar and clamped wheel scrolling. The `DNS` tab
   shows live `resolvectl status`/`statistics` (backend, upstreams, per-link
@@ -149,6 +157,11 @@ Views:
   ping and `g` restarts the container port guard in the Firewall view, `r`
   refreshes. Firewall rules show a `USED` badge with the owning
   process/container or `Unused`.
+- `Fail2ban`: two panes (`Jails | Banned IPs`) switched with `←/→`/`Tab`;
+  `↑/↓` select, `b` bans a new IP in the selected jail (input modal, guarded
+  against loopback and the active SSH client), `u` unbans the selected IP
+  after confirmation, `r` refreshes. Every action honors `--dry-run` and is
+  recorded in the audit trail.
 - `Ports`: `Listening | Connections` sub-tabs showing `PORT PROTO BIND PROCESS
   CONTAINER FIREWALL`; `a` allows, `x` blocks/removes and `k` kills (all
   guarded).
@@ -168,9 +181,8 @@ Views:
 - `VPN`: WireGuard interfaces and peers (handshake age, transfer),
   tunnel interfaces (including custom names with `tun_flags`) and VPN services;
   `↑/↓`/`PgUp`/`PgDn` scroll, `r` refreshes.
-- `Revert`: `Space` toggles the module or package-purge option,
-  `p` toggles package purge, `r` reviews the revert plan, `u` starts a full
-  uninstall.
+- `Revert`: `p` toggles package purge, `r` reviews the revert plan, `u`
+  starts a full uninstall.
 - `Presets`: `n` edits the preset name, `1`/`2`/`3` or `f` switch
   JSON / curl+env / curl+base64, `t` opts into secrets, `c` copies via OSC 52,
   `w` saves a file and `p` imports (with a diff preview before applying).

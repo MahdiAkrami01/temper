@@ -5,6 +5,7 @@ mod b64;
 mod cleanup;
 mod cli;
 mod config;
+mod containers;
 mod cronjobs;
 mod dns;
 mod fail2ban;

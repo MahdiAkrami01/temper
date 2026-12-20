@@ -1,9 +1,16 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 #![allow(dead_code)]
 
-//! Safe edits of fail2ban configuration files. The only rule that matters:
-//! updating `bantime` must never clobber `bantime.increment`, `bantime.factor`
-//! or any other dotted sibling key.
+//! Safe edits of fail2ban configuration files, live jail inspection and
+//! guarded ban/unban actions. The only rule that matters: updating `bantime`
+//! must never clobber `bantime.increment`, `bantime.factor` or any other
+//! dotted sibling key.
+
+use crate::audit;
+use crate::sys::cmd::have;
+use crate::sys::{current_ssh_client_ip, Ctx};
+use anyhow::{anyhow, Result};
+use std::process::Command;
 
 fn is_section(line: &str) -> bool {
     let t = line.trim();
@@ -71,6 +78,172 @@ pub fn candidate_files() -> [&'static str; 3] {
     ]
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct JailStatus {
+    pub name: String,
+    pub currently_failed: usize,
+    pub total_failed: usize,
+    pub currently_banned: usize,
+    pub total_banned: usize,
+    pub banned_ips: Vec<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Fail2banSnapshot {
+    pub installed: bool,
+    pub active: bool,
+    pub jails: Vec<JailStatus>,
+}
+
+/// Parse the jail names out of `fail2ban-client status`:
+/// `|- Jail list:\tsshd, nginx-http-auth`.
+pub fn parse_jail_list(text: &str) -> Vec<String> {
+    for line in text.lines() {
+        if let Some((_, value)) = line.split_once("Jail list:") {
+            return value
+                .split(',')
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .collect();
+        }
+    }
+    Vec::new()
+}
+
+fn number(value: &str) -> usize {
+    value.trim().parse::<usize>().unwrap_or(0)
+}
+
+/// Parse one `fail2ban-client status <jail>` block, tolerating the `|-` / `` `- ``
+/// tree prefixes fail2ban prints.
+pub fn parse_jail_status(text: &str) -> JailStatus {
+    let mut jail = JailStatus::default();
+    for raw in text.lines() {
+        let line = raw.trim_start_matches(['|', '`', '-', '+', ' ']);
+        let Some((key, value)) = line.split_once(':') else {
+            continue;
+        };
+        let value = value.trim();
+        match key.trim() {
+            "Status for the jail" => jail.name = value.to_string(),
+            "Currently failed" => jail.currently_failed = number(value),
+            "Total failed" => jail.total_failed = number(value),
+            "Currently banned" => jail.currently_banned = number(value),
+            "Total banned" => jail.total_banned = number(value),
+            "Banned IP list" => {
+                jail.banned_ips = value
+                    .split_whitespace()
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+                    .collect();
+            }
+            _ => {}
+        }
+    }
+    jail
+}
+
+fn capture(program: &str, args: &[&str]) -> Option<String> {
+    let out = Command::new(program).args(args).output().ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    Some(String::from_utf8_lossy(&out.stdout).to_string())
+}
+
+/// Inspect fail2ban from disk-free sources only (client + systemd). Runs
+/// subprocesses: call it on a worker thread.
+pub fn collect() -> Fail2banSnapshot {
+    if !have("fail2ban-client") {
+        return Fail2banSnapshot::default();
+    }
+    let active = capture("systemctl", &["is-active", "fail2ban"])
+        .map(|s| s.trim() == "active")
+        .unwrap_or(false);
+    let mut snapshot = Fail2banSnapshot {
+        installed: true,
+        active,
+        jails: Vec::new(),
+    };
+    if !active {
+        return snapshot;
+    }
+    let listing = capture("fail2ban-client", &["status"]).unwrap_or_default();
+    for name in parse_jail_list(&listing) {
+        let status = capture("fail2ban-client", &["status", &name]).unwrap_or_default();
+        let mut jail = parse_jail_status(&status);
+        if jail.name.is_empty() {
+            jail.name = name;
+        }
+        snapshot.jails.push(jail);
+    }
+    snapshot.jails.sort_by(|a, b| a.name.cmp(&b.name));
+    snapshot
+}
+
+fn valid_jail(jail: &str) -> Result<&str> {
+    let jail = jail.trim();
+    if jail.is_empty() {
+        return Err(anyhow!("no fail2ban jail selected"));
+    }
+    if jail.chars().any(|c| c.is_whitespace() || c == '-') {
+        return Err(anyhow!("invalid fail2ban jail name: {}", jail));
+    }
+    Ok(jail)
+}
+
+fn record(action: &str, jail: &str, ip: &str, result: &Result<()>) {
+    audit::append(
+        "fail2ban",
+        action,
+        format!("{}:{}", jail, ip),
+        result.is_ok(),
+        result
+            .as_ref()
+            .err()
+            .map(|e| e.to_string())
+            .unwrap_or_else(|| "ok".into()),
+    );
+}
+
+fn ban_checked(ctx: &mut Ctx, jail: &str, ip: &str, client_ip: Option<&str>) -> Result<()> {
+    let jail = valid_jail(jail)?;
+    let ip = ip.trim();
+    crate::firewall::guard_ban(ip, client_ip)?;
+    let result = ctx
+        .run_cmd(
+            &format!("Ban {} in fail2ban jail {}", ip, jail),
+            &["fail2ban-client", "set", jail, "banip", ip],
+        )
+        .map_err(|e| anyhow!(e.to_string()));
+    record("ban", jail, ip, &result);
+    result
+}
+
+/// Ban an address in one jail. The anti-lockout guard refuses invalid and
+/// loopback addresses and the current SSH client.
+pub fn ban_ip(ctx: &mut Ctx, jail: &str, ip: &str) -> Result<()> {
+    let client = current_ssh_client_ip();
+    ban_checked(ctx, jail, ip, client.as_deref())
+}
+
+pub fn unban_ip(ctx: &mut Ctx, jail: &str, ip: &str) -> Result<()> {
+    let jail = valid_jail(jail)?;
+    let ip = ip.trim();
+    if ip.is_empty() {
+        return Err(anyhow!("no IP address selected"));
+    }
+    let result = ctx
+        .run_cmd(
+            &format!("Unban {} in fail2ban jail {}", ip, jail),
+            &["fail2ban-client", "set", jail, "unbanip", ip],
+        )
+        .map_err(|e| anyhow!(e.to_string()));
+    record("unban", jail, ip, &result);
+    result
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -103,5 +276,53 @@ mod tests {
         assert!(out.contains("[DEFAULT]\nbantime = 1h\nmaxretry = 5"));
         assert_eq!(set_bantime("", "1h"), "bantime = 1h\n");
         assert_eq!(current_bantime("no key here"), None);
+    }
+
+    #[test]
+    fn jail_list_is_parsed_from_client_status() {
+        let text = "Status\n|- Number of jail:\t2\n`- Jail list:\tsshd, nginx-http-auth\n";
+        assert_eq!(
+            parse_jail_list(text),
+            vec!["sshd".to_string(), "nginx-http-auth".to_string()]
+        );
+        assert!(parse_jail_list("no jails here").is_empty());
+        assert!(parse_jail_list("`- Jail list:\t\n").is_empty());
+    }
+
+    #[test]
+    fn jail_status_is_parsed_with_tree_prefixes() {
+        let text = "Status for the jail: sshd\n\
+|- Filter\n\
+|  |- Currently failed:\t5\n\
+|  |- Total failed:\t42\n\
+|  `- Journal matches:\t_SYSTEMD_UNIT=sshd.service\n\
+`- Actions\n\
+   |- Currently banned:\t2\n\
+   |- Total banned:\t7\n\
+   `- Banned IP list:\t203.0.113.5 2001:db8::1\n";
+        let jail = parse_jail_status(text);
+        assert_eq!(jail.name, "sshd");
+        assert_eq!(jail.currently_failed, 5);
+        assert_eq!(jail.total_failed, 42);
+        assert_eq!(jail.currently_banned, 2);
+        assert_eq!(jail.total_banned, 7);
+        assert_eq!(jail.banned_ips, vec!["203.0.113.5", "2001:db8::1"]);
+        // Missing counters degrade to zero instead of panicking.
+        let empty = parse_jail_status("Status for the jail: x");
+        assert_eq!(empty.name, "x");
+        assert_eq!(empty.total_banned, 0);
+        assert!(empty.banned_ips.is_empty());
+    }
+
+    #[test]
+    fn ban_refuses_loopback_and_the_active_ssh_client() {
+        let mut ctx = Ctx::new(crate::config::Settings::default(), false, true, false);
+        assert!(ban_ip(&mut ctx, "sshd", "127.0.0.1").is_err());
+        assert!(ban_ip(&mut ctx, "sshd", "not-an-ip").is_err());
+        assert!(ban_checked(&mut ctx, "sshd", "203.0.113.9", Some("203.0.113.9")).is_err());
+        assert!(ban_ip(&mut ctx, "", "203.0.113.9").is_err());
+        // Dry-run with a safe address records the intent without touching the system.
+        assert!(ban_checked(&mut ctx, "sshd", "203.0.113.9", None).is_ok());
+        assert!(unban_ip(&mut ctx, "sshd", "203.0.113.9").is_ok());
     }
 }

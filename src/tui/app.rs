@@ -79,6 +79,7 @@ pub enum Section {
     Proxy,
     Vpn,
     Firewall,
+    Fail2ban,
     Ssh,
     Users,
     Certs,
@@ -124,6 +125,7 @@ pub const SIDEBAR_GROUPS: &[(&str, &[Section])] = &[
         "SECURITY",
         &[
             Section::Firewall,
+            Section::Fail2ban,
             Section::Ssh,
             Section::Users,
             Section::Certs,
@@ -168,6 +170,7 @@ impl Section {
             Section::Proxy => "proxy",
             Section::Vpn => "vpn",
             Section::Firewall => "firewall",
+            Section::Fail2ban => "fail2ban",
             Section::Ssh => "ssh",
             Section::Users => "users",
             Section::Certs => "certs",
@@ -185,7 +188,7 @@ impl Section {
     }
 
     #[allow(dead_code)]
-    pub const ALL: [Section; 24] = [
+    pub const ALL: [Section; 25] = [
         Section::Dashboard,
         Section::Diagnostics,
         Section::Processes,
@@ -201,6 +204,7 @@ impl Section {
         Section::Proxy,
         Section::Vpn,
         Section::Firewall,
+        Section::Fail2ban,
         Section::Ssh,
         Section::Users,
         Section::Certs,
@@ -229,6 +233,7 @@ impl Section {
             Section::Proxy => "Proxy",
             Section::Vpn => "VPN",
             Section::Firewall => "Firewall",
+            Section::Fail2ban => "Fail2ban",
             Section::Ssh => "SSH",
             Section::Users => "Users",
             Section::Certs => "Certs",
@@ -284,6 +289,7 @@ impl Section {
             Section::Proxy => "Px",
             Section::Vpn => "VN",
             Section::Firewall => "Fw",
+            Section::Fail2ban => "Fb",
             Section::Ssh => "SS",
             Section::Users => "Us",
             Section::Certs => "Ce",
@@ -771,6 +777,7 @@ impl Command {
         Command::Section(Section::Proxy),
         Command::Section(Section::Vpn),
         Command::Section(Section::Firewall),
+        Command::Section(Section::Fail2ban),
         Command::Section(Section::Ssh),
         Command::Section(Section::Users),
         Command::Section(Section::Certs),
@@ -869,7 +876,7 @@ impl CommandModal {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ConfirmAction {
     ResetModule,
     ResetConfig,
@@ -891,6 +898,8 @@ pub enum ConfirmAction {
     FirewallDeleteRule { idx: usize },
     SecAuditFix { idx: usize },
     HostsDelete { line_idx: usize },
+    Fail2banUnban { jail: String, ip: String },
+    ContainerStop { idx: usize },
 }
 
 #[derive(Debug, Clone)]
@@ -1095,6 +1104,7 @@ pub enum ToolKind {
     Vps,
     Users,
     Stacks,
+    Fail2ban,
     Storage,
     DnsHosts,
     Proxy,
@@ -1172,6 +1182,41 @@ pub struct StacksState {
     pub action_rx: Option<Receiver<Result<String, String>>>,
     pub pending_logs: bool,
     pub last_action: usize,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Fail2banFocus {
+    #[default]
+    Jails,
+    BannedIps,
+}
+
+#[derive(Debug, Default)]
+pub struct Fail2banState {
+    pub snapshot: Option<crate::fail2ban::Fail2banSnapshot>,
+    pub rx: Option<Receiver<crate::fail2ban::Fail2banSnapshot>>,
+    pub selected: usize,
+    pub focus: Fail2banFocus,
+    pub ip_selected: usize,
+    pub detail_scroll: usize,
+    pub message: Option<String>,
+    pub action_rx: Option<Receiver<Result<(), String>>>,
+}
+
+#[derive(Debug, Default)]
+pub struct ContainersState {
+    pub rows: Vec<crate::containers::ContainerRow>,
+    pub rx: Option<Receiver<Vec<crate::containers::ContainerRow>>>,
+    pub selected: usize,
+    pub scroll: usize,
+    pub logs: Option<String>,
+    pub logs_scroll: usize,
+    pub message: Option<String>,
+    pub action_rx: Option<Receiver<Result<String, String>>>,
+    pub pending_logs: bool,
+    pub runtime: Option<crate::containers::RuntimeSnapshot>,
+    pub runtime_rx: Option<Receiver<crate::containers::RuntimeSnapshot>>,
+    pub runtime_scroll: usize,
 }
 
 #[derive(Debug, Default)]
@@ -1560,6 +1605,8 @@ pub struct App {
     pub revert: RevertState,
     pub users: UsersState,
     pub stacks: StacksState,
+    pub fail2ban: Fail2banState,
+    pub containers: ContainersState,
     pub triage: TriageState,
     pub storage: StorageState,
     pub dns_hosts: DnsHostsState,
@@ -1596,6 +1643,7 @@ pub struct App {
     pub ports_sub: usize,
     pub dns_sub: usize,
     pub state_sub: usize,
+    pub containers_sub: usize,
     /// Unit and verb awaiting confirmation before a dangerous service action.
     pending_service: Option<(String, String)>,
 }
@@ -1703,6 +1751,8 @@ impl App {
             revert: RevertState::default(),
             users: UsersState::default(),
             stacks: StacksState::default(),
+            fail2ban: Fail2banState::default(),
+            containers: ContainersState::default(),
             triage: TriageState::default(),
             storage: StorageState::default(),
             dns_hosts: DnsHostsState::default(),
@@ -1738,6 +1788,7 @@ impl App {
             ports_sub: 0,
             dns_sub: 0,
             state_sub: 0,
+            containers_sub: 0,
             pending_service: None,
         };
         if !app.no_state {
@@ -1823,7 +1874,9 @@ impl App {
 
     fn subview_len(&self) -> Option<usize> {
         match self.section {
-            Section::Diagnostics | Section::Storage | Section::State => Some(3),
+            Section::Diagnostics | Section::Storage | Section::State | Section::Containers => {
+                Some(3)
+            }
             Section::Ports | Section::DnsHosts => Some(2),
             _ => None,
         }
@@ -1836,6 +1889,7 @@ impl App {
             Section::Ports => self.ports_sub,
             Section::DnsHosts => self.dns_sub,
             Section::State => self.state_sub,
+            Section::Containers => self.containers_sub,
             _ => 0,
         }
     }
@@ -1892,6 +1946,21 @@ impl App {
                         self.refresh_config_view();
                     }
                     _ => self.tools.audit.records = crate::audit::read(500),
+                }
+            }
+            Section::Containers => {
+                self.containers_sub = idx;
+                match idx {
+                    0 => {
+                        if self.stacks.stacks.is_empty() {
+                            self.refresh_stacks();
+                        }
+                    }
+                    1 => {
+                        self.containers.scroll = 0;
+                        self.refresh_containers();
+                    }
+                    _ => self.refresh_runtime(),
                 }
             }
             _ => {}
@@ -2243,12 +2312,20 @@ impl App {
             Tab::Setup => self.setup.focus == Focus::Modules,
             Tab::Network => !(self.section == Section::Ports && self.ports_sub > 0),
             Tab::Logs => self.logs.focus == LogsFocus::Sources,
-            _ if self.subview_len().is_some() => self.active_sub() == 0,
+            _ if self.subview_len().is_some() => {
+                if self.section == Section::Containers && self.containers_sub == 0 {
+                    self.stacks.focus == StacksFocus::List
+                } else {
+                    self.active_sub() == 0
+                }
+            }
             Tab::Tools => {
                 !((self.tools.active == Some(ToolKind::Users)
                     && self.users.focus == UsersFocus::Details)
                     || (self.tools.active == Some(ToolKind::Stacks)
-                        && self.stacks.focus == StacksFocus::Details))
+                        && self.stacks.focus == StacksFocus::Details)
+                    || (self.tools.active == Some(ToolKind::Fail2ban)
+                        && self.fail2ban.focus == Fail2banFocus::BannedIps))
             }
             _ => true,
         }
@@ -3017,6 +3094,117 @@ impl App {
         }));
     }
 
+    fn admin_user(&self) -> String {
+        if !self.settings.admin_user.trim().is_empty() {
+            self.settings.admin_user.clone()
+        } else {
+            crate::users::current_user()
+        }
+    }
+
+    fn refresh_fail2ban(&mut self) {
+        if self.fail2ban.rx.is_some() {
+            return;
+        }
+        let (tx, rx) = channel::<crate::fail2ban::Fail2banSnapshot>();
+        self.fail2ban.rx = Some(rx);
+        std::thread::spawn(move || {
+            let _ = tx.send(crate::fail2ban::collect());
+        });
+    }
+
+    fn refresh_containers(&mut self) {
+        if self.containers.rx.is_some() {
+            return;
+        }
+        let admin = self.admin_user();
+        let (tx, rx) = channel::<Vec<crate::containers::ContainerRow>>();
+        self.containers.rx = Some(rx);
+        std::thread::spawn(move || {
+            let _ = tx.send(crate::containers::collect_containers(&admin));
+        });
+    }
+
+    fn refresh_runtime(&mut self) {
+        if self.containers.runtime_rx.is_some() {
+            return;
+        }
+        let admin = self.admin_user();
+        let (tx, rx) = channel::<crate::containers::RuntimeSnapshot>();
+        self.containers.runtime_rx = Some(rx);
+        std::thread::spawn(move || {
+            let _ = tx.send(crate::containers::collect_runtime(&admin));
+        });
+    }
+
+    fn selected_jail(&self) -> Option<&crate::fail2ban::JailStatus> {
+        self.fail2ban
+            .snapshot
+            .as_ref()
+            .and_then(|s| s.jails.get(self.fail2ban.selected))
+    }
+
+    fn spawn_fail2ban_action(&mut self, jail: String, ip: String, ban: bool) {
+        if self.fail2ban.action_rx.is_some() {
+            self.fail2ban.message = Some("Another fail2ban action is still running".into());
+            return;
+        }
+        let mut ctx = self.make_action_ctx();
+        let (tx, rx) = channel::<Result<(), String>>();
+        self.fail2ban.action_rx = Some(rx);
+        std::thread::spawn(move || {
+            let res = if ban {
+                crate::fail2ban::ban_ip(&mut ctx, &jail, &ip)
+            } else {
+                crate::fail2ban::unban_ip(&mut ctx, &jail, &ip)
+            }
+            .map_err(|e| e.to_string());
+            let _ = tx.send(res);
+        });
+    }
+
+    fn spawn_container_action(&mut self, action: crate::containers::ContainerAction, idx: usize) {
+        if self.containers.action_rx.is_some() {
+            self.containers.message = Some("Another container action is still running".into());
+            return;
+        }
+        let Some(row) = self.containers.rows.get(idx).cloned() else {
+            return;
+        };
+        let admin = self.admin_user();
+        let mut ctx = self.make_action_ctx();
+        let (tx, rx) = channel::<Result<String, String>>();
+        self.containers.action_rx = Some(rx);
+        self.containers.pending_logs = false;
+        std::thread::spawn(move || {
+            let res = crate::containers::run_action(&mut ctx, &row, action, &admin)
+                .map_err(|e| e.to_string());
+            let _ = tx.send(res);
+        });
+    }
+
+    fn spawn_container_logs(&mut self, idx: usize) {
+        if self.containers.action_rx.is_some() {
+            self.containers.message = Some("Another container action is still running".into());
+            return;
+        }
+        let Some(row) = self.containers.rows.get(idx).cloned() else {
+            return;
+        };
+        let admin = self.admin_user();
+        let mut ctx = self.make_action_ctx();
+        let (tx, rx) = channel::<Result<String, String>>();
+        self.containers.action_rx = Some(rx);
+        self.containers.pending_logs = true;
+        self.containers.logs = None;
+        self.containers.logs_scroll = 0;
+        std::thread::spawn(move || {
+            let res =
+                crate::containers::capture_logs(&mut ctx, &row, &admin).map_err(|e| e.to_string());
+            let _ = tx.send(res);
+        });
+    }
+
     fn key_stacks(&mut self, key: KeyEvent) {
         if self.stacks.stacks.is_empty() {
             if key.code == KeyCode::Char('r') {
@@ -3093,6 +3281,228 @@ impl App {
             }
             5 => self.spawn_stack_action(crate::stacks::StackAction::Logs, idx),
             _ => self.edit_stack_env(),
+        }
+    }
+
+    fn open_fail2ban_ban(&mut self) {
+        let Some(jail) = self.selected_jail().map(|j| j.name.clone()) else {
+            self.fail2ban.message = Some("Select a jail first".into());
+            return;
+        };
+        self.overlay = Some(Overlay::Input(InputModal {
+            title: format!("Ban IP in {}", jail),
+            prompt: "Address to ban in the selected fail2ban jail.".into(),
+            input: TextInput::new(""),
+            masked: false,
+            multiline: false,
+            key: format!("fail2ban-ban:{}", jail),
+            env: None,
+            default: None,
+            hint: Some("Loopback and your own SSH address are refused.".into()),
+        }));
+    }
+
+    fn open_fail2ban_unban(&mut self) {
+        let Some(jail) = self.selected_jail().cloned() else {
+            return;
+        };
+        let Some(ip) = jail.banned_ips.get(self.fail2ban.ip_selected).cloned() else {
+            self.fail2ban.message = Some("No banned IP selected".into());
+            return;
+        };
+        self.overlay = Some(Overlay::Confirm(ConfirmModal {
+            title: format!("Unban {} from {}", ip, jail.name),
+            lines: vec![
+                format!("Run: fail2ban-client set {} unbanip {}", jail.name, ip),
+                "This removes the block immediately.".to_string(),
+            ],
+            action: ConfirmAction::Fail2banUnban {
+                jail: jail.name,
+                ip,
+            },
+            scroll: 0,
+        }));
+    }
+
+    fn key_fail2ban(&mut self, key: KeyEvent) {
+        let jail_len = self
+            .fail2ban
+            .snapshot
+            .as_ref()
+            .map(|s| s.jails.len())
+            .unwrap_or(0);
+        let ip_len = self
+            .selected_jail()
+            .map(|j| j.banned_ips.len())
+            .unwrap_or(0);
+        match self.fail2ban.focus {
+            Fail2banFocus::Jails => match key.code {
+                KeyCode::Up | KeyCode::Char('k') => {
+                    self.fail2ban.selected = self.fail2ban.selected.saturating_sub(1);
+                    self.fail2ban.ip_selected = 0;
+                    self.fail2ban.detail_scroll = 0;
+                }
+                KeyCode::Down | KeyCode::Char('j') => {
+                    if jail_len > 0 {
+                        self.fail2ban.selected = (self.fail2ban.selected + 1).min(jail_len - 1);
+                        self.fail2ban.ip_selected = 0;
+                        self.fail2ban.detail_scroll = 0;
+                    }
+                }
+                KeyCode::PageUp => {
+                    self.fail2ban.selected = self.fail2ban.selected.saturating_sub(10)
+                }
+                KeyCode::PageDown => {
+                    if jail_len > 0 {
+                        self.fail2ban.selected = (self.fail2ban.selected + 10).min(jail_len - 1);
+                    }
+                }
+                KeyCode::Home => self.fail2ban.selected = 0,
+                KeyCode::End => self.fail2ban.selected = jail_len.saturating_sub(1),
+                KeyCode::Enter | KeyCode::Right | KeyCode::Tab | KeyCode::Char('l') => {
+                    if jail_len > 0 {
+                        self.fail2ban.focus = Fail2banFocus::BannedIps;
+                        self.fail2ban.ip_selected = 0;
+                    }
+                }
+                KeyCode::Char('b') => self.open_fail2ban_ban(),
+                KeyCode::Char('u') => {
+                    self.fail2ban.focus = Fail2banFocus::BannedIps;
+                    self.fail2ban.ip_selected = 0;
+                    self.open_fail2ban_unban();
+                }
+                KeyCode::Char('r') => {
+                    self.fail2ban.rx = None;
+                    self.refresh_fail2ban();
+                }
+                _ => {}
+            },
+            Fail2banFocus::BannedIps => match key.code {
+                KeyCode::Up | KeyCode::Char('k') => {
+                    self.fail2ban.ip_selected = self.fail2ban.ip_selected.saturating_sub(1)
+                }
+                KeyCode::Down | KeyCode::Char('j') => {
+                    if ip_len > 0 {
+                        self.fail2ban.ip_selected = (self.fail2ban.ip_selected + 1).min(ip_len - 1);
+                    }
+                }
+                KeyCode::PageUp => {
+                    self.fail2ban.ip_selected = self.fail2ban.ip_selected.saturating_sub(10)
+                }
+                KeyCode::PageDown => {
+                    if ip_len > 0 {
+                        self.fail2ban.ip_selected =
+                            (self.fail2ban.ip_selected + 10).min(ip_len - 1);
+                    }
+                }
+                KeyCode::Home => self.fail2ban.ip_selected = 0,
+                KeyCode::End => self.fail2ban.ip_selected = ip_len.saturating_sub(1),
+                KeyCode::Enter | KeyCode::Char('u') => self.open_fail2ban_unban(),
+                KeyCode::Char('b') => self.open_fail2ban_ban(),
+                KeyCode::Left | KeyCode::Tab | KeyCode::Char('h') | KeyCode::Esc => {
+                    self.fail2ban.focus = Fail2banFocus::Jails
+                }
+                KeyCode::Char('r') => {
+                    self.fail2ban.rx = None;
+                    self.refresh_fail2ban();
+                }
+                _ => {}
+            },
+        }
+    }
+
+    fn key_containers(&mut self, key: KeyEvent) {
+        match self.containers_sub {
+            0 => self.key_stacks(key),
+            1 => self.key_container_list(key),
+            _ => match key.code {
+                KeyCode::Up => {
+                    self.containers.runtime_scroll =
+                        self.containers.runtime_scroll.saturating_sub(1)
+                }
+                KeyCode::Down => self.containers.runtime_scroll += 1,
+                KeyCode::PageUp => {
+                    self.containers.runtime_scroll =
+                        self.containers.runtime_scroll.saturating_sub(10)
+                }
+                KeyCode::PageDown => self.containers.runtime_scroll += 10,
+                KeyCode::Home => self.containers.runtime_scroll = 0,
+                KeyCode::Char('r') => {
+                    self.containers.runtime_rx = None;
+                    self.refresh_runtime();
+                }
+                _ => {}
+            },
+        }
+    }
+
+    fn key_container_list(&mut self, key: KeyEvent) {
+        let len = self.containers.rows.len();
+        match key.code {
+            KeyCode::Up | KeyCode::Char('k') => {
+                self.containers.selected = self.containers.selected.saturating_sub(1);
+                self.containers.logs = None;
+            }
+            KeyCode::Down | KeyCode::Char('j') => {
+                if len > 0 {
+                    self.containers.selected = (self.containers.selected + 1).min(len - 1);
+                    self.containers.logs = None;
+                }
+            }
+            KeyCode::PageUp => {
+                self.containers.selected = self.containers.selected.saturating_sub(10);
+                self.containers.logs = None;
+            }
+            KeyCode::PageDown => {
+                if len > 0 {
+                    self.containers.selected = (self.containers.selected + 10).min(len - 1);
+                    self.containers.logs = None;
+                }
+            }
+            KeyCode::Home => {
+                self.containers.selected = 0;
+                self.containers.logs = None;
+            }
+            KeyCode::End => {
+                self.containers.selected = len.saturating_sub(1);
+                self.containers.logs = None;
+            }
+            KeyCode::Char('s') | KeyCode::Char(' ') => {
+                let Some(row) = self.containers.rows.get(self.containers.selected) else {
+                    return;
+                };
+                if row.is_running() {
+                    let idx = self.containers.selected;
+                    let name = row.name.clone();
+                    self.overlay = Some(Overlay::Confirm(ConfirmModal {
+                        title: format!("Stop container {}", name),
+                        lines: vec![
+                            format!("This stops {} but never removes it or its volumes.", name),
+                            "Data volumes stay intact; start it again any time.".to_string(),
+                            format!("Really stop {}?", name),
+                        ],
+                        action: ConfirmAction::ContainerStop { idx },
+                        scroll: 0,
+                    }));
+                } else {
+                    self.spawn_container_action(
+                        crate::containers::ContainerAction::Start,
+                        self.containers.selected,
+                    );
+                }
+            }
+            KeyCode::Char('R') => {
+                self.spawn_container_action(
+                    crate::containers::ContainerAction::Restart,
+                    self.containers.selected,
+                );
+            }
+            KeyCode::Char('l') => self.spawn_container_logs(self.containers.selected),
+            KeyCode::Char('r') => {
+                self.containers.rx = None;
+                self.refresh_containers();
+            }
+            _ => {}
         }
     }
 
@@ -3578,6 +3988,94 @@ impl App {
                 Err(e) => self.stacks.message = Some(format!("Stack action failed: {}", e)),
             }
         }
+        if let Some(rx) = &self.fail2ban.rx {
+            match rx.try_recv() {
+                Ok(snapshot) => {
+                    self.fail2ban.snapshot = Some(snapshot);
+                    let jails = self
+                        .fail2ban
+                        .snapshot
+                        .as_ref()
+                        .map(|s| s.jails.len())
+                        .unwrap_or(0);
+                    self.fail2ban.selected = self.fail2ban.selected.min(jails.saturating_sub(1));
+                    self.fail2ban.ip_selected = 0;
+                    self.fail2ban.rx = None;
+                }
+                Err(TryRecvError::Disconnected) => self.fail2ban.rx = None,
+                Err(TryRecvError::Empty) => {}
+            }
+        }
+        let mut fail2ban_done: Option<Result<(), String>> = None;
+        if let Some(rx) = &self.fail2ban.action_rx {
+            match rx.try_recv() {
+                Ok(res) => {
+                    fail2ban_done = Some(res);
+                    self.fail2ban.action_rx = None;
+                }
+                Err(TryRecvError::Disconnected) => self.fail2ban.action_rx = None,
+                Err(TryRecvError::Empty) => {}
+            }
+        }
+        if let Some(res) = fail2ban_done {
+            self.fail2ban.message = Some(match res {
+                Ok(()) => "fail2ban action applied".into(),
+                Err(e) => format!("fail2ban action failed: {}", e),
+            });
+            self.fail2ban.rx = None;
+            self.refresh_fail2ban();
+        }
+        if let Some(rx) = &self.containers.rx {
+            match rx.try_recv() {
+                Ok(rows) => {
+                    self.containers.rows = rows;
+                    self.containers.selected = self
+                        .containers
+                        .selected
+                        .min(self.containers.rows.len().saturating_sub(1));
+                    self.containers.rx = None;
+                }
+                Err(TryRecvError::Disconnected) => self.containers.rx = None,
+                Err(TryRecvError::Empty) => {}
+            }
+        }
+        let mut container_done: Option<Result<String, String>> = None;
+        if let Some(rx) = &self.containers.action_rx {
+            match rx.try_recv() {
+                Ok(res) => {
+                    container_done = Some(res);
+                    self.containers.action_rx = None;
+                }
+                Err(TryRecvError::Disconnected) => self.containers.action_rx = None,
+                Err(TryRecvError::Empty) => {}
+            }
+        }
+        if let Some(res) = container_done {
+            match res {
+                Ok(text) => {
+                    if self.containers.pending_logs {
+                        self.containers.logs = Some(text);
+                        self.containers.logs_scroll = 0;
+                    } else {
+                        self.containers.message = Some(text);
+                        self.containers.rx = None;
+                        self.refresh_containers();
+                    }
+                }
+                Err(e) => self.containers.message = Some(format!("Container action failed: {}", e)),
+            }
+            self.containers.pending_logs = false;
+        }
+        if let Some(rx) = &self.containers.runtime_rx {
+            match rx.try_recv() {
+                Ok(snapshot) => {
+                    self.containers.runtime = Some(snapshot);
+                    self.containers.runtime_rx = None;
+                }
+                Err(TryRecvError::Disconnected) => self.containers.runtime_rx = None,
+                Err(TryRecvError::Empty) => {}
+            }
+        }
         if let Some(rx) = &self.storage.rx {
             match rx.try_recv() {
                 Ok((disks, swap)) => {
@@ -3999,7 +4497,14 @@ impl App {
                 }
             }
             Section::Cron => self.open_tool(ToolKind::Cron),
-            Section::Containers => self.open_tool(ToolKind::Stacks),
+            Section::Containers => {
+                self.open_tool(ToolKind::Stacks);
+                match self.containers_sub {
+                    1 => self.refresh_containers(),
+                    2 => self.refresh_runtime(),
+                    _ => {}
+                }
+            }
             Section::Interfaces => {
                 self.network.subview = 0;
                 self.network.selected = 0;
@@ -4024,6 +4529,7 @@ impl App {
                 self.network.scroll = 0;
                 self.ensure_network();
             }
+            Section::Fail2ban => self.open_tool(ToolKind::Fail2ban),
             Section::Ssh => {
                 self.network.subview = 4;
                 self.network.selected = 0;
@@ -4490,6 +4996,13 @@ impl App {
                 self.stacks.focus = StacksFocus::List;
                 return;
             }
+            if self.active_tab == Tab::Tools
+                && self.tools.active == Some(ToolKind::Fail2ban)
+                && self.fail2ban.focus == Fail2banFocus::BannedIps
+            {
+                self.fail2ban.focus = Fail2banFocus::Jails;
+                return;
+            }
             if self.active_tab == Tab::Logs {
                 if self.logs.search_editing || !self.logs.search.value().is_empty() {
                     self.logs.search = TextInput::new("");
@@ -4535,6 +5048,14 @@ impl App {
         if let Some(len) = self.subview_len() {
             match key.code {
                 KeyCode::Left => {
+                    // The Stacks sub-tab keeps its own two-pane navigation.
+                    if self.section == Section::Containers
+                        && self.containers_sub == 0
+                        && self.stacks.focus == StacksFocus::Details
+                    {
+                        self.stacks.focus = StacksFocus::List;
+                        return;
+                    }
                     let current = self.active_sub();
                     if current == 0 {
                         self.focus_sidebar();
@@ -4544,6 +5065,14 @@ impl App {
                     return;
                 }
                 KeyCode::Right => {
+                    if self.section == Section::Containers
+                        && self.containers_sub == 0
+                        && self.stacks.focus == StacksFocus::List
+                    {
+                        self.stacks.focus = StacksFocus::Details;
+                        self.stacks.last_action = usize::MAX;
+                        return;
+                    }
                     self.set_active_sub((self.active_sub() + 1) % len);
                     return;
                 }
@@ -4555,6 +5084,7 @@ impl App {
                 Section::Ports => self.key_network(key),
                 Section::DnsHosts => self.key_dns_hosts(key),
                 Section::State => self.key_state(key),
+                Section::Containers => self.key_containers(key),
                 _ => {}
             }
             return;
@@ -4623,6 +5153,38 @@ impl App {
                         self.stacks.selected.saturating_sub(delta.unsigned_abs())
                     };
                     self.select_stack(next);
+                }
+            }
+            ScrollArea::ContainersList => {
+                let len = self.containers.rows.len();
+                if len > 0 {
+                    self.containers.selected = step_index(self.containers.selected, len, delta);
+                    self.containers.logs = None;
+                }
+            }
+            ScrollArea::ContainersRuntime => {
+                let next = self.scroll_clamped(self.containers.runtime_scroll, delta, area);
+                self.containers.runtime_scroll = next;
+            }
+            ScrollArea::Fail2banJails => {
+                let len = self
+                    .fail2ban
+                    .snapshot
+                    .as_ref()
+                    .map(|s| s.jails.len())
+                    .unwrap_or(0);
+                if len > 0 {
+                    self.fail2ban.selected = step_index(self.fail2ban.selected, len, delta);
+                    self.fail2ban.ip_selected = 0;
+                }
+            }
+            ScrollArea::Fail2banIps => {
+                let len = self
+                    .selected_jail()
+                    .map(|j| j.banned_ips.len())
+                    .unwrap_or(0);
+                if len > 0 {
+                    self.fail2ban.ip_selected = step_index(self.fail2ban.ip_selected, len, delta);
                 }
             }
             ScrollArea::SyncControls => {
@@ -4820,8 +5382,22 @@ impl App {
                         self.users.detail_scroll = next;
                     }
                     Some(ToolKind::Stacks) => {
-                        let next = self.scroll_clamped(self.stacks.detail_scroll, delta, area);
-                        self.stacks.detail_scroll = next;
+                        if self.section == Section::Containers && self.containers_sub == 1 {
+                            let max = self
+                                .scroll_max
+                                .get(&ScrollArea::ToolsBody)
+                                .copied()
+                                .unwrap_or(0);
+                            self.containers.logs_scroll =
+                                HitMap::scroll_delta(self.containers.logs_scroll, delta, max);
+                        } else {
+                            let next = self.scroll_clamped(self.stacks.detail_scroll, delta, area);
+                            self.stacks.detail_scroll = next;
+                        }
+                    }
+                    Some(ToolKind::Fail2ban) => {
+                        let next = self.scroll_clamped(self.fail2ban.detail_scroll, delta, area);
+                        self.fail2ban.detail_scroll = next;
                     }
                     Some(ToolKind::SecurityAudit) => {
                         let len = self
@@ -4978,6 +5554,9 @@ impl App {
                     | HitAction::UserAction(_)
                     | HitAction::StackRow(_)
                     | HitAction::StackActionRow(_)
+                    | HitAction::ContainerRow(_)
+                    | HitAction::Fail2banJailRow(_)
+                    | HitAction::Fail2banIpRow(_)
                     | HitAction::SecAuditRow(_)
                     | HitAction::SslRow(_)
                     | HitAction::SubView(_)
@@ -5104,6 +5683,36 @@ impl App {
                 if idx < Self::stack_actions().len() {
                     self.stacks.action = idx;
                     self.activate_stack_action();
+                }
+            }
+            HitAction::ContainerRow(idx) => {
+                if idx < self.containers.rows.len() {
+                    self.containers.selected = idx;
+                    self.containers.logs = None;
+                }
+            }
+            HitAction::Fail2banJailRow(idx) => {
+                if self
+                    .fail2ban
+                    .snapshot
+                    .as_ref()
+                    .map(|s| idx < s.jails.len())
+                    .unwrap_or(false)
+                {
+                    self.fail2ban.selected = idx;
+                    self.fail2ban.ip_selected = 0;
+                    self.fail2ban.detail_scroll = 0;
+                    self.fail2ban.focus = Fail2banFocus::Jails;
+                }
+            }
+            HitAction::Fail2banIpRow(idx) => {
+                let len = self
+                    .selected_jail()
+                    .map(|j| j.banned_ips.len())
+                    .unwrap_or(0);
+                if idx < len {
+                    self.fail2ban.ip_selected = idx;
+                    self.fail2ban.focus = Fail2banFocus::BannedIps;
                 }
             }
             HitAction::UserAction(idx) => {
@@ -5399,8 +6008,29 @@ impl App {
                         self.refresh_users();
                     }
                     Some(ToolKind::Stacks) => {
-                        self.stacks.rx = None;
-                        self.refresh_stacks();
+                        if self.section == Section::Containers {
+                            match self.containers_sub {
+                                0 => {
+                                    self.stacks.rx = None;
+                                    self.refresh_stacks();
+                                }
+                                1 => {
+                                    self.containers.rx = None;
+                                    self.refresh_containers();
+                                }
+                                _ => {
+                                    self.containers.runtime_rx = None;
+                                    self.refresh_runtime();
+                                }
+                            }
+                        } else {
+                            self.stacks.rx = None;
+                            self.refresh_stacks();
+                        }
+                    }
+                    Some(ToolKind::Fail2ban) => {
+                        self.fail2ban.rx = None;
+                        self.refresh_fail2ban();
                     }
                     Some(ToolKind::Storage) => {
                         if self.storage_sub == 2 {
@@ -5531,6 +6161,8 @@ impl App {
                                 ),
                             }
                         }
+                    } else if let Some(jail) = modal.key.strip_prefix("fail2ban-ban:") {
+                        self.spawn_fail2ban_action(jail.to_string(), raw, true);
                     } else if modal.key == "ssl-probe" {
                         if raw.trim().is_empty() {
                             self.ssl_view.message =
@@ -6393,6 +7025,12 @@ impl App {
             }
             ConfirmAction::StackDown { idx } => {
                 self.spawn_stack_action(crate::stacks::StackAction::Down, idx);
+            }
+            ConfirmAction::Fail2banUnban { jail, ip } => {
+                self.spawn_fail2ban_action(jail, ip, false);
+            }
+            ConfirmAction::ContainerStop { idx } => {
+                self.spawn_container_action(crate::containers::ContainerAction::Stop, idx);
             }
             ConfirmAction::PortAllow => {
                 if let Some(port) = self.selected_listen_port() {
@@ -7272,7 +7910,8 @@ impl App {
             ToolKind::Cleanup => self.key_cleanup(key),
             ToolKind::Vps => self.key_vps(key),
             ToolKind::Users => self.key_users(key),
-            ToolKind::Stacks => self.key_stacks(key),
+            ToolKind::Stacks => self.key_containers(key),
+            ToolKind::Fail2ban => self.key_fail2ban(key),
             ToolKind::Storage => self.key_storage(key),
             ToolKind::DnsHosts => self.key_dns_hosts(key),
             ToolKind::Proxy => self.key_proxy(key),
@@ -7323,6 +7962,7 @@ impl App {
             }
             ToolKind::Users => self.refresh_users(),
             ToolKind::Stacks => self.refresh_stacks(),
+            ToolKind::Fail2ban => self.refresh_fail2ban(),
             ToolKind::Storage => self.refresh_storage(),
             ToolKind::DnsHosts => self.refresh_dns_hosts(),
             ToolKind::Proxy => self.refresh_proxy_view(),
@@ -8314,6 +8954,7 @@ impl App {
                     Section::Ports => self.ports_sub,
                     Section::DnsHosts => self.dns_sub,
                     Section::State => self.state_sub,
+                    Section::Containers => self.containers_sub,
                     _ => 0,
                 }
             } else {

@@ -12,14 +12,15 @@ use ratatui::widgets::{Block, Borders, Paragraph};
 use ratatui::Frame;
 
 pub fn render(frame: &mut Frame, area: Rect, app: &mut App) {
-    let chunks = Layout::vertical([Constraint::Min(0), Constraint::Length(1)]).split(area);
     let block = Block::default()
         .borders(Borders::ALL)
         .border_style(app.content_border())
         .style(theme::base())
         .title(Span::styled(" Revert / Uninstall ", theme::accent()));
-    let inner = padded_inner(&block, chunks[0]);
-    frame.render_widget(block, chunks[0]);
+    let outer = padded_inner(&block, area);
+    frame.render_widget(block, area);
+    let chunks = Layout::vertical([Constraint::Min(0), Constraint::Length(1)]).split(outer);
+    let inner = chunks[0];
     app.hitmap.add_scroll(inner, ScrollArea::ToolsBody);
     app.scroll_max.insert(ScrollArea::ToolsBody, 0);
     let mut lines: Vec<Line> = Vec::new();
@@ -97,7 +98,6 @@ pub fn render(frame: &mut Frame, area: Rect, app: &mut App) {
         chunks[1],
         app,
         &[
-            ("[Space] Toggle", "Space"),
             ("[r] Revert", "r"),
             ("[u] Uninstall", "u"),
             ("[p] Purge packages", "p"),

@@ -2,8 +2,10 @@
 
 pub mod about;
 pub mod config;
+pub mod containers;
 pub mod diagnostics;
 pub mod dns_hosts;
+pub mod fail2ban;
 pub mod health;
 pub mod logs;
 pub mod network;

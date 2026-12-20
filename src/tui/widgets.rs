@@ -443,6 +443,7 @@ fn subtab_specs(app: &App) -> Vec<SubTab> {
     let (labels, active): (&[&str], usize) = match app.section {
         Section::Diagnostics => (&["Health", "Triage", "Hardware"], app.diagnostics_sub),
         Section::Storage => (&["Disks", "Swap", "Cleanup"], app.storage_sub),
+        Section::Containers => (&["Stacks", "Containers", "Runtime"], app.containers_sub),
         Section::Ports => (&["Listening", "Connections"], app.ports_sub),
         Section::DnsHosts => (&["DNS", "Hosts"], app.dns_sub),
         Section::State => (&["Config", "Manifest", "Activity"], app.state_sub),
@@ -1256,19 +1257,21 @@ fn render_help(frame: &mut Frame, area: Rect, app: &mut App, modal: &crate::tui:
         "  MONITOR: Dashboard, Diagnostics (Health|Triage|Hardware), Processes, Logs",
         "  SYSTEM: Host, Storage (Disks|Swap|Cleanup), Services, Cron, Containers",
         "  NETWORK: Interfaces, Ports (Listening|Connections), DNS & Hosts, Proxy, VPN",
-        "  SECURITY: Firewall, SSH, Users, Certs, Audit",
+        "  SECURITY: Firewall, Fail2ban, SSH, Users, Certs, Audit",
         "  TEMPER: Setup, Presets (export/import), Revert, State (Config|Manifest|Activity)",
         "  Host: ↑↓ select, Space/Enter edit, s sync clock, r refresh",
         "  Storage: ←/→ sub-tabs, ↑↓/PgUp/PgDn scroll; Cleanup uses Space/a/n/Enter/r",
+        "  Containers: ←/→ Stacks|Containers|Runtime; s start/stop, R restart, l logs, r refresh",
         "  DNS & Hosts: ←/→ DNS|Hosts; DNS: a apply, P presets, F flush, r refresh; Hosts: a add, e edit, x delete",
         "  Proxy: o ON, f OFF, u URL, n no_proxy, t targets, s scope",
         "  Users: Tab/←/→ panes, ↑↓ select, Enter action, s system accounts",
+        "  Fail2ban: Tab/←/→ panes, b ban IP, u unban, r refresh",
         "  Logs: ↑↓ source, Tab/→ viewer, s/f severity, / search, L live follow, Esc back",
         "  Ports: ←/→ Listening|Connections, a allow, x block/remove, k kill (guarded)",
         "  Services: n new service; s start/stop, e enable/disable, R restart, r refresh",
         "  Presets: n name, 1/2/3 or f format, t secrets, c copy, w save, p import",
         "  State: ←/→ Config|Manifest|Activity; Tab file, n preset name, f filter, r refresh",
-        "  Certs: p probe host, r rescan | Audit: f fix, r rescan | Revert: Space/p/r/u",
+        "  Certs: p probe host, r rescan | Audit: f fix, r rescan | Revert: p/r/u",
         "  About: u check for updates, U install available update",
         "",
         "SSH VERIFICATION COUNTDOWN",
@@ -2411,12 +2414,36 @@ mod tests {
             Section::Ports,
             Section::DnsHosts,
             Section::State,
+            Section::Containers,
         ] {
             app.switch_section(section);
             assert_eq!(subtabs_height(&app), 3, "{:?}", section);
         }
         app.switch_section(Section::Interfaces);
         assert_eq!(subtabs_height(&app), 0);
+    }
+
+    #[test]
+    fn containers_has_three_subtabs_and_fail2ban_sits_in_security() {
+        let mut app = test_app();
+        app.switch_section(Section::Containers);
+        assert_eq!(subtabs_height(&app), 3);
+        let labels: Vec<String> = subtab_specs(&app)
+            .into_iter()
+            .map(|spec| spec.label)
+            .collect();
+        assert_eq!(labels, vec!["Stacks", "Containers", "Runtime"]);
+        assert!(display_width(Section::Fail2ban.title()) <= 11);
+        let security = crate::tui::app::SIDEBAR_GROUPS
+            .iter()
+            .find(|(title, _)| *title == "SECURITY")
+            .unwrap()
+            .1;
+        let pos = security
+            .iter()
+            .position(|s| *s == Section::Fail2ban)
+            .unwrap();
+        assert_eq!(security[pos - 1], Section::Firewall);
     }
 
     #[test]
