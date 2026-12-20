@@ -3,7 +3,7 @@
 use crate::tui::app::{App, ToolKind, QUICK_FIELDS};
 use crate::tui::hitmap::{HitAction, ScrollArea};
 use crate::tui::theme;
-use crate::tui::widgets::{padded_inner, render_action_bar};
+use crate::tui::widgets::{padded_inner, render_action_bar, render_sortable_header};
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Paragraph};
@@ -348,7 +348,7 @@ pub fn render_vps(frame: &mut Frame, area: Rect, app: &mut App) {
 
 pub fn render_audit(frame: &mut Frame, area: Rect, app: &mut App) {
     let filter = app.tools.audit.filter;
-    let records = crate::audit::filter(&app.tools.audit.records, "", filter);
+    let records = app.sorted_audit_records();
     let block = frame_block(
         &format!(
             "Audit Trail — {} ({} record(s))",
@@ -359,17 +359,33 @@ pub fn render_audit(frame: &mut Frame, area: Rect, app: &mut App) {
     );
     let inner = padded_inner(&block, area);
     frame.render_widget(block, area);
-    app.hitmap.add_scroll(inner, ScrollArea::ToolsBody);
-    let width = inner.width.saturating_sub(1).max(1) as usize;
-    let height = inner.height as usize;
+    if inner.width == 0 || inner.height == 0 {
+        return;
+    }
+    let split = Layout::vertical([Constraint::Length(1), Constraint::Min(0)]).split(inner);
+    let list_area = split[1];
+    app.hitmap.add_scroll(list_area, ScrollArea::ToolsBody);
+    let width = list_area.width.saturating_sub(1).max(1) as usize;
+    let height = list_area.height as usize;
+    let fixed = 19 + 8 + 10 + 14 + 18 + 5 * 2;
+    let detail_w = width.saturating_sub(fixed).max(10);
+    let columns: Vec<(&str, usize)> = vec![
+        ("TIME", 19),
+        ("STATUS", 8),
+        ("CATEGORY", 10),
+        ("ACTION", 14),
+        ("TARGET", 18),
+        ("DETAIL", detail_w),
+    ];
+    render_sortable_header(
+        frame,
+        split[0],
+        app,
+        &columns,
+        app.tools.audit.sort_col,
+        app.tools.audit.sort_dir,
+    );
     let mut content: Vec<(Option<usize>, Line)> = Vec::new();
-    content.push((
-        None,
-        Line::from(Span::styled(
-            "TIME  STATUS  CATEGORY  ACTION  TARGET  DETAIL".to_string(),
-            theme::bold(),
-        )),
-    ));
     if records.is_empty() {
         content.push((
             None,
@@ -438,9 +454,9 @@ pub fn render_audit(frame: &mut Frame, area: Rect, app: &mut App) {
         if from < to {
             app.hitmap.add(
                 Rect::new(
-                    inner.x,
-                    inner.y + (from - start) as u16,
-                    inner.width,
+                    list_area.x,
+                    list_area.y + (from - start) as u16,
+                    list_area.width,
                     (to - from) as u16,
                 ),
                 HitAction::AuditRow(idx),
@@ -453,7 +469,7 @@ pub fn render_audit(frame: &mut Frame, area: Rect, app: &mut App) {
         .take(view_rows)
         .map(|(_, l)| l)
         .collect();
-    frame.render_widget(Paragraph::new(lines).style(theme::base()), inner);
+    frame.render_widget(Paragraph::new(lines).style(theme::base()), list_area);
 }
 
 pub fn render(frame: &mut Frame, area: Rect, app: &mut App) {

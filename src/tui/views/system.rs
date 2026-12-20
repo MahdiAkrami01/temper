@@ -6,7 +6,7 @@ use crate::sys::{cmd::have, current_ssh_client_ip, format_mb};
 use crate::tui::app::App;
 use crate::tui::hitmap::{HitAction, ScrollArea};
 use crate::tui::theme;
-use crate::tui::widgets::{padded_inner, render_action_bar};
+use crate::tui::widgets::padded_inner;
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::Style;
 use ratatui::text::{Line, Span};
@@ -559,16 +559,22 @@ fn render_overview(frame: &mut Frame, area: Rect, app: &mut App) {
 }
 
 fn render_processes(frame: &mut Frame, area: Rect, app: &mut App) {
-    let rows = app.process_rows();
+    let rows = app.process_display_rows();
+    let count = rows.len();
+    let tree = app.system_state.proc_tree;
+    let sort_col = app.system_state.proc_sort_col;
+    let sort_dir = app.system_state.proc_sort_dir;
     let block = Block::default()
         .borders(Borders::ALL)
         .border_style(app.content_border())
         .style(theme::base())
         .title(Span::styled(
             format!(
-                " Processes ({}) — sort: {} ",
-                rows.len(),
-                app.system_state.proc_sort.label()
+                " Processes ({}) — {} — {} {} ",
+                count,
+                if tree { "Tree" } else { "Flat" },
+                sort_col.label(),
+                sort_dir.glyph()
             ),
             theme::accent(),
         ));
@@ -577,177 +583,171 @@ fn render_processes(frame: &mut Frame, area: Rect, app: &mut App) {
     if inner.width == 0 || inner.height == 0 {
         return;
     }
-    let chunks = Layout::vertical([Constraint::Min(0), Constraint::Length(1)]).split(inner);
-    let body = chunks[0];
-    let width = body.width as usize;
+    let width = inner.width as usize;
     let filter_active =
         app.system_state.proc_filter_editing || !app.system_state.proc_filter.value().is_empty();
-    let mut top: Vec<Line> = Vec::new();
+    let filter_h = u16::from(filter_active);
+    let chunks = Layout::vertical([
+        Constraint::Length(filter_h),
+        Constraint::Length(1),
+        Constraint::Min(0),
+        Constraint::Length(3),
+        Constraint::Length(1),
+    ])
+    .split(inner);
     if filter_active {
         let label = if app.system_state.proc_filter_editing {
             "Filter (editing): "
         } else {
             "Filter: "
         };
-        top.push(Line::from(vec![
-            Span::styled(label, theme::accent()),
-            Span::styled(
-                app.system_state.proc_filter.value().to_string(),
-                theme::bold(),
-            ),
-        ]));
+        frame.render_widget(
+            Paragraph::new(Line::from(vec![
+                Span::styled(label, theme::accent()),
+                Span::styled(
+                    app.system_state.proc_filter.value().to_string(),
+                    theme::bold(),
+                ),
+            ]))
+            .style(theme::base()),
+            chunks[0],
+        );
     }
-    if let Some(msg) = &app.system_state.proc_message {
-        for part in crate::tui::widgets::wrap_text(msg, width)
-            .into_iter()
-            .take(2)
-        {
-            top.push(Line::from(Span::styled(part, theme::ok())));
-        }
-    }
-    let top_h = (top.len() as u16).min(body.height);
-    let split = Layout::vertical([Constraint::Length(top_h), Constraint::Min(0)]).split(body);
-    if top_h > 0 {
-        let shown: Vec<Line> = top.into_iter().take(top_h as usize).collect();
-        frame.render_widget(Paragraph::new(shown).style(theme::base()), split[0]);
-    }
-    let list_area = split[1];
+    let pid_w = 7usize;
+    let user_w = 10usize;
+    let cpu_w = 7usize;
+    let mem_w = 7usize;
+    let rss_w = 8usize;
+    let fixed = pid_w + user_w + cpu_w + mem_w + rss_w + 5;
+    let command_w = width.saturating_sub(fixed).max(8);
+    let columns: Vec<(&str, usize)> = vec![
+        ("PID", pid_w),
+        ("USER", user_w),
+        ("CPU%", cpu_w),
+        ("MEM%", mem_w),
+        ("RSS", rss_w),
+        ("COMMAND", command_w),
+    ];
+    crate::tui::widgets::render_sortable_header(
+        frame,
+        chunks[1],
+        app,
+        &columns,
+        sort_col.index(),
+        sort_dir,
+    );
+    let list_area = chunks[2];
     if list_area.height == 0 || list_area.width == 0 {
         return;
     }
-    let header = "PID    USER       CPU%  MEM%  RSS      COMMAND";
-    let header_lines: Vec<Line> = crate::tui::widgets::wrap_text(header, width)
-        .into_iter()
-        .map(|part| Line::from(Span::styled(part, theme::bold())))
-        .collect();
-    let header_h = (header_lines.len() as u16).min(list_area.height);
-    let lsplit =
-        Layout::vertical([Constraint::Length(header_h), Constraint::Min(0)]).split(list_area);
-    frame.render_widget(Paragraph::new(header_lines).style(theme::base()), lsplit[0]);
-    let rows_area = lsplit[1];
-    if rows_area.height == 0 || rows_area.width == 0 {
-        return;
-    }
-    if rows.is_empty() {
-        frame.render_widget(
-            Paragraph::new(Line::from(Span::styled(
-                if app.system_state.processes.is_empty() {
-                    "Collecting process list"
-                } else {
-                    "No matching processes."
-                },
-                theme::muted(),
-            )))
-            .style(theme::base()),
-            rows_area,
-        );
-        app.scroll_max.insert(ScrollArea::Processes, 0);
-        app.hitmap.add_scroll(rows_area, ScrollArea::Processes);
-        render_action_bar(
-            frame,
-            chunks[1],
-            app,
-            &[
-                ("[/] Filter", "/"),
-                ("[o] Sort", "o"),
-                ("[k] Term", "k"),
-                ("[K] Kill", "K"),
-                ("[h] HUP", "h"),
-                ("[n] Renice", "n"),
-                ("[r] Refresh", "r"),
-            ],
-        );
-        return;
-    }
-    let selected = app
-        .system_state
-        .proc_selected
-        .min(rows.len().saturating_sub(1));
-    let line_width = rows_area.width as usize;
-    let mut visual: Vec<(usize, Line)> = Vec::new();
-    for (idx, proc) in rows.iter().enumerate() {
-        let style = if idx == selected {
-            theme::selected()
-        } else if proc.cpu_pct >= 50.0 {
-            theme::err()
-        } else if proc.cpu_pct >= 15.0 {
-            theme::warn()
-        } else {
-            theme::base()
-        };
-        let text = format!(
-            "{:<6} {:<10} {:>5.1} {:>5.1} {:>8} {}",
-            proc.pid,
-            proc.user,
-            proc.cpu_pct,
-            proc.mem_pct,
-            format_rss(proc.rss_kb),
-            proc.command,
-        );
-        for (i, part) in crate::tui::widgets::wrap_text(&text, line_width.saturating_sub(2).max(1))
-            .into_iter()
-            .enumerate()
-        {
-            let text = if i == 0 { part } else { format!("  {}", part) };
-            visual.push((idx, Line::from(Span::styled(text, style))));
-        }
-    }
-    let view_rows = rows_area.height as usize;
-    let max_scroll = visual.len().saturating_sub(view_rows);
-    let mut spans_by_entry: Vec<(usize, usize, usize)> = Vec::new();
-    for (pos, (idx, _)) in visual.iter().enumerate() {
-        match spans_by_entry.last_mut() {
-            Some(last) if last.0 == *idx => last.2 += 1,
-            _ => spans_by_entry.push((*idx, pos, 1)),
-        }
-    }
+    let view_rows = list_area.height as usize;
+    let selected = app.system_state.proc_selected.min(count.saturating_sub(1));
+    let max_scroll = count.saturating_sub(view_rows);
+    app.scroll_max.insert(ScrollArea::Processes, max_scroll);
+    app.hitmap.add_scroll(list_area, ScrollArea::Processes);
     if app.system_state.proc_last_selected != Some(selected) {
-        if let Some((_, sel_start, sel_h)) =
-            spans_by_entry.iter().find(|(idx, _, _)| *idx == selected)
-        {
-            let mut s = app.system_state.scroll;
-            if *sel_start < s {
-                s = *sel_start;
-            } else if *sel_start + *sel_h > s + view_rows {
-                s = (*sel_start + *sel_h).saturating_sub(view_rows);
-            }
-            app.system_state.scroll = s.min(max_scroll);
+        let mut s = app.system_state.scroll;
+        if selected < s {
+            s = selected;
+        } else if selected >= s + view_rows {
+            s = selected + 1 - view_rows;
         }
+        app.system_state.scroll = s.min(max_scroll);
         app.system_state.proc_last_selected = Some(selected);
     }
     app.system_state.scroll = app.system_state.scroll.min(max_scroll);
     let offset = app.system_state.scroll;
-    app.scroll_max.insert(ScrollArea::Processes, max_scroll);
-    app.hitmap.add_scroll(rows_area, ScrollArea::Processes);
-    for (idx, entry_start, h) in spans_by_entry {
-        let from = entry_start.max(offset);
-        let to = (entry_start + h).min(offset + view_rows);
-        if from < to {
-            app.hitmap.add(
-                Rect::new(
-                    rows_area.x,
-                    rows_area.y + (from - offset) as u16,
-                    rows_area.width,
-                    (to - from) as u16,
-                ),
-                HitAction::ProcessRow(idx),
-            );
-        }
+    let mut lines: Vec<Line> = Vec::new();
+    if rows.is_empty() {
+        lines.push(Line::from(Span::styled(
+            if app.system_state.processes.is_empty() {
+                "Collecting process list"
+            } else {
+                "No matching processes."
+            },
+            theme::muted(),
+        )));
     }
-    let lines: Vec<Line> = visual
-        .into_iter()
-        .skip(offset)
-        .take(view_rows)
-        .map(|(_, line)| line)
-        .collect();
-    frame.render_widget(Paragraph::new(lines).style(theme::base()), rows_area);
-    render_action_bar(
+    for (idx, row) in rows.iter().enumerate().skip(offset).take(view_rows) {
+        let info = &row.info;
+        let padded_cmd = format!("{}{}", row.tree_prefix, info.command);
+        let cmd = crate::tui::widgets::truncate_width(&padded_cmd, command_w);
+        let mut text = format!(
+            "{:<pid_w$} {:<user_w$} {:>cpu_w$.1} {:>mem_w$.1} {:>rss_w$} {}",
+            info.pid,
+            info.user,
+            info.cpu_pct,
+            info.mem_pct,
+            format_rss(info.rss_kb),
+            cmd,
+        );
+        let style = if idx == selected {
+            text = crate::tui::widgets::pad_to_width(&text, width);
+            theme::selected()
+        } else if info.cpu_pct >= 50.0 {
+            theme::err()
+        } else if info.cpu_pct >= 15.0 {
+            theme::warn()
+        } else {
+            theme::base()
+        };
+        app.hitmap.add(
+            Rect::new(
+                list_area.x,
+                list_area.y + (idx - offset) as u16,
+                list_area.width,
+                1,
+            ),
+            HitAction::ProcessRow(idx),
+        );
+        lines.push(Line::from(Span::styled(text, style)));
+    }
+    frame.render_widget(Paragraph::new(lines).style(theme::base()), list_area);
+
+    // Pinned selected-process inspector: metadata + full command, no jump.
+    let mut detail: Vec<Line> = Vec::new();
+    if let Some(row) = rows.get(selected) {
+        let info = &row.info;
+        let mut meta = format!(
+            "PID {}  PPID {}  User {}  State {}  CPU {:.1}%  MEM {:.1}%  RSS {}",
+            info.pid,
+            info.ppid,
+            info.user,
+            info.state,
+            info.cpu_pct,
+            info.mem_pct,
+            format_rss(info.rss_kb)
+        );
+        if tree {
+            meta.push_str(&format!("  Depth {}", row.depth));
+            if row.collapsed {
+                meta.push_str("  Folded");
+            }
+        }
+        detail.push(Line::from(Span::styled(meta, theme::accent())));
+        let wrapped = crate::tui::widgets::wrap_text(&info.command, width);
+        for part in wrapped.into_iter().take(2) {
+            detail.push(Line::from(Span::styled(part, theme::muted())));
+        }
+    } else {
+        detail.push(Line::from(Span::styled(
+            "No process selected.",
+            theme::muted(),
+        )));
+    }
+    while detail.len() < 3 {
+        detail.push(Line::from(""));
+    }
+    frame.render_widget(Paragraph::new(detail).style(theme::base()), chunks[3]);
+    crate::tui::widgets::render_action_bar(
         frame,
-        chunks[1],
+        chunks[4],
         app,
         &[
             ("[/] Filter", "/"),
+            (if tree { "[t] Flat" } else { "[t] Tree" }, "t"),
             ("[o] Sort", "o"),
+            ("[O] Dir", "O"),
             ("[k] Term", "k"),
             ("[K] Kill", "K"),
             ("[h] HUP", "h"),

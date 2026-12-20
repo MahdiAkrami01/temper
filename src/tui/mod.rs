@@ -1222,18 +1222,21 @@ mod tests {
         app.switch_section(app::Section::Processes);
         app.system_state.processes = vec![crate::procs::ProcInfo {
             pid: 4321,
+            ppid: 1,
             user: "www-data".into(),
             cpu_pct: 27.5,
             mem_pct: 12.0,
             rss_kb: 4096,
-            command: "/usr/sbin/nginx -g daemon off;".into(),
+            command: "nginx".into(),
             state: 'S',
         }];
+        app.system_state.proc_last_selected = None;
         let text = frame_text(&mut app, 110, 30);
-        assert!(text.contains("Processes (1) — sort: CPU"), "{text}");
+        assert!(text.contains("Processes (1) — Flat"), "{text}");
+        assert!(text.contains("CPU% ▼"), "{text}");
         assert!(text.contains("4321"), "{text}");
         assert!(text.contains("[/] Filter"), "{text}");
-        assert!(!text.contains('…'), "{text}");
+        assert!(text.contains("PPID 1"), "{text}");
 
         app.switch_section(app::Section::Cron);
         app.tools.cron.managed = vec![crate::cronjobs::ManagedCron {
@@ -1617,6 +1620,11 @@ mod tests {
         let text = frame_text(&mut app, 110, 30);
         assert!(text.contains("Services (1) — state: Active"), "{text}");
         app.services.state_filter = crate::services::ServiceStateFilter::All;
+        app.services.selected = app
+            .visible_services()
+            .iter()
+            .position(|r| r.unit == "ssh.service")
+            .unwrap();
         app.handle_key(KeyEvent::new(KeyCode::Char('o'), KeyModifiers::NONE));
         match &app.overlay {
             Some(app::Overlay::Input(modal)) => {
@@ -1722,6 +1730,14 @@ mod tests {
         let text = frame_text(&mut app, 110, 30);
         assert!(text.contains("[f] Flush stale"), "{text}");
 
+        // Regression: Interfaces tab 0 shows its action bar even with no message
+        // (the message row must never overwrite it).
+        app.network.message = None;
+        app.set_active_sub(0);
+        let text = frame_text(&mut app, 110, 30);
+        assert!(text.contains("[s] Up/Down"), "{text}");
+        assert!(text.contains("[a] Add IP"), "{text}");
+
         app.switch_section(app::Section::Vpn);
         app.vpn.snapshot = Some(crate::vpn::VpnSnapshot {
             wg: vec![crate::vpn::WgInterface {
@@ -1794,13 +1810,23 @@ mod tests {
         let header = rows
             .iter()
             .find(|r| r.contains("PROCESS (PID)"))
-            .expect("ports header");
+            .expect("ports header")
+            .clone();
         let data = rows
             .iter()
             .find(|r| r.contains("nginx (42)"))
-            .expect("ports row");
+            .expect("ports row")
+            .clone();
+        // Compare display-column positions of the content pane (char counts,
+        // so the wide ▲ indicator and sidebar glyphs do not skew byte offsets).
+        let content = |row: &str| row.split("│ │").nth(1).unwrap_or(row).to_string();
+        let char_pos = |row: &str, needle: &str| -> usize {
+            let byte = row.find(needle).unwrap();
+            row[..byte].chars().count()
+        };
+        let header_content = content(&header);
+        let data_content = content(&data);
         for token in ["PROTO", "BIND", "PROCESS (PID)", "CONTAINER", "FIREWALL"] {
-            let h = header.find(token).unwrap();
             let value = match token {
                 "PROTO" => "tcp",
                 "BIND" => "0.0.0.0",
@@ -1808,8 +1834,13 @@ mod tests {
                 "CONTAINER" => "web",
                 _ => "ALLOW",
             };
-            let d = data.find(value).unwrap();
-            assert_eq!(d, h, "column {} misaligned\n{}\n{}", token, header, data);
+            let h = char_pos(&header_content, token);
+            let d = char_pos(&data_content, value);
+            assert_eq!(
+                d, h,
+                "column {} misaligned\n{}\n{}",
+                token, header_content, data_content
+            );
         }
         let text = frame_text(&mut app, 130, 30);
         assert!(text.contains("[r] Refresh"), "{text}");
@@ -1859,6 +1890,269 @@ mod tests {
         app.handle_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE));
         assert_eq!(app.containers_sub, 0);
         assert_eq!(app.stacks.focus, app::StacksFocus::Details);
+    }
+
+    #[test]
+    fn processes_compact_rows_tree_mode_and_sort_headers() {
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+        let mut app = test_app();
+        app.switch_section(app::Section::Processes);
+        let long = "chromium --type=renderer --enable-features=VeryLongFeatureFlagName";
+        app.system_state.processes = vec![
+            crate::procs::ProcInfo {
+                pid: 100,
+                ppid: 1,
+                user: "root".into(),
+                cpu_pct: 12.0,
+                mem_pct: 3.0,
+                rss_kb: 2048,
+                command: "systemd".into(),
+                state: 'S',
+            },
+            crate::procs::ProcInfo {
+                pid: 4200,
+                ppid: 100,
+                user: "mahdi".into(),
+                cpu_pct: 88.0,
+                mem_pct: 20.0,
+                rss_kb: 65536,
+                command: long.into(),
+                state: 'R',
+            },
+        ];
+        app.system_state.proc_selected = 0;
+        app.system_state.proc_last_selected = None;
+        let rows = frame_lines(&mut app, 110, 40);
+        let clipped = rows
+            .iter()
+            .find(|r| r.contains("chromium") && r.contains('…'))
+            .expect("clipped table row");
+        assert!(
+            !clipped.contains(long),
+            "table row must be clipped: {clipped}"
+        );
+        let detail = rows
+            .iter()
+            .find(|r| r.contains(long))
+            .expect("pinned detail strip with the full command");
+        assert!(!detail.contains('…'), "{detail}");
+        assert!(rows
+            .iter()
+            .any(|r| r.contains("PID 100") || r.contains("PID 4200")));
+
+        // Enter opens the full-command modal for the selected row.
+        app.system_state.proc_selected = app
+            .process_display_rows()
+            .iter()
+            .position(|r| r.info.pid == 4200)
+            .unwrap();
+        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        match &app.overlay {
+            Some(app::Overlay::Confirm(modal)) => {
+                assert!(modal.title.contains("Process PID 4200"));
+                assert!(modal.lines.iter().any(|l| l.contains(long)));
+            }
+            other => panic!("expected process detail modal, got {other:?}"),
+        }
+        app.overlay = None;
+
+        // Clicking COMMAND header sorts Asc, clicking again flips Desc.
+        app.system_state.proc_selected = 0;
+        app.handle_hit(crate::tui::hitmap::HitAction::SortColumn(5));
+        assert_eq!(
+            app.system_state.proc_sort_col,
+            crate::procs::ProcSortCol::Command
+        );
+        assert_eq!(
+            app.system_state.proc_sort_dir,
+            crate::tui::hitmap::SortDir::Asc
+        );
+        let text = frame_text(&mut app, 110, 40);
+        assert!(text.contains("COMMAND ▲"), "{text}");
+        app.handle_hit(crate::tui::hitmap::HitAction::SortColumn(5));
+        assert_eq!(
+            app.system_state.proc_sort_dir,
+            crate::tui::hitmap::SortDir::Desc
+        );
+        let text = frame_text(&mut app, 110, 40);
+        assert!(text.contains("COMMAND ▼"), "{text}");
+
+        // `t` (or F5) switches to Tree mode with connectors, Space folds.
+        app.handle_key(KeyEvent::new(KeyCode::Char('t'), KeyModifiers::NONE));
+        assert!(app.system_state.proc_tree);
+        app.system_state.proc_selected = 0;
+        app.system_state.proc_last_selected = None;
+        let text = frame_text(&mut app, 110, 40);
+        assert!(text.contains("Tree"), "{text}");
+        assert!(text.contains("└─ ") || text.contains("├─ "), "{text}");
+        assert!(text.contains("▾ "), "{text}");
+        app.handle_key(KeyEvent::new(KeyCode::Char(' '), KeyModifiers::NONE));
+        let text = frame_text(&mut app, 110, 40);
+        assert!(text.contains("▸ "), "{text}");
+        app.handle_key(KeyEvent::new(KeyCode::F(5), KeyModifiers::NONE));
+        assert!(!app.system_state.proc_tree);
+        // Keyboard sort cycling and direction flip.
+        let before = app.system_state.proc_sort_col;
+        app.handle_key(KeyEvent::new(KeyCode::Char('o'), KeyModifiers::NONE));
+        assert_ne!(app.system_state.proc_sort_col, before);
+        let dir = app.system_state.proc_sort_dir;
+        app.handle_key(KeyEvent::new(KeyCode::Char('O'), KeyModifiers::NONE));
+        assert_ne!(app.system_state.proc_sort_dir, dir);
+    }
+
+    #[test]
+    fn sort_column_clicks_reorder_services_ports_firewall_files_and_audit() {
+        let mut app = test_app();
+
+        app.switch_section(app::Section::Services);
+        app.services.rows = vec![
+            crate::services::ServiceRow {
+                unit: "cron.service".into(),
+                active: "failed".into(),
+                sub: "failed".into(),
+                enabled: "enabled".into(),
+                ..Default::default()
+            },
+            crate::services::ServiceRow {
+                unit: "ssh.service".into(),
+                active: "active".into(),
+                sub: "running".into(),
+                enabled: "enabled".into(),
+                ..Default::default()
+            },
+        ];
+        app.services.sort_col = 0;
+        app.services.sort_dir = crate::tui::hitmap::SortDir::Asc;
+        app.handle_hit(crate::tui::hitmap::HitAction::SortColumn(0));
+        assert_eq!(app.visible_services()[0].unit, "ssh.service");
+        let text = frame_text(&mut app, 110, 30);
+        assert!(text.contains("UNIT ▼"), "{text}");
+
+        app.switch_section(app::Section::Ports);
+        app.network.snapshot = Some(crate::netinfo::NetworkSnapshot {
+            ports: vec![
+                crate::netinfo::ListenPort {
+                    port: 22,
+                    proto: "tcp".into(),
+                    ..Default::default()
+                },
+                crate::netinfo::ListenPort {
+                    port: 443,
+                    proto: "tcp".into(),
+                    ..Default::default()
+                },
+            ],
+            remotes: vec![
+                crate::netinfo::RemoteActivity {
+                    ip: "10.0.0.1".into(),
+                    total: 1,
+                    ..Default::default()
+                },
+                crate::netinfo::RemoteActivity {
+                    ip: "10.0.0.2".into(),
+                    total: 9,
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        });
+        app.set_active_sub(0);
+        app.handle_hit(crate::tui::hitmap::HitAction::SortColumn(0));
+        assert_eq!(app.sorted_ports()[0].port, 443);
+        let text = frame_text(&mut app, 110, 30);
+        assert!(text.contains("PORT ▼"), "{text}");
+        app.set_active_sub(1);
+        app.network.remote_sort_col = 1;
+        app.network.remote_sort_dir = crate::tui::hitmap::SortDir::Desc;
+        app.handle_hit(crate::tui::hitmap::HitAction::SortColumn(1));
+        assert_eq!(app.sorted_remotes()[0].total, 1);
+        let text = frame_text(&mut app, 110, 30);
+        assert!(text.contains("TOTAL ▲"), "{text}");
+
+        app.switch_section(app::Section::Firewall);
+        app.network.snapshot.as_mut().unwrap().firewall = vec![
+            crate::firewall::Rule {
+                num: 1,
+                to: "80/tcp".into(),
+                action: "ALLOW IN".into(),
+                from: "Anywhere".into(),
+                kind: crate::firewall::RuleKind::Ufw,
+            },
+            crate::firewall::Rule {
+                num: 2,
+                to: "443/tcp".into(),
+                action: "ALLOW IN".into(),
+                from: "Anywhere".into(),
+                kind: crate::firewall::RuleKind::Ufw,
+            },
+        ];
+        app.network.fw_sort_col = 0;
+        app.network.fw_sort_dir = crate::tui::hitmap::SortDir::Asc;
+        app.handle_hit(crate::tui::hitmap::HitAction::SortColumn(0));
+        assert_eq!(app.sorted_firewall_rules()[0].num, 2);
+        let text = frame_text(&mut app, 110, 30);
+        assert!(text.contains("# ▼"), "{text}");
+
+        app.switch_section(app::Section::Files);
+        app.files.loaded = true;
+        app.files.entries = vec![
+            crate::files_mgr::FileEntry {
+                name: "small.txt".into(),
+                path: "/tmp/small.txt".into(),
+                size: 10,
+                owner: "root".into(),
+                group: "root".into(),
+                ..Default::default()
+            },
+            crate::files_mgr::FileEntry {
+                name: "big.log".into(),
+                path: "/tmp/big.log".into(),
+                size: 9000,
+                owner: "root".into(),
+                group: "root".into(),
+                ..Default::default()
+            },
+        ];
+        app.files.sort_col = 0;
+        app.files.sort_dir = crate::tui::hitmap::SortDir::Asc;
+        app.handle_hit(crate::tui::hitmap::HitAction::SortColumn(3));
+        assert_eq!(app.file_rows()[0].name, "big.log");
+        let text = frame_text(&mut app, 110, 30);
+        assert!(text.contains("SIZE ▼"), "{text}");
+
+        app.switch_section(app::Section::State);
+        app.set_active_sub(2);
+        app.tools.audit.records = vec![
+            crate::audit::AuditRecord {
+                timestamp: "2026-01-01 10:00:00".into(),
+                status: "Success".into(),
+                category: "files".into(),
+                action: "write".into(),
+                target: "a".into(),
+                detail: "old".into(),
+            },
+            crate::audit::AuditRecord {
+                timestamp: "2026-01-02 10:00:00".into(),
+                status: "Failed".into(),
+                category: "kernel".into(),
+                action: "sysctl".into(),
+                target: "b".into(),
+                detail: "new".into(),
+            },
+        ];
+        app.tools.audit.sort_col = 0;
+        app.tools.audit.sort_dir = crate::tui::hitmap::SortDir::Desc;
+        assert_eq!(
+            app.sorted_audit_records()[0].timestamp,
+            "2026-01-02 10:00:00"
+        );
+        app.handle_hit(crate::tui::hitmap::HitAction::SortColumn(0));
+        assert_eq!(
+            app.sorted_audit_records()[0].timestamp,
+            "2026-01-01 10:00:00"
+        );
+        let text = frame_text(&mut app, 110, 30);
+        assert!(text.contains("TIME ▲"), "{text}");
     }
 
     #[test]

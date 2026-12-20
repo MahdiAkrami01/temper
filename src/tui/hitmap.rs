@@ -6,6 +6,29 @@
 use crate::tui::app::Section;
 use ratatui::layout::Rect;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SortDir {
+    #[default]
+    Asc,
+    Desc,
+}
+
+impl SortDir {
+    pub fn toggle(self) -> Self {
+        match self {
+            SortDir::Asc => SortDir::Desc,
+            SortDir::Desc => SortDir::Asc,
+        }
+    }
+
+    pub fn glyph(self) -> &'static str {
+        match self {
+            SortDir::Asc => "▲",
+            SortDir::Desc => "▼",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum ScrollArea {
     Sidebar,
@@ -123,6 +146,7 @@ pub enum HitAction {
     OpenPackages,
     OpenPresets,
     ToggleAbout,
+    SortColumn(usize),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

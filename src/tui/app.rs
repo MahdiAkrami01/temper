@@ -412,6 +412,20 @@ pub const PROXY_TARGET_KEYS: &[(&str, &str, &str)] = &[
     ),
 ];
 
+fn click_sort(
+    col: &mut usize,
+    dir: &mut crate::tui::hitmap::SortDir,
+    idx: usize,
+    default: impl Fn(usize) -> crate::tui::hitmap::SortDir,
+) {
+    if *col == idx {
+        *dir = dir.toggle();
+    } else {
+        *col = idx;
+        *dir = default(idx);
+    }
+}
+
 fn step_index(current: usize, len: usize, delta: isize) -> usize {
     if len == 0 {
         return current;
@@ -1200,7 +1214,10 @@ pub struct SystemState {
     pub process_rx: Option<Receiver<Vec<crate::procs::ProcInfo>>>,
     pub proc_selected: usize,
     pub proc_last_selected: Option<usize>,
-    pub proc_sort: crate::procs::ProcSort,
+    pub proc_sort_col: crate::procs::ProcSortCol,
+    pub proc_sort_dir: crate::tui::hitmap::SortDir,
+    pub proc_tree: bool,
+    pub proc_collapsed: BTreeSet<u32>,
     pub proc_filter: TextInput,
     pub proc_filter_editing: bool,
     pub proc_message: Option<String>,
@@ -1217,6 +1234,8 @@ pub struct ServicesState {
     pub filter: TextInput,
     pub filter_editing: bool,
     pub state_filter: crate::services::ServiceStateFilter,
+    pub sort_col: usize,
+    pub sort_dir: crate::tui::hitmap::SortDir,
     pub action_rx: Option<Receiver<Result<(), String>>>,
     pub action_label: Option<String>,
     pub override_rx: Option<Receiver<Result<String, String>>>,
@@ -1249,6 +1268,12 @@ pub struct NetworkState {
     pub arp_scroll: usize,
     pub net_action_rx: Option<Receiver<Result<String, String>>>,
     pub message: Option<String>,
+    pub port_sort_col: usize,
+    pub port_sort_dir: crate::tui::hitmap::SortDir,
+    pub remote_sort_col: usize,
+    pub remote_sort_dir: crate::tui::hitmap::SortDir,
+    pub fw_sort_col: usize,
+    pub fw_sort_dir: crate::tui::hitmap::SortDir,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -1601,6 +1626,8 @@ pub struct FilesState {
     pub show_hidden: bool,
     pub filter: TextInput,
     pub filter_editing: bool,
+    pub sort_col: usize,
+    pub sort_dir: crate::tui::hitmap::SortDir,
     pub message: Option<String>,
     pub action_rx: Option<Receiver<Result<String, String>>>,
     pub read_rx: Option<Receiver<Result<(String, String), String>>>,
@@ -1620,6 +1647,8 @@ impl Default for FilesState {
             show_hidden: false,
             filter: TextInput::new(""),
             filter_editing: false,
+            sort_col: 0,
+            sort_dir: crate::tui::hitmap::SortDir::Asc,
             message: None,
             action_rx: None,
             read_rx: None,
@@ -1818,6 +1847,8 @@ pub struct AuditState {
     pub filter: crate::audit::StatusFilter,
     pub selected: usize,
     pub scroll: usize,
+    pub sort_col: usize,
+    pub sort_dir: crate::tui::hitmap::SortDir,
 }
 
 impl Default for AuditState {
@@ -1827,6 +1858,8 @@ impl Default for AuditState {
             filter: crate::audit::StatusFilter::All,
             selected: 0,
             scroll: 0,
+            sort_col: 0,
+            sort_dir: crate::tui::hitmap::SortDir::Asc,
         }
     }
 }
@@ -2171,6 +2204,10 @@ impl App {
             ssh_sub: 0,
             pending_service: None,
         };
+        // CPU% Desc is the natural htop default; other tables default Asc.
+        app.system_state.proc_sort_dir = crate::tui::hitmap::SortDir::Desc;
+        app.network.remote_sort_dir = crate::tui::hitmap::SortDir::Desc;
+        app.tools.audit.sort_dir = crate::tui::hitmap::SortDir::Desc;
         if !app.no_state {
             if let Some(saved) = crate::uistate::load() {
                 app.restore_ui_state(&saved);
@@ -3529,12 +3566,15 @@ impl App {
         });
     }
 
-    /// Visible process table: sorted and filtered in memory (no I/O).
-    pub fn process_rows(&self) -> Vec<crate::procs::ProcInfo> {
-        crate::procs::sort_and_filter(
+    /// Visible process table: flat/tree rows sorted and filtered in memory.
+    pub fn process_display_rows(&self) -> Vec<crate::procs::ProcDisplayRow> {
+        crate::procs::build_process_rows(
             &self.system_state.processes,
-            self.system_state.proc_sort,
+            self.system_state.proc_sort_col,
+            self.system_state.proc_sort_dir,
             self.system_state.proc_filter.value(),
+            self.system_state.proc_tree,
+            &self.system_state.proc_collapsed,
         )
     }
 
@@ -5578,15 +5618,37 @@ impl App {
         });
     }
 
-    /// Filtered file listing for the current directory (no I/O).
+    /// Filtered + sorted file listing for the current directory (no I/O).
     pub fn file_rows(&self) -> Vec<crate::files_mgr::FileEntry> {
         let q = self.files.filter.value().trim().to_ascii_lowercase();
-        self.files
+        let mut rows: Vec<crate::files_mgr::FileEntry> = self
+            .files
             .entries
             .iter()
             .filter(|entry| q.is_empty() || entry.name.to_ascii_lowercase().contains(&q))
             .cloned()
-            .collect()
+            .collect();
+        let col = self.files.sort_col;
+        let dir = self.files.sort_dir;
+        rows.sort_by(|a, b| {
+            let ord = match col {
+                1 => a.mode.cmp(&b.mode),
+                2 => a.owner.cmp(&b.owner).then_with(|| a.group.cmp(&b.group)),
+                3 => a.size.cmp(&b.size),
+                4 => a.modified.cmp(&b.modified),
+                _ => a.name.to_lowercase().cmp(&b.name.to_lowercase()),
+            };
+            let ord = if dir == crate::tui::hitmap::SortDir::Desc {
+                ord.reverse()
+            } else {
+                ord
+            };
+            b.is_dir
+                .cmp(&a.is_dir)
+                .then_with(|| ord)
+                .then_with(|| a.name.cmp(&b.name))
+        });
+        rows
     }
 
     fn refresh_files(&mut self) {
@@ -5875,6 +5937,16 @@ impl App {
                         }));
                     }
                 }
+            }
+            KeyCode::Char('s') => {
+                self.files.sort_col = (self.files.sort_col + 1) % 5;
+                self.files.selected = 0;
+                self.files.last_selected = None;
+                self.files.scroll = 0;
+            }
+            KeyCode::Char('S') => {
+                self.files.sort_dir = self.files.sort_dir.toggle();
+                self.files.last_selected = None;
             }
             KeyCode::Char('r') => {
                 self.files.rx = None;
@@ -8817,7 +8889,7 @@ impl App {
                 self.system_state.scroll = next;
             }
             ScrollArea::Processes => {
-                let len = self.process_rows().len();
+                let len = self.process_display_rows().len();
                 if len > 0 {
                     self.system_state.proc_selected =
                         step_index(self.system_state.proc_selected, len, delta);
@@ -9097,12 +9169,7 @@ impl App {
                     }
                     Some(ToolKind::State) => {
                         if self.state_sub == 2 {
-                            let len = crate::audit::filter(
-                                &self.tools.audit.records,
-                                "",
-                                self.tools.audit.filter,
-                            )
-                            .len();
+                            let len = self.sorted_audit_records().len();
                             if len > 0 {
                                 self.tools.audit.selected =
                                     step_index(self.tools.audit.selected, len, delta);
@@ -9136,12 +9203,7 @@ impl App {
                         }
                     }
                     Some(ToolKind::Audit) => {
-                        let len = crate::audit::filter(
-                            &self.tools.audit.records,
-                            "",
-                            self.tools.audit.filter,
-                        )
-                        .len();
+                        let len = self.sorted_audit_records().len();
                         if len > 0 {
                             let next = if delta >= 0 {
                                 (self.tools.audit.selected + delta as usize).min(len - 1)
@@ -9318,6 +9380,106 @@ impl App {
         }
     }
 
+    fn apply_sort_click(&mut self, idx: usize) {
+        use crate::tui::hitmap::SortDir;
+        match self.section {
+            Section::Processes => {
+                let col = crate::procs::ProcSortCol::from_index(idx);
+                let dir = if col == self.system_state.proc_sort_col {
+                    self.system_state.proc_sort_dir.toggle()
+                } else {
+                    col.default_dir()
+                };
+                self.system_state.proc_sort_col = col;
+                self.system_state.proc_sort_dir = dir;
+                self.system_state.proc_selected = 0;
+                self.system_state.proc_last_selected = None;
+            }
+            Section::Files => {
+                let idx = idx.min(4);
+                click_sort(
+                    &mut self.files.sort_col,
+                    &mut self.files.sort_dir,
+                    idx,
+                    |i| if i == 3 { SortDir::Desc } else { SortDir::Asc },
+                );
+                self.files.selected = 0;
+                self.files.last_selected = None;
+                self.files.scroll = 0;
+            }
+            Section::Services => {
+                let idx = idx.min(3);
+                click_sort(
+                    &mut self.services.sort_col,
+                    &mut self.services.sort_dir,
+                    idx,
+                    |_| SortDir::Asc,
+                );
+                self.services.selected = 0;
+                self.services.last_selected = None;
+            }
+            Section::Ports | Section::Firewall => match self.network.subview {
+                1 => {
+                    let idx = idx.min(5);
+                    click_sort(
+                        &mut self.network.port_sort_col,
+                        &mut self.network.port_sort_dir,
+                        idx,
+                        |_| SortDir::Asc,
+                    );
+                }
+                2 => {
+                    let idx = idx.min(5);
+                    click_sort(
+                        &mut self.network.remote_sort_col,
+                        &mut self.network.remote_sort_dir,
+                        idx,
+                        |i| {
+                            if (1..=4).contains(&i) {
+                                SortDir::Desc
+                            } else {
+                                SortDir::Asc
+                            }
+                        },
+                    );
+                }
+                _ => {
+                    let idx = idx.min(4);
+                    click_sort(
+                        &mut self.network.fw_sort_col,
+                        &mut self.network.fw_sort_dir,
+                        idx,
+                        |_| SortDir::Asc,
+                    );
+                }
+            },
+            Section::State if self.state_sub == 2 => {
+                self.apply_audit_sort_click(idx);
+            }
+            _ if self.tools.active == Some(ToolKind::Audit) => {
+                self.apply_audit_sort_click(idx);
+            }
+            _ => {}
+        }
+    }
+
+    fn apply_audit_sort_click(&mut self, idx: usize) {
+        click_sort(
+            &mut self.tools.audit.sort_col,
+            &mut self.tools.audit.sort_dir,
+            idx.min(5),
+            |i| {
+                if i == 0 {
+                    crate::tui::hitmap::SortDir::Desc
+                } else {
+                    crate::tui::hitmap::SortDir::Asc
+                }
+            },
+        );
+        self.tools.audit.selected = 0;
+        self.tools.audit.scroll = 0;
+    }
+
     pub fn handle_hit(&mut self, action: HitAction) {
         // Any click on content or a footer key hands keyboard focus back to
         // the content pane; sidebar destinations keep their own routing. While
@@ -9379,12 +9541,14 @@ impl App {
                     | HitAction::OpenPackages
                     | HitAction::OpenPresets
                     | HitAction::FooterKey(_)
+                    | HitAction::SortColumn(_)
             )
         {
             self.nav_focus = NavFocus::Content;
         }
         match action {
             HitAction::Noop => {}
+            HitAction::SortColumn(idx) => self.apply_sort_click(idx),
             HitAction::Section(section) => self.switch_section(section),
             HitAction::SidebarGroup(title) => {
                 if let Some(pos) = self
@@ -9529,7 +9693,7 @@ impl App {
                 }
             }
             HitAction::ProcessRow(idx) => {
-                if idx < self.process_rows().len() {
+                if idx < self.process_display_rows().len() {
                     self.system_state.proc_selected = idx;
                 }
             }
@@ -9820,10 +9984,7 @@ impl App {
                 }
             }
             HitAction::AuditRow(idx) => {
-                let len =
-                    crate::audit::filter(&self.tools.audit.records, "", self.tools.audit.filter)
-                        .len();
-                if idx < len {
+                if idx < self.sorted_audit_records().len() {
                     self.tools.audit.selected = idx;
                 }
             }
@@ -11285,12 +11446,7 @@ impl App {
                 }
             }
             ConfirmAction::FirewallDeleteRule { idx } => {
-                let rule = self
-                    .network
-                    .snapshot
-                    .as_ref()
-                    .and_then(|snap| snap.firewall.get(idx))
-                    .cloned();
+                let rule = self.sorted_firewall_rules().get(idx).cloned();
                 if let Some(rule) = rule {
                     let mut ctx = self.make_action_ctx();
                     match crate::firewall::delete_rule(&mut ctx, &rule) {
@@ -11778,8 +11934,13 @@ impl App {
             }
             return;
         }
-        let rows = self.process_rows();
+        let rows = self.process_display_rows();
         let len = rows.len();
+        if len > 0 {
+            self.system_state.proc_selected = self.system_state.proc_selected.min(len - 1);
+        } else {
+            self.system_state.proc_selected = 0;
+        }
         match key.code {
             KeyCode::Up => self.move_process_selection(&rows, -1),
             KeyCode::Down => self.move_process_selection(&rows, 1),
@@ -11790,13 +11951,67 @@ impl App {
                 self.system_state.proc_selected = len.saturating_sub(1);
             }
             KeyCode::Char('o') => {
-                self.system_state.proc_sort = self.system_state.proc_sort.next();
+                self.system_state.proc_sort_col = self.system_state.proc_sort_col.next();
                 self.system_state.proc_selected = 0;
                 self.system_state.proc_last_selected = None;
                 self.set_status(
-                    format!("Process sort: {}", self.system_state.proc_sort.label()),
+                    format!("Process sort: {}", self.system_state.proc_sort_col.label()),
                     StatusKind::Info,
                 );
+            }
+            KeyCode::Char('O') => {
+                self.system_state.proc_sort_dir = self.system_state.proc_sort_dir.toggle();
+                self.system_state.proc_selected = 0;
+                self.system_state.proc_last_selected = None;
+            }
+            KeyCode::Char('t') | KeyCode::F(5) => {
+                self.system_state.proc_tree = !self.system_state.proc_tree;
+                self.system_state.proc_selected = 0;
+                self.system_state.proc_last_selected = None;
+                self.set_status(
+                    if self.system_state.proc_tree {
+                        "Process tree mode"
+                    } else {
+                        "Process flat mode"
+                    },
+                    StatusKind::Info,
+                );
+            }
+            KeyCode::Char(' ') if self.system_state.proc_tree => {
+                if let Some(row) = rows.get(self.system_state.proc_selected) {
+                    if row.has_children {
+                        let pid = row.info.pid;
+                        if !self.system_state.proc_collapsed.remove(&pid) {
+                            self.system_state.proc_collapsed.insert(pid);
+                        }
+                    }
+                }
+            }
+            KeyCode::Enter => {
+                if let Some(row) = rows.get(self.system_state.proc_selected) {
+                    let info = &row.info;
+                    let mut lines = vec![
+                        format!(
+                            "PID {}  PPID {}  User {}  State {}",
+                            info.pid, info.ppid, info.user, info.state
+                        ),
+                        format!(
+                            "CPU {:.1}%  MEM {:.1}%  RSS {}",
+                            info.cpu_pct,
+                            info.mem_pct,
+                            crate::procs::format_rss(info.rss_kb)
+                        ),
+                        String::new(),
+                        "Full command:".to_string(),
+                    ];
+                    lines.extend(crate::tui::widgets::wrap_text(&info.command, 80));
+                    self.overlay = Some(Overlay::Confirm(ConfirmModal {
+                        title: format!("Process PID {}", info.pid),
+                        lines,
+                        action: ConfirmAction::Noop,
+                        scroll: 0,
+                    }));
+                }
             }
             KeyCode::Char('/') => {
                 self.system_state.proc_filter_editing = true;
@@ -11810,17 +12025,19 @@ impl App {
                 let Some(row) = rows.get(self.system_state.proc_selected) else {
                     return;
                 };
-                if let Err(e) = crate::procs::guard_kill(row.pid, &row.command) {
+                let pid = row.info.pid;
+                let command = row.info.command.clone();
+                if let Err(e) = crate::procs::guard_kill(pid, &command) {
                     self.set_status(e, StatusKind::Warn);
                     return;
                 }
                 self.overlay = Some(Overlay::Input(InputModal {
-                    title: format!("Renice PID {} — {}", row.pid, row.command),
+                    title: format!("Renice PID {} — {}", pid, command),
                     prompt: "Niceness from -20 (highest priority) to 19 (lowest).".into(),
                     input: TextInput::new("10"),
                     masked: false,
                     multiline: false,
-                    key: format!("process-renice:{}", row.pid),
+                    key: format!("process-renice:{}", pid),
                     env: None,
                     default: None,
                     hint: Some("Runs renice -n <value> -p <pid>.".into()),
@@ -11835,7 +12052,7 @@ impl App {
         }
     }
 
-    fn move_process_selection(&mut self, rows: &[crate::procs::ProcInfo], delta: isize) {
+    fn move_process_selection(&mut self, rows: &[crate::procs::ProcDisplayRow], delta: isize) {
         let len = rows.len();
         if len == 0 {
             self.system_state.proc_selected = 0;
@@ -11844,11 +12061,17 @@ impl App {
         self.system_state.proc_selected = step_index(self.system_state.proc_selected, len, delta);
     }
 
-    fn confirm_process_signal(&mut self, rows: &[crate::procs::ProcInfo], sig: i32, label: &str) {
+    fn confirm_process_signal(
+        &mut self,
+        rows: &[crate::procs::ProcDisplayRow],
+        sig: i32,
+        label: &str,
+    ) {
         let Some(row) = rows.get(self.system_state.proc_selected) else {
             self.set_status("Select a process first", StatusKind::Warn);
             return;
         };
+        let row = &row.info;
         if let Err(e) = crate::procs::guard_kill(row.pid, &row.command) {
             self.set_status(e, StatusKind::Warn);
             return;
@@ -11925,7 +12148,8 @@ impl App {
 
     pub fn visible_services(&self) -> Vec<crate::services::ServiceRow> {
         let q = self.services.filter.value().trim().to_ascii_lowercase();
-        self.services
+        let mut rows: Vec<crate::services::ServiceRow> = self
+            .services
             .rows
             .iter()
             .filter(|row| {
@@ -11935,7 +12159,24 @@ impl App {
                         || row.description.to_ascii_lowercase().contains(&q))
             })
             .cloned()
-            .collect()
+            .collect();
+        let col = self.services.sort_col;
+        let dir = self.services.sort_dir;
+        rows.sort_by(|a, b| {
+            let ord = match col {
+                1 => a.active.cmp(&b.active),
+                2 => a.sub.cmp(&b.sub),
+                3 => a.enabled.cmp(&b.enabled),
+                _ => a.unit.to_lowercase().cmp(&b.unit.to_lowercase()),
+            };
+            let ord = if dir == crate::tui::hitmap::SortDir::Desc {
+                ord.reverse()
+            } else {
+                ord
+            };
+            ord.then_with(|| a.unit.cmp(&b.unit))
+        });
+        rows
     }
 
     fn key_services(&mut self, key: KeyEvent) {
@@ -12317,6 +12558,23 @@ impl App {
             KeyCode::Tab if self.section == Section::Ports && self.network.subview <= 2 => {
                 self.set_active_sub((self.ports_sub + 1) % 2);
             }
+            KeyCode::Char('o') if matches!(self.network.subview, 1..=3) => {
+                match self.network.subview {
+                    1 => self.network.port_sort_col = (self.network.port_sort_col + 1) % 6,
+                    2 => self.network.remote_sort_col = (self.network.remote_sort_col + 1) % 6,
+                    _ => self.network.fw_sort_col = (self.network.fw_sort_col + 1) % 5,
+                }
+                self.network.selected = 0;
+                self.network.last_selected = usize::MAX;
+            }
+            KeyCode::Char('O') if matches!(self.network.subview, 1..=3) => {
+                match self.network.subview {
+                    1 => self.network.port_sort_dir = self.network.port_sort_dir.toggle(),
+                    2 => self.network.remote_sort_dir = self.network.remote_sort_dir.toggle(),
+                    _ => self.network.fw_sort_dir = self.network.fw_sort_dir.toggle(),
+                }
+                self.network.last_selected = usize::MAX;
+            }
             KeyCode::Char('r') => {
                 self.network.rx = None;
                 self.refresh_network();
@@ -12333,11 +12591,7 @@ impl App {
     }
 
     fn selected_listen_port(&self) -> Option<crate::netinfo::ListenPort> {
-        self.network
-            .snapshot
-            .as_ref()
-            .and_then(|snap| snap.ports.get(self.network.selected))
-            .cloned()
+        self.sorted_ports().get(self.network.selected).cloned()
     }
 
     fn report_port_action(
@@ -12455,6 +12709,116 @@ impl App {
         }));
     }
 
+    pub fn sorted_ports(&self) -> Vec<crate::netinfo::ListenPort> {
+        let mut rows = self
+            .network
+            .snapshot
+            .as_ref()
+            .map(|s| s.ports.clone())
+            .unwrap_or_default();
+        let col = self.network.port_sort_col;
+        let dir = self.network.port_sort_dir;
+        rows.sort_by(|a, b| {
+            let ord = match col {
+                1 => a.proto.cmp(&b.proto),
+                2 => a.bind.cmp(&b.bind),
+                3 => a.process.cmp(&b.process),
+                4 => a.container.cmp(&b.container),
+                5 => a.firewall.cmp(&b.firewall),
+                _ => a.port.cmp(&b.port),
+            };
+            let ord = if dir == crate::tui::hitmap::SortDir::Desc {
+                ord.reverse()
+            } else {
+                ord
+            };
+            ord.then_with(|| a.port.cmp(&b.port))
+        });
+        rows
+    }
+
+    pub fn sorted_remotes(&self) -> Vec<crate::netinfo::RemoteActivity> {
+        let mut rows = self
+            .network
+            .snapshot
+            .as_ref()
+            .map(|s| s.remotes.clone())
+            .unwrap_or_default();
+        let col = self.network.remote_sort_col;
+        let dir = self.network.remote_sort_dir;
+        rows.sort_by(|a, b| {
+            let ord = match col {
+                0 => a.ip.cmp(&b.ip),
+                2 => a.established.cmp(&b.established),
+                3 => a.syn_recv.cmp(&b.syn_recv),
+                4 => a.time_wait.cmp(&b.time_wait),
+                5 => a.level.label().cmp(b.level.label()),
+                _ => a.total.cmp(&b.total),
+            };
+            let ord = if dir == crate::tui::hitmap::SortDir::Desc {
+                ord.reverse()
+            } else {
+                ord
+            };
+            ord.then_with(|| a.ip.cmp(&b.ip))
+        });
+        rows
+    }
+
+    pub fn sorted_firewall_rules(&self) -> Vec<crate::firewall::Rule> {
+        let Some(snap) = self.network.snapshot.as_ref() else {
+            return Vec::new();
+        };
+        let mut rows = snap.firewall.clone();
+        let ports = snap.ports.clone();
+        let col = self.network.fw_sort_col;
+        let dir = self.network.fw_sort_dir;
+        rows.sort_by(|a, b| {
+            let ord = match col {
+                1 => a.action.cmp(&b.action),
+                2 => a.to.cmp(&b.to),
+                3 => a.from.cmp(&b.from),
+                4 => crate::netinfo::usage_for_rule(a, &ports)
+                    .cmp(&crate::netinfo::usage_for_rule(b, &ports)),
+                _ => a.num.cmp(&b.num),
+            };
+            let ord = if dir == crate::tui::hitmap::SortDir::Desc {
+                ord.reverse()
+            } else {
+                ord
+            };
+            ord.then_with(|| a.num.cmp(&b.num))
+        });
+        rows
+    }
+
+    pub fn sorted_audit_records(&self) -> Vec<crate::audit::AuditRecord> {
+        let mut rows: Vec<crate::audit::AuditRecord> =
+            crate::audit::filter(&self.tools.audit.records, "", self.tools.audit.filter)
+                .into_iter()
+                .cloned()
+                .collect();
+        let col = self.tools.audit.sort_col;
+        let dir = self.tools.audit.sort_dir;
+        rows.sort_by(|a, b| {
+            let ord = match col {
+                1 => a.status.cmp(&b.status),
+                2 => a.category.cmp(&b.category),
+                3 => a.action.cmp(&b.action),
+                4 => a.target.cmp(&b.target),
+                5 => a.detail.cmp(&b.detail),
+                _ => a.timestamp.cmp(&b.timestamp),
+            };
+            let ord = if dir == crate::tui::hitmap::SortDir::Desc {
+                ord.reverse()
+            } else {
+                ord
+            };
+            ord.then_with(|| a.timestamp.cmp(&b.timestamp))
+        });
+        rows
+    }
+
     fn network_len(&self) -> usize {
         let Some(snap) = &self.network.snapshot else {
             return 0;
@@ -12491,10 +12855,8 @@ impl App {
             return;
         }
         let Some(rule) = self
-            .network
-            .snapshot
-            .as_ref()
-            .and_then(|s| s.firewall.get(self.network.selected))
+            .sorted_firewall_rules()
+            .get(self.network.selected)
             .cloned()
         else {
             self.set_status("No firewall rule selected", StatusKind::Warn);
@@ -12534,16 +12896,12 @@ impl App {
     fn network_ban_selected(&mut self) {
         let ip = match self.network.subview {
             2 => self
-                .network
-                .snapshot
-                .as_ref()
-                .and_then(|s| s.remotes.get(self.network.selected))
+                .sorted_remotes()
+                .get(self.network.selected)
                 .map(|r| r.ip.clone()),
             3 => self
-                .network
-                .snapshot
-                .as_ref()
-                .and_then(|s| s.firewall.get(self.network.selected))
+                .sorted_firewall_rules()
+                .get(self.network.selected)
                 .map(|r| r.from.clone())
                 .filter(|f| !crate::firewall::is_blanket(f)),
             _ => {
@@ -13345,9 +13703,17 @@ impl App {
     }
 
     fn key_audit(&mut self, key: KeyEvent) {
-        let len =
-            crate::audit::filter(&self.tools.audit.records, "", self.tools.audit.filter).len();
+        let len = self.sorted_audit_records().len();
         match key.code {
+            KeyCode::Char('o') => {
+                self.tools.audit.sort_col = (self.tools.audit.sort_col + 1) % 6;
+                self.tools.audit.selected = 0;
+                self.tools.audit.scroll = 0;
+            }
+            KeyCode::Char('O') => {
+                self.tools.audit.sort_dir = self.tools.audit.sort_dir.toggle();
+                self.tools.audit.scroll = 0;
+            }
             KeyCode::Up => {
                 self.tools.audit.selected = self.tools.audit.selected.saturating_sub(1);
             }

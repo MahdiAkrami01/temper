@@ -92,7 +92,8 @@ Sidebar groups:
 - `MONITOR`: Dashboard, Diagnostics (Health | Triage | Hardware), Processes, Logs
 - `SYSTEM`: Host, Packages (Updates | Installed | Repos), Storage
   (Disks | Mounts | Swap | Cleanup), Files, Services, Cron (Cron | Timers),
-  Containers (Stacks | Containers | Runtime), Kernel (Sysctl | Modules | Limits)
+  Containers (Stacks | Containers | Images | Runtime), Kernel
+  (Sysctl | Modules | Limits)
 - `NETWORK`: Interfaces, Ports (Listening | Connections), DNS & Hosts, Proxy, VPN
 - `SECURITY`: Firewall, Fail2ban, SSH (Config | Logins), Users, Certs, Audit
 - `TEMPER`: Setup, Presets, Revert, State (Config | Manifest | Activity)
@@ -114,13 +115,16 @@ Views:
 - `Dashboard` / `Diagnostics`: live views; `r` refreshes and
   `↑/↓`/`PgUp`/`PgDn` scroll. Triage pins CPU steal/I/O wait, inode usage,
   OOM history and TCP socket states with OK/WARN/CRIT badges.
-- `Processes`: live `/proc` table with CRUD controls. `/` opens the inline
-  filter (swallows global keys except `Ctrl+C`; `Esc` clears it), `o` cycles
-  sort (`CPU | MEM | PID | RSS`), `k`/`K`/`h` send SIGTERM/SIGKILL/SIGHUP
-  after confirmation, `n` opens a renice input (`renice -n <v> -p <pid>`,
-  -20..=19), and `r` refreshes. The guard always refuses PID 1, kernel
-  threads, the temper process and sshd; every action honors `--dry-run` and
-  is audited.
+- `Processes`: htop-grade compact one-line `/proc` table (`PID USER CPU%
+  MEM% RSS COMMAND`) with a pinned 3-line inspector above the action bar
+  (metadata + full command) and a tree mode. `/` opens the inline filter
+  (swallows global keys except `Ctrl+C`; `Esc` clears it), `o` cycles the sort
+  column, `O` flips direction, `t`/`F5` toggles Tree/Flat, `Space` folds the
+  selected parent in Tree mode, `Enter` opens the full-command modal,
+  `k`/`K`/`h` send SIGTERM/SIGKILL/SIGHUP after confirmation, `n` opens a
+  renice input (`renice -n <v> -p <pid>`, -20..=19), and `r` refreshes. The
+  guard always refuses PID 1, kernel threads, the temper process and sshd;
+  every action honors `--dry-run` and is audited.
 - `Cron`: `Cron | Timers` sub-tabs switched with `←/→` or `Tab`. The `Cron`
   tab manages `/etc/cron.d/temper-<slug>` files (mode `0644`, dot-free slugs,
   validated five-field schedules or `@reboot|@hourly|@daily|@weekly|@monthly|@yearly`,
@@ -142,6 +146,9 @@ Views:
   `Tab`/`←`/`→` switch panes, `↑/↓` select, `s` shows/hides system accounts.
   Actions cover password (stdin only), lock/unlock, shell, SSH keys, groups,
   sudo policy, delete and create.
+- Every column-header table (`Processes`, `Services`, `Files`, `Ports`,
+  `Firewall`, `Audit`) is clickable: clicking a column sorts by it with its
+  natural direction and clicking the active column flips `▲/▼`.
 - `Services`: `/` filters inline (swallowing global keys; `Esc` clears it),
   `f` cycles the state filter (`All | Active | Failed | Inactive`);
   `↑/↓`/`PgUp`/`PgDn`/`Home`/`End` select; `s` starts or stops, `e` enables or
@@ -197,7 +204,10 @@ Views:
   `limits.d/*.conf` entries with clamped wheel scroll and `r` refresh.
 - `Files`: single-view manager (`SYSTEM > Files`). The header shows the current
   path breadcrumb plus an inline `/` filter (swallows global keys; `Esc`
-  clears it). `↑/↓` select wrapped rows, `Enter` opens a directory or edits a
+  clears it) and a compact one-line sortable table
+  (`NAME | MODE | OWNER | SIZE | MODIFIED`); the selected entry's full path is
+  pinned below the list. `↑/↓` select rows, `s`/`S` cycle/flip the sort
+  column, `Enter` opens a directory or edits a
   UTF-8 text file (refuses files over 256 KiB or containing NUL bytes),
   `Backspace` goes to the parent, `.` toggles hidden entries, `/` filters,
   `n`/`N` create a file/directory, `m` renames or moves, `p` validates octal

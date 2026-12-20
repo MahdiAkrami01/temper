@@ -5,26 +5,28 @@
 
 use crate::audit;
 use crate::sys::Ctx;
+use crate::tui::hitmap::SortDir;
 use std::cmp::Ordering;
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::time::Duration;
 
 #[derive(Debug, Clone, Default)]
 pub struct ProcInfo {
     pub pid: u32,
+    pub ppid: u32,
     pub user: String,
     pub cpu_pct: f32,
     pub mem_pct: f32,
     pub rss_kb: u64,
     pub command: String,
-    #[allow(dead_code)]
     pub state: char,
 }
 
 #[derive(Debug, Clone, Copy, Default)]
 pub struct ProcStat {
     pub state: char,
+    pub ppid: u32,
     pub utime: u64,
     pub stime: u64,
 }
@@ -32,14 +34,16 @@ pub struct ProcStat {
 /// Parse one `/proc/<pid>/stat` line, tolerating spaces and parentheses in the
 /// process name by splitting after the final `)`.
 pub fn parse_stat_line(line: &str) -> Option<ProcStat> {
-    let close = line.rfind(')')?;
-    let rest = line.get(close + 1..)?.trim_start();
-    let fields: Vec<&str> = rest.split_whitespace().collect();
+    // Split after the LAST ')' so comm names with spaces/parentheses like
+    // "(Web Content)" never shift the numeric fields.
+    let after = line.rsplit_once(')')?.1;
+    let fields: Vec<&str> = after.split_whitespace().collect();
     if fields.len() < 13 {
         return None;
     }
     Some(ProcStat {
         state: fields[0].chars().next().unwrap_or('?'),
+        ppid: fields[1].parse().ok()?,
         utime: fields[11].parse().ok()?,
         stime: fields[12].parse().ok()?,
     })
@@ -178,6 +182,7 @@ pub fn list_processes() -> Vec<ProcInfo> {
             .unwrap_or(0.0);
         out.push(ProcInfo {
             pid,
+            ppid: second.ppid,
             user: users
                 .get(&(uid as u32))
                 .cloned()
@@ -207,61 +212,250 @@ pub fn list_processes() -> Vec<ProcInfo> {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum ProcSort {
+pub enum ProcSortCol {
+    Pid,
+    User,
     #[default]
     Cpu,
     Mem,
-    Pid,
     Rss,
+    Command,
 }
 
-impl ProcSort {
+impl ProcSortCol {
+    pub const ALL: [ProcSortCol; 6] = [
+        ProcSortCol::Pid,
+        ProcSortCol::User,
+        ProcSortCol::Cpu,
+        ProcSortCol::Mem,
+        ProcSortCol::Rss,
+        ProcSortCol::Command,
+    ];
+
+    pub fn index(self) -> usize {
+        match self {
+            ProcSortCol::Pid => 0,
+            ProcSortCol::User => 1,
+            ProcSortCol::Cpu => 2,
+            ProcSortCol::Mem => 3,
+            ProcSortCol::Rss => 4,
+            ProcSortCol::Command => 5,
+        }
+    }
+
+    pub fn from_index(idx: usize) -> Self {
+        Self::ALL
+            .get(idx % Self::ALL.len())
+            .copied()
+            .unwrap_or_default()
+    }
+
     pub fn label(self) -> &'static str {
         match self {
-            ProcSort::Cpu => "CPU",
-            ProcSort::Mem => "MEM",
-            ProcSort::Pid => "PID",
-            ProcSort::Rss => "RSS",
+            ProcSortCol::Pid => "PID",
+            ProcSortCol::User => "USER",
+            ProcSortCol::Cpu => "CPU%",
+            ProcSortCol::Mem => "MEM%",
+            ProcSortCol::Rss => "RSS",
+            ProcSortCol::Command => "COMMAND",
+        }
+    }
+
+    /// Numeric usage columns default to Desc; ids/names default to Asc.
+    pub fn default_dir(self) -> SortDir {
+        match self {
+            ProcSortCol::Cpu | ProcSortCol::Mem | ProcSortCol::Rss => SortDir::Desc,
+            _ => SortDir::Asc,
         }
     }
 
     pub fn next(self) -> Self {
-        match self {
-            ProcSort::Cpu => ProcSort::Mem,
-            ProcSort::Mem => ProcSort::Pid,
-            ProcSort::Pid => ProcSort::Rss,
-            ProcSort::Rss => ProcSort::Cpu,
-        }
+        Self::from_index(self.index() + 1)
     }
 }
 
-/// Pure sort + substring filter (command, user or PID) for the process table.
-pub fn sort_and_filter(rows: &[ProcInfo], sort: ProcSort, query: &str) -> Vec<ProcInfo> {
-    let q = query.trim().to_ascii_lowercase();
-    let mut out: Vec<ProcInfo> = rows
-        .iter()
-        .filter(|p| {
-            q.is_empty()
-                || p.command.to_ascii_lowercase().contains(&q)
-                || p.user.to_ascii_lowercase().contains(&q)
-                || p.pid.to_string().contains(&q)
-        })
-        .cloned()
-        .collect();
-    out.sort_by(|a, b| match sort {
-        ProcSort::Cpu => b
-            .cpu_pct
-            .partial_cmp(&a.cpu_pct)
-            .unwrap_or(Ordering::Equal)
-            .then_with(|| b.mem_pct.partial_cmp(&a.mem_pct).unwrap_or(Ordering::Equal)),
-        ProcSort::Mem => b
-            .mem_pct
-            .partial_cmp(&a.mem_pct)
-            .unwrap_or(Ordering::Equal)
-            .then_with(|| b.rss_kb.cmp(&a.rss_kb)),
-        ProcSort::Pid => a.pid.cmp(&b.pid),
-        ProcSort::Rss => b.rss_kb.cmp(&a.rss_kb),
-    });
+#[derive(Debug, Clone)]
+pub struct ProcDisplayRow {
+    pub info: ProcInfo,
+    pub tree_prefix: String,
+    pub depth: usize,
+    pub has_children: bool,
+    pub collapsed: bool,
+}
+
+fn cmp_proc(a: &ProcInfo, b: &ProcInfo, col: ProcSortCol, dir: SortDir) -> Ordering {
+    let ord = match col {
+        ProcSortCol::Pid => a.pid.cmp(&b.pid),
+        ProcSortCol::User => a.user.to_lowercase().cmp(&b.user.to_lowercase()),
+        ProcSortCol::Cpu => a.cpu_pct.partial_cmp(&b.cpu_pct).unwrap_or(Ordering::Equal),
+        ProcSortCol::Mem => a.mem_pct.partial_cmp(&b.mem_pct).unwrap_or(Ordering::Equal),
+        ProcSortCol::Rss => a.rss_kb.cmp(&b.rss_kb),
+        ProcSortCol::Command => a.command.to_lowercase().cmp(&b.command.to_lowercase()),
+    };
+    let ord = if dir == SortDir::Desc {
+        ord.reverse()
+    } else {
+        ord
+    };
+    ord.then_with(|| a.pid.cmp(&b.pid))
+}
+
+fn proc_matches(p: &ProcInfo, query: &str) -> bool {
+    query.is_empty()
+        || p.command.to_ascii_lowercase().contains(query)
+        || p.user.to_ascii_lowercase().contains(query)
+        || p.pid.to_string().contains(query)
+}
+
+/// Flat or tree process rows: filter + sort, cycle-safe parent map, sibling
+/// sorting at every level, folding and filter-with-ancestors.
+pub fn build_process_rows(
+    procs: &[ProcInfo],
+    col: ProcSortCol,
+    dir: SortDir,
+    filter: &str,
+    tree_mode: bool,
+    collapsed: &BTreeSet<u32>,
+) -> Vec<ProcDisplayRow> {
+    let query = filter.trim().to_ascii_lowercase();
+    if !tree_mode {
+        let mut rows: Vec<ProcInfo> = procs
+            .iter()
+            .filter(|p| proc_matches(p, &query))
+            .cloned()
+            .collect();
+        rows.sort_by(|a, b| cmp_proc(a, b, col, dir));
+        return rows
+            .into_iter()
+            .map(|info| ProcDisplayRow {
+                info,
+                tree_prefix: String::new(),
+                depth: 0,
+                has_children: false,
+                collapsed: false,
+            })
+            .collect();
+    }
+    let by_pid: HashMap<u32, &ProcInfo> = procs.iter().map(|p| (p.pid, p)).collect();
+    let mut children: HashMap<u32, Vec<u32>> = HashMap::new();
+    let mut roots: Vec<u32> = Vec::new();
+    for p in procs {
+        let parent = p.ppid;
+        if parent == 0 || parent == p.pid || !by_pid.contains_key(&parent) {
+            roots.push(p.pid);
+        } else {
+            children.entry(parent).or_default().push(p.pid);
+        }
+    }
+    // Reachability pass: a ppid cycle (a<->b) leaves nodes without a root, so
+    // promote the first unreached node of each component to a root.
+    let mut reached: HashSet<u32> = HashSet::new();
+    let mut stack: Vec<u32> = roots.clone();
+    while let Some(pid) = stack.pop() {
+        if !reached.insert(pid) {
+            continue;
+        }
+        if let Some(kids) = children.get(&pid) {
+            stack.extend(kids.iter().copied());
+        }
+    }
+    for p in procs {
+        if !reached.contains(&p.pid) {
+            roots.push(p.pid);
+        }
+    }
+    roots.sort_by(|a, b| cmp_proc(by_pid[a], by_pid[b], col, dir));
+    roots.dedup();
+    for kids in children.values_mut() {
+        kids.sort_by(|a, b| cmp_proc(by_pid[a], by_pid[b], col, dir));
+    }
+    let mut visible: HashSet<u32> = HashSet::new();
+    if query.is_empty() {
+        visible.extend(procs.iter().map(|p| p.pid));
+    } else {
+        for p in procs.iter().filter(|p| proc_matches(p, &query)) {
+            let mut cur = p.pid;
+            let mut guard: HashSet<u32> = HashSet::new();
+            loop {
+                if !guard.insert(cur) {
+                    break;
+                }
+                visible.insert(cur);
+                let Some(parent) = by_pid.get(&cur).map(|x| x.ppid) else {
+                    break;
+                };
+                if parent == cur || !by_pid.contains_key(&parent) {
+                    break;
+                }
+                cur = parent;
+            }
+        }
+    }
+    let mut out: Vec<ProcDisplayRow> = Vec::new();
+    let mut seen: HashSet<u32> = HashSet::new();
+    let mut render_stack: Vec<(u32, String, usize, bool)> = Vec::new();
+    for (i, root) in roots.iter().enumerate().rev() {
+        render_stack.push((*root, String::new(), 0, i + 1 == roots.len()));
+    }
+    while let Some((pid, prefix, depth, is_last)) = render_stack.pop() {
+        if !seen.insert(pid) || !visible.contains(&pid) {
+            continue;
+        }
+        let Some(info) = by_pid.get(&pid) else {
+            continue;
+        };
+        let kids: Vec<u32> = children
+            .get(&pid)
+            .map(|list| {
+                list.iter()
+                    .copied()
+                    .filter(|k| visible.contains(k))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let has_children = !kids.is_empty();
+        let is_collapsed = has_children && collapsed.contains(&pid);
+        let branch = if depth == 0 {
+            String::new()
+        } else if is_last {
+            "└─ ".to_string()
+        } else {
+            "├─ ".to_string()
+        };
+        let indicator = if has_children {
+            if is_collapsed {
+                "▸ "
+            } else {
+                "▾ "
+            }
+        } else {
+            ""
+        };
+        out.push(ProcDisplayRow {
+            info: (*info).clone(),
+            tree_prefix: format!("{}{}{}", prefix, branch, indicator),
+            depth,
+            has_children,
+            collapsed: is_collapsed,
+        });
+        if is_collapsed {
+            continue;
+        }
+        let child_prefix = format!(
+            "{}{}",
+            prefix,
+            if depth == 0 {
+                ""
+            } else if is_last {
+                "   "
+            } else {
+                "│  "
+            }
+        );
+        for (i, kid) in kids.iter().enumerate().rev() {
+            render_stack.push((*kid, child_prefix.clone(), depth + 1, i + 1 == kids.len()));
+        }
+    }
     out
 }
 
@@ -404,12 +598,220 @@ mod tests {
     use super::*;
 
     #[test]
-    fn stat_line_tolerates_spaces_in_comm() {
+    fn stat_line_tolerates_spaces_and_parentheses_in_comm() {
         let line = "1234 (weird process name) S 1 1234 1234 0 -1 4194560 100 0 0 0 55 66 0 0 20 0 1 0 1000 0 0";
         let stat = parse_stat_line(line).unwrap();
         assert_eq!(stat.state, 'S');
+        assert_eq!(stat.ppid, 1);
         assert_eq!(stat.utime, 55);
         assert_eq!(stat.stime, 66);
+        let chrome =
+            "777 (Web Content) R 42 777 777 0 -1 4194560 100 0 0 0 7 9 0 0 20 0 1 0 1000 0 0";
+        let stat = parse_stat_line(chrome).unwrap();
+        assert_eq!(stat.state, 'R');
+        assert_eq!(stat.ppid, 42);
+        assert_eq!(stat.utime, 7);
+        assert_eq!(stat.stime, 9);
+        assert!(parse_stat_line("no parens here").is_none());
+    }
+
+    fn test_proc(
+        pid: u32,
+        ppid: u32,
+        user: &str,
+        cpu: f32,
+        mem: f32,
+        rss: u64,
+        cmd: &str,
+    ) -> ProcInfo {
+        ProcInfo {
+            pid,
+            ppid,
+            user: user.into(),
+            cpu_pct: cpu,
+            mem_pct: mem,
+            rss_kb: rss,
+            command: cmd.into(),
+            state: 'S',
+        }
+    }
+
+    #[test]
+    fn flat_rows_filter_and_sort_by_every_column() {
+        let rows = vec![
+            test_proc(30, 1, "root", 5.0, 10.0, 100, "nginx: worker"),
+            test_proc(10, 1, "www", 50.0, 2.0, 900, "php-fpm"),
+            test_proc(20, 1, "root", 1.0, 40.0, 500, "postgres"),
+        ];
+        let pids = |v: Vec<ProcDisplayRow>| v.iter().map(|r| r.info.pid).collect::<Vec<_>>();
+        assert_eq!(
+            pids(build_process_rows(
+                &rows,
+                ProcSortCol::Cpu,
+                SortDir::Desc,
+                "",
+                false,
+                &BTreeSet::new()
+            )),
+            vec![10, 30, 20]
+        );
+        assert_eq!(
+            pids(build_process_rows(
+                &rows,
+                ProcSortCol::Cpu,
+                SortDir::Asc,
+                "",
+                false,
+                &BTreeSet::new()
+            )),
+            vec![20, 30, 10]
+        );
+        assert_eq!(
+            pids(build_process_rows(
+                &rows,
+                ProcSortCol::Mem,
+                SortDir::Desc,
+                "",
+                false,
+                &BTreeSet::new()
+            )),
+            vec![20, 30, 10]
+        );
+        assert_eq!(
+            pids(build_process_rows(
+                &rows,
+                ProcSortCol::Pid,
+                SortDir::Asc,
+                "",
+                false,
+                &BTreeSet::new()
+            )),
+            vec![10, 20, 30]
+        );
+        assert_eq!(
+            pids(build_process_rows(
+                &rows,
+                ProcSortCol::Rss,
+                SortDir::Desc,
+                "",
+                false,
+                &BTreeSet::new()
+            )),
+            vec![10, 20, 30]
+        );
+        let filtered = build_process_rows(
+            &rows,
+            ProcSortCol::Cpu,
+            SortDir::Desc,
+            "NGINX",
+            false,
+            &BTreeSet::new(),
+        );
+        assert_eq!(filtered.len(), 1);
+        assert_eq!(filtered[0].info.pid, 30);
+        assert_eq!(
+            build_process_rows(
+                &rows,
+                ProcSortCol::Cpu,
+                SortDir::Desc,
+                "www",
+                false,
+                &BTreeSet::new()
+            )
+            .len(),
+            1
+        );
+        assert!(build_process_rows(
+            &rows,
+            ProcSortCol::Cpu,
+            SortDir::Desc,
+            "nope",
+            false,
+            &BTreeSet::new()
+        )
+        .is_empty());
+        assert_eq!(ProcSortCol::from_index(2), ProcSortCol::Cpu);
+        assert_eq!(ProcSortCol::Cpu.next(), ProcSortCol::Mem);
+        assert_eq!(ProcSortCol::Command.next(), ProcSortCol::Pid);
+        assert_eq!(ProcSortCol::Cpu.default_dir(), SortDir::Desc);
+        assert_eq!(ProcSortCol::Pid.default_dir(), SortDir::Asc);
+    }
+
+    #[test]
+    fn tree_rows_use_connectors_sibling_sorting_folding_and_ancestors() {
+        let rows = vec![
+            test_proc(1, 0, "root", 0.0, 0.0, 0, "systemd"),
+            test_proc(10, 1, "root", 5.0, 0.0, 10, "worker-a"),
+            test_proc(11, 1, "root", 50.0, 0.0, 11, "worker-b"),
+            test_proc(12, 10, "www", 1.0, 0.0, 12, "grandchild"),
+        ];
+        let tree = build_process_rows(
+            &rows,
+            ProcSortCol::Pid,
+            SortDir::Asc,
+            "",
+            true,
+            &BTreeSet::new(),
+        );
+        let pids: Vec<u32> = tree.iter().map(|r| r.info.pid).collect();
+        assert_eq!(pids, vec![1, 10, 12, 11]);
+        let by_pid = |pid: u32| tree.iter().find(|r| r.info.pid == pid).unwrap().clone();
+        assert_eq!(by_pid(1).tree_prefix, "▾ ");
+        assert_eq!(by_pid(10).tree_prefix, "├─ ▾ ");
+        assert_eq!(by_pid(12).tree_prefix, "│  └─ ");
+        assert_eq!(by_pid(11).tree_prefix, "└─ ");
+        assert!(by_pid(1).has_children);
+        assert!(!by_pid(12).has_children);
+        // Desc CPU sort orders siblings 11 before 10.
+        let cpu = build_process_rows(
+            &rows,
+            ProcSortCol::Cpu,
+            SortDir::Desc,
+            "",
+            true,
+            &BTreeSet::new(),
+        );
+        let positions: Vec<u32> = cpu.iter().map(|r| r.info.pid).collect();
+        assert!(positions.iter().position(|p| *p == 11) < positions.iter().position(|p| *p == 10));
+        // Collapsing PID 1 hides its subtree.
+        let mut collapsed = BTreeSet::new();
+        collapsed.insert(1u32);
+        let folded =
+            build_process_rows(&rows, ProcSortCol::Pid, SortDir::Asc, "", true, &collapsed);
+        assert_eq!(folded.len(), 1);
+        assert!(folded[0].collapsed);
+        // A filter keeps matching processes plus their ancestor chain.
+        let filtered = build_process_rows(
+            &rows,
+            ProcSortCol::Pid,
+            SortDir::Asc,
+            "grandchild",
+            true,
+            &BTreeSet::new(),
+        );
+        let pids: Vec<u32> = filtered.iter().map(|r| r.info.pid).collect();
+        assert_eq!(pids, vec![1, 10, 12]);
+    }
+
+    #[test]
+    fn tree_cycles_terminate_and_render_each_pid_once() {
+        let rows = vec![
+            test_proc(20, 21, "root", 0.0, 0.0, 0, "cycle-a"),
+            test_proc(21, 20, "root", 0.0, 0.0, 0, "cycle-b"),
+            test_proc(30, 30, "root", 0.0, 0.0, 0, "self-parent"),
+        ];
+        let tree = build_process_rows(
+            &rows,
+            ProcSortCol::Pid,
+            SortDir::Asc,
+            "",
+            true,
+            &BTreeSet::new(),
+        );
+        let mut pids: Vec<u32> = tree.iter().map(|r| r.info.pid).collect();
+        pids.sort_unstable();
+        assert_eq!(pids, vec![20, 21, 30]);
+        assert_eq!(tree.len(), 3);
     }
 
     #[test]
@@ -434,64 +836,6 @@ mod tests {
         assert!(guard_kill(42, "[kworker/0:1]").is_err());
         assert!(guard_kill(42, "sshd-session").is_err());
         assert!(guard_kill(42, "nginx").is_ok());
-    }
-
-    #[test]
-    fn sorting_and_filtering_cover_all_modes() {
-        let rows = vec![
-            ProcInfo {
-                pid: 30,
-                user: "root".into(),
-                cpu_pct: 5.0,
-                mem_pct: 10.0,
-                rss_kb: 100,
-                command: "nginx: worker".into(),
-                state: 'S',
-            },
-            ProcInfo {
-                pid: 10,
-                user: "www".into(),
-                cpu_pct: 50.0,
-                mem_pct: 2.0,
-                rss_kb: 900,
-                command: "php-fpm".into(),
-                state: 'S',
-            },
-            ProcInfo {
-                pid: 20,
-                user: "root".into(),
-                cpu_pct: 1.0,
-                mem_pct: 40.0,
-                rss_kb: 500,
-                command: "postgres".into(),
-                state: 'S',
-            },
-        ];
-        let cpu = sort_and_filter(&rows, ProcSort::Cpu, "");
-        assert_eq!(
-            cpu.iter().map(|p| p.pid).collect::<Vec<_>>(),
-            vec![10, 30, 20]
-        );
-        let mem = sort_and_filter(&rows, ProcSort::Mem, "");
-        assert_eq!(
-            mem.iter().map(|p| p.pid).collect::<Vec<_>>(),
-            vec![20, 30, 10]
-        );
-        let pid = sort_and_filter(&rows, ProcSort::Pid, "");
-        assert_eq!(
-            pid.iter().map(|p| p.pid).collect::<Vec<_>>(),
-            vec![10, 20, 30]
-        );
-        let rss = sort_and_filter(&rows, ProcSort::Rss, "");
-        assert_eq!(
-            rss.iter().map(|p| p.pid).collect::<Vec<_>>(),
-            vec![10, 20, 30]
-        );
-        let filtered = sort_and_filter(&rows, ProcSort::Cpu, "NGINX");
-        assert_eq!(filtered.len(), 1);
-        assert_eq!(filtered[0].pid, 30);
-        assert_eq!(sort_and_filter(&rows, ProcSort::Cpu, "www").len(), 1);
-        assert!(sort_and_filter(&rows, ProcSort::Cpu, "nope").is_empty());
     }
 
     #[test]

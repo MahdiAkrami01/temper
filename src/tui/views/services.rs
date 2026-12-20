@@ -3,7 +3,9 @@
 use crate::tui::app::App;
 use crate::tui::hitmap::{HitAction, ScrollArea};
 use crate::tui::theme;
-use crate::tui::widgets::{pad_to_width, padded_inner, render_action_bar, wrap_text};
+use crate::tui::widgets::{
+    pad_to_width, padded_inner, render_action_bar, render_sortable_header, wrap_text,
+};
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Paragraph};
@@ -94,13 +96,12 @@ pub fn render(frame: &mut Frame, area: Rect, app: &mut App) {
     let unit_w = width
         .saturating_sub(active_w + sub_w + enabled_w + 3)
         .max(8);
-    let header_line = Line::from(Span::styled(
-        format!(
-            "{:<unit_w$} {:<active_w$} {:<sub_w$} {:<enabled_w$}",
-            "UNIT", "ACTIVE", "SUB", "ENABLED"
-        ),
-        theme::bold(),
-    ));
+    let columns: Vec<(&str, usize)> = vec![
+        ("UNIT", unit_w),
+        ("ACTIVE", active_w),
+        ("SUB", sub_w),
+        ("ENABLED", enabled_w),
+    ];
     let selected = app.services.selected.min(rows.len() - 1);
     let rendered: Vec<(usize, Vec<Line>)> = rows
         .iter()
@@ -139,10 +140,23 @@ pub fn render(frame: &mut Frame, area: Rect, app: &mut App) {
         })
         .collect();
     let heights: Vec<usize> = rendered.iter().map(|(_, ls)| ls.len()).collect();
-    let top_h = (top.len() as u16) + 1; // filter/message rows + column header
-    let top_h = top_h.min(body.height);
-    let split = Layout::vertical([Constraint::Length(top_h), Constraint::Min(0)]).split(body);
-    let list_area = split[1];
+    let top_h = (top.len() as u16).min(body.height);
+    let split = Layout::vertical([
+        Constraint::Length(top_h),
+        Constraint::Length(1),
+        Constraint::Min(0),
+    ])
+    .split(body);
+    let header_area = split[1];
+    let list_area = split[2];
+    render_sortable_header(
+        frame,
+        header_area,
+        app,
+        &columns,
+        app.services.sort_col,
+        app.services.sort_dir,
+    );
     let view_rows = list_area.height as usize;
     if app.services.last_selected != Some(selected) && view_rows > 0 {
         app.services.scroll = selection_offset(&heights, selected, app.services.scroll, view_rows);
@@ -173,11 +187,7 @@ pub fn render(frame: &mut Frame, area: Rect, app: &mut App) {
         entry_start = entry_end;
     }
     if top_h > 0 {
-        let mut shown = top;
-        if (shown.len() as u16) < top_h {
-            shown.push(header_line);
-        }
-        shown.truncate(top_h as usize);
+        let shown: Vec<Line> = top.into_iter().take(top_h as usize).collect();
         frame.render_widget(Paragraph::new(shown).style(theme::base()), split[0]);
     }
     if view_rows > 0 && list_area.width > 0 {

@@ -23,6 +23,8 @@ fn subview_label(idx: usize) -> &'static str {
 
 struct TableShell {
     header: String,
+    columns: Option<Vec<(&'static str, usize)>>,
+    sort: Option<(usize, crate::tui::hitmap::SortDir)>,
     lines: Vec<(String, Style)>,
 }
 
@@ -35,7 +37,7 @@ fn col_widths(rows: &[Vec<String>], headers: &[&str]) -> Vec<usize> {
                 .map(|row| row.get(i).map(|v| display_width(v)).unwrap_or(0))
                 .max()
                 .unwrap_or(0)
-                .max(display_width(header))
+                .max(display_width(header) + 2)
         })
         .collect()
 }
@@ -56,11 +58,6 @@ fn format_cols(cells: &[String], widths: &[usize]) -> String {
         .join("  ")
 }
 
-fn header_row(headers: &[&str], widths: &[usize]) -> String {
-    let cells: Vec<String> = headers.iter().map(|h| (*h).to_string()).collect();
-    format_cols(&cells, widths)
-}
-
 pub fn render(frame: &mut Frame, area: Rect, app: &mut App) {
     if app.section == crate::tui::app::Section::Ssh {
         return crate::tui::views::ssh::render(frame, area, app);
@@ -79,7 +76,7 @@ pub fn render(frame: &mut Frame, area: Rect, app: &mut App) {
         ));
     let inner = padded_inner(&block, area);
     frame.render_widget(block, area);
-    let Some(snap) = &app.network.snapshot else {
+    let Some(snap) = app.network.snapshot.clone() else {
         frame.render_widget(
             Paragraph::new(Line::from(Span::styled(
                 " Collecting network data (interfaces, ports, connections, firewall, SSH)…",
@@ -129,6 +126,8 @@ pub fn render(frame: &mut Frame, area: Rect, app: &mut App) {
             }
             TableShell {
                 header: "IFACE  STATE  MTU  MAC  ADDRESSES  RX/TX".to_string(),
+                columns: None,
+                sort: None,
                 lines: rows,
             }
         }
@@ -141,8 +140,8 @@ pub fn render(frame: &mut Frame, area: Rect, app: &mut App) {
                 "CONTAINER",
                 "FIREWALL",
             ];
-            let cells: Vec<Vec<String>> = snap
-                .ports
+            let ports = app.sorted_ports();
+            let cells: Vec<Vec<String>> = ports
                 .iter()
                 .map(|port| {
                     vec![
@@ -174,7 +173,15 @@ pub fn render(frame: &mut Frame, area: Rect, app: &mut App) {
                 rows.push((format_cols(row, &widths), style));
             }
             TableShell {
-                header: header_row(&headers, &widths),
+                header: String::new(),
+                columns: Some(
+                    headers
+                        .iter()
+                        .zip(widths.iter())
+                        .map(|(h, w)| (*h, *w))
+                        .collect(),
+                ),
+                sort: Some((app.network.port_sort_col, app.network.port_sort_dir)),
                 lines: rows,
             }
         }
@@ -187,8 +194,8 @@ pub fn render(frame: &mut Frame, area: Rect, app: &mut App) {
                 "TIME_WAIT",
                 "STATUS",
             ];
-            let cells: Vec<Vec<String>> = snap
-                .remotes
+            let remotes = app.sorted_remotes();
+            let cells: Vec<Vec<String>> = remotes
                 .iter()
                 .map(|remote| {
                     vec![
@@ -203,7 +210,7 @@ pub fn render(frame: &mut Frame, area: Rect, app: &mut App) {
                 .collect();
             let widths = col_widths(&cells, &headers);
             let mut rows = Vec::new();
-            for (idx, remote) in snap.remotes.iter().enumerate() {
+            for (idx, remote) in remotes.iter().enumerate() {
                 let style = if idx == selected {
                     theme::selected()
                 } else {
@@ -216,41 +223,46 @@ pub fn render(frame: &mut Frame, area: Rect, app: &mut App) {
                 rows.push((format_cols(&cells[idx], &widths), style));
             }
             TableShell {
-                header: header_row(&headers, &widths),
+                header: String::new(),
+                columns: Some(
+                    headers
+                        .iter()
+                        .zip(widths.iter())
+                        .map(|(h, w)| (*h, *w))
+                        .collect(),
+                ),
+                sort: Some((app.network.remote_sort_col, app.network.remote_sort_dir)),
                 lines: rows,
             }
         }
         3 => {
-            let num_w = snap
-                .firewall
+            let rules = app.sorted_firewall_rules();
+            let num_w = rules
                 .iter()
                 .map(|r| r.num.to_string().len())
                 .max()
                 .unwrap_or(1)
-                .max(1);
-            let action_w = snap
-                .firewall
+                .max(3);
+            let action_w = rules
                 .iter()
                 .map(|r| display_width(&r.action))
                 .max()
                 .unwrap_or(8)
                 .clamp(8, 18);
-            let to_w = snap
-                .firewall
+            let to_w = rules
                 .iter()
                 .map(|r| display_width(&r.to))
                 .max()
                 .unwrap_or(10)
                 .clamp(10, 30);
-            let from_w = snap
-                .firewall
+            let from_w = rules
                 .iter()
                 .map(|r| display_width(&r.from))
                 .max()
                 .unwrap_or(10)
                 .clamp(10, 30);
             let mut rows = Vec::new();
-            for (idx, rule) in snap.firewall.iter().enumerate() {
+            for (idx, rule) in rules.iter().enumerate() {
                 let used = crate::netinfo::usage_for_rule(rule, &snap.ports);
                 let text = format!(
                     "{:<num_w$} {:<action_w$} {:<to_w$} {:<from_w$} {}",
@@ -272,7 +284,7 @@ pub fn render(frame: &mut Frame, area: Rect, app: &mut App) {
                 if snap.ipv6_enabled { "on" } else { "off" },
                 if snap.ping_disabled { "blocked" } else { "allowed" },
                 snap.docker_guard,
-                snap.firewall.len(),
+                rules.len(),
                 "#",
                 "ACTION",
                 "TO",
@@ -281,6 +293,14 @@ pub fn render(frame: &mut Frame, area: Rect, app: &mut App) {
             );
             TableShell {
                 header,
+                columns: Some(vec![
+                    ("#", num_w),
+                    ("ACTION", action_w),
+                    ("TO", to_w),
+                    ("FROM", from_w),
+                    ("USED", 10),
+                ]),
+                sort: Some((app.network.fw_sort_col, app.network.fw_sort_dir)),
                 lines: rows,
             }
         }
@@ -309,6 +329,8 @@ pub fn render(frame: &mut Frame, area: Rect, app: &mut App) {
             summary.push_str("RES  TIME  USER  SOURCE IP  METHOD");
             TableShell {
                 header: summary,
+                columns: None,
+                sort: None,
                 lines: rows,
             }
         }
@@ -320,6 +342,10 @@ pub fn render(frame: &mut Frame, area: Rect, app: &mut App) {
         for part in crate::tui::widgets::wrap_text(h, width) {
             header.push(Line::from(Span::styled(part, theme::bold())));
         }
+    }
+    let sortable_row = table.columns.is_some().then_some(header.len());
+    if sortable_row.is_some() {
+        header.push(Line::from(""));
     }
     let bar_row = matches!(subview, 1 | 3) && inner_h > header.len() + 2;
     let reserved = header.len() + usize::from(bar_row);
@@ -400,6 +426,20 @@ pub fn render(frame: &mut Frame, area: Rect, app: &mut App) {
         Paragraph::new(lines).style(theme::base()),
         Rect::new(inner.x, inner.y, inner.width, content_height),
     );
+    if let (Some(columns), Some(row), Some((col, dir))) =
+        (table.columns.as_ref(), sortable_row, table.sort)
+    {
+        if (row as u16) < content_height {
+            crate::tui::widgets::render_sortable_header(
+                frame,
+                Rect::new(inner.x, inner.y + row as u16, inner.width, 1),
+                app,
+                columns,
+                col,
+                dir,
+            );
+        }
+    }
     if bar_row {
         let bar_area = Rect::new(
             inner.x,

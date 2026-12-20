@@ -198,7 +198,7 @@ fn render_interfaces_tab(frame: &mut Frame, area: Rect, app: &mut App) {
     }
     render_action_bar(
         frame,
-        chunks[1],
+        chunks[2],
         app,
         &[
             ("[s] Up/Down", "s"),

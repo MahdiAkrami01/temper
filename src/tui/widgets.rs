@@ -94,7 +94,7 @@ pub fn padded_inner(block: &Block<'_>, area: Rect) -> Rect {
     )
 }
 
-fn truncate_width(text: &str, max: usize) -> String {
+pub fn truncate_width(text: &str, max: usize) -> String {
     if display_width(text) <= max {
         return text.to_string();
     }
@@ -796,6 +796,59 @@ fn register_hint_buttons(
 
 /// Render a pinned, clickable one-line action bar. Each entry is
 /// `(label, key)`; every label registers a `FooterKey` hitbox.
+/// One-line sortable table header. `columns` are `(label, content_width)`;
+/// the active column gets a `▲`/`▼` indicator, accent+bold styling and every
+/// column registers `HitAction::SortColumn(idx)`.
+pub fn render_sortable_header(
+    frame: &mut Frame,
+    area: Rect,
+    app: &mut App,
+    columns: &[(&str, usize)],
+    active_col: usize,
+    dir: crate::tui::hitmap::SortDir,
+) {
+    if area.width == 0 || area.height == 0 {
+        return;
+    }
+    let mut spans: Vec<Span> = Vec::new();
+    let mut x = 0u16;
+    for (idx, (label, content_w)) in columns.iter().enumerate() {
+        if idx > 0 {
+            if x + 2 > area.width {
+                break;
+            }
+            spans.push(Span::styled("  ", theme::dim()));
+            x = x.saturating_add(2);
+        }
+        let active = idx == active_col;
+        let text = if active {
+            format!("{} {}", label, dir.glyph())
+        } else {
+            (*label).to_string()
+        };
+        let width = (*content_w).max(display_width(&text)) as u16;
+        if x >= area.width {
+            break;
+        }
+        let shown_w = width.min(area.width.saturating_sub(x));
+        let style = if active {
+            theme::accent().add_modifier(Modifier::BOLD)
+        } else {
+            theme::bold()
+        };
+        app.hitmap.add(
+            Rect::new(area.x + x, area.y, shown_w, 1),
+            HitAction::SortColumn(idx),
+        );
+        spans.push(Span::styled(pad_to_width(&text, width as usize), style));
+        x = x.saturating_add(width);
+    }
+    frame.render_widget(
+        Paragraph::new(Line::from(spans)).style(theme::base()),
+        Rect::new(area.x, area.y, area.width, 1),
+    );
+}
+
 pub fn render_action_bar(frame: &mut Frame, area: Rect, app: &mut App, entries: &[(&str, &str)]) {
     if area.width == 0 || area.height == 0 {
         return;
@@ -1273,18 +1326,19 @@ fn render_help(frame: &mut Frame, area: Rect, app: &mut App, modal: &crate::tui:
         "SIDEBAR VIEWS / ABOUT",
         "  Sidebar: F2 focuses; ↑↓ move, Space/←/→ collapse or expand, Enter opens",
         "  MONITOR: Dashboard, Diagnostics (Health|Triage|Hardware), Processes, Logs",
-        "  SYSTEM: Host, Packages (Updates|Installed|Repos), Storage (Disks|Mounts|Swap|Cleanup), Files, Services, Cron (Cron|Timers), Containers (Stacks|Containers|Runtime), Kernel (Sysctl|Modules|Limits)",
+        "  SYSTEM: Host, Packages (Updates|Installed|Repos), Storage (Disks|Mounts|Swap|Cleanup), Files, Services, Cron (Cron|Timers), Containers (Stacks|Containers|Images|Runtime), Kernel (Sysctl|Modules|Limits)",
         "  NETWORK: Interfaces, Ports (Listening|Connections), DNS & Hosts, Proxy, VPN",
         "  SECURITY: Firewall, Fail2ban, SSH (Config|Logins), Users, Certs, Audit",
         "  TEMPER: Setup, Presets (export/import), Revert, State (Config|Manifest|Activity)",
-        "  Processes: ↑↓/PgUp/PgDn select, / filter, o sort, k Term, K Kill, h HUP, n Renice, r refresh",
+        "  Processes: ↑↓/PgUp/PgDn select, / filter, o sort, O dir, t tree, Space fold, Enter full command, k Term, K Kill, h HUP, n Renice, r refresh",
+        "  Table headers: click a column to sort (▲/▼); o/O cycles & flips, Files uses s/S",
         "  Packages: ←/→ Updates|Installed|Repos; Updates: u upgrade, U upgrade all, a install, r refresh cache",
         "  Installed: / filter, a install, x remove, r refresh | Repos: ↑↓/PgUp/PgDn scroll, r refresh",
         "  Kernel: ←/→ Sysctl|Modules|Limits; Sysctl: / filter, Enter edit, a add key, r refresh",
         "  Modules: / filter, l load module, r refresh | Limits: ↑↓/PgUp/PgDn scroll, r refresh",
         "  Storage: ←/→ Disks|Mounts|Swap|Cleanup; Mounts: m mount/umount, a add fstab, r refresh",
         "  Swap: a new swapfile, s on/off, r refresh | Cleanup uses Space/a/n/Enter/r",
-        "  Files: Enter open/edit, Backspace parent, . dots, / filter, n file, N dir, m move, p chmod, o chown, z tar, x delete, r refresh",
+        "  Files: Enter open/edit, Backspace parent, . dots, / filter, s/S sort, n file, N dir, m move, p chmod, o chown, z tar, x delete, r refresh",
         "  Services: / filter, f state, s start/stop, e enable/disable, R restart, o override, l logs, n new, r refresh",
         "  Host: ↑↓ select, Space/Enter edit, s sync clock, R reboot, P poweroff, r refresh",
         "  Cron: ←/→ Cron|Timers; Cron: a new, e edit, t toggle, R run now, x delete, r refresh",
