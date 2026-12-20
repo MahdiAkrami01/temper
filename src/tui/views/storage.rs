@@ -137,6 +137,28 @@ fn render_disks(frame: &mut Frame, area: Rect, app: &mut App) {
             for (path, size) in &snapshot.disks.usage {
                 lines.extend(value_lines(path, size, width));
             }
+            if !snapshot.disks.raid.is_empty() {
+                lines.push(Line::from(""));
+                lines.push(Line::from(Span::styled("Software RAID", theme::accent())));
+                for array in &snapshot.disks.raid {
+                    lines.extend(value_lines(
+                        &format!("{} ({})", array.device, array.level),
+                        &format!("{}  {}", array.state, array.detail),
+                        width,
+                    ));
+                }
+            }
+            if !snapshot.disks.lvm.is_empty() {
+                lines.push(Line::from(""));
+                lines.push(Line::from(Span::styled("LVM", theme::accent())));
+                for volume in &snapshot.disks.lvm {
+                    lines.extend(value_lines(
+                        &format!("{}/{}", volume.vg, volume.lv),
+                        &format!("{}  {}", volume.size, volume.attr),
+                        width,
+                    ));
+                }
+            }
         }
     }
     let view_rows = body.height as usize;

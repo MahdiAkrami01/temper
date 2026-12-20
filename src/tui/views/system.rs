@@ -1,10 +1,9 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
-use crate::procs::format_rss;
 use crate::sys::metrics;
 use crate::sys::{cmd::have, current_ssh_client_ip, format_mb};
 use crate::tui::app::App;
-use crate::tui::hitmap::{HitAction, ScrollArea};
+use crate::tui::hitmap::ScrollArea;
 use crate::tui::theme;
 use crate::tui::widgets::padded_inner;
 use ratatui::layout::{Constraint, Layout, Rect};
@@ -558,206 +557,6 @@ fn render_overview(frame: &mut Frame, area: Rect, app: &mut App) {
     }
 }
 
-fn render_processes(frame: &mut Frame, area: Rect, app: &mut App) {
-    let rows = app.process_display_rows();
-    let count = rows.len();
-    let tree = app.system_state.proc_tree;
-    let sort_col = app.system_state.proc_sort_col;
-    let sort_dir = app.system_state.proc_sort_dir;
-    let block = Block::default()
-        .borders(Borders::ALL)
-        .border_style(app.content_border())
-        .style(theme::base())
-        .title(Span::styled(
-            format!(
-                " Processes ({}) — {} — {} {} ",
-                count,
-                if tree { "Tree" } else { "Flat" },
-                sort_col.label(),
-                sort_dir.glyph()
-            ),
-            theme::accent(),
-        ));
-    let inner = padded_inner(&block, area);
-    frame.render_widget(block, area);
-    if inner.width == 0 || inner.height == 0 {
-        return;
-    }
-    let width = inner.width as usize;
-    let filter_active =
-        app.system_state.proc_filter_editing || !app.system_state.proc_filter.value().is_empty();
-    let filter_h = u16::from(filter_active);
-    let chunks = Layout::vertical([
-        Constraint::Length(filter_h),
-        Constraint::Length(1),
-        Constraint::Min(0),
-        Constraint::Length(3),
-        Constraint::Length(1),
-    ])
-    .split(inner);
-    if filter_active {
-        let label = if app.system_state.proc_filter_editing {
-            "Filter (editing): "
-        } else {
-            "Filter: "
-        };
-        frame.render_widget(
-            Paragraph::new(Line::from(vec![
-                Span::styled(label, theme::accent()),
-                Span::styled(
-                    app.system_state.proc_filter.value().to_string(),
-                    theme::bold(),
-                ),
-            ]))
-            .style(theme::base()),
-            chunks[0],
-        );
-    }
-    let pid_w = 7usize;
-    let user_w = 10usize;
-    let cpu_w = 7usize;
-    let mem_w = 7usize;
-    let rss_w = 8usize;
-    let fixed = pid_w + user_w + cpu_w + mem_w + rss_w + 10;
-    let command_w = width.saturating_sub(fixed).max(8);
-    let columns: Vec<(&str, usize)> = vec![
-        ("PID", pid_w),
-        ("USER", user_w),
-        ("CPU%", cpu_w),
-        ("MEM%", mem_w),
-        ("RSS", rss_w),
-        ("COMMAND", command_w),
-    ];
-    crate::tui::widgets::render_sortable_header(
-        frame,
-        chunks[1],
-        app,
-        &columns,
-        sort_col.index(),
-        sort_dir,
-    );
-    let list_area = chunks[2];
-    if list_area.height == 0 || list_area.width == 0 {
-        return;
-    }
-    let view_rows = list_area.height as usize;
-    let selected = app.system_state.proc_selected.min(count.saturating_sub(1));
-    let max_scroll = count.saturating_sub(view_rows);
-    app.scroll_max.insert(ScrollArea::Processes, max_scroll);
-    app.hitmap.add_scroll(list_area, ScrollArea::Processes);
-    if app.system_state.proc_last_selected != Some(selected) {
-        let mut s = app.system_state.scroll;
-        if selected < s {
-            s = selected;
-        } else if selected >= s + view_rows {
-            s = selected + 1 - view_rows;
-        }
-        app.system_state.scroll = s.min(max_scroll);
-        app.system_state.proc_last_selected = Some(selected);
-    }
-    app.system_state.scroll = app.system_state.scroll.min(max_scroll);
-    let offset = app.system_state.scroll;
-    let mut lines: Vec<Line> = Vec::new();
-    if rows.is_empty() {
-        lines.push(Line::from(Span::styled(
-            if app.system_state.processes.is_empty() {
-                "Collecting process list"
-            } else {
-                "No matching processes."
-            },
-            theme::muted(),
-        )));
-    }
-    for (idx, row) in rows.iter().enumerate().skip(offset).take(view_rows) {
-        let info = &row.info;
-        let padded_cmd = format!("{}{}", row.tree_prefix, info.command);
-        let cmd = crate::tui::widgets::truncate_width(&padded_cmd, command_w);
-        let user = crate::tui::widgets::truncate_width(&info.user, user_w);
-        let mut text = format!(
-            "{:<pid_w$}  {:<user_w$}  {:>cpu_w$.1}  {:>mem_w$.1}  {:>rss_w$}  {}",
-            info.pid,
-            user,
-            info.cpu_pct,
-            info.mem_pct,
-            format_rss(info.rss_kb),
-            cmd,
-        );
-        let style = if idx == selected {
-            text = crate::tui::widgets::pad_to_width(&text, width);
-            theme::selected()
-        } else if info.cpu_pct >= 50.0 {
-            theme::err()
-        } else if info.cpu_pct >= 15.0 {
-            theme::warn()
-        } else {
-            theme::base()
-        };
-        app.hitmap.add(
-            Rect::new(
-                list_area.x,
-                list_area.y + (idx - offset) as u16,
-                list_area.width,
-                1,
-            ),
-            HitAction::ProcessRow(idx),
-        );
-        lines.push(Line::from(Span::styled(text, style)));
-    }
-    frame.render_widget(Paragraph::new(lines).style(theme::base()), list_area);
-
-    // Pinned selected-process inspector: metadata + full command, no jump.
-    let mut detail: Vec<Line> = Vec::new();
-    if let Some(row) = rows.get(selected) {
-        let info = &row.info;
-        let mut meta = format!(
-            "PID {}  PPID {}  User {}  State {}  CPU {:.1}%  MEM {:.1}%  RSS {}",
-            info.pid,
-            info.ppid,
-            info.user,
-            info.state,
-            info.cpu_pct,
-            info.mem_pct,
-            format_rss(info.rss_kb)
-        );
-        if tree {
-            meta.push_str(&format!("  Depth {}", row.depth));
-            if row.collapsed {
-                meta.push_str("  Folded");
-            }
-        }
-        detail.push(Line::from(Span::styled(meta, theme::accent())));
-        let wrapped = crate::tui::widgets::wrap_text(&info.command, width);
-        for part in wrapped.into_iter().take(2) {
-            detail.push(Line::from(Span::styled(part, theme::muted())));
-        }
-    } else {
-        detail.push(Line::from(Span::styled(
-            "No process selected.",
-            theme::muted(),
-        )));
-    }
-    while detail.len() < 3 {
-        detail.push(Line::from(""));
-    }
-    frame.render_widget(Paragraph::new(detail).style(theme::base()), chunks[3]);
-    crate::tui::widgets::render_action_bar(
-        frame,
-        chunks[4],
-        app,
-        &[
-            ("[/] Filter", "/"),
-            (if tree { "[t] Flat" } else { "[t] Tree" }, "t"),
-            ("[o] Sort", "o"),
-            ("[O] Dir", "O"),
-            ("[k] Term", "k"),
-            ("[K] Kill", "K"),
-            ("[h] HUP", "h"),
-            ("[n] Renice", "n"),
-            ("[r] Refresh", "r"),
-        ],
-    );
-}
-
 pub fn render(frame: &mut Frame, area: Rect, app: &mut App) {
     if app.section == crate::tui::app::Section::Diagnostics {
         return super::diagnostics::render(frame, area, app);
@@ -765,7 +564,6 @@ pub fn render(frame: &mut Frame, area: Rect, app: &mut App) {
     match app.system_state.subview {
         0 => render_overview(frame, area, app),
         1 => super::health::render(frame, area, app),
-        2 => render_processes(frame, area, app),
         _ => super::triage::render(frame, area, app),
     }
 }

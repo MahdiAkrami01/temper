@@ -66,7 +66,6 @@ impl Tab {
 pub enum Section {
     Dashboard,
     Diagnostics,
-    Processes,
     Logs,
     Host,
     Packages,
@@ -96,12 +95,7 @@ pub enum Section {
 pub const SIDEBAR_GROUPS: &[(&str, &[Section])] = &[
     (
         "MONITOR",
-        &[
-            Section::Dashboard,
-            Section::Diagnostics,
-            Section::Processes,
-            Section::Logs,
-        ],
+        &[Section::Dashboard, Section::Diagnostics, Section::Logs],
     ),
     (
         "SYSTEM",
@@ -161,7 +155,6 @@ impl Section {
         match self {
             Section::Dashboard => "dashboard",
             Section::Diagnostics => "diagnostics",
-            Section::Processes => "processes",
             Section::Logs => "logs",
             Section::Host => "host",
             Section::Packages => "packages",
@@ -194,10 +187,9 @@ impl Section {
     }
 
     #[allow(dead_code)]
-    pub const ALL: [Section; 27] = [
+    pub const ALL: [Section; 26] = [
         Section::Dashboard,
         Section::Diagnostics,
-        Section::Processes,
         Section::Logs,
         Section::Host,
         Section::Packages,
@@ -228,7 +220,6 @@ impl Section {
         match self {
             Section::Dashboard => "Dashboard",
             Section::Diagnostics => "Diagnostics",
-            Section::Processes => "Processes",
             Section::Logs => "Logs",
             Section::Host => "Host",
             Section::Packages => "Packages",
@@ -271,7 +262,7 @@ impl Section {
 
     pub fn tab(self) -> Tab {
         match self {
-            Section::Dashboard | Section::Diagnostics | Section::Processes => Tab::System,
+            Section::Dashboard | Section::Diagnostics => Tab::System,
             Section::Logs => Tab::Logs,
             Section::Services => Tab::Services,
             Section::Interfaces | Section::Ports | Section::Firewall | Section::Ssh => Tab::Network,
@@ -286,7 +277,6 @@ impl Section {
         match self {
             Section::Dashboard => "Da",
             Section::Diagnostics => "Dg",
-            Section::Processes => "Pr",
             Section::Logs => "Lg",
             Section::Host => "Ho",
             Section::Packages => "Pk",
@@ -790,7 +780,6 @@ impl Command {
     pub const ALL: &'static [Command] = &[
         Command::Section(Section::Dashboard),
         Command::Section(Section::Diagnostics),
-        Command::Section(Section::Processes),
         Command::Section(Section::Logs),
         Command::Section(Section::Host),
         Command::Section(Section::Packages),
@@ -914,106 +903,42 @@ pub enum ConfirmAction {
     ServiceAction,
     SyncIncludeSecrets,
     ApplyImport,
-    UserLock {
-        idx: usize,
-        lock: bool,
-        force: bool,
-    },
-    UserDelete {
-        idx: usize,
-    },
-    UserKeyRemove {
-        account_idx: usize,
-        key_idx: usize,
-    },
+    UserLock { idx: usize, lock: bool, force: bool },
+    UserDelete { idx: usize },
+    UserKeyRemove { account_idx: usize, key_idx: usize },
     PortAllow,
     PortBlock,
     PortRemoveRule,
     PortKill,
-    StackDown {
-        idx: usize,
-    },
+    StackDown { idx: usize },
     TogglePing,
-    FirewallDeleteRule {
-        idx: usize,
-    },
-    SecAuditFix {
-        idx: usize,
-    },
-    HostsDelete {
-        line_idx: usize,
-    },
-    Fail2banUnban {
-        jail: String,
-        ip: String,
-    },
-    ContainerStop {
-        idx: usize,
-    },
-    ProcessSignal {
-        pid: u32,
-        command: String,
-        sig: i32,
-        label: String,
-    },
-    TimerAction {
-        unit: String,
-        verb: String,
-    },
-    CronDelete {
-        slug: String,
-    },
+    FirewallDeleteRule { idx: usize },
+    SecAuditFix { idx: usize },
+    HostsDelete { line_idx: usize },
+    Fail2banUnban { jail: String, ip: String },
+    ContainerStop { idx: usize },
+    TimerAction { unit: String, verb: String },
+    CronDelete { slug: String },
     SshApplyForce,
     PackagesUpgradeAll,
-    PackagesRemove {
-        name: String,
-    },
-    StorageMount {
-        target: String,
-    },
-    StorageUmount {
-        target: String,
-    },
-    SwapToggle {
-        path: String,
-        enable: bool,
-    },
+    PackagesRemove { name: String },
+    StorageMount { target: String },
+    StorageUmount { target: String },
+    SwapToggle { path: String, enable: bool },
     HostReboot,
     HostPoweroff,
-    IfaceToggle {
-        iface: String,
-        up: bool,
-    },
-    RouteDelete {
-        raw: String,
-        dest: String,
-    },
+    BackupEtcConfigs,
+    IfaceToggle { iface: String, up: bool },
+    RouteDelete { raw: String, dest: String },
     ArpFlush,
-    FirewallToggle {
-        enable: bool,
-    },
-    FirewallPolicy {
-        policy: String,
-    },
+    FirewallToggle { enable: bool },
+    FirewallPolicy { policy: String },
     CertbotRenew,
-    CertbotDelete {
-        name: String,
-    },
-    WgPeerRemove {
-        iface: String,
-        pubkey: String,
-    },
-    WgIfaceToggle {
-        iface: String,
-        up: bool,
-    },
-    ImageRemove {
-        runtime: String,
-        id: String,
-    },
-    ImagePrune {
-        runtime: String,
-    },
+    CertbotDelete { name: String },
+    WgPeerRemove { iface: String, pubkey: String },
+    WgIfaceToggle { iface: String, up: bool },
+    ImageRemove { runtime: String, id: String },
+    ImagePrune { runtime: String },
     Noop,
 }
 
@@ -1051,6 +976,7 @@ enum PackagesAction {
     UpgradeAll,
     Install(String),
     Remove(String),
+    Hold { name: String, hold: bool },
 }
 
 #[derive(Debug, Clone)]
@@ -1147,13 +1073,14 @@ impl ConfigFile {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub struct ConfigState {
     pub file: ConfigFile,
     pub scroll: usize,
     /// Last read of the selected file, refreshed on enter, toggle and reset
     /// instead of hitting the disk on every frame.
     pub content: String,
+    pub backup_rx: Option<Receiver<Result<(String, usize), String>>>,
 }
 
 impl Default for ConfigState {
@@ -1162,6 +1089,7 @@ impl Default for ConfigState {
             file: ConfigFile::Config,
             scroll: 0,
             content: String::new(),
+            backup_rx: None,
         }
     }
 }
@@ -1177,7 +1105,7 @@ pub struct RevertState {
 
 #[derive(Debug, Default)]
 pub struct SystemState {
-    /// 0 Overview, 1 Health, 2 Processes
+    /// 0 Overview, 1 Health
     pub subview: usize,
     pub scroll: usize,
     /// Independent scroll offsets for the dashboard cards so wrapped values
@@ -1186,19 +1114,6 @@ pub struct SystemState {
     pub net_scroll: usize,
     pub dashboard: Option<SystemDashboard>,
     pub dashboard_rx: Option<Receiver<SystemDashboard>>,
-    pub processes: Vec<crate::procs::ProcInfo>,
-    pub process_rx: Option<Receiver<Vec<crate::procs::ProcInfo>>>,
-    pub proc_selected: usize,
-    pub proc_last_selected: Option<usize>,
-    pub proc_sort_col: crate::procs::ProcSortCol,
-    pub proc_sort_dir: crate::tui::hitmap::SortDir,
-    pub proc_tree: bool,
-    pub proc_collapsed: BTreeSet<u32>,
-    pub proc_filter: TextInput,
-    pub proc_filter_editing: bool,
-    pub proc_message: Option<String>,
-    pub proc_action_rx: Option<Receiver<Result<String, String>>>,
-    pub proc_detail_rx: Option<Receiver<crate::procs::ProcDetail>>,
 }
 
 #[derive(Debug, Default)]
@@ -1673,6 +1588,9 @@ pub struct CleanupState {
     pub message: Option<String>,
 }
 
+pub type PkgModalPayload = (String, Vec<String>);
+pub type PkgModalResult = Result<PkgModalPayload, String>;
+
 #[derive(Debug, Default)]
 pub struct PackagesState {
     pub updates: Vec<crate::packages::UpdatePkg>,
@@ -1695,6 +1613,7 @@ pub struct PackagesState {
     pub repos_scroll: usize,
     pub message: Option<String>,
     pub action_rx: Option<Receiver<Result<String, String>>>,
+    pub modal_rx: Option<Receiver<PkgModalResult>>,
 }
 
 #[derive(Debug, Default)]
@@ -2138,8 +2057,6 @@ impl App {
             ssh_sub: 0,
             pending_service: None,
         };
-        // CPU% Desc is the natural htop default; other tables default Asc.
-        app.system_state.proc_sort_dir = crate::tui::hitmap::SortDir::Desc;
         app.network.remote_sort_col = 1;
         app.network.remote_sort_dir = crate::tui::hitmap::SortDir::Desc;
         app.tools.audit.sort_dir = crate::tui::hitmap::SortDir::Desc;
@@ -2151,7 +2068,6 @@ impl App {
         crate::sys::metrics::start();
         app.refresh_dashboard();
         app.refresh_health();
-        app.refresh_processes();
         // Keyboard-first: the sidebar owns the keys from the first frame so
         // ↑/↓ work immediately on the read-only dashboard.
         app.focus_sidebar();
@@ -3487,68 +3403,6 @@ impl App {
         self.system_state.dashboard_rx = Some(rx);
         std::thread::spawn(move || {
             let _ = tx.send(SystemDashboard::collect());
-        });
-    }
-
-    fn refresh_processes(&mut self) {
-        if self.system_state.process_rx.is_some() {
-            return;
-        }
-        let (tx, rx) = channel::<Vec<crate::procs::ProcInfo>>();
-        self.system_state.process_rx = Some(rx);
-        std::thread::spawn(move || {
-            let _ = tx.send(crate::procs::list_processes());
-        });
-    }
-
-    /// Visible process table: flat/tree rows sorted and filtered in memory.
-    pub fn process_display_rows(&self) -> Vec<crate::procs::ProcDisplayRow> {
-        crate::procs::build_process_rows(
-            &self.system_state.processes,
-            self.system_state.proc_sort_col,
-            self.system_state.proc_sort_dir,
-            self.system_state.proc_filter.value(),
-            self.system_state.proc_tree,
-            &self.system_state.proc_collapsed,
-        )
-    }
-
-    fn open_process_detail(&mut self, pid: u32) {
-        if self.system_state.proc_detail_rx.is_some() {
-            return;
-        }
-        let (tx, rx) = channel::<crate::procs::ProcDetail>();
-        self.system_state.proc_detail_rx = Some(rx);
-        std::thread::spawn(move || {
-            let _ = tx.send(crate::procs::collect_proc_detail(pid));
-        });
-    }
-
-    fn spawn_process_signal(&mut self, pid: u32, command: String, sig: i32, label: String) {
-        if self.system_state.proc_action_rx.is_some() {
-            self.system_state.proc_message = Some("Another process action is still running".into());
-            return;
-        }
-        let mut ctx = self.make_action_ctx();
-        let (tx, rx) = channel::<Result<String, String>>();
-        self.system_state.proc_action_rx = Some(rx);
-        std::thread::spawn(move || {
-            let res = crate::procs::signal_process(&mut ctx, pid, &command, sig, &label);
-            let _ = tx.send(res);
-        });
-    }
-
-    fn spawn_process_renice(&mut self, pid: u32, command: String, niceness: i32) {
-        if self.system_state.proc_action_rx.is_some() {
-            self.system_state.proc_message = Some("Another process action is still running".into());
-            return;
-        }
-        let mut ctx = self.make_action_ctx();
-        let (tx, rx) = channel::<Result<String, String>>();
-        self.system_state.proc_action_rx = Some(rx);
-        std::thread::spawn(move || {
-            let res = crate::procs::renice_process(&mut ctx, pid, &command, niceness);
-            let _ = tx.send(res);
         });
     }
 
@@ -5032,8 +4886,55 @@ impl App {
                 PackagesAction::UpgradeAll => crate::packages::upgrade_all(&mut ctx),
                 PackagesAction::Install(name) => crate::packages::install_pkg(&mut ctx, &name),
                 PackagesAction::Remove(name) => crate::packages::remove_pkg(&mut ctx, &name),
+                PackagesAction::Hold { name, hold } => {
+                    crate::packages::toggle_hold_pkg(&mut ctx, &name, hold)
+                }
             }
             .map_err(|e| e.to_string());
+            let _ = tx.send(res);
+        });
+    }
+
+    fn spawn_pkg_info(&mut self, name: String) {
+        if self.packages.modal_rx.is_some() {
+            self.packages.message = Some("A package dialog is already loading".into());
+            return;
+        }
+        let (tx, rx) = channel::<PkgModalResult>();
+        self.packages.modal_rx = Some(rx);
+        std::thread::spawn(move || {
+            let res = crate::packages::inspect_pkg(&name)
+                .map(|text| {
+                    (
+                        format!("Package {}", name),
+                        text.lines().map(str::to_string).collect(),
+                    )
+                })
+                .map_err(|e| e.to_string());
+            let _ = tx.send(res);
+        });
+    }
+
+    fn spawn_pkg_search(&mut self, query: String) {
+        if self.packages.modal_rx.is_some() {
+            self.packages.message = Some("A package dialog is already loading".into());
+            return;
+        }
+        let (tx, rx) = channel::<PkgModalResult>();
+        self.packages.modal_rx = Some(rx);
+        std::thread::spawn(move || {
+            let res = crate::packages::search_repos(&query)
+                .map(|rows| {
+                    let lines = if rows.is_empty() {
+                        vec!["No matching packages.".to_string()]
+                    } else {
+                        rows.iter()
+                            .map(|(name, summary)| format!("{}  -  {}", name, summary))
+                            .collect()
+                    };
+                    (format!("Repository search: {}", query), lines)
+                })
+                .map_err(|e| e.to_string());
             let _ = tx.send(res);
         });
     }
@@ -5159,6 +5060,25 @@ impl App {
                         }));
                     }
                     KeyCode::Char('a') => self.open_pkg_install_modal(),
+                    KeyCode::Char('s') => {
+                        self.overlay = Some(Overlay::Input(InputModal {
+                            title: "Search repositories".into(),
+                            prompt: "Package name or keyword.".into(),
+                            input: TextInput::new(""),
+                            masked: false,
+                            multiline: false,
+                            key: "pkg-search".into(),
+                            env: None,
+                            default: None,
+                            hint: None,
+                        }));
+                    }
+                    KeyCode::Char('v') => {
+                        if let Some(pkg) = self.packages.updates.get(self.packages.update_selected)
+                        {
+                            self.spawn_pkg_info(pkg.name.clone());
+                        }
+                    }
                     KeyCode::Char('r') => self.spawn_packages_action(PackagesAction::RefreshCache),
                     _ => {}
                 }
@@ -5210,6 +5130,40 @@ impl App {
                         self.packages.installed_last_selected = None;
                     }
                     KeyCode::Char('a') => self.open_pkg_install_modal(),
+                    KeyCode::Char('h') => {
+                        if let Some(pkg) = self
+                            .installed_rows()
+                            .get(self.packages.installed_selected)
+                            .cloned()
+                        {
+                            self.spawn_packages_action(PackagesAction::Hold {
+                                name: pkg.name,
+                                hold: !pkg.held,
+                            });
+                        }
+                    }
+                    KeyCode::Char('v') => {
+                        if let Some(pkg) = self
+                            .installed_rows()
+                            .get(self.packages.installed_selected)
+                            .cloned()
+                        {
+                            self.spawn_pkg_info(pkg.name);
+                        }
+                    }
+                    KeyCode::Char('s') => {
+                        self.overlay = Some(Overlay::Input(InputModal {
+                            title: "Search repositories".into(),
+                            prompt: "Package name or keyword.".into(),
+                            input: TextInput::new(""),
+                            masked: false,
+                            multiline: false,
+                            key: "pkg-search".into(),
+                            env: None,
+                            default: None,
+                            hint: None,
+                        }));
+                    }
                     KeyCode::Char('x') => {
                         if let Some(pkg) = self
                             .installed_rows()
@@ -6867,6 +6821,33 @@ impl App {
                 Err(TryRecvError::Empty) => {}
             }
         }
+        let mut modal_done: Option<PkgModalResult> = None;
+        if let Some(rx) = &self.packages.modal_rx {
+            match rx.try_recv() {
+                Ok(res) => {
+                    modal_done = Some(res);
+                    self.packages.modal_rx = None;
+                }
+                Err(TryRecvError::Disconnected) => self.packages.modal_rx = None,
+                Err(TryRecvError::Empty) => {}
+            }
+        }
+        if let Some(res) = modal_done {
+            match res {
+                Ok((title, lines)) => {
+                    self.overlay = Some(Overlay::Confirm(ConfirmModal {
+                        title,
+                        lines,
+                        action: ConfirmAction::Noop,
+                        scroll: 0,
+                    }));
+                }
+                Err(e) => {
+                    self.packages.message = Some(format!("Package query failed: {}", e));
+                    self.set_status(format!("Package query failed: {}", e), StatusKind::Error);
+                }
+            }
+        }
         let mut pkg_done: Option<Result<String, String>> = None;
         if let Some(rx) = &self.packages.action_rx {
             match rx.try_recv() {
@@ -7074,102 +7055,6 @@ impl App {
                 }
                 Err(TryRecvError::Disconnected) => self.system_state.dashboard_rx = None,
                 Err(TryRecvError::Empty) => {}
-            }
-        }
-        if let Some(rx) = &self.system_state.process_rx {
-            match rx.try_recv() {
-                Ok(procs) => {
-                    self.system_state.processes = procs;
-                    self.system_state.process_rx = None;
-                }
-                Err(TryRecvError::Disconnected) => self.system_state.process_rx = None,
-                Err(TryRecvError::Empty) => {}
-            }
-        }
-        let mut proc_done: Option<Result<String, String>> = None;
-        if let Some(rx) = &self.system_state.proc_action_rx {
-            match rx.try_recv() {
-                Ok(res) => {
-                    proc_done = Some(res);
-                    self.system_state.proc_action_rx = None;
-                }
-                Err(TryRecvError::Disconnected) => self.system_state.proc_action_rx = None,
-                Err(TryRecvError::Empty) => {}
-            }
-        }
-        if let Some(rx) = &self.system_state.proc_detail_rx {
-            match rx.try_recv() {
-                Ok(detail) => {
-                    let info = self
-                        .system_state
-                        .processes
-                        .iter()
-                        .find(|p| p.pid == detail.pid)
-                        .cloned();
-                    let mut lines: Vec<String> = Vec::new();
-                    match &info {
-                        Some(info) => {
-                            lines.push(format!(
-                                "PID {}  PPID {}  User {}  State {}  CPU {:.1}%  MEM {:.1}%  RSS {}",
-                                info.pid,
-                                info.ppid,
-                                info.user,
-                                info.state,
-                                info.cpu_pct,
-                                info.mem_pct,
-                                crate::procs::format_rss(info.rss_kb)
-                            ));
-                            lines.push(format!("Exe: {}", detail.exe));
-                            lines.push(format!("Cwd: {}", detail.cwd));
-                            lines.push(String::new());
-                            lines.push("Full command:".to_string());
-                            lines.extend(crate::tui::widgets::wrap_text(&info.command, 80));
-                        }
-                        None => {
-                            lines.push(format!(
-                                "PID {}  Exe {}  Cwd {}",
-                                detail.pid, detail.exe, detail.cwd
-                            ));
-                        }
-                    }
-                    lines.push(String::new());
-                    lines.push(format!(
-                        "Open files & sockets ({}/{})",
-                        detail.fds.len(),
-                        detail.total_fds
-                    ));
-                    for (fd, target) in &detail.fds {
-                        lines.extend(crate::tui::widgets::wrap_text(
-                            &format!("  {} -> {}", fd, target),
-                            80,
-                        ));
-                    }
-                    self.overlay = Some(Overlay::Confirm(ConfirmModal {
-                        title: format!("Process PID {}", detail.pid),
-                        lines,
-                        action: ConfirmAction::Noop,
-                        scroll: 0,
-                    }));
-                    self.system_state.proc_detail_rx = None;
-                }
-                Err(TryRecvError::Disconnected) => {
-                    self.system_state.proc_detail_rx = None;
-                }
-                Err(TryRecvError::Empty) => {}
-            }
-        }
-        if let Some(res) = proc_done {
-            match res {
-                Ok(msg) => {
-                    self.system_state.proc_message = Some(msg.clone());
-                    self.set_status(msg, StatusKind::Ok);
-                    self.system_state.process_rx = None;
-                    self.refresh_processes();
-                }
-                Err(e) => {
-                    self.system_state.proc_message = Some(format!("Process action failed: {}", e));
-                    self.set_status(format!("Process action failed: {}", e), StatusKind::Error);
-                }
             }
         }
         if let Some(rx) = &self.services.rx {
@@ -7595,6 +7480,26 @@ impl App {
                 }
             }
         }
+        let mut backup_done: Option<Result<(String, usize), String>> = None;
+        if let Some(rx) = &self.config_view.backup_rx {
+            match rx.try_recv() {
+                Ok(res) => {
+                    backup_done = Some(res);
+                    self.config_view.backup_rx = None;
+                }
+                Err(TryRecvError::Disconnected) => self.config_view.backup_rx = None,
+                Err(TryRecvError::Empty) => {}
+            }
+        }
+        if let Some(res) = backup_done {
+            match res {
+                Ok((path, count)) => self.set_status(
+                    format!("Backed up {} file(s) to {}", count, path),
+                    StatusKind::Ok,
+                ),
+                Err(e) => self.set_status(format!("Backup failed: {}", e), StatusKind::Error),
+            }
+        }
         let mut override_done: Option<Result<String, String>> = None;
         if let Some(rx) = &self.services.override_rx {
             match rx.try_recv() {
@@ -7722,11 +7627,6 @@ impl App {
                 if self.health.report.is_none() || self.health_rx.is_none() {
                     self.refresh_health();
                 }
-            }
-            Section::Processes => {
-                self.system_state.subview = 2;
-                self.system_state.scroll = 0;
-                self.refresh_processes();
             }
             Section::Logs => {
                 if self.logs.sources.is_empty() {
@@ -8122,15 +8022,6 @@ impl App {
             return;
         }
         if self.overlay.is_none()
-            && self.section == Section::Processes
-            && self.system_state.proc_filter_editing
-        {
-            self.system_state.proc_filter.handle_paste(text);
-            self.system_state.proc_selected = 0;
-            self.system_state.proc_last_selected = None;
-            return;
-        }
-        if self.overlay.is_none()
             && self.active_tab == Tab::Services
             && self.services.filter_editing
         {
@@ -8214,7 +8105,6 @@ impl App {
         let editing_text = (self.active_tab == Tab::Setup && self.setup.filter_editing)
             || (self.active_tab == Tab::Logs && self.logs.search_editing)
             || (self.active_tab == Tab::Services && self.services.filter_editing)
-            || (self.section == Section::Processes && self.system_state.proc_filter_editing)
             || (self.section == Section::Packages
                 && self.packages_sub == 1
                 && self.packages.filter_editing)
@@ -8227,7 +8117,6 @@ impl App {
                 Tab::Services => self.key_services(key),
                 Tab::Logs => self.key_logs(key),
                 _ => match self.section {
-                    Section::Processes => self.key_system(key),
                     Section::Packages => self.key_packages(key),
                     Section::Kernel => self.key_kernel(key),
                     _ => {}
@@ -8334,14 +8223,6 @@ impl App {
                     self.logs.focus = LogsFocus::Sources;
                     return;
                 }
-            }
-            if self.section == Section::Processes
-                && !self.system_state.proc_filter.value().is_empty()
-            {
-                self.system_state.proc_filter.clear();
-                self.system_state.proc_selected = 0;
-                self.system_state.proc_last_selected = None;
-                return;
             }
             if self.section == Section::Packages
                 && self.packages_sub == 1
@@ -8506,13 +8387,6 @@ impl App {
             ScrollArea::System => {
                 let next = self.scroll_clamped(self.system_state.scroll, delta, area);
                 self.system_state.scroll = next;
-            }
-            ScrollArea::Processes => {
-                let len = self.process_display_rows().len();
-                if len > 0 {
-                    self.system_state.proc_selected =
-                        step_index(self.system_state.proc_selected, len, delta);
-                }
             }
             ScrollArea::StacksList => {
                 let len = self.stacks.stacks.len();
@@ -8996,18 +8870,6 @@ impl App {
     fn apply_sort_click(&mut self, idx: usize) {
         use crate::tui::hitmap::SortDir;
         match self.section {
-            Section::Processes => {
-                let col = crate::procs::ProcSortCol::from_index(idx);
-                let dir = if col == self.system_state.proc_sort_col {
-                    self.system_state.proc_sort_dir.toggle()
-                } else {
-                    col.default_dir()
-                };
-                self.system_state.proc_sort_col = col;
-                self.system_state.proc_sort_dir = dir;
-                self.system_state.proc_selected = 0;
-                self.system_state.proc_last_selected = None;
-            }
             Section::Services => {
                 let idx = idx.min(3);
                 click_sort(
@@ -9111,7 +8973,6 @@ impl App {
                     | HitAction::ImageRow(_)
                     | HitAction::Fail2banJailRow(_)
                     | HitAction::Fail2banIpRow(_)
-                    | HitAction::ProcessRow(_)
                     | HitAction::TimerRow(_)
                     | HitAction::SshFieldRow(_)
                     | HitAction::SshLoginRow(_)
@@ -9290,11 +9151,6 @@ impl App {
                 if idx < len {
                     self.fail2ban.ip_selected = idx;
                     self.fail2ban.focus = Fail2banFocus::BannedIps;
-                }
-            }
-            HitAction::ProcessRow(idx) => {
-                if idx < self.process_display_rows().len() {
-                    self.system_state.proc_selected = idx;
                 }
             }
             HitAction::TimerRow(idx) => {
@@ -10034,6 +9890,12 @@ impl App {
                         });
                     } else if modal.key == "route-add" {
                         self.spawn_net_action(NetAction::AddRoute { spec: raw });
+                    } else if modal.key == "pkg-search" {
+                        if raw.trim().is_empty() {
+                            self.set_status("Enter a search query", StatusKind::Warn);
+                        } else {
+                            self.spawn_pkg_search(raw);
+                        }
                     } else if modal.key == "pkg-install" {
                         match crate::packages::validate_pkg_name(&raw) {
                             Ok(()) => self.spawn_packages_action(PackagesAction::Install(raw)),
@@ -10117,25 +9979,6 @@ impl App {
                             Err(e) => {
                                 self.ssh_view.message = Some(format!("Invalid value: {}", e));
                                 self.set_status(format!("Invalid value: {}", e), StatusKind::Error);
-                            }
-                        }
-                    } else if let Some(pid) = modal
-                        .key
-                        .strip_prefix("process-renice:")
-                        .and_then(|v| v.parse::<u32>().ok())
-                    {
-                        let command = self
-                            .system_state
-                            .processes
-                            .iter()
-                            .find(|p| p.pid == pid)
-                            .map(|p| p.command.clone())
-                            .unwrap_or_default();
-                        match crate::procs::parse_niceness(&raw) {
-                            Ok(value) => self.spawn_process_renice(pid, command, value),
-                            Err(e) => {
-                                self.system_state.proc_message = Some(e.clone());
-                                self.set_status(e, StatusKind::Error);
                             }
                         }
                     } else if modal.key == "ssl-probe" {
@@ -11041,14 +10884,6 @@ impl App {
             ConfirmAction::ContainerStop { idx } => {
                 self.spawn_container_action(crate::containers::ContainerAction::Stop, idx);
             }
-            ConfirmAction::ProcessSignal {
-                pid,
-                command,
-                sig,
-                label,
-            } => {
-                self.spawn_process_signal(pid, command, sig, label);
-            }
             ConfirmAction::TimerAction { unit, verb } => {
                 self.spawn_timer_action(unit, verb);
             }
@@ -11172,6 +11007,22 @@ impl App {
                 self.spawn_image_action(ImageAction::Prune { runtime });
             }
             ConfirmAction::Noop => {}
+            ConfirmAction::BackupEtcConfigs => {
+                if self.config_view.backup_rx.is_some() {
+                    self.set_status("A backup is already running", StatusKind::Warn);
+                } else {
+                    let dest = self.backup_base();
+                    let mut ctx = self.make_action_ctx();
+                    let (tx, rx) = channel::<Result<(String, usize), String>>();
+                    self.config_view.backup_rx = Some(rx);
+                    std::thread::spawn(move || {
+                        let res = crate::cfgbackup::create_etc_backup(&mut ctx, &dest)
+                            .map(|(path, count)| (path.to_string_lossy().to_string(), count))
+                            .map_err(|e| e.to_string());
+                        let _ = tx.send(res);
+                    });
+                }
+            }
             ConfirmAction::HostPoweroff => {
                 let mut ctx = self.make_action_ctx();
                 match crate::quick::poweroff(&mut ctx) {
@@ -11433,10 +11284,6 @@ impl App {
     }
 
     fn key_system(&mut self, key: KeyEvent) {
-        if self.section == Section::Processes {
-            self.key_processes(key);
-            return;
-        }
         match key.code {
             KeyCode::Char('r') => {
                 self.refresh_system_force();
@@ -11449,168 +11296,6 @@ impl App {
             KeyCode::Home => self.scroll_system_to(0),
             _ => {}
         }
-    }
-
-    fn key_processes(&mut self, key: KeyEvent) {
-        if self.system_state.proc_filter_editing {
-            match key.code {
-                KeyCode::Esc => {
-                    self.system_state.proc_filter.clear();
-                    self.system_state.proc_filter_editing = false;
-                    self.system_state.proc_selected = 0;
-                    self.system_state.proc_last_selected = None;
-                }
-                KeyCode::Enter => {
-                    self.system_state.proc_filter_editing = false;
-                }
-                _ => {
-                    let _ = self.system_state.proc_filter.handle_key(key);
-                    self.system_state.proc_selected = 0;
-                    self.system_state.proc_last_selected = None;
-                }
-            }
-            return;
-        }
-        let rows = self.process_display_rows();
-        let len = rows.len();
-        if len > 0 {
-            self.system_state.proc_selected = self.system_state.proc_selected.min(len - 1);
-        } else {
-            self.system_state.proc_selected = 0;
-        }
-        match key.code {
-            KeyCode::Up => self.move_process_selection(&rows, -1),
-            KeyCode::Down => self.move_process_selection(&rows, 1),
-            KeyCode::PageUp => self.move_process_selection(&rows, -10),
-            KeyCode::PageDown => self.move_process_selection(&rows, 10),
-            KeyCode::Home => self.system_state.proc_selected = 0,
-            KeyCode::End => {
-                self.system_state.proc_selected = len.saturating_sub(1);
-            }
-            KeyCode::Char('o') => {
-                self.system_state.proc_sort_col = self.system_state.proc_sort_col.next();
-                self.system_state.proc_selected = 0;
-                self.system_state.proc_last_selected = None;
-                self.set_status(
-                    format!("Process sort: {}", self.system_state.proc_sort_col.label()),
-                    StatusKind::Info,
-                );
-            }
-            KeyCode::Char('O') => {
-                self.system_state.proc_sort_dir = self.system_state.proc_sort_dir.toggle();
-                self.system_state.proc_selected = 0;
-                self.system_state.proc_last_selected = None;
-            }
-            KeyCode::Char('t') | KeyCode::F(5) => {
-                self.system_state.proc_tree = !self.system_state.proc_tree;
-                self.system_state.proc_selected = 0;
-                self.system_state.proc_last_selected = None;
-                self.set_status(
-                    if self.system_state.proc_tree {
-                        "Process tree mode"
-                    } else {
-                        "Process flat mode"
-                    },
-                    StatusKind::Info,
-                );
-            }
-            KeyCode::Char(' ') if self.system_state.proc_tree => {
-                if let Some(row) = rows.get(self.system_state.proc_selected) {
-                    if row.has_children {
-                        let pid = row.info.pid;
-                        if !self.system_state.proc_collapsed.remove(&pid) {
-                            self.system_state.proc_collapsed.insert(pid);
-                        }
-                    }
-                }
-            }
-            KeyCode::Enter => {
-                if let Some(row) = rows.get(self.system_state.proc_selected) {
-                    self.open_process_detail(row.info.pid);
-                }
-            }
-            KeyCode::Char('/') => {
-                self.system_state.proc_filter_editing = true;
-                self.system_state.proc_selected = 0;
-                self.system_state.proc_last_selected = None;
-            }
-            KeyCode::Char('k') => self.confirm_process_signal(&rows, libc::SIGTERM, "SIGTERM"),
-            KeyCode::Char('K') => self.confirm_process_signal(&rows, libc::SIGKILL, "SIGKILL"),
-            KeyCode::Char('h') => self.confirm_process_signal(&rows, libc::SIGHUP, "SIGHUP"),
-            KeyCode::Char('n') => {
-                let Some(row) = rows.get(self.system_state.proc_selected) else {
-                    return;
-                };
-                let pid = row.info.pid;
-                let command = row.info.command.clone();
-                if let Err(e) = crate::procs::guard_kill(pid, &command) {
-                    self.set_status(e, StatusKind::Warn);
-                    return;
-                }
-                self.overlay = Some(Overlay::Input(InputModal {
-                    title: format!("Renice PID {} — {}", pid, command),
-                    prompt: "Niceness from -20 (highest priority) to 19 (lowest).".into(),
-                    input: TextInput::new("10"),
-                    masked: false,
-                    multiline: false,
-                    key: format!("process-renice:{}", pid),
-                    env: None,
-                    default: None,
-                    hint: Some("Runs renice -n <value> -p <pid>.".into()),
-                }));
-            }
-            KeyCode::Char('r') => {
-                self.system_state.process_rx = None;
-                self.refresh_processes();
-                self.set_status("Refreshing process list", StatusKind::Info);
-            }
-            _ => {}
-        }
-    }
-
-    fn move_process_selection(&mut self, rows: &[crate::procs::ProcDisplayRow], delta: isize) {
-        let len = rows.len();
-        if len == 0 {
-            self.system_state.proc_selected = 0;
-            return;
-        }
-        self.system_state.proc_selected = step_index(self.system_state.proc_selected, len, delta);
-    }
-
-    fn confirm_process_signal(
-        &mut self,
-        rows: &[crate::procs::ProcDisplayRow],
-        sig: i32,
-        label: &str,
-    ) {
-        let Some(row) = rows.get(self.system_state.proc_selected) else {
-            self.set_status("Select a process first", StatusKind::Warn);
-            return;
-        };
-        let row = &row.info;
-        if let Err(e) = crate::procs::guard_kill(row.pid, &row.command) {
-            self.set_status(e, StatusKind::Warn);
-            return;
-        }
-        self.overlay = Some(Overlay::Confirm(ConfirmModal {
-            title: format!("Send {} to PID {}", label, row.pid),
-            lines: vec![
-                format!("Process: {}", row.command),
-                format!(
-                    "User: {}  •  RSS: {}",
-                    row.user,
-                    crate::procs::format_rss(row.rss_kb)
-                ),
-                format!("Send {} to PID {}?", label, row.pid),
-            ],
-            action: ConfirmAction::ProcessSignal {
-                pid: row.pid,
-                command: row.command.clone(),
-                sig,
-                label: label.to_string(),
-            },
-            scroll: 0,
-        }));
     }
 
     fn scroll_system(&mut self, delta: isize) {
@@ -11650,10 +11335,6 @@ impl App {
             1 => {
                 self.health_rx = None;
                 self.refresh_health();
-            }
-            2 => {
-                self.system_state.process_rx = None;
-                self.refresh_processes();
             }
             _ => {
                 self.triage.rx = None;
@@ -13406,6 +13087,20 @@ impl App {
                 self.config_view.scroll = 0;
                 self.refresh_config_view();
             }
+            KeyCode::Char('b') => {
+                self.overlay = Some(Overlay::Confirm(ConfirmModal {
+                    title: "Backup /etc configuration".into(),
+                    lines: vec![
+                        "Create a timestamped .tar.gz snapshot of safe server config files?".to_string(),
+                        "Secrets (shadow, private keys, authorized_keys, proxy credentials) are always excluded."
+                            .to_string(),
+                        "The archive is written with mode 0600 and the action is audited."
+                            .to_string(),
+                    ],
+                    action: ConfirmAction::BackupEtcConfigs,
+                    scroll: 0,
+                }));
+            }
             KeyCode::Char('d') => {
                 let path = config::default_state_path();
                 self.overlay = Some(Overlay::Confirm(ConfirmModal {
@@ -13425,6 +13120,7 @@ impl App {
                 self.config_view.scroll = self.config_view.scroll.saturating_add(10);
             }
             KeyCode::Home => self.config_view.scroll = 0,
+            KeyCode::Char('r') => self.refresh_config_view(),
             KeyCode::Char('q') | KeyCode::Esc => {
                 self.should_quit = true;
                 self.aborted = self.last_run.is_none();

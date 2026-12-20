@@ -34,6 +34,7 @@ pub struct VpsInfo {
     pub timezone: String,
     pub init: String,
     pub pkg_mgr: String,
+    pub temps: Vec<(String, f32)>,
 }
 
 fn read_trim(path: &str) -> String {
@@ -78,6 +79,94 @@ fn detect_timezone() -> String {
         }
     }
     "unknown".to_string()
+}
+
+/// Read hardware temperatures from sysfs (millidegrees Celsius), falling back
+/// to thermal zones when hwmon reports nothing. Zero subprocesses, capped at
+/// 12 entries.
+pub fn collect_temperatures_from(hwmon_root: &Path, thermal_root: &Path) -> Vec<(String, f32)> {
+    let mut out: Vec<(String, f32)> = Vec::new();
+    if let Ok(rd) = fs::read_dir(hwmon_root) {
+        let mut dirs: Vec<std::path::PathBuf> = rd.flatten().map(|e| e.path()).collect();
+        dirs.sort();
+        for dir in dirs {
+            let chip = fs::read_to_string(dir.join("name"))
+                .map(|s| s.trim().to_string())
+                .unwrap_or_else(|_| {
+                    dir.file_name()
+                        .map(|n| n.to_string_lossy().to_string())
+                        .unwrap_or_default()
+                });
+            let Ok(entries) = fs::read_dir(&dir) else {
+                continue;
+            };
+            let mut inputs: Vec<std::path::PathBuf> = entries
+                .flatten()
+                .map(|e| e.path())
+                .filter(|p| {
+                    p.file_name()
+                        .and_then(|n| n.to_str())
+                        .map(|n| n.starts_with("temp") && n.ends_with("_input"))
+                        .unwrap_or(false)
+                })
+                .collect();
+            inputs.sort();
+            for input in inputs {
+                let Ok(raw) = fs::read_to_string(&input) else {
+                    continue;
+                };
+                let Ok(milli) = raw.trim().parse::<i64>() else {
+                    continue;
+                };
+                let label = input
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .map(|n| n.replace("_input", "_label"))
+                    .and_then(|label| fs::read_to_string(dir.join(label)).ok())
+                    .map(|s| s.trim().to_string())
+                    .unwrap_or_default();
+                let name = if label.is_empty() || label == chip {
+                    chip.clone()
+                } else {
+                    format!("{} ({})", chip, label)
+                };
+                out.push((name, milli as f32 / 1000.0));
+            }
+        }
+    }
+    if out.is_empty() {
+        if let Ok(rd) = fs::read_dir(thermal_root) {
+            let mut zones: Vec<std::path::PathBuf> = rd
+                .flatten()
+                .map(|e| e.path())
+                .filter(|p| {
+                    p.file_name()
+                        .and_then(|n| n.to_str())
+                        .map(|n| n.starts_with("thermal_zone"))
+                        .unwrap_or(false)
+                })
+                .collect();
+            zones.sort();
+            for zone in zones {
+                let Ok(raw) = fs::read_to_string(zone.join("temp")) else {
+                    continue;
+                };
+                let Ok(milli) = raw.trim().parse::<i64>() else {
+                    continue;
+                };
+                let zone_type = fs::read_to_string(zone.join("type"))
+                    .map(|s| s.trim().to_string())
+                    .unwrap_or_else(|_| {
+                        zone.file_name()
+                            .map(|n| n.to_string_lossy().to_string())
+                            .unwrap_or_default()
+                    });
+                out.push((zone_type, milli as f32 / 1000.0));
+            }
+        }
+    }
+    out.truncate(12);
+    out
 }
 
 pub fn parse_cpuinfo(text: &str) -> (String, usize, Vec<String>) {
@@ -164,6 +253,10 @@ pub fn collect() -> VpsInfo {
             "sysv/openrc".into()
         },
         pkg_mgr: hypervisor.pkg_mgr,
+        temps: collect_temperatures_from(
+            Path::new("/sys/class/hwmon"),
+            Path::new("/sys/class/thermal"),
+        ),
     }
 }
 
@@ -182,6 +275,43 @@ mod tests {
             Some("UTC".to_string())
         );
         assert_eq!(parse_zoneinfo_target("/etc/localtime"), None);
+    }
+
+    #[test]
+    fn temperatures_read_hwmon_then_fall_back_to_thermal_zones() {
+        let root = std::env::temp_dir().join(format!(
+            "temper-hwmon-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let _ = fs::remove_dir_all(&root);
+        let hwmon = root.join("hwmon");
+        let thermal = root.join("thermal");
+        fs::create_dir_all(hwmon.join("hwmon0")).unwrap();
+        fs::write(hwmon.join("hwmon0/name"), "coretemp\n").unwrap();
+        fs::write(hwmon.join("hwmon0/temp1_input"), "45000\n").unwrap();
+        fs::write(hwmon.join("hwmon0/temp1_label"), "Core 0\n").unwrap();
+        fs::write(hwmon.join("hwmon0/temp2_input"), "52000\n").unwrap();
+        let rows = collect_temperatures_from(&hwmon, &thermal);
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].0, "coretemp (Core 0)");
+        assert!((rows[0].1 - 45.0).abs() < f32::EPSILON);
+        assert_eq!(rows[1].0, "coretemp");
+        assert!((rows[1].1 - 52.0).abs() < f32::EPSILON);
+
+        let empty = root.join("empty");
+        fs::create_dir_all(empty.join("hwmon")).unwrap();
+        fs::create_dir_all(thermal.join("thermal_zone0")).unwrap();
+        fs::write(thermal.join("thermal_zone0/type"), "x86_pkg_temp\n").unwrap();
+        fs::write(thermal.join("thermal_zone0/temp"), "40000\n").unwrap();
+        let rows = collect_temperatures_from(&empty.join("hwmon"), &thermal);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].0, "x86_pkg_temp");
+        assert!((rows[0].1 - 40.0).abs() < f32::EPSILON);
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]

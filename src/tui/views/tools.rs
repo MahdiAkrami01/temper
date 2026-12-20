@@ -333,6 +333,13 @@ pub fn render_vps(frame: &mut Frame, area: Rect, app: &mut App) {
     if !info.flags.is_empty() {
         rows.push(("CPU flags".into(), info.flags.join(" ")));
     }
+    if info.temps.is_empty() {
+        rows.push(("Temperatures".into(), "none detected".into()));
+    } else {
+        for (name, temp) in &info.temps {
+            rows.push((format!("Temp {}", name), format!("{:.1} °C", temp)));
+        }
+    }
     let mut lines: Vec<Line> = Vec::new();
     for (label, value) in rows {
         lines.extend(crate::tui::widgets::value_lines(&label, &value, width));

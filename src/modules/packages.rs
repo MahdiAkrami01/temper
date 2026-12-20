@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
-use crate::config::is_truthy;
+use crate::config::{is_truthy, Settings};
 use crate::sys::http;
 use crate::sys::pkg::{
     pkg_install_missing, pkg_install_optional, pkg_is_installed, pm_install, pm_refresh_once,
@@ -24,26 +24,37 @@ fn sha256_hex(bytes: &[u8]) -> String {
     d.iter().map(|b| format!("{:02x}", b)).collect()
 }
 
-fn install_essentials(ctx: &mut Ctx) -> Result<()> {
-    if pm_refresh_once(ctx).is_err() {
-        return Err(anyhow!("package metadata refresh failed"));
-    }
+/// Essential and optional package lists for the batch install. `lsd` is
+/// excluded from both because `install_lsd()` owns its native-or-GitHub
+/// installation (a missing native package must not fail the whole batch).
+pub fn essential_package_lists(settings: &Settings) -> (Vec<String>, Vec<String>) {
     let mut required: Vec<String> = Vec::new();
     let mut optional: Vec<String> = Vec::new();
-    for item in crate::pkglist::parse_selected(&ctx.settings.packages) {
+    for item in crate::pkglist::parse_selected(&settings.packages) {
+        if item == "lsd" {
+            continue;
+        }
         if item == "btop" {
             optional.push(item);
         } else {
             required.push(item);
         }
     }
-    let extras = ctx.settings.extra_packages.replace(',', " ");
-    for item in extras.split_whitespace() {
+    for item in settings.extra_packages.replace(',', " ").split_whitespace() {
         let item = item.trim();
-        if !item.is_empty() {
-            required.push(item.to_string());
+        if item.is_empty() || item == "lsd" {
+            continue;
         }
+        required.push(item.to_string());
     }
+    (required, optional)
+}
+
+fn install_essentials(ctx: &mut Ctx) -> Result<()> {
+    if pm_refresh_once(ctx).is_err() {
+        return Err(anyhow!("package metadata refresh failed"));
+    }
+    let (required, optional) = essential_package_lists(&ctx.settings);
     if !required.is_empty() && pkg_install_missing(ctx, &required).is_err() {
         ctx.log
             .warn("Batch install failed; retrying packages individually");
@@ -608,6 +619,26 @@ pub fn uninstall(ctx: &mut Ctx, purge_packages: bool) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn essential_package_lists_exclude_lsd() {
+        let settings = Settings {
+            packages: "curl,lsd,btop,jq".into(),
+            extra_packages: "tmux lsd".into(),
+            ..Default::default()
+        };
+        let (required, optional) = essential_package_lists(&settings);
+        assert!(!required.iter().any(|p| p == "lsd"), "{:?}", required);
+        assert!(required.contains(&"curl".to_string()));
+        assert!(required.contains(&"jq".to_string()));
+        assert!(required.contains(&"tmux".to_string()));
+        assert_eq!(optional, vec!["btop".to_string()]);
+        // lsd still installs through install_lsd when selected.
+        let ctx = Ctx::new(settings, false, true, false);
+        assert!(lsd_requested(&ctx));
+        let no_lsd = Settings::default();
+        assert!(!lsd_requested(&Ctx::new(no_lsd, false, true, false)));
+    }
 
     #[test]
     fn aliases_are_root_and_no_sudo_safe() {

@@ -1232,27 +1232,8 @@ mod tests {
     }
 
     #[test]
-    fn processes_cron_and_ssh_views_render_cleanly() {
+    fn cron_and_ssh_views_render_cleanly() {
         let mut app = test_app();
-        app.switch_section(app::Section::Processes);
-        app.system_state.processes = vec![crate::procs::ProcInfo {
-            pid: 4321,
-            ppid: 1,
-            user: "www-data".into(),
-            cpu_pct: 27.5,
-            mem_pct: 12.0,
-            rss_kb: 4096,
-            command: "nginx".into(),
-            state: 'S',
-        }];
-        app.system_state.proc_last_selected = None;
-        let text = frame_text(&mut app, 110, 30);
-        assert!(text.contains("Processes (1) — Flat"), "{text}");
-        assert!(text.contains("CPU% ▼"), "{text}");
-        assert!(text.contains("4321"), "{text}");
-        assert!(text.contains("[/] Filter"), "{text}");
-        assert!(text.contains("PPID 1"), "{text}");
-
         app.switch_section(app::Section::Cron);
         app.tools.cron.managed = vec![crate::cronjobs::ManagedCron {
             slug: "backup".into(),
@@ -1360,11 +1341,15 @@ mod tests {
             version: "1.24.0-1".into(),
             arch: "amd64".into(),
             summary: "small, powerful, scalable web/proxy server".into(),
+            held: true,
         }];
         app.packages.installed_last_selected = None;
         let text = frame_text(&mut app, 110, 30);
         assert!(text.contains("Installed (1)"), "{text}");
-        assert!(text.contains("nginx"), "{text}");
+        assert!(text.contains("[HELD] nginx"), "{text}");
+        assert!(text.contains("[h] Unhold"), "{text}");
+        assert!(text.contains("[v] Info"), "{text}");
+        assert!(text.contains("[s] Search"), "{text}");
         assert!(text.contains("[x] Remove"), "{text}");
         assert!(!text.contains('…'), "{text}");
 
@@ -1508,6 +1493,18 @@ mod tests {
                     smart: "PASSED".into(),
                 }],
                 usage: vec![("/var".into(), "2.0 GiB".into())],
+                raid: vec![crate::storage::RaidArray {
+                    device: "md0".into(),
+                    level: "raid1".into(),
+                    state: "active".into(),
+                    detail: "sda1[0] sdb1[1]  [UU]".into(),
+                }],
+                lvm: vec![crate::storage::LvmVolume {
+                    vg: "vg0".into(),
+                    lv: "root".into(),
+                    size: "20.00g".into(),
+                    attr: "-wi-ao----".into(),
+                }],
             },
             mounts: vec![
                 crate::storage::MountRow {
@@ -1542,6 +1539,10 @@ mod tests {
         assert!(text.contains("Storage — Disks"), "{text}");
         assert!(text.contains("Samsung SSD 980 PRO"), "{text}");
         assert!(text.contains("PASSED"), "{text}");
+        assert!(text.contains("Software RAID"), "{text}");
+        assert!(text.contains("md0"), "{text}");
+        assert!(text.contains("LVM"), "{text}");
+        assert!(text.contains("vg0/root"), "{text}");
         assert!(!text.contains('…'), "{text}");
         app.set_active_sub(1);
         let text = frame_text(&mut app, 110, 30);
@@ -1633,6 +1634,26 @@ mod tests {
             .get(app.logs.source_idx)
             .map(|s| s.id == "unit:ssh.service")
             .unwrap_or(false));
+
+        // Diagnostics > Hardware surfaces sysfs temperatures.
+        app.switch_section(app::Section::Diagnostics);
+        app.set_active_sub(2);
+        app.tools.vps.info = Some(crate::vpsinfo::VpsInfo {
+            temps: vec![("coretemp (Core 0)".into(), 45.0), ("nvme".into(), 38.5)],
+            ..Default::default()
+        });
+        let text = frame_text(&mut app, 110, 30);
+        assert!(text.contains("Temp coretemp (Core 0)"), "{text}");
+        assert!(text.contains("45.0 °C"), "{text}");
+        assert!(!text.contains('…'), "{text}");
+
+        // State > Config exposes the safe /etc backup action.
+        app.switch_section(app::Section::State);
+        app.set_active_sub(0);
+        app.config_view.content = "[proxy]\nurl = \"x\"\n".into();
+        let text = frame_text(&mut app, 110, 30);
+        assert!(text.contains("[b] Backup /etc"), "{text}");
+        assert!(!text.contains('…'), "{text}");
 
         // Host: locale field, action bar, and guarded power confirmations.
         app.switch_section(app::Section::Host);
@@ -1903,36 +1924,24 @@ mod tests {
     }
 
     #[test]
-    fn processes_truncates_long_usernames_without_shifting_columns() {
-        let mut app = test_app();
-        app.switch_section(app::Section::Processes);
-        app.system_state.processes = vec![crate::procs::ProcInfo {
-            pid: 999,
-            ppid: 1,
-            user: "systemd-network".into(),
-            cpu_pct: 1.0,
-            mem_pct: 2.0,
-            rss_kb: 1024,
-            command: "short".into(),
-            state: 'S',
-        }];
-        app.system_state.proc_last_selected = None;
-        let rows = frame_lines(&mut app, 110, 30);
-        let header = rows
+    fn processes_removed_from_sidebar_and_uistate() {
+        assert_eq!(app::Section::from_id("processes"), None);
+        let mut restored = test_app();
+        restored.restore_ui_state(&crate::uistate::UiState {
+            section: "processes".into(),
+            sub: 0,
+            sidebar_collapsed: false,
+        });
+        assert_eq!(restored.section, app::Section::Dashboard);
+        let monitor = crate::tui::app::SIDEBAR_GROUPS
             .iter()
-            .find(|r| r.contains("USER") && r.contains("CPU%"))
-            .unwrap();
-        let data = rows
-            .iter()
-            .find(|r| r.contains("systemd-n") && r.contains("1.0"))
-            .unwrap();
-        let hc = content_part(header);
-        let dc = content_part(data);
-        assert!(dc.contains('…'), "long username must be clipped: {dc}");
-        // The numeric column starts where the header says; the value is
-        // right-aligned inside its 7-char field.
-        let cpu_col = char_pos(&hc, "CPU%");
-        assert_eq!(char_pos(&dc, "1.0"), cpu_col + (7 - "1.0".len()));
+            .find(|(title, _)| *title == "MONITOR")
+            .unwrap()
+            .1;
+        assert_eq!(monitor.len(), 3);
+        assert!(monitor.contains(&app::Section::Dashboard));
+        assert!(monitor.contains(&app::Section::Diagnostics));
+        assert!(monitor.contains(&app::Section::Logs));
     }
 
     #[test]
@@ -1989,127 +1998,6 @@ mod tests {
         app.handle_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE));
         assert_eq!(app.containers_sub, 0);
         assert_eq!(app.stacks.focus, app::StacksFocus::Details);
-    }
-
-    #[test]
-    fn processes_compact_rows_tree_mode_and_sort_headers() {
-        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
-        let mut app = test_app();
-        app.switch_section(app::Section::Processes);
-        let long = "chromium --type=renderer --enable-features=VeryLongFeatureFlagName";
-        app.system_state.processes = vec![
-            crate::procs::ProcInfo {
-                pid: 100,
-                ppid: 1,
-                user: "root".into(),
-                cpu_pct: 12.0,
-                mem_pct: 3.0,
-                rss_kb: 2048,
-                command: "systemd".into(),
-                state: 'S',
-            },
-            crate::procs::ProcInfo {
-                pid: 4200,
-                ppid: 100,
-                user: "mahdi".into(),
-                cpu_pct: 88.0,
-                mem_pct: 20.0,
-                rss_kb: 65536,
-                command: long.into(),
-                state: 'R',
-            },
-        ];
-        app.system_state.proc_selected = 0;
-        app.system_state.proc_last_selected = None;
-        let rows = frame_lines(&mut app, 110, 40);
-        let clipped = rows
-            .iter()
-            .find(|r| r.contains("chromium") && r.contains('…'))
-            .expect("clipped table row");
-        assert!(
-            !clipped.contains(long),
-            "table row must be clipped: {clipped}"
-        );
-        let detail = rows
-            .iter()
-            .find(|r| r.contains(long))
-            .expect("pinned detail strip with the full command");
-        assert!(!detail.contains('…'), "{detail}");
-        assert!(rows
-            .iter()
-            .any(|r| r.contains("PID 100") || r.contains("PID 4200")));
-
-        // Enter opens the full-command modal for the selected row.
-        app.system_state.proc_selected = app
-            .process_display_rows()
-            .iter()
-            .position(|r| r.info.pid == 4200)
-            .unwrap();
-        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
-        for _ in 0..200 {
-            app.poll_background();
-            if app.overlay.is_some() {
-                break;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(5));
-        }
-        match &app.overlay {
-            Some(app::Overlay::Confirm(modal)) => {
-                assert!(modal.title.contains("Process PID 4200"));
-                assert!(modal.lines.iter().any(|l| l.contains(long)));
-                assert!(modal.lines.iter().any(|l| l.contains("Exe:")));
-                assert!(modal.lines.iter().any(|l| l.contains("Cwd:")));
-                assert!(modal
-                    .lines
-                    .iter()
-                    .any(|l| l.contains("Open files & sockets")));
-            }
-            other => panic!("expected process detail modal, got {other:?}"),
-        }
-        app.overlay = None;
-
-        // Clicking COMMAND header sorts Asc, clicking again flips Desc.
-        app.system_state.proc_selected = 0;
-        app.handle_hit(crate::tui::hitmap::HitAction::SortColumn(5));
-        assert_eq!(
-            app.system_state.proc_sort_col,
-            crate::procs::ProcSortCol::Command
-        );
-        assert_eq!(
-            app.system_state.proc_sort_dir,
-            crate::tui::hitmap::SortDir::Asc
-        );
-        let text = frame_text(&mut app, 110, 40);
-        assert!(text.contains("COMMAND ▲"), "{text}");
-        app.handle_hit(crate::tui::hitmap::HitAction::SortColumn(5));
-        assert_eq!(
-            app.system_state.proc_sort_dir,
-            crate::tui::hitmap::SortDir::Desc
-        );
-        let text = frame_text(&mut app, 110, 40);
-        assert!(text.contains("COMMAND ▼"), "{text}");
-
-        // `t` (or F5) switches to Tree mode with connectors, Space folds.
-        app.handle_key(KeyEvent::new(KeyCode::Char('t'), KeyModifiers::NONE));
-        assert!(app.system_state.proc_tree);
-        app.system_state.proc_selected = 0;
-        app.system_state.proc_last_selected = None;
-        let text = frame_text(&mut app, 110, 40);
-        assert!(text.contains("Tree"), "{text}");
-        assert!(text.contains("└─ ") || text.contains("├─ "), "{text}");
-        assert!(text.contains("▾ "), "{text}");
-        app.handle_key(KeyEvent::new(KeyCode::Char(' '), KeyModifiers::NONE));
-        let text = frame_text(&mut app, 110, 40);
-        assert!(text.contains("▸ "), "{text}");
-        app.handle_key(KeyEvent::new(KeyCode::F(5), KeyModifiers::NONE));
-        assert!(!app.system_state.proc_tree);
-        // Keyboard sort cycling and direction flip.
-        let before = app.system_state.proc_sort_col;
-        app.handle_key(KeyEvent::new(KeyCode::Char('o'), KeyModifiers::NONE));
-        assert_ne!(app.system_state.proc_sort_col, before);
-        let dir = app.system_state.proc_sort_dir;
-        app.handle_key(KeyEvent::new(KeyCode::Char('O'), KeyModifiers::NONE));
-        assert_ne!(app.system_state.proc_sort_dir, dir);
     }
 
     #[test]

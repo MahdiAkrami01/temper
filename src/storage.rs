@@ -24,9 +24,27 @@ pub struct BlockDevice {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct RaidArray {
+    pub device: String,
+    pub level: String,
+    pub state: String,
+    pub detail: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct LvmVolume {
+    pub vg: String,
+    pub lv: String,
+    pub size: String,
+    pub attr: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct StorageDisks {
     pub devices: Vec<BlockDevice>,
     pub usage: Vec<(String, String)>,
+    pub raid: Vec<RaidArray>,
+    pub lvm: Vec<LvmVolume>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -171,6 +189,81 @@ pub fn parse_du_output(text: &str) -> Vec<(String, String)> {
     out
 }
 
+/// Parse `/proc/mdstat` into software RAID arrays.
+pub fn parse_mdstat(text: &str) -> Vec<RaidArray> {
+    let mut out: Vec<RaidArray> = Vec::new();
+    for raw in text.lines() {
+        let line = raw.trim_end();
+        if line.trim().is_empty() || line.starts_with("Personalities") || line.starts_with("unused")
+        {
+            continue;
+        }
+        if let Some((left, right)) = line.split_once(" : ") {
+            let device = left.trim().to_string();
+            if device.is_empty() {
+                continue;
+            }
+            let tokens: Vec<&str> = right.split_whitespace().collect();
+            let state = tokens.first().copied().unwrap_or("").to_string();
+            let level = tokens
+                .iter()
+                .find(|t| {
+                    t.starts_with("raid") || t.starts_with("linear") || t.starts_with("multipath")
+                })
+                .copied()
+                .unwrap_or("")
+                .to_string();
+            let members: Vec<&str> = tokens
+                .iter()
+                .skip(1)
+                .filter(|t| !t.starts_with("raid"))
+                .copied()
+                .collect();
+            let detail = members.join(" ");
+            out.push(RaidArray {
+                device,
+                level,
+                state,
+                detail,
+            });
+        } else if line.starts_with(' ') && !out.is_empty() {
+            // Indented continuation: block counts and [UU] sync state.
+            let extra = line.trim();
+            if extra.contains("blocks") || extra.contains('[') {
+                if let Some(last) = out.last_mut() {
+                    if !last.detail.is_empty() {
+                        last.detail.push_str("  ");
+                    }
+                    last.detail.push_str(extra);
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Parse `lvs --noheadings --separator '|' -o vg_name,lv_name,lv_size,lv_attr`.
+pub fn parse_lvs(text: &str) -> Vec<LvmVolume> {
+    let mut out = Vec::new();
+    for line in text.lines() {
+        let line = line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        let cols: Vec<&str> = line.split('|').map(str::trim).collect();
+        if cols.len() < 4 || cols[0].is_empty() || cols[1].is_empty() {
+            continue;
+        }
+        out.push(LvmVolume {
+            vg: cols[0].to_string(),
+            lv: cols[1].to_string(),
+            size: cols[2].to_string(),
+            attr: cols[3].to_string(),
+        });
+    }
+    out
+}
+
 fn smart_health(name: &str) -> String {
     if !have("smartctl") {
         return String::new();
@@ -228,7 +321,32 @@ pub fn collect_disks() -> StorageDisks {
             }
         }
     }
-    StorageDisks { devices, usage }
+    let raid = fs::read_to_string("/proc/mdstat")
+        .map(|t| parse_mdstat(&t))
+        .unwrap_or_default();
+    let mut lvm = Vec::new();
+    if have("lvs") {
+        if let Ok(out) = Command::new("lvs")
+            .args([
+                "--noheadings",
+                "--separator",
+                "|",
+                "-o",
+                "vg_name,lv_name,lv_size,lv_attr",
+            ])
+            .output()
+        {
+            if out.status.success() {
+                lvm = parse_lvs(&String::from_utf8_lossy(&out.stdout));
+            }
+        }
+    }
+    StorageDisks {
+        devices,
+        usage,
+        raid,
+        lvm,
+    }
 }
 
 fn unescape_octal(text: &str) -> String {
@@ -746,6 +864,44 @@ UUID=ghi /backup xfs defaults,noatime 0 2
         .unwrap();
         assert!(updated.ends_with("UUID=123 /data ext4 defaults 0 2\n"));
         assert!(updated.contains("UUID=old / ext4 defaults 0 1\n"));
+    }
+
+    #[test]
+    fn mdstat_and_lvm_output_parse() {
+        let md = "\
+Personalities : [raid1] [raid6]
+md0 : active raid1 sda1[0] sdb1[1]
+      1046528 blocks super 1.2 [2/2] [UU]
+
+md1 : active raid6 sdc1[0] sdd1[1] sde1[2]
+      2095104 blocks super 1.2 level 6, 512k chunk, algorithm 2 [3/3] [UUU]
+
+unused devices: <none>
+";
+        let arrays = parse_mdstat(md);
+        assert_eq!(arrays.len(), 2);
+        assert_eq!(arrays[0].device, "md0");
+        assert_eq!(arrays[0].level, "raid1");
+        assert_eq!(arrays[0].state, "active");
+        assert!(arrays[0].detail.contains("sda1[0]"));
+        assert!(arrays[0].detail.contains("1046528 blocks"));
+        assert_eq!(arrays[1].device, "md1");
+        assert_eq!(arrays[1].level, "raid6");
+
+        let lvs = "\
+  vg0|root|20.00g|-wi-ao----
+  vg0|swap|2.00g|-wi-ao----
+  data|backup|100.00g|-wi-a-----
+malformed
+";
+        let volumes = parse_lvs(lvs);
+        assert_eq!(volumes.len(), 3);
+        assert_eq!(volumes[0].vg, "vg0");
+        assert_eq!(volumes[0].lv, "root");
+        assert_eq!(volumes[0].size, "20.00g");
+        assert_eq!(volumes[0].attr, "-wi-ao----");
+        assert_eq!(volumes[2].vg, "data");
+        assert!(parse_lvs("").is_empty());
     }
 
     #[test]

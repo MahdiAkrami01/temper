@@ -195,6 +195,8 @@ fn render_updates(frame: &mut Frame, area: Rect, app: &mut App) {
             ("[u] Upgrade", "u"),
             ("[U] Upgrade All", "U"),
             ("[a] Install", "a"),
+            ("[s] Search", "s"),
+            ("[v] Info", "v"),
             ("[r] Refresh Cache", "r"),
         ],
     );
@@ -252,11 +254,16 @@ fn render_installed(frame: &mut Frame, area: Rect, app: &mut App) {
             .installed_selected
             .min(rows.len().saturating_sub(1));
         for (idx, pkg) in rows.iter().enumerate() {
+            let label = if pkg.held {
+                format!("[HELD] {}", pkg.name)
+            } else {
+                pkg.name.clone()
+            };
             let value = format!("{}  {}  {}", pkg.version, pkg.arch, pkg.summary);
             let lines = if idx == selected {
-                value_lines_selected(&pkg.name, &value, width)
+                value_lines_selected(&label, &value, width)
             } else {
-                value_lines(&pkg.name, &value, width)
+                value_lines(&label, &value, width)
             };
             visual.extend(lines.into_iter().map(|line| (Some(idx), line)));
         }
@@ -300,6 +307,7 @@ fn render_installed(frame: &mut Frame, area: Rect, app: &mut App) {
     if msg_h > 0 {
         frame.render_widget(Paragraph::new(msg_lines).style(theme::base()), chunks[2]);
     }
+    let held = rows.get(selected).map(|pkg| pkg.held).unwrap_or(false);
     render_action_bar(
         frame,
         chunks[3],
@@ -307,6 +315,9 @@ fn render_installed(frame: &mut Frame, area: Rect, app: &mut App) {
         &[
             ("[/] Filter", "/"),
             ("[a] Install", "a"),
+            (if held { "[h] Unhold" } else { "[h] Hold" }, "h"),
+            ("[v] Info", "v"),
+            ("[s] Search", "s"),
             ("[x] Remove", "x"),
             ("[r] Refresh", "r"),
         ],

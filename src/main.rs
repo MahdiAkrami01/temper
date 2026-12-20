@@ -2,6 +2,7 @@
 
 mod audit;
 mod b64;
+mod cfgbackup;
 mod cleanup;
 mod cli;
 mod config;

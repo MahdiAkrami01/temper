@@ -89,7 +89,7 @@ shows CPU/RAM/Disk meters, load, network rates and `OS • hostname` right-align
 
 Sidebar groups:
 
-- `MONITOR`: Dashboard, Diagnostics (Health | Triage | Hardware), Processes, Logs
+- `MONITOR`: Dashboard, Diagnostics (Health | Triage | Hardware), Logs
 - `SYSTEM`: Host, Packages (Updates | Installed | Repos), Storage
   (Disks | Mounts | Swap | Cleanup), Services, Cron (Cron | Timers),
   Containers (Stacks | Containers | Images | Runtime), Kernel
@@ -115,18 +115,6 @@ Views:
 - `Dashboard` / `Diagnostics`: live views; `r` refreshes and
   `↑/↓`/`PgUp`/`PgDn` scroll. Triage pins CPU steal/I/O wait, inode usage,
   OOM history and TCP socket states with OK/WARN/CRIT badges.
-- `Processes`: htop-grade compact one-line `/proc` table (`PID USER CPU%
-  MEM% RSS COMMAND`) with a pinned 3-line inspector above the action bar
-  (metadata + full command) and a tree mode. `/` opens the inline filter
-  (swallows global keys except `Ctrl+C`; `Esc` clears it), `o` cycles the sort
-  column, `O` flips direction, `t`/`F5` toggles Tree/Flat, `Space` folds the
-  selected parent in Tree mode, `Enter` opens the full-command modal,
-  `k`/`K`/`h` send SIGTERM/SIGKILL/SIGHUP after confirmation, `n` opens a
-  renice input (`renice -n <v> -p <pid>`, -20..=19), and `r` refreshes.
-  `Enter` opens the process inspector (exe, cwd, full command and up to 40
-  open files/sockets read from `/proc`). The
-  guard always refuses PID 1, kernel threads, the temper process and sshd;
-  every action honors `--dry-run` and is audited.
 - `Cron`: `Cron | Timers` sub-tabs switched with `←/→` or `Tab`. The `Cron`
   tab manages `/etc/cron.d/temper-<slug>` files (mode `0644`, dot-free slugs,
   validated five-field schedules or `@reboot|@hourly|@daily|@weekly|@monthly|@yearly`,
@@ -150,8 +138,8 @@ Views:
   and active login sessions. Actions cover password (stdin only),
   lock/unlock, shell, SSH keys, groups, sudo policy, delete, create and
   toggle linger (`loginctl enable-linger`/`disable-linger`).
-- Every column-header table (`Processes`, `Services`, `Ports`, `Firewall`,
-  `Audit`) is clickable: clicking a column sorts by it with its
+- Every column-header table (`Services`, `Ports`, `Firewall`, `Audit`,
+  `Packages`, `Kernel`) is clickable: clicking a column sorts by it with its
   natural direction and clicking the active column flips `▲/▼`.
 - `Services`: `/` filters inline (swallowing global keys; `Esc` clears it),
   `f` cycles the state filter (`All | Active | Failed | Inactive`);
@@ -192,8 +180,11 @@ Views:
   `Tab`, supporting both `apt` and `dnf` with `--dry-run` and audit on every
   mutation. `Updates` lists available upgrades (with `[SECURITY]` badges):
   `↑/↓` select, `u` upgrades one package, `U` upgrades all after confirmation,
-  `a` installs a validated package name and `r` refreshes the package cache.
-  `Installed` lists local packages: `/` filters inline, `a` installs, `x`
+  `a` installs a validated package name, `s` searches repositories, `v` shows
+  package info/files and `r` refreshes the package cache.
+  `Installed` lists local packages (held ones carry a `[HELD]` badge):
+  `/` filters inline, `a` installs, `h` holds/unholds, `v` shows info/files,
+  `s` searches repositories, `x`
   removes after confirmation (the critical-package guard refuses
   `openssh-server`, `sudo`, `systemd`, `glibc`, `libc6`, `bash`, `apt`, `dnf`,
   `rpm`, `dpkg`, `kernel` and `linux-image-*`) and `r` refreshes. `Repos` is a
@@ -207,9 +198,11 @@ Views:
   validated module via `modprobe` and `r` refreshes. `Limits` shows the active
   `tuned` profile, kernel release/cmdline and `/etc/security/limits.conf` plus
   `limits.d/*.conf` entries with clamped wheel scroll and `r` refresh.
+  `Diagnostics > Hardware` also lists hwmon/thermal-zone temperatures.
 - `Storage`: `Disks | Mounts | Swap | Cleanup` sub-tabs switched with `←/→` or
-  `Tab`. `Disks` shows `lsblk` block devices, best-effort SMART health and
-  top-level directory usage. `Mounts` merges `/proc/mounts` with `/etc/fstab`:
+  `Tab`. `Disks` shows `lsblk` block devices, best-effort SMART health,
+  top-level directory usage and detected software RAID (`/proc/mdstat`) and
+  LVM (`lvs`) volumes. `Mounts` merges `/proc/mounts` with `/etc/fstab`:
   `m` mounts/unmounts after confirmation (protected mounts are refused), `a`
   adds a validated six-field fstab entry (mode `0644` + `daemon-reload`), `r`
   refreshes. `Swap` lists `/proc/swaps`: `a` creates a swapfile (path + size
@@ -286,9 +279,10 @@ Views:
   JSON / curl+env / curl+base64, `t` opts into secrets, `c` copies via OSC 52,
   `w` saves a file and `p` imports (with a diff preview before applying).
 - `State`: three sub-tabs (`Config | Manifest | Activity`) switched with
-  `←/→` or `Tab`; `Config`/`Manifest` show saved files with `d` resetting saved
-  config, `Activity` supports `↑/↓` select, `f` status filter cycling and `r`
-  refresh.
+  `←/→` or `Tab`; `Config`/`Manifest` show saved files with `b` creating a
+  safe timestamped `/etc` configuration backup (secrets excluded, mode `0600`,
+  audited), `d` resetting saved config, and `Activity` supports `↑/↓` select,
+  `f` status filter cycling and `r` refresh.
 - `About`: `u` checks for updates and `U` installs the available update.
 - Runner view: live wrapped logs, overall gauge, per-module status and elapsed
   time; `↑/↓`/`PgUp`/`PgDn` scroll, `End` follows the tail, `Home` jumps to top.

@@ -3,9 +3,9 @@
 use crate::tui::app::{App, ConfigFile};
 use crate::tui::hitmap::ScrollArea;
 use crate::tui::theme;
-use crate::tui::widgets::padded_inner;
 use crate::tui::widgets::wrap_text;
-use ratatui::layout::Rect;
+use crate::tui::widgets::{padded_inner, render_action_bar};
+use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Paragraph};
 use ratatui::Frame;
@@ -21,6 +21,11 @@ pub fn render(frame: &mut Frame, area: Rect, app: &mut App) {
         .title(Span::styled(title, theme::accent()));
     let inner = padded_inner(&block, area);
     frame.render_widget(block, area);
+    if inner.width == 0 || inner.height == 0 {
+        return;
+    }
+    let chunks = Layout::vertical([Constraint::Min(0), Constraint::Length(1)]).split(inner);
+    let inner = chunks[0];
     let width = inner.width.saturating_sub(1).max(1) as usize;
     let mut lines: Vec<Line> = Vec::new();
     let content = if app.config_view.content.trim().is_empty() {
@@ -60,4 +65,15 @@ pub fn render(frame: &mut Frame, area: Rect, app: &mut App) {
         .style(theme::base())
         .scroll((app.config_view.scroll.min(u16::MAX as usize) as u16, 0));
     frame.render_widget(paragraph, inner);
+    render_action_bar(
+        frame,
+        chunks[1],
+        app,
+        &[
+            ("[b] Backup /etc", "b"),
+            ("[Tab] File", "Tab"),
+            ("[d] Reset", "d"),
+            ("[r] Refresh", "r"),
+        ],
+    );
 }
