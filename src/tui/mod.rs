@@ -2852,4 +2852,119 @@ mod tests {
         app.secaudit.rx = Some(rx);
         has_spinner(&mut app, "Security Audit");
     }
+
+    #[test]
+    fn interfaces_color_down_by_configuration_and_up_green() {
+        let mut app = test_app();
+        app.switch_section(app::Section::Interfaces);
+        app.network.rx = None;
+        app.network.snapshot = Some(crate::netinfo::NetworkSnapshot {
+            interfaces: vec![
+                crate::netinfo::Iface {
+                    name: "eth0".into(),
+                    up: true,
+                    ipv4: vec!["192.168.1.5".into()],
+                    mac: "aa:bb:cc:dd:ee:ff".into(),
+                    mtu: 1500,
+                    ..Default::default()
+                },
+                crate::netinfo::Iface {
+                    name: "wlp9s0".into(),
+                    up: false,
+                    mtu: 1500,
+                    ..Default::default()
+                },
+                crate::netinfo::Iface {
+                    name: "eth1".into(),
+                    up: false,
+                    ipv4: vec!["10.0.0.9".into()],
+                    mtu: 1500,
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        });
+        app.network.iface_selected = 0;
+        app.network.iface_last_selected = None;
+
+        let (buffer, text) = frame_cells(&mut app, 120, 30);
+        let cell = |anchor: &str, needle: &str| -> ratatui::style::Color {
+            let a = text
+                .find(anchor)
+                .unwrap_or_else(|| panic!("{anchor} not rendered"));
+            let b = a + text[a..]
+                .find(needle)
+                .unwrap_or_else(|| panic!("{needle} not rendered after {anchor}"));
+            buffer.content()[text[..b].chars().count()].fg
+        };
+        assert_eq!(cell("eth0", "UP"), crate::tui::theme::OK);
+        // Unconfigured NIC: benign down, muted (never alarming red).
+        assert_eq!(cell("wlp9s0", "DOWN"), crate::tui::theme::MUTED);
+        // Down while carrying addresses is a real outage.
+        assert_eq!(cell("eth1", "DOWN"), crate::tui::theme::ERR);
+    }
+
+    #[test]
+    fn ssh_config_colors_every_directive_and_divides_the_status_strip() {
+        let mut app = test_app();
+        app.switch_section(app::Section::Ssh);
+        app.ssh_sub = 0;
+        app.ssh_view.rx = None;
+        app.ssh_view.load = Some(crate::sshcfg::SshConfigLoad {
+            config: crate::sshcfg::SshConfig::default(),
+            effective: true,
+            penalty_supported: true,
+            active: true,
+            ssh_client: None,
+            guard_active: false,
+            has_authorized_keys: false,
+        });
+        let draft = crate::sshcfg::SshConfig {
+            pubkey_authentication: "no".into(),
+            permit_empty_passwords: "yes".into(),
+            allow_users: String::new(),
+            ..Default::default()
+        };
+        app.ssh_view.draft = draft.clone();
+        app.ssh_view.loaded = draft;
+        app.ssh_view.selected = 0;
+
+        let rows = frame_lines(&mut app, 120, 32);
+        let strip_y = rows
+            .iter()
+            .position(|r| r.contains("sshd:"))
+            .unwrap_or_else(|| panic!("no status strip in {rows:?}"));
+        let port_y = rows
+            .iter()
+            .position(|r| r.contains("Port"))
+            .unwrap_or_else(|| panic!("no Port directive in {rows:?}"));
+        let divider_y = (strip_y + 1..port_y)
+            .find(|&y| {
+                let inner = content_part(&rows[y]);
+                let inner = inner.trim_matches(['│', ' ']);
+                !inner.is_empty() && inner.chars().all(|c| c == '─')
+            })
+            .unwrap_or_else(|| panic!("no divider between strip and directives: {rows:?}"));
+        assert!(divider_y > strip_y && divider_y < port_y);
+
+        let (buffer, text) = frame_cells(&mut app, 120, 32);
+        let fg_after = |anchor: &str, needle: &str| -> ratatui::style::Color {
+            let a = text
+                .find(anchor)
+                .unwrap_or_else(|| panic!("{anchor} not rendered"));
+            let b = a + text[a..]
+                .find(needle)
+                .unwrap_or_else(|| panic!("{needle} not rendered after {anchor}"));
+            buffer.content()[text[..b].chars().count()].fg
+        };
+        assert_eq!(fg_after("AllowUsers", "(unset)"), crate::tui::theme::MUTED);
+        assert_eq!(
+            fg_after("PermitEmptyPasswords", "yes"),
+            crate::tui::theme::ERR
+        );
+        assert_eq!(
+            fg_after("PubkeyAuthentication", "no"),
+            crate::tui::theme::WARN
+        );
+    }
 }

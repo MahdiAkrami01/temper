@@ -31,6 +31,44 @@ fn status_style(app: &App) -> ratatui::style::Style {
     }
 }
 
+/// 5-tier color for one SSH directive row.
+fn field_style(idx: usize, value: &str) -> ratatui::style::Style {
+    if value == "(unset)" {
+        return theme::muted();
+    }
+    match idx {
+        0 => theme::accent(),
+        1 => match value {
+            "no" | "prohibit-password" => theme::ok(),
+            "yes" => theme::warn(),
+            _ => theme::accent(),
+        },
+        2 => match value {
+            "no" => theme::ok(),
+            "yes" => theme::warn(),
+            _ => theme::accent(),
+        },
+        3 => match value {
+            "yes" => theme::ok(),
+            "no" => theme::warn(),
+            _ => theme::accent(),
+        },
+        4 => match value {
+            "no" => theme::ok(),
+            "yes" => theme::err(),
+            _ => theme::accent(),
+        },
+        5..=8 => theme::accent(),
+        9..=11 => match value {
+            "no" => theme::muted(),
+            "yes" => theme::warn(),
+            _ => theme::accent(),
+        },
+        12..=14 => theme::accent(),
+        _ => theme::base(),
+    }
+}
+
 fn build_spans(visual: &[(Option<usize>, Line)]) -> Vec<(usize, usize, usize)> {
     let mut spans: Vec<(usize, usize, usize)> = Vec::new();
     for (pos, (idx, _)) in visual.iter().enumerate() {
@@ -131,6 +169,9 @@ fn render_config_tab(frame: &mut Frame, area: Rect, app: &mut App) {
     if dirty {
         strip.push(Line::from(Span::styled("● unsaved changes", theme::warn())));
     }
+    if !strip.is_empty() {
+        strip.push(Line::from(Span::styled("─".repeat(width), theme::border())));
+    }
     let msg_lines: Vec<Line> = app
         .ssh_view
         .message
@@ -180,20 +221,7 @@ fn render_config_tab(frame: &mut Frame, area: Rect, app: &mut App) {
                     } else {
                         raw
                     };
-                    let value_style = match idx {
-                        0 => theme::accent(),
-                        1 => match value.as_str() {
-                            "no" | "prohibit-password" => theme::ok(),
-                            "yes" => theme::warn(),
-                            _ => theme::accent(),
-                        },
-                        2 => match value.as_str() {
-                            "no" => theme::ok(),
-                            "yes" => theme::warn(),
-                            _ => theme::muted(),
-                        },
-                        _ => theme::base(),
-                    };
+                    let value_style = field_style(idx, &value);
                     let spans = vec![Span::styled(value, value_style)];
                     let lines =
                         styled_value_lines(label, spans, width, idx == app.ssh_view.selected);

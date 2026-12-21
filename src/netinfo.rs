@@ -76,6 +76,59 @@ fn run(program: &str, args: &[&str]) -> Option<String> {
         .map(|o| String::from_utf8_lossy(&o.stdout).to_string())
 }
 
+/// Whether an interface is administratively up. Virtual, TUN, WireGuard and
+/// loopback interfaces report `operstate=unknown` even while `IFF_UP` is set,
+/// so fall back to the kernel flags (`/sys/class/net/<if>/flags`, bit `0x1`)
+/// or the `<...,UP,LOWER_UP>` tokens of `ip link`.
+pub fn iface_is_up(operstate: &str, flags_hex: Option<&str>, ip_flags: Option<&str>) -> bool {
+    let state = operstate.trim();
+    if state.eq_ignore_ascii_case("up") {
+        return true;
+    }
+    if !state.eq_ignore_ascii_case("unknown") {
+        return false;
+    }
+    if let Some(flags) = flags_hex {
+        let flags = u64::from_str_radix(flags.trim().trim_start_matches("0x"), 16).unwrap_or(0);
+        if flags & 0x1 != 0 {
+            return true;
+        }
+    }
+    if let Some(flags) = ip_flags {
+        let inner = flags.trim().trim_start_matches('<').trim_end_matches('>');
+        if inner
+            .split(',')
+            .any(|token| matches!(token.trim(), "UP" | "LOWER_UP"))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Parse the `<FLAGS>` column of `ip -o link show` into `name -> <FLAGS>`.
+pub fn parse_ip_link_flags(text: &str) -> BTreeMap<String, String> {
+    let mut map = BTreeMap::new();
+    for line in text.lines() {
+        let Some(open) = line.find('<') else { continue };
+        let Some(close) = line[open..].find('>') else {
+            continue;
+        };
+        let flags = &line[open..open + close + 1];
+        let before = line[..open].trim_end_matches([' ', ':']);
+        let name = before
+            .rsplit([' ', ':'])
+            .next()
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        if !name.is_empty() {
+            map.insert(name, flags.to_string());
+        }
+    }
+    map
+}
+
 /// Parse `ip -o addr show` into `name -> (ipv4, ipv6)`.
 pub fn parse_ip_addr(text: &str) -> BTreeMap<String, (Vec<String>, Vec<String>)> {
     let mut map: BTreeMap<String, (Vec<String>, Vec<String>)> = BTreeMap::new();
@@ -101,6 +154,9 @@ pub fn interfaces() -> Vec<Iface> {
     let addrs = run("ip", &["-o", "addr", "show"])
         .map(|t| parse_ip_addr(&t))
         .unwrap_or_default();
+    let link_flags = run("ip", &["-o", "link", "show"])
+        .map(|t| parse_ip_link_flags(&t))
+        .unwrap_or_default();
     let mut names: Vec<String> = Vec::new();
     if let Ok(rd) = fs::read_dir("/sys/class/net") {
         for entry in rd.flatten() {
@@ -117,9 +173,22 @@ pub fn interfaces() -> Vec<Iface> {
     for name in names {
         let base = format!("/sys/class/net/{}", name);
         let (ipv4, ipv6) = addrs.get(&name).cloned().unwrap_or_default();
+        let operstate = read_trim(&format!("{}/operstate", base));
+        let flags = read_trim(&format!("{}/flags", base));
+        let mac = read_trim(&format!("{}/address", base));
         out.push(Iface {
-            up: read_trim(&format!("{}/operstate", base)) == "up",
-            mac: read_trim(&format!("{}/address", base)),
+            up: iface_is_up(
+                &operstate,
+                Some(&flags),
+                link_flags.get(&name).map(String::as_str),
+            ),
+            // Loopback and virtual interfaces report an all-zero MAC; keep it
+            // empty so the view does not paint a noisy yellow placeholder.
+            mac: if mac == "00:00:00:00:00:00" {
+                String::new()
+            } else {
+                mac
+            },
             mtu: read_num(&format!("{}/mtu", base)),
             rx_bytes: read_num(&format!("{}/statistics/rx_bytes", base)),
             tx_bytes: read_num(&format!("{}/statistics/tx_bytes", base)),
@@ -534,6 +603,32 @@ udp   UNCONN 0      0      [::]:68            [::]:*       users:((\"dhclient\",
         assert_eq!(rows[0].pid, 812);
         assert_eq!(rows[1].port, 68);
         assert_eq!(rows[1].bind, "::");
+    }
+
+    #[test]
+    fn iface_up_state_prefers_kernel_flags_for_unknown_operstate() {
+        // Loopback and WireGuard/TUN report operstate=unknown with IFF_UP set.
+        assert!(iface_is_up("unknown", Some("0x10049"), None));
+        assert!(iface_is_up("unknown", Some("0x1091"), None));
+        // An idle Wi-Fi NIC that is genuinely down stays down.
+        assert!(!iface_is_up("down", Some("0x1002"), None));
+        assert!(iface_is_up(
+            "unknown",
+            None,
+            Some("<POINTOPOINT,MULTICAST,NOARP,UP,LOWER_UP>")
+        ));
+        assert!(iface_is_up("up", None, None));
+        assert!(!iface_is_up("unknown", Some("0x1000"), None));
+        assert!(!iface_is_up("unknown", None, Some("<BROADCAST,MULTICAST>")));
+    }
+
+    #[test]
+    fn ip_link_flags_parse_per_interface() {
+        let text =
+            "1: lo: <LOOPBACK,UP,LOWER_UP> mtu 65536\n2: wlp9s0: <BROADCAST,MULTICAST> mtu 1500\n";
+        let map = parse_ip_link_flags(text);
+        assert!(map.get("lo").unwrap().contains("UP"));
+        assert!(!map.get("wlp9s0").unwrap().contains("UP"));
     }
 
     #[test]

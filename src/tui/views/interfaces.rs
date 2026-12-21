@@ -151,7 +151,11 @@ fn render_interfaces_tab(frame: &mut Frame, area: Rect, app: &mut App) {
                         if iface.up { "UP" } else { "DOWN" }.to_string(),
                         if iface.up {
                             theme::badge_ok()
+                        } else if iface.ipv4.is_empty() && iface.ipv6.is_empty() {
+                            // Unconfigured/idle NIC: benign, not alarming.
+                            theme::badge_muted()
                         } else {
+                            // Down while carrying addresses is a real outage.
                             theme::badge_err()
                         },
                     ),

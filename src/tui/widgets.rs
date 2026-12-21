@@ -286,8 +286,41 @@ pub fn styled_value_lines(
     width: usize,
     selected: bool,
 ) -> Vec<Line<'static>> {
+    styled_value_lines_labeled(label, theme::muted(), value_spans, width, selected)
+}
+
+/// [`styled_value_lines`] with a caller-chosen label style.
+///
+/// A value that fits on one line gets the same full-width
+/// `Label ──────── Value` leader as [`value_line`]; a wrapped value keeps the
+/// hanging indent. Selected rows are always padded to the full `width` so the
+/// highlight is never a stubby half-width pill.
+pub fn styled_value_lines_labeled(
+    label: &str,
+    label_style: Style,
+    value_spans: Vec<Span<'static>>,
+    width: usize,
+    selected: bool,
+) -> Vec<Line<'static>> {
     let width = width.max(1);
     let label = truncate_width(label, width.saturating_sub(4).max(1));
+    let label_w = display_width(&label);
+    let value_w: usize = value_spans
+        .iter()
+        .map(|span| display_width(&span.content))
+        .sum();
+    if width >= 4 && label_w + 3 + value_w <= width {
+        let fill = width.saturating_sub(label_w + value_w + 2).max(1);
+        let mut spans = vec![
+            Span::styled(label, label_style),
+            Span::styled(" ".to_string(), theme::border()),
+            Span::styled("─".repeat(fill), theme::border()),
+            Span::styled(" ".to_string(), theme::border()),
+        ];
+        spans.extend(value_spans);
+        let line = Line::from(spans);
+        return vec![if selected { highlight_line(line) } else { line }];
+    }
     let prefix = format!("{} ── ", label);
     let prefix_w = display_width(&prefix);
     let avail = width.saturating_sub(prefix_w).max(1);
@@ -296,17 +329,18 @@ pub fn styled_value_lines(
     for (idx, spans) in wrapped.into_iter().enumerate() {
         let mut line_spans: Vec<Span<'static>> = Vec::new();
         if idx == 0 {
-            line_spans.push(Span::styled(label.clone(), theme::muted()));
+            line_spans.push(Span::styled(label.clone(), label_style));
             line_spans.push(Span::styled(" ── ".to_string(), theme::border()));
         } else {
             line_spans.push(Span::styled(" ".repeat(prefix_w), theme::border()));
         }
         line_spans.extend(spans);
         if selected {
-            line_spans = line_spans
-                .into_iter()
-                .map(|span| Span::styled(span.content.to_string(), theme::selected()))
+            let text: String = line_spans
+                .iter()
+                .map(|span| span.content.as_ref())
                 .collect();
+            line_spans = vec![Span::styled(pad_to_width(&text, width), theme::selected())];
         }
         out.push(Line::from(line_spans));
     }
@@ -1911,9 +1945,11 @@ fn render_packages(
         inner.width,
         inner.height.saturating_sub(1),
     );
-    let (content_rect, track) = split_scrollbar(body, rows.len(), body.height as usize);
-    let inner_w = content_rect.width.max(1) as usize;
     let visible = inner.height.saturating_sub(2) as usize;
+    // Match the rows actually drawn (`take(visible)`), not the taller body:
+    // otherwise a one-row overflow renders no scrollbar at all.
+    let (content_rect, track) = split_scrollbar(body, rows.len(), visible);
+    let inner_w = content_rect.width.max(1) as usize;
     let max_scroll = rows.len().saturating_sub(visible);
     app.scroll_max.insert(ScrollArea::Modal, max_scroll);
     app.scroll_max.insert(ScrollArea::PackageList, max_scroll);
@@ -2790,6 +2826,53 @@ mod tests {
         let long = "x".repeat(100);
         let line = value_line("Very long label that does not fit", &long, 20);
         assert_eq!(line_width(&line), 20);
+    }
+
+    #[test]
+    fn styled_value_lines_fill_width_and_pad_selected_rows() {
+        // Single line: full-width leader, exactly `width`.
+        let line = styled_value_lines(
+            "Status",
+            vec![Span::styled("active".to_string(), theme::ok())],
+            40,
+            false,
+        )
+        .remove(0);
+        assert_eq!(line_width(&line), 40);
+        let text = line_text(&line);
+        assert!(text.starts_with("Status"), "{text}");
+        assert!(text.ends_with("active"), "{text}");
+        assert!(text.contains('─'), "{text}");
+
+        // Selected single line: one full-width SELECT_BG pill.
+        let line = styled_value_lines(
+            "Status",
+            vec![Span::styled("active".to_string(), theme::ok())],
+            40,
+            true,
+        )
+        .remove(0);
+        assert_eq!(line_width(&line), 40);
+        assert!(line
+            .spans
+            .iter()
+            .all(|span| span.style.bg == Some(theme::SELECT_BG)));
+
+        // Selected wrapped rows: every continuation is padded to `width`.
+        let lines = styled_value_lines(
+            "Long",
+            vec![Span::styled("y".repeat(120), theme::base())],
+            32,
+            true,
+        );
+        assert!(lines.len() > 1, "{lines:?}");
+        for line in &lines {
+            assert_eq!(line_width(line), 32);
+            assert!(line
+                .spans
+                .iter()
+                .all(|span| span.style.bg == Some(theme::SELECT_BG)));
+        }
     }
 
     #[test]

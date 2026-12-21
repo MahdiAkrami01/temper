@@ -72,9 +72,7 @@ fn render_controls(frame: &mut Frame, area: Rect, app: &mut App) {
         } else {
             vec![Span::styled("excluded".to_string(), theme::muted())]
         };
-        actions.push((lines.len(), "t"));
         let secret_lines = styled_value_lines("Secrets", secret_spans, width, false);
-        actions.truncate(actions.len().saturating_sub(1));
         actions.push((lines.len(), "t"));
         lines.extend(secret_lines);
         lines.push(Line::from(""));

@@ -4,8 +4,8 @@ use crate::tui::app::App;
 use crate::tui::hitmap::{HitAction, ScrollArea};
 use crate::tui::theme;
 use crate::tui::widgets::{
-    display_width, draw_scrollbar, loading_line, padded_inner, render_action_bar, split_scrollbar,
-    styled_value_lines, title_with_spinner, truncate_width, wrap_styled_spans, wrap_text,
+    draw_scrollbar, loading_line, padded_inner, render_action_bar, split_scrollbar,
+    styled_value_lines, styled_value_lines_labeled, title_with_spinner, wrap_text,
 };
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::Style;
@@ -47,40 +47,6 @@ fn split_ip_spans(value: &str) -> Vec<Span<'static>> {
         spans.push(Span::styled("(none)".to_string(), theme::muted()));
     }
     spans
-}
-
-fn colored_label_value_lines(
-    label: &str,
-    label_style: Style,
-    value_spans: Vec<Span<'static>>,
-    width: usize,
-    selected: bool,
-) -> Vec<Line<'static>> {
-    let width = width.max(1);
-    let label = truncate_width(label, width.saturating_sub(4).max(1));
-    let prefix = format!("{} ── ", label);
-    let prefix_w = display_width(&prefix);
-    let avail = width.saturating_sub(prefix_w).max(1);
-    let wrapped = wrap_styled_spans(value_spans, avail);
-    let mut out = Vec::new();
-    for (idx, spans) in wrapped.into_iter().enumerate() {
-        let mut line_spans: Vec<Span<'static>> = Vec::new();
-        if idx == 0 {
-            line_spans.push(Span::styled(label.clone(), label_style));
-            line_spans.push(Span::styled(" ── ".to_string(), theme::border()));
-        } else {
-            line_spans.push(Span::styled(" ".repeat(prefix_w), theme::border()));
-        }
-        line_spans.extend(spans);
-        if selected {
-            line_spans = line_spans
-                .into_iter()
-                .map(|span| Span::styled(span.content.to_string(), theme::selected()))
-                .collect();
-        }
-        out.push(Line::from(line_spans));
-    }
-    out
 }
 
 fn value_style_for_field(key: &str, raw: &str) -> Option<Style> {
@@ -264,7 +230,7 @@ fn render_dns(frame: &mut Frame, area: Rect, app: &mut App) {
                     "(default)"
                 };
                 let spans = field_value_spans(field.key, raw, empty_label);
-                let row = colored_label_value_lines(
+                let row = styled_value_lines_labeled(
                     field.label,
                     theme::muted(),
                     spans,
@@ -302,7 +268,7 @@ fn render_dns(frame: &mut Frame, area: Rect, app: &mut App) {
                 } else {
                     vec![Span::styled(raw, theme::base())]
                 };
-                let row = colored_label_value_lines(
+                let row = styled_value_lines_labeled(
                     field.label,
                     theme::muted(),
                     spans,
@@ -421,7 +387,7 @@ fn render_hosts(frame: &mut Frame, area: Rect, app: &mut App) {
         }
         for (pos, (_, entry)) in app.dns_hosts.entries.iter().enumerate() {
             let spans = vec![Span::styled(entry.names.join(" "), theme::base())];
-            let row = colored_label_value_lines(
+            let row = styled_value_lines_labeled(
                 &entry.ip,
                 ip_style(&entry.ip),
                 spans,

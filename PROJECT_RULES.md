@@ -96,6 +96,7 @@ All contributors and coding agents MUST follow this file strictly across every p
 - [x] **W6 polish `v0.6.0-pre.4`:** Atom-feed release resolution (no API rate-limit 403), semantic color palette, 1-cell UTF-8 icons, accurate menu names (`Import/Exp`, `Schedules`, `Host & Time`), `ip -c a`-style network views and carry-over hardening.
 - [x] **W6 UX polish `v0.6.0-pre.5`:** 5-tier semantic `state_badge` colors, universal visible scrollbars with reserved tracks (core views and all modals), animated loading spinners, crisp `─` divider above table headers, Dashboard `Server Status` card and deduplicated semantic Firewall status strip.
 - [x] **W6 view coverage `v0.6.0-pre.6`:** Two-pass scrollbars with reserved tracks in the remaining views (Setup modules/tree, Import/Exp controls/preview, Revert, Config, About and the runner log), loading spinners in every async title and body, and the 5-tier semantic palette applied across Schedules, DNS & Hosts, Proxy, VPN, SSL and Security Audit. Also adds a base-style spacer before the `[DRY-RUN]` header badge and width-aware wrapping so scrollbars never clip columns.
+- [x] **W6 polish fix `v0.6.0-pre.7`:** IFF_UP-aware interface state for loopback/TUN/WireGuard, loopback MAC suppression, full-width styled value rows with padded selection, complete SSH directive colors plus a status-strip divider, and scrollbar count alignment fixes in Modules and the package picker.
 - [ ] **Stable `v1.0.0`:** Strictly gated on explicit maintainer sign-off.
 
 ## 7. A2A_BRIDGE_V1 Protocol

@@ -150,10 +150,10 @@ fn render_modules(frame: &mut Frame, area: Rect, app: &mut App) {
             lines
         };
         let mut lines = build(list_area.width);
-        let (mut content_rect, mut track) = split_scrollbar(list_area, lines.len(), row_h);
+        let (mut content_rect, mut track) = split_scrollbar(list_area, visible.len(), row_h);
         if track.is_some() && content_rect.width > 0 {
             lines = build(content_rect.width);
-            (content_rect, track) = split_scrollbar(list_area, lines.len(), row_h);
+            (content_rect, track) = split_scrollbar(list_area, visible.len(), row_h);
         }
         let main_w = content_rect.width.max(1);
         let start = app.setup.module_scroll.min(visible.len());
@@ -169,7 +169,7 @@ fn render_modules(frame: &mut Frame, area: Rect, app: &mut App) {
                 HitAction::SetupModuleToggle(idx),
             );
         }
-        let total = lines.len();
+        let total = visible.len();
         frame.render_widget(Paragraph::new(lines).style(theme::base()), content_rect);
         if let Some(track) = track {
             draw_scrollbar(
@@ -177,7 +177,7 @@ fn render_modules(frame: &mut Frame, area: Rect, app: &mut App) {
                 track,
                 app.glyphs,
                 app.setup.module_scroll,
-                total.max(visible.len()),
+                total,
                 row_h,
             );
         }

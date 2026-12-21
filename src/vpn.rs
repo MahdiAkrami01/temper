@@ -147,8 +147,8 @@ pub fn is_tunnel(name: &str, has_tun_flags: bool) -> bool {
 /// carry IFF_UP (0x1), so fall back to those.
 pub fn effective_operstate(operstate: &str, flags_hex: &str) -> String {
     let state = operstate.trim();
-    if state != "unknown" {
-        return state.to_string();
+    if !state.eq_ignore_ascii_case("unknown") {
+        return state.to_ascii_lowercase();
     }
     let flags = u64::from_str_radix(flags_hex.trim().trim_start_matches("0x"), 16).unwrap_or(0);
     if flags & 0x1 != 0 {
@@ -603,6 +603,8 @@ mod tests {
         assert_eq!(effective_operstate("unknown", "0x10d1"), "up");
         assert_eq!(effective_operstate("unknown", "0x1000"), "unknown");
         assert_eq!(effective_operstate("down", "0x1"), "down");
+        assert_eq!(effective_operstate("Unknown", "0x1091"), "up");
+        assert_eq!(effective_operstate("UP", "0x1000"), "up");
     }
 
     #[test]
