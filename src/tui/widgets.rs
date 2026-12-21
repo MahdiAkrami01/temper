@@ -83,6 +83,156 @@ pub fn pad_to_width(text: &str, width: usize) -> String {
     }
 }
 
+/// One aligned table row: each cell is clipped to its column width, padded,
+/// columns joined by two spaces, and the whole row padded to `total` when
+/// selected so the highlight is never a stubby pill.
+pub fn table_row(
+    cells: Vec<(String, Style)>,
+    widths: &[usize],
+    total: usize,
+    selected: bool,
+) -> Line<'static> {
+    let mut spans: Vec<Span<'static>> = Vec::new();
+    for (idx, (cell, style)) in cells.into_iter().enumerate() {
+        if idx > 0 {
+            spans.push(Span::styled("  ", theme::base()));
+        }
+        let w = widths.get(idx).copied().unwrap_or(0);
+        let text = format!("{:<width$}", truncate_width(&cell, w), width = w);
+        spans.push(Span::styled(text, style));
+    }
+    if selected {
+        let text: String = spans.iter().map(|s| s.content.as_ref()).collect();
+        return Line::from(Span::styled(pad_to_width(&text, total), theme::selected()));
+    }
+    Line::from(spans)
+}
+
+/// Static column header matching [`table_row`] widths.
+pub fn table_header(columns: &[(&str, usize)]) -> Line<'static> {
+    let mut spans: Vec<Span<'static>> = Vec::new();
+    for (idx, (label, w)) in columns.iter().enumerate() {
+        if idx > 0 {
+            spans.push(Span::styled("  ", theme::dim()));
+        }
+        spans.push(Span::styled(
+            format!("{:<width$}", truncate_width(label, *w), width = w),
+            theme::bold(),
+        ));
+    }
+    Line::from(spans)
+}
+
+/// `─` divider spanning exactly `width` cells in the border color.
+pub fn table_divider(width: usize) -> Line<'static> {
+    Line::from(Span::styled("─".repeat(width), theme::border()))
+}
+
+/// Resolve column widths for a table: every column keeps its declared width
+/// except the last, which takes the remaining space (so it never clips under
+/// the scrollbar).
+pub fn table_widths(columns: &[(&str, usize)], width: usize) -> Vec<usize> {
+    let mut widths: Vec<usize> = columns.iter().map(|(_, w)| *w).collect();
+    let n = widths.len();
+    if n > 0 {
+        let used: usize = widths[..n - 1].iter().sum::<usize>() + (n - 1) * 2;
+        widths[n - 1] = width.saturating_sub(used).max(8);
+    }
+    widths
+}
+
+/// Render a complete aligned table: header, `─` divider, 1-line semantic rows
+/// and a reserved scrollbar track. Follows `selected` and returns the scroll
+/// offset so the caller can store it back. Detail strips and the action bar are
+/// the caller's job.
+#[allow(clippy::too_many_arguments)]
+pub fn draw_table(
+    frame: &mut Frame,
+    app: &mut App,
+    body: Rect,
+    columns: &[(&'static str, usize)],
+    rows: &[Vec<(String, Style)>],
+    selected: usize,
+    scroll: usize,
+    scroll_area: ScrollArea,
+    hit: Option<&dyn Fn(usize) -> HitAction>,
+) -> usize {
+    if body.width == 0 || body.height == 0 {
+        return 0;
+    }
+    let chunks = Layout::vertical([
+        Constraint::Length(1.min(body.height)),
+        Constraint::Length(1.min(body.height)),
+        Constraint::Min(0),
+    ])
+    .split(body);
+    let widths = table_widths(columns, body.width as usize);
+    let header_cols: Vec<(&str, usize)> = columns
+        .iter()
+        .zip(widths.iter())
+        .map(|((label, _), w)| (*label, *w))
+        .collect();
+    frame.render_widget(
+        Paragraph::new(table_header(&header_cols)).style(theme::base()),
+        chunks[0],
+    );
+    frame.render_widget(
+        Paragraph::new(table_divider(body.width as usize)).style(theme::base()),
+        chunks[1],
+    );
+    let rows_area = chunks[2];
+    let view_rows = rows_area.height as usize;
+    let build = |width: usize| -> Vec<Line<'static>> {
+        let widths = table_widths(columns, width);
+        rows.iter()
+            .enumerate()
+            .map(|(idx, cells)| table_row(cells.clone(), &widths, width, idx == selected))
+            .collect()
+    };
+    let mut lines = build(rows_area.width as usize);
+    let (mut content_rect, mut track) = split_scrollbar(rows_area, lines.len(), view_rows);
+    if track.is_some() && content_rect.width > 0 {
+        lines = build(content_rect.width as usize);
+        (content_rect, track) = split_scrollbar(rows_area, lines.len(), view_rows);
+    }
+    let max_scroll = lines.len().saturating_sub(view_rows);
+    let mut start = scroll.min(max_scroll);
+    if !rows.is_empty() && view_rows > 0 {
+        if selected < start {
+            start = selected;
+        } else if selected >= start + view_rows {
+            start = selected + 1 - view_rows;
+        }
+        start = start.min(max_scroll);
+    }
+    app.scroll_max.insert(scroll_area, max_scroll);
+    app.hitmap.add_scroll(content_rect, scroll_area);
+    if let Some(make) = hit {
+        for rel in 0..view_rows {
+            let idx = start + rel;
+            if idx >= rows.len() {
+                break;
+            }
+            app.hitmap.add(
+                Rect::new(
+                    content_rect.x,
+                    content_rect.y + rel as u16,
+                    content_rect.width,
+                    1,
+                ),
+                make(idx),
+            );
+        }
+    }
+    let total = lines.len();
+    let visible: Vec<Line> = lines.into_iter().skip(start).take(view_rows).collect();
+    frame.render_widget(Paragraph::new(visible).style(theme::base()), content_rect);
+    if let Some(track) = track {
+        draw_scrollbar(frame, track, app.glyphs, start, total, view_rows);
+    }
+    start
+}
+
 pub fn padded_inner(block: &Block<'_>, area: Rect) -> Rect {
     let inner = block.inner(area);
     let h = if inner.width >= 4 { 1 } else { 0 };
@@ -1623,7 +1773,7 @@ fn render_help(frame: &mut Frame, area: Rect, app: &mut App, modal: &crate::tui:
         "  Installed: / filter, a install, h hold, v info, s search, x remove, r refresh | Repos: / filter, t toggle, v view, a add, x remove, o sort, O dir, r refresh",
         "  Kernel: ←/→ Sysctl|Modules|Limits; Sysctl: / filter, Enter edit, a add key, r refresh",
         "  Modules: / filter, l load module, r refresh | Limits: ↑↓/PgUp/PgDn scroll, r refresh",
-        "  Storage: ←/→ Disks|Mounts|Swap|Cleanup; Mounts: m mount/umount, a add fstab, r refresh",
+        "  Storage: ←/→ Disks|Mounts|Swap|Cleanup; Mounts: m mount/umount, a add fstab, v virtual mounts, r refresh",
         "  Swap: a new swapfile, s on/off, r refresh | Cleanup uses Space/a/n/Enter/r",
         "  Services: / filter, f state, s start/stop, e enable/disable, R restart, m mask, o override, l logs, v unit, n new, r refresh",
         "  Host & Time: ↑↓ select, Space/Enter edit, s sync clock, R reboot, P poweroff, r refresh",

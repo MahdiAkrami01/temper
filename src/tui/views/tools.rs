@@ -138,7 +138,12 @@ pub fn render_cleanup(frame: &mut Frame, area: Rect, app: &mut App) {
     if outer.height == 0 || outer.width == 0 {
         return;
     }
-    let chunks = Layout::vertical([Constraint::Min(0), Constraint::Length(1)]).split(outer);
+    let chunks = Layout::vertical([
+        Constraint::Min(0),
+        Constraint::Length(2),
+        Constraint::Length(1),
+    ])
+    .split(outer);
     let inner = chunks[0];
     let height = inner.height as usize;
     let Some(plan) = &app.tools.cleanup.plan else {
@@ -192,8 +197,22 @@ pub fn render_cleanup(frame: &mut Frame, area: Rect, app: &mut App) {
         inner.height.saturating_sub(header_rows as u16),
     );
     let view_rows = height.saturating_sub(header_rows).max(1);
+    let columns: Vec<(&'static str, usize)> = vec![
+        ("ITEM", 30),
+        ("SIZE", 10),
+        ("LEVEL", 12),
+        ("TARGET / DETAIL", 24),
+    ];
     let build_content = |width: usize| -> Vec<(Option<usize>, Line)> {
         let mut content: Vec<(Option<usize>, Line)> = Vec::new();
+        let widths = crate::tui::widgets::table_widths(&columns, width);
+        let header_cols: Vec<(&str, usize)> = columns
+            .iter()
+            .zip(widths.iter())
+            .map(|((label, _), w)| (*label, *w))
+            .collect();
+        content.push((None, crate::tui::widgets::table_header(&header_cols)));
+        content.push((None, crate::tui::widgets::table_divider(width)));
         if plan.candidates.is_empty() {
             content.push((
                 None,
@@ -218,21 +237,34 @@ pub fn render_cleanup(frame: &mut Frame, area: Rect, app: &mut App) {
                 } else {
                     app.glyphs.box_unchecked()
                 };
-                let size = crate::cleanup::format_size(cand.size_bytes);
-                let label = format!("{} {}", mark, cand.category.label());
-                let value = format!(
-                    "{}  {}  {}  [{}]",
-                    size,
-                    cand.target,
-                    cand.detail,
-                    cand.recommendation.label()
-                );
-                let row = if idx == app.tools.cleanup.cursor {
-                    crate::tui::widgets::value_lines_selected(&label, &value, width)
-                } else {
-                    crate::tui::widgets::value_lines(&label, &value, width)
-                };
-                content.extend(row.into_iter().map(|line| (Some(idx), line)));
+                let cells = vec![
+                    (
+                        format!("{} {}", mark, cand.category.label()),
+                        if cand.selected {
+                            theme::ok()
+                        } else {
+                            theme::muted()
+                        },
+                    ),
+                    (
+                        crate::cleanup::format_size(cand.size_bytes),
+                        theme::accent(),
+                    ),
+                    (
+                        cand.recommendation.label().to_string(),
+                        theme::state_badge(cand.recommendation.label(), true),
+                    ),
+                    (format!("{}  {}", cand.target, cand.detail), theme::base()),
+                ];
+                content.push((
+                    Some(idx),
+                    crate::tui::widgets::table_row(
+                        cells,
+                        &widths,
+                        width,
+                        idx == app.tools.cleanup.cursor,
+                    ),
+                ));
             }
         }
         for skip in &plan.skipped {
@@ -302,9 +334,30 @@ pub fn render_cleanup(frame: &mut Frame, area: Rect, app: &mut App) {
     if let Some(track) = track {
         draw_scrollbar(frame, track, app.glyphs, start, total, view_rows);
     }
+    let cursor = plan.candidates.get(app.tools.cleanup.cursor);
+    let detail: Vec<Line> = match cursor {
+        Some(cand) => vec![
+            Line::from(vec![
+                Span::styled("Target: ", theme::muted()),
+                Span::styled(cand.target.clone(), theme::accent()),
+            ]),
+            Line::from(vec![
+                Span::styled("Detail: ", theme::muted()),
+                Span::styled(cand.detail.clone(), theme::base()),
+            ]),
+        ],
+        None => vec![Line::from(Span::styled(
+            "Target: (none selected)",
+            theme::muted(),
+        ))],
+    };
+    frame.render_widget(
+        Paragraph::new(detail).style(theme::base()),
+        Rect::new(inner.x, chunks[1].y, inner.width, 2),
+    );
     render_action_bar(
         frame,
-        chunks[1],
+        chunks[2],
         app,
         &[
             ("[a] All", "a"),

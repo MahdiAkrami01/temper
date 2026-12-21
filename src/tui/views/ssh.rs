@@ -334,6 +334,13 @@ fn render_logins_tab(frame: &mut Frame, area: Rect, app: &mut App) {
         .ssh_view
         .login_selected
         .min(snap.logins.len().saturating_sub(1));
+    let columns: Vec<(&'static str, usize)> = vec![
+        ("RES", 5),
+        ("TIME", 16),
+        ("USER", 14),
+        ("SOURCE IP", 20),
+        ("METHOD", 10),
+    ];
     let build_visual = |width: usize| -> Vec<(Option<usize>, Line)> {
         let mut visual: Vec<(Option<usize>, Line)> = Vec::new();
         let mut summary = String::new();
@@ -348,13 +355,14 @@ fn render_logins_tab(frame: &mut Frame, area: Rect, app: &mut App) {
                 visual.push((None, Line::from(Span::styled(part, theme::bold()))));
             }
         }
-        visual.push((
-            None,
-            Line::from(Span::styled(
-                "RES  TIME  USER  SOURCE IP  METHOD",
-                theme::bold(),
-            )),
-        ));
+        let widths = crate::tui::widgets::table_widths(&columns, width);
+        let header_cols: Vec<(&str, usize)> = columns
+            .iter()
+            .zip(widths.iter())
+            .map(|((label, _), w)| (*label, *w))
+            .collect();
+        visual.push((None, crate::tui::widgets::table_header(&header_cols)));
+        visual.push((None, crate::tui::widgets::table_divider(width)));
         if snap.logins.is_empty() {
             visual.push((
                 None,
@@ -362,21 +370,29 @@ fn render_logins_tab(frame: &mut Frame, area: Rect, app: &mut App) {
             ));
         } else {
             for (idx, login) in snap.logins.iter().enumerate() {
-                let result = if login.accepted { "OK" } else { "FAIL" };
-                let text = format!(
-                    "{}  {}  {}  {}  {}",
-                    result, login.time, login.user, login.source_ip, login.method
-                );
-                let style = if idx == selected {
-                    theme::selected()
-                } else if login.accepted {
-                    theme::base()
+                let ip_style = if login.source_ip.contains(':') {
+                    theme::ipv6()
                 } else {
-                    theme::err()
+                    theme::ipv4()
                 };
-                for part in wrap_text(&text, width.saturating_sub(2).max(1)) {
-                    visual.push((Some(idx), Line::from(Span::styled(part, style))));
-                }
+                let cells = vec![
+                    (
+                        if login.accepted { "OK" } else { "FAIL" }.to_string(),
+                        if login.accepted {
+                            theme::ok()
+                        } else {
+                            theme::err()
+                        },
+                    ),
+                    (login.time.clone(), theme::muted()),
+                    (login.user.clone(), theme::base()),
+                    (login.source_ip.clone(), ip_style),
+                    (login.method.clone(), theme::accent()),
+                ];
+                visual.push((
+                    Some(idx),
+                    crate::tui::widgets::table_row(cells, &widths, width, idx == selected),
+                ));
             }
         }
         visual

@@ -4,10 +4,11 @@ use crate::tui::app::App;
 use crate::tui::hitmap::{HitAction, ScrollArea};
 use crate::tui::theme;
 use crate::tui::widgets::{
-    draw_scrollbar, pad_to_width, padded_inner, render_action_bar, split_scrollbar,
-    styled_value_lines, truncate_width, wrap_text,
+    draw_scrollbar, draw_table, pad_to_width, padded_inner, render_action_bar, split_scrollbar,
+    table_divider, truncate_width, wrap_text,
 };
 use ratatui::layout::{Constraint, Layout, Rect};
+use ratatui::style::Style;
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Paragraph};
 use ratatui::Frame;
@@ -40,61 +41,6 @@ fn message_lines(app: &App, width: usize) -> (Vec<Line<'static>>, u16) {
     (lines, h)
 }
 
-fn build_spans(visual: &[(Option<usize>, Line)]) -> Vec<(usize, usize, usize)> {
-    let mut spans: Vec<(usize, usize, usize)> = Vec::new();
-    for (pos, (idx, _)) in visual.iter().enumerate() {
-        let Some(idx) = idx else { continue };
-        match spans.last_mut() {
-            Some(last) if last.0 == *idx => last.2 += 1,
-            _ => spans.push((*idx, pos, 1)),
-        }
-    }
-    spans
-}
-
-fn selection_offset(
-    spans: &[(usize, usize, usize)],
-    selected: usize,
-    scroll: usize,
-    view_rows: usize,
-    max_scroll: usize,
-) -> usize {
-    let mut s = scroll;
-    if let Some((_, sel_start, sel_h)) = spans.iter().find(|(idx, _, _)| *idx == selected) {
-        if *sel_start < s {
-            s = *sel_start;
-        } else if *sel_start + *sel_h > s + view_rows {
-            s = (*sel_start + *sel_h).saturating_sub(view_rows);
-        }
-    }
-    s.min(max_scroll)
-}
-
-fn register_rows(
-    app: &mut App,
-    rows_area: Rect,
-    spans: &[(usize, usize, usize)],
-    offset: usize,
-    view_rows: usize,
-    make: impl Fn(usize) -> HitAction,
-) {
-    for (idx, entry_start, h) in spans {
-        let from = (*entry_start).max(offset);
-        let to = (*entry_start + *h).min(offset + view_rows);
-        if from < to {
-            app.hitmap.add(
-                Rect::new(
-                    rows_area.x,
-                    rows_area.y + (from - offset) as u16,
-                    rows_area.width,
-                    (to - from) as u16,
-                ),
-                make(*idx),
-            );
-        }
-    }
-}
-
 fn render_updates(frame: &mut Frame, area: Rect, app: &mut App) {
     let updates = app.packages.updates.clone();
     let title = if app.packages.updates_loaded {
@@ -116,98 +62,89 @@ fn render_updates(frame: &mut Frame, area: Rect, app: &mut App) {
         Constraint::Min(0),
         Constraint::Length(msg_h),
         Constraint::Length(1),
+        Constraint::Length(1),
+        Constraint::Length(1),
     ])
     .split(inner);
-    let body = chunks[0];
     let selected = app
         .packages
         .update_selected
         .min(updates.len().saturating_sub(1));
-    let view_rows = body.height as usize;
-    let build_visual = |w: usize| -> Vec<(Option<usize>, Line)> {
-        let mut visual: Vec<(Option<usize>, Line)> = Vec::new();
-        if updates.is_empty() {
-            let line = if updating {
-                crate::tui::widgets::loading_line(app, "Querying package updates")
-            } else {
-                Line::from(Span::styled(
-                    "No package updates available.",
-                    theme::muted(),
-                ))
-            };
-            visual.push((None, line));
+    let columns: Vec<(&'static str, usize)> = vec![
+        ("PACKAGE", 26),
+        ("CURRENT", 16),
+        ("CANDIDATE", 16),
+        ("REPO", 16),
+    ];
+    let cells: Vec<Vec<(String, Style)>> = updates
+        .iter()
+        .map(|pkg| {
+            vec![
+                (
+                    if pkg.security {
+                        format!("[SECURITY] {}", pkg.name)
+                    } else {
+                        pkg.name.clone()
+                    },
+                    if pkg.security {
+                        theme::err()
+                    } else {
+                        theme::bold()
+                    },
+                ),
+                (pkg.current.clone(), theme::muted()),
+                (pkg.candidate.clone(), theme::ok()),
+                (pkg.repo.clone(), theme::accent()),
+            ]
+        })
+        .collect();
+    if updates.is_empty() {
+        let line = if updating {
+            crate::tui::widgets::loading_line(app, "Querying package updates")
         } else {
-            for (idx, pkg) in updates.iter().enumerate() {
-                let mut spans: Vec<Span> = Vec::new();
-                if pkg.security {
-                    spans.push(Span::styled("[SECURITY] ".to_string(), theme::badge_err()));
-                }
-                if !pkg.current.is_empty() {
-                    spans.push(Span::styled(pkg.current.clone(), theme::muted()));
-                    spans.push(Span::styled(" -> ".to_string(), theme::dim()));
-                }
-                spans.push(Span::styled(pkg.candidate.clone(), theme::ok()));
-                spans.push(Span::styled(
-                    format!("  [{}]", pkg.repo),
-                    theme::badge_info(),
-                ));
-                let lines =
-                    crate::tui::widgets::styled_value_lines(&pkg.name, spans, w, idx == selected);
-                visual.extend(lines.into_iter().map(|line| (Some(idx), line)));
-            }
-        }
-        visual
-    };
-    let mut visual = build_visual(width);
-    let mut content_rect = body;
-    let mut track: Option<Rect> = None;
-    if visual.len() > view_rows && body.width > 2 {
-        let (cr, t) = crate::tui::widgets::split_scrollbar(body, visual.len(), view_rows);
-        content_rect = cr;
-        track = t;
-        visual = build_visual(content_rect.width as usize);
-    }
-    let spans = build_spans(&visual);
-    let max_scroll = visual.len().saturating_sub(view_rows);
-    if !updates.is_empty() && app.packages.update_last_selected != Some(selected) {
-        app.packages.update_scroll = selection_offset(
-            &spans,
+            Line::from(Span::styled(
+                "No package updates available.",
+                theme::muted(),
+            ))
+        };
+        app.hitmap.add_scroll(chunks[0], ScrollArea::PkgUpdates);
+        app.scroll_max.insert(ScrollArea::PkgUpdates, 0);
+        frame.render_widget(Paragraph::new(line).style(theme::base()), chunks[0]);
+    } else {
+        let start = draw_table(
+            frame,
+            app,
+            chunks[0],
+            &columns,
+            &cells,
             selected,
             app.packages.update_scroll,
-            view_rows,
-            max_scroll,
+            ScrollArea::PkgUpdates,
+            Some(&|idx| HitAction::PkgUpdateRow(idx)),
         );
-        app.packages.update_last_selected = Some(selected);
-    }
-    app.packages.update_scroll = app.packages.update_scroll.min(max_scroll);
-    let offset = app.packages.update_scroll;
-    app.scroll_max.insert(ScrollArea::PkgUpdates, max_scroll);
-    app.hitmap.add_scroll(content_rect, ScrollArea::PkgUpdates);
-    register_rows(
-        app,
-        content_rect,
-        &spans,
-        offset,
-        view_rows,
-        HitAction::PkgUpdateRow,
-    );
-    let total = visual.len();
-    let lines: Vec<Line> = visual
-        .into_iter()
-        .skip(offset)
-        .take(view_rows)
-        .map(|(_, line)| line)
-        .collect();
-    frame.render_widget(Paragraph::new(lines).style(theme::base()), content_rect);
-    if let Some(track) = track {
-        crate::tui::widgets::draw_scrollbar(frame, track, app.glyphs, offset, total, view_rows);
+        app.packages.update_scroll = start;
     }
     if msg_h > 0 {
         frame.render_widget(Paragraph::new(msg_lines).style(theme::base()), chunks[1]);
     }
+    frame.render_widget(
+        Paragraph::new(table_divider(width)).style(theme::base()),
+        chunks[2],
+    );
+    let detail = match updates.get(selected) {
+        Some(pkg) => format!(
+            "{}  {} -> {}  [{}]",
+            pkg.name, pkg.current, pkg.candidate, pkg.repo
+        ),
+        None => "(no update selected)".to_string(),
+    };
+    frame.render_widget(
+        Paragraph::new(Line::from(Span::styled(detail, theme::muted()))).style(theme::base()),
+        chunks[3],
+    );
     render_action_bar(
         frame,
-        chunks[2],
+        chunks[4],
         app,
         &[
             ("[u] Upgrade", "u"),
@@ -236,133 +173,136 @@ fn render_installed(frame: &mut Frame, area: Rect, app: &mut App) {
     }
     let width = inner.width as usize;
     let filter_active = app.packages.filter_editing || !app.packages.filter.value().is_empty();
-    let filter_lines: Vec<Line> = if filter_active {
-        let label = if app.packages.filter_editing {
-            "Filter (editing): "
-        } else {
-            "Filter: "
-        };
-        vec![Line::from(vec![
-            Span::styled(label, theme::accent()),
-            Span::styled(app.packages.filter.value().to_string(), theme::bold()),
-        ])]
-    } else {
-        Vec::new()
-    };
+    let filter_h = u16::from(filter_active);
     let (msg_lines, msg_h) = message_lines(app, width);
-    let filter_h = filter_lines.len() as u16;
     let chunks = Layout::vertical([
         Constraint::Length(filter_h),
         Constraint::Min(0),
         Constraint::Length(msg_h),
         Constraint::Length(1),
+        Constraint::Length(2),
+        Constraint::Length(1),
     ])
     .split(inner);
     if filter_h > 0 {
-        frame.render_widget(Paragraph::new(filter_lines).style(theme::base()), chunks[0]);
+        let label = if app.packages.filter_editing {
+            "Filter (editing): "
+        } else {
+            "Filter: "
+        };
+        frame.render_widget(
+            Paragraph::new(Line::from(vec![
+                Span::styled(label, theme::accent()),
+                Span::styled(app.packages.filter.value().to_string(), theme::bold()),
+            ]))
+            .style(theme::base()),
+            chunks[0],
+        );
     }
-    let body = chunks[1];
     let selected = app
         .packages
         .installed_selected
         .min(rows.len().saturating_sub(1));
-    let view_rows = body.height as usize;
-    let build_visual = |w: usize| -> Vec<(Option<usize>, Line)> {
-        let mut visual: Vec<(Option<usize>, Line)> = Vec::new();
-        if rows.is_empty() {
-            let line = if !app.packages.installed_loaded && app.packages.installed_rx.is_some() {
-                crate::tui::widgets::loading_line(app, "Querying installed packages")
-            } else if !app.packages.filter.value().trim().is_empty() {
-                Line::from(Span::styled("No matching packages.", theme::muted()))
-            } else {
-                Line::from(Span::styled(
-                    "No installed packages loaded.",
-                    theme::muted(),
-                ))
-            };
-            visual.push((None, line));
+    let columns: Vec<(&'static str, usize)> = vec![
+        ("PACKAGE", 15),
+        ("VERSION", 12),
+        ("ARCH", 5),
+        ("SUMMARY", 24),
+    ];
+    let cells: Vec<Vec<(String, Style)>> = rows
+        .iter()
+        .map(|pkg| {
+            vec![
+                (
+                    if pkg.held {
+                        format!("[HELD] {}", pkg.name)
+                    } else {
+                        pkg.name.clone()
+                    },
+                    if pkg.held {
+                        theme::warn()
+                    } else {
+                        theme::bold()
+                    },
+                ),
+                (pkg.version.clone(), theme::accent()),
+                (pkg.arch.clone(), theme::muted()),
+                (pkg.summary.clone(), theme::base()),
+            ]
+        })
+        .collect();
+    if rows.is_empty() {
+        let line = if !app.packages.installed_loaded && app.packages.installed_rx.is_some() {
+            crate::tui::widgets::loading_line(app, "Querying installed packages")
+        } else if !app.packages.filter.value().trim().is_empty() {
+            Line::from(Span::styled("No matching packages.", theme::muted()))
         } else {
-            for (idx, pkg) in rows.iter().enumerate() {
-                let label = if pkg.held {
-                    format!("[HELD] {}", pkg.name)
-                } else {
-                    pkg.name.clone()
-                };
-                let spans = vec![
-                    Span::styled(pkg.version.clone(), theme::accent()),
-                    Span::styled("  ".to_string(), theme::base()),
-                    Span::styled(pkg.arch.clone(), theme::muted()),
-                    Span::styled("  ".to_string(), theme::base()),
-                    Span::styled(pkg.summary.clone(), theme::base()),
-                ];
-                let mut lines = styled_value_lines(&label, spans, w, idx == selected);
-                if pkg.held && idx != selected {
-                    if let Some(span) = lines.first_mut().and_then(|line| line.spans.first_mut()) {
-                        span.style = theme::warn();
-                    }
-                }
-                visual.extend(lines.into_iter().map(|line| (Some(idx), line)));
-            }
-        }
-        visual
-    };
-    let mut visual = build_visual(width);
-    let mut content_rect = body;
-    let mut track: Option<Rect> = None;
-    if visual.len() > view_rows && body.width > 2 {
-        let (cr, t) = crate::tui::widgets::split_scrollbar(body, visual.len(), view_rows);
-        content_rect = cr;
-        track = t;
-        visual = build_visual(content_rect.width as usize);
-    }
-    let spans = build_spans(&visual);
-    let max_scroll = visual.len().saturating_sub(view_rows);
-    if !rows.is_empty() && app.packages.installed_last_selected != Some(selected) {
-        app.packages.installed_scroll = selection_offset(
-            &spans,
+            Line::from(Span::styled(
+                "No installed packages loaded.",
+                theme::muted(),
+            ))
+        };
+        app.hitmap.add_scroll(chunks[1], ScrollArea::PkgInstalled);
+        app.scroll_max.insert(ScrollArea::PkgInstalled, 0);
+        frame.render_widget(Paragraph::new(line).style(theme::base()), chunks[1]);
+    } else {
+        let start = draw_table(
+            frame,
+            app,
+            chunks[1],
+            &columns,
+            &cells,
             selected,
             app.packages.installed_scroll,
-            view_rows,
-            max_scroll,
+            ScrollArea::PkgInstalled,
+            Some(&|idx| HitAction::PkgInstalledRow(idx)),
         );
-        app.packages.installed_last_selected = Some(selected);
-    }
-    app.packages.installed_scroll = app.packages.installed_scroll.min(max_scroll);
-    let offset = app.packages.installed_scroll;
-    app.scroll_max.insert(ScrollArea::PkgInstalled, max_scroll);
-    app.hitmap
-        .add_scroll(content_rect, ScrollArea::PkgInstalled);
-    register_rows(
-        app,
-        content_rect,
-        &spans,
-        offset,
-        view_rows,
-        HitAction::PkgInstalledRow,
-    );
-    let total = visual.len();
-    let lines: Vec<Line> = visual
-        .into_iter()
-        .skip(offset)
-        .take(view_rows)
-        .map(|(_, line)| line)
-        .collect();
-    frame.render_widget(Paragraph::new(lines).style(theme::base()), content_rect);
-    if let Some(track) = track {
-        crate::tui::widgets::draw_scrollbar(frame, track, app.glyphs, offset, total, view_rows);
+        app.packages.installed_scroll = start;
     }
     if msg_h > 0 {
         frame.render_widget(Paragraph::new(msg_lines).style(theme::base()), chunks[2]);
     }
-    let held = rows.get(selected).map(|pkg| pkg.held).unwrap_or(false);
+    frame.render_widget(
+        Paragraph::new(table_divider(width)).style(theme::base()),
+        chunks[3],
+    );
+    let current = rows.get(selected);
+    let summary = current
+        .map(|pkg| format!("Summary: {}", pkg.summary))
+        .unwrap_or_else(|| "Summary: (none)".to_string());
+    let held = current.map(|pkg| pkg.held).unwrap_or(false);
+    let id = current
+        .map(|pkg| format!("Package: {} {} ({})", pkg.name, pkg.version, pkg.arch))
+        .unwrap_or_default();
+    let second = if held {
+        format!("Status: HELD  •  {}", id)
+    } else {
+        id
+    };
+    frame.render_widget(
+        Paragraph::new(vec![
+            Line::from(Span::styled(summary, theme::base())),
+            Line::from(Span::styled(second, theme::muted())),
+        ])
+        .style(theme::base()),
+        chunks[4],
+    );
+    let held_selected = current.map(|pkg| pkg.held).unwrap_or(false);
     render_action_bar(
         frame,
-        chunks[3],
+        chunks[5],
         app,
         &[
             ("[/] Filter", "/"),
             ("[a] Install", "a"),
-            (if held { "[h] Unhold" } else { "[h] Hold" }, "h"),
+            (
+                if held_selected {
+                    "[h] Unhold"
+                } else {
+                    "[h] Hold"
+                },
+                "h",
+            ),
             ("[v] Info", "v"),
             ("[s] Search", "s"),
             ("[x] Del", "x"),
@@ -389,7 +329,8 @@ fn render_repos(frame: &mut Frame, area: Rect, app: &mut App) {
     let filter_active = app.packages.filter_editing || !app.packages.filter.value().is_empty();
     let filter_h = u16::from(filter_active);
     let (msg_lines, msg_h) = message_lines(app, width);
-    let selected_repo = rows.get(app.packages.repo_selected).cloned();
+    let selected = app.packages.repo_selected.min(rows.len().saturating_sub(1));
+    let selected_repo = rows.get(selected).cloned();
     let file_line = match &selected_repo {
         Some(repo) => {
             let protected = crate::packages::is_protected_repo(repo);
@@ -447,21 +388,16 @@ fn render_repos(frame: &mut Frame, area: Rect, app: &mut App) {
         );
     }
     let list_area = chunks[1];
-    let header_area = Rect::new(list_area.x, list_area.y, list_area.width, 1);
-    let divider_area = Rect::new(
-        list_area.x,
-        list_area.y + 1,
-        list_area.width,
-        list_area.height.min(1),
-    );
-    let rows_area = Rect::new(
-        list_area.x,
-        list_area.y + 2,
-        list_area.width,
-        list_area.height.saturating_sub(2),
-    );
+    let list_chunks = Layout::vertical([
+        Constraint::Length(1),
+        Constraint::Length(1),
+        Constraint::Min(0),
+    ])
+    .split(list_area);
+    let header_area = list_chunks[0];
+    let divider_area = list_chunks[1];
+    let rows_area = list_chunks[2];
     let view_rows = rows_area.height as usize;
-    let selected = app.packages.repo_selected.min(rows.len().saturating_sub(1));
     let build = |list_width: usize| -> Vec<Line<'static>> {
         let state_w = 9usize;
         let type_w = 7usize;

@@ -252,96 +252,89 @@ fn render_modules(frame: &mut Frame, area: Rect, app: &mut App) {
         Constraint::Min(0),
         Constraint::Length(msg_h),
         Constraint::Length(1),
+        Constraint::Length(1),
+        Constraint::Length(1),
     ])
     .split(inner);
     if filter_h > 0 {
         frame.render_widget(Paragraph::new(filter_lines).style(theme::base()), chunks[0]);
     }
     let body = chunks[1];
-    let view_rows = body.height as usize;
     let selected = app
         .kernel
         .modules_selected
         .min(rows.len().saturating_sub(1));
-    let build_visual = |width: usize| -> Vec<(Option<usize>, Line)> {
-        let mut visual: Vec<(Option<usize>, Line)> = Vec::new();
-        if rows.is_empty() {
-            let line = if !app.kernel.modules_loaded && app.kernel.modules_rx.is_some() {
-                loading_line(app, "Reading loaded kernel modules")
-            } else if !app.kernel.filter.value().trim().is_empty() {
-                Line::from(Span::styled("No matching modules.", theme::muted()))
-            } else {
-                Line::from(Span::styled("No loaded kernel modules.", theme::muted()))
-            };
-            visual.push((None, line));
+    let columns: Vec<(&'static str, usize)> = vec![("MODULE", 32), ("SIZE", 12), ("USED BY", 24)];
+    let cells: Vec<Vec<(String, ratatui::style::Style)>> = rows
+        .iter()
+        .map(|module| {
+            vec![
+                (module.name.clone(), theme::accent()),
+                (format_size(module.size), theme::base()),
+                (
+                    if module.used_by.is_empty() {
+                        "-".to_string()
+                    } else {
+                        module.used_by.clone()
+                    },
+                    theme::muted(),
+                ),
+            ]
+        })
+        .collect();
+    if rows.is_empty() {
+        app.hitmap.add_scroll(body, ScrollArea::KernelModules);
+        app.scroll_max.insert(ScrollArea::KernelModules, 0);
+        let line = if !app.kernel.modules_loaded && app.kernel.modules_rx.is_some() {
+            loading_line(app, "Reading loaded kernel modules")
+        } else if !app.kernel.filter.value().trim().is_empty() {
+            Line::from(Span::styled("No matching modules.", theme::muted()))
         } else {
-            for (idx, module) in rows.iter().enumerate() {
-                let value = format!(
-                    "size {}  used_by {}",
-                    format_size(module.size),
-                    module.used_by
-                );
-                let lines = if idx == selected {
-                    value_lines_selected(&module.name, &value, width)
-                } else {
-                    value_lines(&module.name, &value, width)
-                };
-                visual.extend(lines.into_iter().map(|line| (Some(idx), line)));
-            }
-        }
-        visual
-    };
-    let mut visual = build_visual(width);
-    let mut content_rect = body;
-    let mut track: Option<Rect> = None;
-    if visual.len() > view_rows && body.width > 2 {
-        let (cr, t) = split_scrollbar(body, visual.len(), view_rows);
-        content_rect = cr;
-        track = t;
-        visual = build_visual(content_rect.width as usize);
-    }
-    let spans = build_spans(&visual);
-    let total = visual.len();
-    let max_scroll = total.saturating_sub(view_rows);
-    if !rows.is_empty() && app.kernel.modules_last_selected != Some(selected) {
-        app.kernel.modules_scroll = selection_offset(
-            &spans,
+            Line::from(Span::styled("No loaded kernel modules.", theme::muted()))
+        };
+        frame.render_widget(Paragraph::new(line).style(theme::base()), body);
+    } else {
+        let start = crate::tui::widgets::draw_table(
+            frame,
+            app,
+            body,
+            &columns,
+            &cells,
             selected,
             app.kernel.modules_scroll,
-            view_rows,
-            max_scroll,
+            ScrollArea::KernelModules,
+            Some(&|idx| HitAction::KernelModuleRow(idx)),
         );
-        app.kernel.modules_last_selected = Some(selected);
-    }
-    app.kernel.modules_scroll = app.kernel.modules_scroll.min(max_scroll);
-    let offset = app.kernel.modules_scroll;
-    app.scroll_max.insert(ScrollArea::KernelModules, max_scroll);
-    app.hitmap
-        .add_scroll(content_rect, ScrollArea::KernelModules);
-    register_rows(
-        app,
-        content_rect,
-        &spans,
-        offset,
-        view_rows,
-        HitAction::KernelModuleRow,
-    );
-    let lines: Vec<Line> = visual
-        .into_iter()
-        .skip(offset)
-        .take(view_rows)
-        .map(|(_, line)| line)
-        .collect();
-    frame.render_widget(Paragraph::new(lines).style(theme::base()), content_rect);
-    if let Some(track) = track {
-        draw_scrollbar(frame, track, app.glyphs, offset, total, view_rows);
+        app.kernel.modules_scroll = start;
     }
     if msg_h > 0 {
         frame.render_widget(Paragraph::new(msg_lines).style(theme::base()), chunks[2]);
     }
+    frame.render_widget(
+        Paragraph::new(crate::tui::widgets::table_divider(body.width as usize))
+            .style(theme::base()),
+        Rect::new(chunks[3].x, chunks[3].y, chunks[3].width, 1),
+    );
+    let detail = rows
+        .get(selected)
+        .map(|module| {
+            format!(
+                "Used by: {}",
+                if module.used_by.is_empty() {
+                    "(nothing)"
+                } else {
+                    module.used_by.as_str()
+                }
+            )
+        })
+        .unwrap_or_else(|| "Used by: (none)".to_string());
+    frame.render_widget(
+        Paragraph::new(Line::from(Span::styled(detail, theme::muted()))).style(theme::base()),
+        Rect::new(chunks[4].x, chunks[4].y, chunks[4].width, 1),
+    );
     render_action_bar(
         frame,
-        chunks[3],
+        chunks[5],
         app,
         &[
             ("[/] Filter", "/"),

@@ -293,116 +293,97 @@ fn render_routes_tab(frame: &mut Frame, area: Rect, app: &mut App) {
         Constraint::Min(0),
         Constraint::Length(msg_h),
         Constraint::Length(1),
+        Constraint::Length(1),
+        Constraint::Length(1),
     ])
     .split(inner);
     let body = chunks[0];
-    let view_rows = body.height as usize;
     let selected = app
         .network
         .route_selected
         .min(routes.len().saturating_sub(1));
-    let build_visual = |width: usize| -> Vec<(Option<usize>, Line)> {
-        let mut visual: Vec<(Option<usize>, Line)> = Vec::new();
-        if routes.is_empty() {
-            let line = if app.network.routes_rx.is_some() {
-                loading_line(app, "Reading kernel routing table")
-            } else {
-                Line::from(Span::styled("No routes found.", theme::muted()))
-            };
-            visual.push((None, line));
-        } else {
-            for (idx, route) in routes.iter().enumerate() {
-                let mut spans = vec![Span::styled(
+    let columns: Vec<(&'static str, usize)> = vec![
+        ("DESTINATION", 24),
+        ("GATEWAY", 18),
+        ("DEV", 12),
+        ("PROTO", 8),
+        ("METRIC", 8),
+    ];
+    let cells: Vec<Vec<(String, ratatui::style::Style)>> = routes
+        .iter()
+        .map(|route| {
+            vec![
+                (
                     route.dest.clone(),
                     if route.dest == "default" {
                         theme::warn()
                     } else {
                         theme::cidr()
                     },
-                )];
-                if !route.via.is_empty() {
-                    spans.push(Span::styled("  via ".to_string(), theme::dim()));
-                    spans.push(Span::styled(route.via.clone(), theme::ok()));
-                }
-                if !route.dev.is_empty() {
-                    spans.push(Span::styled("  dev ".to_string(), theme::dim()));
-                    spans.push(Span::styled(route.dev.clone(), theme::iface()));
-                }
-                if !route.proto.is_empty() {
-                    spans.push(Span::styled(
-                        format!("  proto {}", route.proto),
-                        theme::muted(),
-                    ));
-                }
-                if !route.metric.is_empty() {
-                    spans.push(Span::styled(
-                        format!("  metric {}", route.metric),
-                        theme::muted(),
-                    ));
-                }
-                if idx == selected {
-                    spans = spans
-                        .into_iter()
-                        .map(|span| Span::styled(span.content.to_string(), theme::selected()))
-                        .collect();
-                }
-                for line in wrap_styled_spans(spans, width) {
-                    visual.push((Some(idx), Line::from(line)));
-                }
-            }
-        }
-        visual
-    };
-    let mut visual = build_visual(width);
-    let mut content_rect = body;
-    let mut track: Option<Rect> = None;
-    if visual.len() > view_rows && body.width > 2 {
-        let (cr, t) = split_scrollbar(body, visual.len(), view_rows);
-        content_rect = cr;
-        track = t;
-        visual = build_visual(content_rect.width as usize);
-    }
-    let spans = build_spans(&visual);
-    let total = visual.len();
-    let max_scroll = total.saturating_sub(view_rows);
-    if !routes.is_empty() && app.network.route_last_selected != Some(selected) {
-        app.network.route_scroll = selection_offset(
-            &spans,
+                ),
+                (
+                    if route.via.is_empty() {
+                        "-".to_string()
+                    } else {
+                        route.via.clone()
+                    },
+                    theme::ok(),
+                ),
+                (
+                    if route.dev.is_empty() {
+                        "-".to_string()
+                    } else {
+                        route.dev.clone()
+                    },
+                    theme::iface(),
+                ),
+                (route.proto.clone(), theme::muted()),
+                (route.metric.clone(), theme::muted()),
+            ]
+        })
+        .collect();
+    if routes.is_empty() {
+        app.hitmap.add_scroll(body, ScrollArea::NetRoutes);
+        app.scroll_max.insert(ScrollArea::NetRoutes, 0);
+        let line = if app.network.routes_rx.is_some() {
+            loading_line(app, "Reading kernel routing table")
+        } else {
+            Line::from(Span::styled("No routes found.", theme::muted()))
+        };
+        frame.render_widget(Paragraph::new(line).style(theme::base()), body);
+    } else {
+        let start = crate::tui::widgets::draw_table(
+            frame,
+            app,
+            body,
+            &columns,
+            &cells,
             selected,
             app.network.route_scroll,
-            view_rows,
-            max_scroll,
+            ScrollArea::NetRoutes,
+            Some(&|idx| HitAction::RouteRow(idx)),
         );
-        app.network.route_last_selected = Some(selected);
-    }
-    app.network.route_scroll = app.network.route_scroll.min(max_scroll);
-    let offset = app.network.route_scroll;
-    app.scroll_max.insert(ScrollArea::NetRoutes, max_scroll);
-    app.hitmap.add_scroll(content_rect, ScrollArea::NetRoutes);
-    register_rows(
-        app,
-        content_rect,
-        &spans,
-        offset,
-        view_rows,
-        HitAction::RouteRow,
-    );
-    let lines: Vec<Line> = visual
-        .into_iter()
-        .skip(offset)
-        .take(view_rows)
-        .map(|(_, line)| line)
-        .collect();
-    frame.render_widget(Paragraph::new(lines).style(theme::base()), content_rect);
-    if let Some(track) = track {
-        draw_scrollbar(frame, track, app.glyphs, offset, total, view_rows);
+        app.network.route_scroll = start;
     }
     if msg_h > 0 {
         frame.render_widget(Paragraph::new(msg_lines).style(theme::base()), chunks[1]);
     }
+    frame.render_widget(
+        Paragraph::new(crate::tui::widgets::table_divider(body.width as usize))
+            .style(theme::base()),
+        Rect::new(chunks[2].x, chunks[2].y, chunks[2].width, 1),
+    );
+    let detail = routes
+        .get(selected)
+        .map(|route| format!("Raw: {}", route.raw))
+        .unwrap_or_else(|| "Raw: (none)".to_string());
+    frame.render_widget(
+        Paragraph::new(Line::from(Span::styled(detail, theme::muted()))).style(theme::base()),
+        Rect::new(chunks[3].x, chunks[3].y, chunks[3].width, 1),
+    );
     render_action_bar(
         frame,
-        chunks[2],
+        chunks[4],
         app,
         &[
             ("[a] Add route", "a"),
@@ -431,105 +412,82 @@ fn render_arp_tab(frame: &mut Frame, area: Rect, app: &mut App) {
         Constraint::Min(0),
         Constraint::Length(msg_h),
         Constraint::Length(1),
+        Constraint::Length(1),
+        Constraint::Length(1),
     ])
     .split(inner);
     let body = chunks[0];
-    let view_rows = body.height as usize;
     let selected = app.network.arp_selected.min(arp.len().saturating_sub(1));
-    let build_visual = |width: usize| -> Vec<(Option<usize>, Line)> {
-        let mut visual: Vec<(Option<usize>, Line)> = Vec::new();
-        if arp.is_empty() {
-            let line = if app.network.arp_rx.is_some() {
-                loading_line(app, "Reading neighbour table")
-            } else {
-                Line::from(Span::styled("No neighbour entries.", theme::muted()))
+    let columns: Vec<(&'static str, usize)> = vec![
+        ("IP ADDRESS", 20),
+        ("DEV", 14),
+        ("MAC ADDRESS", 20),
+        ("STATE", 12),
+    ];
+    let cells: Vec<Vec<(String, ratatui::style::Style)>> = arp
+        .iter()
+        .map(|entry| {
+            let state_style = match entry.state.as_str() {
+                "REACHABLE" => theme::badge_ok(),
+                "STALE" | "DELAY" | "PROBE" => theme::badge_warn(),
+                "FAILED" | "INCOMPLETE" => theme::badge_err(),
+                _ => theme::badge_muted(),
             };
-            visual.push((None, line));
+            vec![
+                (entry.ip.clone(), theme::ipv4()),
+                (entry.dev.clone(), theme::iface()),
+                (entry.lladdr.clone(), theme::mac()),
+                (entry.state.clone(), state_style),
+            ]
+        })
+        .collect();
+    if arp.is_empty() {
+        app.hitmap.add_scroll(body, ScrollArea::NetArp);
+        app.scroll_max.insert(ScrollArea::NetArp, 0);
+        let line = if app.network.arp_rx.is_some() {
+            loading_line(app, "Reading neighbour table")
         } else {
-            for (idx, entry) in arp.iter().enumerate() {
-                let state_style = match entry.state.as_str() {
-                    "REACHABLE" => theme::badge_ok(),
-                    "STALE" | "DELAY" | "PROBE" => theme::badge_warn(),
-                    "FAILED" | "INCOMPLETE" => theme::badge_err(),
-                    _ => theme::badge_muted(),
-                };
-                let spans = vec![
-                    Span::styled(
-                        if idx == selected {
-                            "› ".to_string()
-                        } else {
-                            "  ".to_string()
-                        },
-                        if idx == selected {
-                            theme::selected()
-                        } else {
-                            theme::dim()
-                        },
-                    ),
-                    Span::styled(entry.ip.clone(), theme::ipv4()),
-                    Span::styled("  dev ".to_string(), theme::dim()),
-                    Span::styled(entry.dev.clone(), theme::iface()),
-                    Span::styled("  lladdr ".to_string(), theme::dim()),
-                    Span::styled(entry.lladdr.clone(), theme::mac()),
-                    Span::styled(format!("  {}", entry.state), state_style),
-                ];
-                for line in wrap_styled_spans(spans, width) {
-                    visual.push((Some(idx), Line::from(line)));
-                }
-            }
-        }
-        visual
-    };
-    let mut visual = build_visual(width);
-    let mut content_rect = body;
-    let mut track: Option<Rect> = None;
-    if visual.len() > view_rows && body.width > 2 {
-        let (cr, t) = split_scrollbar(body, visual.len(), view_rows);
-        content_rect = cr;
-        track = t;
-        visual = build_visual(content_rect.width as usize);
-    }
-    let spans = build_spans(&visual);
-    let total = visual.len();
-    let max_scroll = total.saturating_sub(view_rows);
-    if !arp.is_empty() && app.network.arp_last_selected != Some(selected) {
-        app.network.arp_scroll = selection_offset(
-            &spans,
+            Line::from(Span::styled("No neighbour entries.", theme::muted()))
+        };
+        frame.render_widget(Paragraph::new(line).style(theme::base()), body);
+    } else {
+        let start = crate::tui::widgets::draw_table(
+            frame,
+            app,
+            body,
+            &columns,
+            &cells,
             selected,
             app.network.arp_scroll,
-            view_rows,
-            max_scroll,
+            ScrollArea::NetArp,
+            Some(&|idx| HitAction::ArpRow(idx)),
         );
-        app.network.arp_last_selected = Some(selected);
-    }
-    app.network.arp_scroll = app.network.arp_scroll.min(max_scroll);
-    let offset = app.network.arp_scroll;
-    app.scroll_max.insert(ScrollArea::NetArp, max_scroll);
-    app.hitmap.add_scroll(content_rect, ScrollArea::NetArp);
-    register_rows(
-        app,
-        content_rect,
-        &spans,
-        offset,
-        view_rows,
-        HitAction::ArpRow,
-    );
-    let lines: Vec<Line> = visual
-        .into_iter()
-        .skip(offset)
-        .take(view_rows)
-        .map(|(_, line)| line)
-        .collect();
-    frame.render_widget(Paragraph::new(lines).style(theme::base()), content_rect);
-    if let Some(track) = track {
-        draw_scrollbar(frame, track, app.glyphs, offset, total, view_rows);
+        app.network.arp_scroll = start;
     }
     if msg_h > 0 {
         frame.render_widget(Paragraph::new(msg_lines).style(theme::base()), chunks[1]);
     }
+    frame.render_widget(
+        Paragraph::new(crate::tui::widgets::table_divider(body.width as usize))
+            .style(theme::base()),
+        Rect::new(chunks[2].x, chunks[2].y, chunks[2].width, 1),
+    );
+    let detail = arp
+        .get(selected)
+        .map(|entry| {
+            format!(
+                "IP: {}  Dev: {}  MAC: {}  State: {}",
+                entry.ip, entry.dev, entry.lladdr, entry.state
+            )
+        })
+        .unwrap_or_else(|| "IP: (none)".to_string());
+    frame.render_widget(
+        Paragraph::new(Line::from(Span::styled(detail, theme::muted()))).style(theme::base()),
+        Rect::new(chunks[3].x, chunks[3].y, chunks[3].width, 1),
+    );
     render_action_bar(
         frame,
-        chunks[2],
+        chunks[4],
         app,
         &[("[f] Flush stale", "f"), ("[r] Refresh", "r")],
     );

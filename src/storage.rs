@@ -57,6 +57,45 @@ pub struct MountRow {
     pub in_fstab: bool,
 }
 
+/// Kernel/pseudo filesystems that are not real storage. A mount listed in
+/// `/etc/fstab` is always treated as real, even when it is `tmpfs`.
+pub fn is_virtual_mount(row: &MountRow) -> bool {
+    if row.in_fstab {
+        return false;
+    }
+    const VIRTUAL: &[&str] = &[
+        "sysfs",
+        "proc",
+        "devtmpfs",
+        "devpts",
+        "tmpfs",
+        "cgroup",
+        "cgroup2",
+        "pstore",
+        "efivarfs",
+        "bpf",
+        "configfs",
+        "selinuxfs",
+        "autofs",
+        "tracefs",
+        "hugetlbfs",
+        "mqueue",
+        "debugfs",
+        "fusectl",
+        "securityfs",
+        "rpc_pipefs",
+        "nsfs",
+        "ramfs",
+        "binfmt_misc",
+        "overlay",
+        "squashfs",
+        "fuse.portal",
+        "fuse.gvfsd-fuse",
+    ];
+    let fstype = row.fstype.to_ascii_lowercase();
+    VIRTUAL.iter().any(|kind| fstype == *kind)
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct FstabEntry {
     pub source: String,
@@ -796,6 +835,23 @@ pub fn collect_snapshot() -> StorageSnapshot {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn virtual_mounts_hide_pseudo_filesystems_but_keep_fstab_entries() {
+        let row = |fstype: &str, in_fstab: bool| MountRow {
+            fstype: fstype.into(),
+            in_fstab,
+            ..Default::default()
+        };
+        for kind in ["sysfs", "proc", "cgroup2", "tmpfs"] {
+            assert!(is_virtual_mount(&row(kind, false)), "{kind}");
+        }
+        for kind in ["ext4", "btrfs", "xfs"] {
+            assert!(!is_virtual_mount(&row(kind, false)), "{kind}");
+        }
+        // An fstab-declared tmpfs is real storage the user asked for.
+        assert!(!is_virtual_mount(&row("tmpfs", true)));
+    }
 
     #[test]
     fn lsblk_pairs_parse_devices_and_models_with_spaces() {

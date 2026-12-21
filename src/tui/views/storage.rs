@@ -1,14 +1,16 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
-use crate::storage::{format_bytes, MountRow, SwapRow};
+use crate::storage::{format_bytes, SwapRow};
 use crate::tui::app::App;
 use crate::tui::hitmap::{HitAction, ScrollArea};
 use crate::tui::theme;
 use crate::tui::widgets::{
-    draw_scrollbar, loading_line, padded_inner, render_action_bar, split_scrollbar,
-    styled_value_lines, title_with_spinner, value_lines, wrap_text,
+    draw_scrollbar, draw_table, loading_line, padded_inner, render_action_bar, split_scrollbar,
+    table_divider, table_header, table_row, table_widths, title_with_spinner, value_lines,
+    wrap_text,
 };
 use ratatui::layout::{Constraint, Layout, Rect};
+use ratatui::style::Style;
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Paragraph};
 use ratatui::Frame;
@@ -41,34 +43,23 @@ fn message_lines(app: &App, width: usize) -> (Vec<Line<'static>>, u16) {
     (lines, h)
 }
 
-fn build_spans(visual: &[(Option<usize>, Line)]) -> Vec<(usize, usize, usize)> {
-    let mut spans: Vec<(usize, usize, usize)> = Vec::new();
-    for (pos, (idx, _)) in visual.iter().enumerate() {
-        let Some(idx) = idx else { continue };
-        match spans.last_mut() {
-            Some(last) if last.0 == *idx => last.2 += 1,
-            _ => spans.push((*idx, pos, 1)),
-        }
-    }
-    spans
-}
-
-fn selection_offset(
-    spans: &[(usize, usize, usize)],
-    selected: usize,
-    scroll: usize,
-    view_rows: usize,
-    max_scroll: usize,
-) -> usize {
-    let mut s = scroll;
-    if let Some((_, sel_start, sel_h)) = spans.iter().find(|(idx, _, _)| *idx == selected) {
-        if *sel_start < s {
-            s = *sel_start;
-        } else if *sel_start + *sel_h > s + view_rows {
-            s = (*sel_start + *sel_h).saturating_sub(view_rows);
-        }
-    }
-    s.min(max_scroll)
+fn embedded_table(
+    columns: &[(&'static str, usize)],
+    rows: &[Vec<(String, Style)>],
+    width: usize,
+) -> Vec<Line<'static>> {
+    let widths = table_widths(columns, width);
+    let header_cols: Vec<(&str, usize)> = columns
+        .iter()
+        .zip(widths.iter())
+        .map(|((label, _), w)| (*label, *w))
+        .collect();
+    let mut out = vec![table_header(&header_cols), table_divider(width)];
+    out.extend(
+        rows.iter()
+            .map(|cells| table_row(cells.clone(), &widths, width, false)),
+    );
+    out
 }
 
 fn render_disks(frame: &mut Frame, area: Rect, app: &mut App) {
@@ -112,42 +103,68 @@ fn render_disks(frame: &mut Frame, area: Rect, app: &mut App) {
                         theme::muted(),
                     )));
                 }
-                for dev in &snapshot.disks.devices {
-                    let label = format!("{} ({})", dev.name, dev.dev_type);
-                    let fstype = if dev.fstype.is_empty() {
-                        "-"
-                    } else {
-                        &dev.fstype
-                    };
-                    let mountpoint = if dev.mountpoint.is_empty() {
-                        "-"
-                    } else {
-                        &dev.mountpoint
-                    };
-                    let mut spans = vec![
-                        Span::styled(format_bytes(dev.size), theme::base()),
-                        Span::styled("  ".to_string(), theme::base()),
-                        Span::styled(fstype.to_string(), theme::accent()),
-                        Span::styled("  ".to_string(), theme::base()),
-                        Span::styled(mountpoint.to_string(), theme::base()),
-                    ];
-                    if !dev.model.is_empty() {
-                        spans.push(Span::styled(format!("  {}", dev.model), theme::muted()));
-                    }
-                    if !dev.smart.is_empty() {
-                        let smart_lower = dev.smart.to_ascii_lowercase();
-                        let smart_style = if smart_lower.contains("pass") {
-                            theme::ok()
-                        } else if smart_lower.contains("fail") {
-                            theme::err()
-                        } else {
-                            theme::muted()
+                let rows: Vec<Vec<(String, Style)>> = snapshot
+                    .disks
+                    .devices
+                    .iter()
+                    .map(|dev| {
+                        let smart_style = {
+                            let smart = dev.smart.to_ascii_lowercase();
+                            if smart.contains("pass") {
+                                theme::ok()
+                            } else if smart.contains("fail") {
+                                theme::err()
+                            } else {
+                                theme::muted()
+                            }
                         };
-                        spans.push(Span::styled("  SMART ".to_string(), theme::muted()));
-                        spans.push(Span::styled(dev.smart.clone(), smart_style));
-                    }
-                    lines.extend(styled_value_lines(&label, spans, width, false));
-                }
+                        vec![
+                            (dev.name.clone(), theme::accent()),
+                            (dev.dev_type.clone(), theme::muted()),
+                            (format_bytes(dev.size), theme::base()),
+                            (
+                                if dev.fstype.is_empty() {
+                                    "-".to_string()
+                                } else {
+                                    dev.fstype.clone()
+                                },
+                                theme::accent(),
+                            ),
+                            (
+                                if dev.mountpoint.is_empty() {
+                                    "-".to_string()
+                                } else {
+                                    dev.mountpoint.clone()
+                                },
+                                theme::base(),
+                            ),
+                            (
+                                format!(
+                                    "{}  {}",
+                                    dev.model,
+                                    if dev.smart.is_empty() {
+                                        "n/a"
+                                    } else {
+                                        dev.smart.as_str()
+                                    }
+                                ),
+                                smart_style,
+                            ),
+                        ]
+                    })
+                    .collect();
+                lines.extend(embedded_table(
+                    &[
+                        ("DEVICE", 9),
+                        ("TYPE", 5),
+                        ("SIZE", 9),
+                        ("FSTYPE", 7),
+                        ("MOUNT", 14),
+                        ("MODEL / SMART", 20),
+                    ],
+                    &rows,
+                    width,
+                ));
                 lines.push(Line::from(""));
                 lines.push(Line::from(Span::styled("Directory usage", theme::accent())));
                 if snapshot.disks.usage.is_empty() {
@@ -162,37 +179,55 @@ fn render_disks(frame: &mut Frame, area: Rect, app: &mut App) {
                 if !snapshot.disks.raid.is_empty() {
                     lines.push(Line::from(""));
                     lines.push(Line::from(Span::styled("Software RAID", theme::accent())));
-                    for array in &snapshot.disks.raid {
-                        let state_lower = array.state.to_ascii_lowercase();
-                        let state_style = if state_lower.contains("active") {
-                            theme::ok()
-                        } else if state_lower.contains("degraded") || state_lower.contains("fail") {
-                            theme::err()
-                        } else {
-                            theme::warn()
-                        };
-                        let spans = vec![
-                            Span::styled(array.state.clone(), state_style),
-                            Span::styled(format!("  {}", array.detail), theme::muted()),
-                        ];
-                        lines.extend(styled_value_lines(
-                            &format!("{} ({})", array.device, array.level),
-                            spans,
-                            width,
-                            false,
-                        ));
-                    }
+                    let rows: Vec<Vec<(String, Style)>> = snapshot
+                        .disks
+                        .raid
+                        .iter()
+                        .map(|array| {
+                            let state_lower = array.state.to_ascii_lowercase();
+                            let state_style = if state_lower.contains("active") {
+                                theme::ok()
+                            } else if state_lower.contains("degraded")
+                                || state_lower.contains("fail")
+                            {
+                                theme::err()
+                            } else {
+                                theme::warn()
+                            };
+                            vec![
+                                (array.device.clone(), theme::accent()),
+                                (array.level.clone(), theme::muted()),
+                                (array.state.clone(), state_style),
+                                (array.detail.clone(), theme::base()),
+                            ]
+                        })
+                        .collect();
+                    lines.extend(embedded_table(
+                        &[("ARRAY", 14), ("LEVEL", 8), ("STATE", 12), ("DETAIL", 20)],
+                        &rows,
+                        width,
+                    ));
                 }
                 if !snapshot.disks.lvm.is_empty() {
                     lines.push(Line::from(""));
                     lines.push(Line::from(Span::styled("LVM", theme::accent())));
-                    for volume in &snapshot.disks.lvm {
-                        lines.extend(value_lines(
-                            &format!("{}/{}", volume.vg, volume.lv),
-                            &format!("{}  {}", volume.size, volume.attr),
-                            width,
-                        ));
-                    }
+                    let rows: Vec<Vec<(String, Style)>> = snapshot
+                        .disks
+                        .lvm
+                        .iter()
+                        .map(|volume| {
+                            vec![
+                                (format!("{}/{}", volume.vg, volume.lv), theme::accent()),
+                                (volume.size.clone(), theme::base()),
+                                (volume.attr.clone(), theme::muted()),
+                            ]
+                        })
+                        .collect();
+                    lines.extend(embedded_table(
+                        &[("VOLUME", 24), ("SIZE", 10), ("ATTR", 10)],
+                        &rows,
+                        width,
+                    ));
                 }
             }
         }
@@ -225,18 +260,22 @@ fn render_disks(frame: &mut Frame, area: Rect, app: &mut App) {
     render_action_bar(frame, chunks[2], app, &[("[r] Refresh", "r")]);
 }
 
-fn mount_rows(app: &App) -> Vec<MountRow> {
-    app.storage
-        .snapshot
-        .as_ref()
-        .map(|s| s.mounts.clone())
-        .unwrap_or_default()
-}
-
 fn render_mounts(frame: &mut Frame, area: Rect, app: &mut App) {
-    let rows = mount_rows(app);
+    let rows = app.visible_mounts();
     let loading = app.storage.rx.is_some() || app.storage.action_rx.is_some();
-    let title = title_with_spinner(app, &format!("Storage — Mounts ({})", rows.len()), loading);
+    let title = title_with_spinner(
+        app,
+        &format!(
+            "Storage — Mounts ({}){}",
+            rows.len(),
+            if app.storage.show_virtual {
+                " +virtual"
+            } else {
+                ""
+            }
+        ),
+        loading,
+    );
     let block = frame_block(&title, app);
     let inner = padded_inner(&block, area);
     frame.render_widget(block, area);
@@ -249,123 +288,124 @@ fn render_mounts(frame: &mut Frame, area: Rect, app: &mut App) {
         Constraint::Min(0),
         Constraint::Length(msg_h),
         Constraint::Length(1),
+        Constraint::Length(2),
+        Constraint::Length(1),
     ])
     .split(inner);
-    let body = chunks[0];
-    let view_rows = body.height as usize;
     let selected = app
         .storage
         .mounts_selected
         .min(rows.len().saturating_sub(1));
-    let build_visual = |width: usize| -> Vec<(Option<usize>, Line)> {
-        let mut visual: Vec<(Option<usize>, Line)> = Vec::new();
-        if rows.is_empty() {
-            let line = if !app.storage.loaded && app.storage.rx.is_some() {
-                loading_line(app, "Collecting storage data")
-            } else {
-                Line::from(Span::styled("No mount points found.", theme::muted()))
-            };
-            visual.push((None, line));
+    let columns: Vec<(&'static str, usize)> = vec![
+        ("TARGET", 18),
+        ("STATE", 9),
+        ("SOURCE", 18),
+        ("FSTYPE", 8),
+        ("OPTIONS", 20),
+    ];
+    let cells: Vec<Vec<(String, Style)>> = rows
+        .iter()
+        .map(|row| {
+            vec![
+                (row.target.clone(), theme::accent()),
+                (
+                    if row.mounted { "mounted" } else { "unmounted" }.to_string(),
+                    if row.mounted {
+                        theme::ok()
+                    } else {
+                        theme::muted()
+                    },
+                ),
+                (row.source.clone(), theme::ipv6()),
+                (row.fstype.clone(), theme::accent()),
+                (row.options.clone(), theme::muted()),
+            ]
+        })
+        .collect();
+    if rows.is_empty() {
+        let line = if !app.storage.loaded && app.storage.rx.is_some() {
+            loading_line(app, "Collecting storage data")
         } else {
-            for (idx, row) in rows.iter().enumerate() {
-                let state = if row.mounted { "mounted" } else { "unmounted" };
-                let state_style = if row.mounted {
-                    theme::ok()
-                } else {
-                    theme::muted()
-                };
-                let mut spans = vec![
-                    Span::styled(state.to_string(), state_style),
-                    Span::styled(format!("  {}", row.source), theme::base()),
-                    Span::styled(format!("  {}", row.fstype), theme::accent()),
-                    Span::styled(format!("  {}", row.options), theme::muted()),
-                ];
-                if row.in_fstab {
-                    spans.push(Span::styled("  [fstab]".to_string(), theme::accent()));
-                }
-                let style_lines = styled_value_lines(&row.target, spans, width, idx == selected);
-                visual.extend(style_lines.into_iter().map(|line| (Some(idx), line)));
-            }
-        }
-        visual
-    };
-    let mut visual = build_visual(width);
-    let mut content_rect = body;
-    let mut track: Option<Rect> = None;
-    if visual.len() > view_rows && body.width > 2 {
-        let (cr, t) = split_scrollbar(body, visual.len(), view_rows);
-        content_rect = cr;
-        track = t;
-        visual = build_visual(content_rect.width as usize);
-    }
-    let spans = build_spans(&visual);
-    let total = visual.len();
-    let max_scroll = total.saturating_sub(view_rows);
-    if !rows.is_empty() && app.storage.mounts_last_selected != Some(selected) {
-        app.storage.mounts_scroll = selection_offset(
-            &spans,
+            Line::from(Span::styled("No mount points found.", theme::muted()))
+        };
+        app.hitmap.add_scroll(chunks[0], ScrollArea::StorageMounts);
+        app.scroll_max.insert(ScrollArea::StorageMounts, 0);
+        frame.render_widget(Paragraph::new(line).style(theme::base()), chunks[0]);
+    } else {
+        let start = draw_table(
+            frame,
+            app,
+            chunks[0],
+            &columns,
+            &cells,
             selected,
             app.storage.mounts_scroll,
-            view_rows,
-            max_scroll,
+            ScrollArea::StorageMounts,
+            Some(&|idx| HitAction::MountRow(idx)),
         );
-        app.storage.mounts_last_selected = Some(selected);
+        app.storage.mounts_scroll = start;
     }
-    app.storage.mounts_scroll = app.storage.mounts_scroll.min(max_scroll);
-    let offset = app.storage.mounts_scroll;
-    app.scroll_max.insert(ScrollArea::StorageMounts, max_scroll);
-    app.hitmap
-        .add_scroll(content_rect, ScrollArea::StorageMounts);
-    for (idx, entry_start, h) in &spans {
-        let from = (*entry_start).max(offset);
-        let to = (*entry_start + *h).min(offset + view_rows);
-        if from < to {
-            app.hitmap.add(
-                Rect::new(
-                    content_rect.x,
-                    content_rect.y + (from - offset) as u16,
-                    content_rect.width,
-                    (to - from) as u16,
-                ),
-                HitAction::MountRow(*idx),
-            );
-        }
-    }
-    let lines: Vec<Line> = visual
-        .into_iter()
-        .skip(offset)
-        .take(view_rows)
-        .map(|(_, line)| line)
-        .collect();
-    frame.render_widget(Paragraph::new(lines).style(theme::base()), content_rect);
-    if let Some(track) = track {
-        draw_scrollbar(frame, track, app.glyphs, offset, total, view_rows);
-    }
+
     if msg_h > 0 {
         frame.render_widget(Paragraph::new(msg_lines).style(theme::base()), chunks[1]);
     }
+    frame.render_widget(
+        Paragraph::new(table_divider(width)).style(theme::base()),
+        chunks[2],
+    );
+    let detail: Vec<Line> = match rows.get(selected) {
+        Some(row) => vec![
+            Line::from(vec![
+                Span::styled("Source: ", theme::muted()),
+                Span::styled(row.source.clone(), theme::ipv6()),
+                Span::styled(
+                    if row.in_fstab { "  [fstab]" } else { "" }.to_string(),
+                    theme::accent(),
+                ),
+            ]),
+            Line::from(vec![
+                Span::styled("Options: ", theme::muted()),
+                Span::styled(row.options.clone(), theme::base()),
+            ]),
+        ],
+        None => vec![
+            Line::from(Span::styled("Source: (none)", theme::muted())),
+            Line::from(Span::styled("Options: (none)", theme::muted())),
+        ],
+    };
+    frame.render_widget(
+        Paragraph::new(detail)
+            .style(theme::base())
+            .wrap(ratatui::widgets::Wrap { trim: false }),
+        chunks[3],
+    );
     render_action_bar(
         frame,
-        chunks[2],
+        chunks[4],
         app,
         &[
             ("[m] Mount/Umount", "m"),
             ("[a] Add fstab", "a"),
+            (
+                if app.storage.show_virtual {
+                    "[v] Virtual: ON"
+                } else {
+                    "[v] Virtual: OFF"
+                },
+                "v",
+            ),
             ("[r] Refresh", "r"),
         ],
     );
 }
 
-fn swap_rows(app: &App) -> Vec<SwapRow> {
-    app.storage
+fn render_swaps(frame: &mut Frame, area: Rect, app: &mut App) {
+    let rows: Vec<SwapRow> = app
+        .storage
         .snapshot
         .as_ref()
         .map(|s| s.swaps.clone())
-        .unwrap_or_default()
-}
-
-fn render_swaps(frame: &mut Frame, area: Rect, app: &mut App) {
-    let rows = swap_rows(app);
+        .unwrap_or_default();
     let loading = app.storage.rx.is_some() || app.storage.action_rx.is_some();
     let title = title_with_spinner(app, &format!("Storage — Swap ({})", rows.len()), loading);
     let block = frame_block(&title, app);
@@ -380,108 +420,93 @@ fn render_swaps(frame: &mut Frame, area: Rect, app: &mut App) {
         Constraint::Min(0),
         Constraint::Length(msg_h),
         Constraint::Length(1),
+        Constraint::Length(1),
+        Constraint::Length(1),
     ])
     .split(inner);
-    let body = chunks[0];
-    let view_rows = body.height as usize;
     let selected = app.storage.swap_selected.min(rows.len().saturating_sub(1));
-    let build_visual = |width: usize| -> Vec<(Option<usize>, Line)> {
-        let mut visual: Vec<(Option<usize>, Line)> = Vec::new();
-        if rows.is_empty() {
-            let line = if !app.storage.loaded && app.storage.rx.is_some() {
-                loading_line(app, "Collecting storage data")
-            } else {
-                Line::from(Span::styled("No active swap devices.", theme::muted()))
-            };
-            visual.push((None, line));
+    let columns: Vec<(&'static str, usize)> = vec![
+        ("DEVICE / FILE", 28),
+        ("STATE", 9),
+        ("TYPE", 6),
+        ("SIZE", 10),
+        ("USED", 10),
+        ("PRIO", 6),
+    ];
+    let cells: Vec<Vec<(String, Style)>> = rows
+        .iter()
+        .map(|row| {
+            vec![
+                (row.filename.clone(), theme::accent()),
+                (
+                    if row.active { "active" } else { "inactive" }.to_string(),
+                    if row.active {
+                        theme::ok()
+                    } else {
+                        theme::muted()
+                    },
+                ),
+                (row.kind.clone(), theme::accent()),
+                (
+                    format_bytes(row.size_kb.saturating_mul(1024)),
+                    theme::base(),
+                ),
+                (
+                    format_bytes(row.used_kb.saturating_mul(1024)),
+                    if row.used_kb > 0 {
+                        theme::accent()
+                    } else {
+                        theme::muted()
+                    },
+                ),
+                (row.priority.to_string(), theme::accent()),
+            ]
+        })
+        .collect();
+    if rows.is_empty() {
+        let line = if !app.storage.loaded && app.storage.rx.is_some() {
+            loading_line(app, "Collecting storage data")
         } else {
-            for (idx, row) in rows.iter().enumerate() {
-                let state = if row.active { "active" } else { "inactive" };
-                let state_style = if row.active {
-                    theme::ok()
-                } else {
-                    theme::muted()
-                };
-                let used_style = if row.used_kb > 0 {
-                    theme::accent()
-                } else {
-                    theme::muted()
-                };
-                let spans = vec![
-                    Span::styled(state.to_string(), state_style),
-                    Span::styled(format!("  {}", row.kind), theme::accent()),
-                    Span::styled(
-                        format!("  {}", format_bytes(row.size_kb.saturating_mul(1024))),
-                        theme::base(),
-                    ),
-                    Span::styled("  used ".to_string(), theme::muted()),
-                    Span::styled(format_bytes(row.used_kb.saturating_mul(1024)), used_style),
-                    Span::styled(format!("  priority {}", row.priority), theme::accent()),
-                ];
-                let lines = styled_value_lines(&row.filename, spans, width, idx == selected);
-                visual.extend(lines.into_iter().map(|line| (Some(idx), line)));
-            }
-        }
-        visual
-    };
-    let mut visual = build_visual(width);
-    let mut content_rect = body;
-    let mut track: Option<Rect> = None;
-    if visual.len() > view_rows && body.width > 2 {
-        let (cr, t) = split_scrollbar(body, visual.len(), view_rows);
-        content_rect = cr;
-        track = t;
-        visual = build_visual(content_rect.width as usize);
-    }
-    let spans = build_spans(&visual);
-    let total = visual.len();
-    let max_scroll = total.saturating_sub(view_rows);
-    if !rows.is_empty() && app.storage.swap_last_selected != Some(selected) {
-        app.storage.swap_scroll = selection_offset(
-            &spans,
+            Line::from(Span::styled("No active swap devices.", theme::muted()))
+        };
+        app.hitmap.add_scroll(chunks[0], ScrollArea::StorageSwaps);
+        app.scroll_max.insert(ScrollArea::StorageSwaps, 0);
+        frame.render_widget(Paragraph::new(line).style(theme::base()), chunks[0]);
+    } else {
+        let start = draw_table(
+            frame,
+            app,
+            chunks[0],
+            &columns,
+            &cells,
             selected,
             app.storage.swap_scroll,
-            view_rows,
-            max_scroll,
+            ScrollArea::StorageSwaps,
+            Some(&|idx| HitAction::SwapRow(idx)),
         );
-        app.storage.swap_last_selected = Some(selected);
-    }
-    app.storage.swap_scroll = app.storage.swap_scroll.min(max_scroll);
-    let offset = app.storage.swap_scroll;
-    app.scroll_max.insert(ScrollArea::StorageSwaps, max_scroll);
-    app.hitmap
-        .add_scroll(content_rect, ScrollArea::StorageSwaps);
-    for (idx, entry_start, h) in &spans {
-        let from = (*entry_start).max(offset);
-        let to = (*entry_start + *h).min(offset + view_rows);
-        if from < to {
-            app.hitmap.add(
-                Rect::new(
-                    content_rect.x,
-                    content_rect.y + (from - offset) as u16,
-                    content_rect.width,
-                    (to - from) as u16,
-                ),
-                HitAction::SwapRow(*idx),
-            );
-        }
-    }
-    let lines: Vec<Line> = visual
-        .into_iter()
-        .skip(offset)
-        .take(view_rows)
-        .map(|(_, line)| line)
-        .collect();
-    frame.render_widget(Paragraph::new(lines).style(theme::base()), content_rect);
-    if let Some(track) = track {
-        draw_scrollbar(frame, track, app.glyphs, offset, total, view_rows);
+        app.storage.swap_scroll = start;
     }
     if msg_h > 0 {
         frame.render_widget(Paragraph::new(msg_lines).style(theme::base()), chunks[1]);
     }
+    frame.render_widget(
+        Paragraph::new(table_divider(width)).style(theme::base()),
+        chunks[2],
+    );
+    let detail = match rows.get(selected) {
+        Some(row) => format!(
+            "File: {}  Type: {}  Priority: {}",
+            row.filename, row.kind, row.priority
+        ),
+        None => "File: (none)".to_string(),
+    };
+    frame.render_widget(
+        Paragraph::new(Line::from(Span::styled(detail, theme::muted()))).style(theme::base()),
+        chunks[3],
+    );
     render_action_bar(
         frame,
-        chunks[2],
+        chunks[4],
         app,
         &[
             ("[a] New swapfile", "a"),

@@ -1507,6 +1507,7 @@ pub struct StorageState {
     pub snapshot: Option<crate::storage::StorageSnapshot>,
     pub rx: Option<Receiver<crate::storage::StorageSnapshot>>,
     pub loaded: bool,
+    pub show_virtual: bool,
     pub disks_scroll: usize,
     pub mounts_selected: usize,
     pub mounts_last_selected: Option<usize>,
@@ -2465,12 +2466,7 @@ impl App {
                 _ => {}
             },
             1 => {
-                let len = self
-                    .storage
-                    .snapshot
-                    .as_ref()
-                    .map(|s| s.mounts.len())
-                    .unwrap_or(0);
+                let len = self.visible_mounts().len();
                 if len > 0 {
                     self.storage.mounts_selected = self.storage.mounts_selected.min(len - 1);
                 } else {
@@ -2509,12 +2505,27 @@ impl App {
                         self.storage.mounts_selected = len.saturating_sub(1);
                         self.storage.mounts_last_selected = None;
                     }
+                    KeyCode::Char('v') => {
+                        self.storage.show_virtual = !self.storage.show_virtual;
+                        self.storage.mounts_selected = 0;
+                        self.storage.mounts_last_selected = None;
+                        self.storage.mounts_scroll = 0;
+                        self.set_status(
+                            format!(
+                                "Virtual mounts: {}",
+                                if self.storage.show_virtual {
+                                    "ON"
+                                } else {
+                                    "OFF"
+                                }
+                            ),
+                            StatusKind::Info,
+                        );
+                    }
                     KeyCode::Char('m') => {
                         if let Some(row) = self
-                            .storage
-                            .snapshot
-                            .as_ref()
-                            .and_then(|s| s.mounts.get(self.storage.mounts_selected))
+                            .visible_mounts()
+                            .get(self.storage.mounts_selected)
                             .cloned()
                         {
                             if row.mounted {
@@ -4805,6 +4816,24 @@ impl App {
             })
             .cloned()
             .collect()
+    }
+
+    /// Mounts shown in Storage > Mounts: real filesystems by default, every
+    /// mount (kernel pseudo filesystems included) when `v` toggled them on.
+    pub fn visible_mounts(&self) -> Vec<crate::storage::MountRow> {
+        let all = self
+            .storage
+            .snapshot
+            .as_ref()
+            .map(|s| s.mounts.clone())
+            .unwrap_or_default();
+        if self.storage.show_virtual {
+            all
+        } else {
+            all.into_iter()
+                .filter(|m| !crate::storage::is_virtual_mount(m))
+                .collect()
+        }
     }
 
     /// Filtered and sorted repository rows used by the Repos sub-tab (no I/O).
@@ -7217,12 +7246,7 @@ impl App {
         if let Some(snapshot) = storage_loaded {
             self.storage.snapshot = Some(snapshot);
             self.storage.loaded = true;
-            let mounts_len = self
-                .storage
-                .snapshot
-                .as_ref()
-                .map(|s| s.mounts.len())
-                .unwrap_or(0);
+            let mounts_len = self.visible_mounts().len();
             let swaps_len = self
                 .storage
                 .snapshot
@@ -8524,12 +8548,17 @@ impl App {
                 }
             }
             if self.section == Section::Packages
-                && self.packages_sub == 1
+                && (self.packages_sub == 1 || self.packages_sub == 2)
                 && !self.packages.filter.value().is_empty()
             {
                 self.packages.filter.clear();
-                self.packages.installed_selected = 0;
-                self.packages.installed_last_selected = None;
+                if self.packages_sub == 1 {
+                    self.packages.installed_selected = 0;
+                    self.packages.installed_last_selected = None;
+                } else {
+                    self.packages.repo_selected = 0;
+                    self.packages.repo_last_selected = None;
+                }
                 return;
             }
             if self.section == Section::Kernel
@@ -8800,12 +8829,7 @@ impl App {
                 self.storage.disks_scroll = next;
             }
             ScrollArea::StorageMounts => {
-                let len = self
-                    .storage
-                    .snapshot
-                    .as_ref()
-                    .map(|s| s.mounts.len())
-                    .unwrap_or(0);
+                let len = self.visible_mounts().len();
                 if len > 0 {
                     self.storage.mounts_selected =
                         step_index(self.storage.mounts_selected, len, delta);
@@ -9297,6 +9321,7 @@ impl App {
                     | HitAction::SshLoginRow(_)
                     | HitAction::PkgUpdateRow(_)
                     | HitAction::PkgInstalledRow(_)
+                    | HitAction::PkgRepoRow(_)
                     | HitAction::SysctlRow(_)
                     | HitAction::KernelModuleRow(_)
                     | HitAction::MountRow(_)
@@ -9527,12 +9552,7 @@ impl App {
                 }
             }
             HitAction::MountRow(idx) => {
-                let len = self
-                    .storage
-                    .snapshot
-                    .as_ref()
-                    .map(|s| s.mounts.len())
-                    .unwrap_or(0);
+                let len = self.visible_mounts().len();
                 if idx < len {
                     self.storage.mounts_selected = idx;
                     self.storage.mounts_last_selected = None;

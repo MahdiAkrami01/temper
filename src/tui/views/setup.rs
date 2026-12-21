@@ -510,7 +510,10 @@ fn render_setup_actions(frame: &mut Frame, area: Rect, app: &mut App) {
         spans.push(Span::styled("  ".to_string(), theme::base()));
         x += w + 2;
     }
-    frame.render_widget(Paragraph::new(Line::from(spans)).style(theme::base()), area);
+    frame.render_widget(
+        Paragraph::new(Line::from(spans)).style(theme::base()),
+        Rect::new(bar_x, area.y, bar_w, 1),
+    );
 }
 
 pub fn render(frame: &mut Frame, area: Rect, app: &mut App) {

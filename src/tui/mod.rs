@@ -3261,4 +3261,211 @@ mod tests {
             crate::tui::theme::OK
         );
     }
+
+    fn assert_header_divider(app: &mut App, header: &str) {
+        let rows = frame_lines(app, 120, 34);
+        let y = rows
+            .iter()
+            .position(|r| r.contains(header))
+            .unwrap_or_else(|| panic!("no {header} header: {rows:?}"));
+        assert!(
+            rows.get(y + 1).map(|r| r.contains('─')).unwrap_or(false),
+            "no divider under {header}: {:?}",
+            rows.get(y + 1)
+        );
+    }
+
+    #[test]
+    fn storage_mounts_hide_virtual_filesystems_and_toggle() {
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+        let mut app = test_app();
+        app.switch_section(app::Section::Storage);
+        app.set_active_sub(1);
+        app.storage.snapshot = Some(crate::storage::StorageSnapshot {
+            mounts: vec![
+                crate::storage::MountRow {
+                    source: "/dev/sda1".into(),
+                    target: "/".into(),
+                    fstype: "ext4".into(),
+                    options: "rw,relatime".into(),
+                    mounted: true,
+                    in_fstab: true,
+                },
+                crate::storage::MountRow {
+                    source: "proc".into(),
+                    target: "/proc".into(),
+                    fstype: "proc".into(),
+                    options: "rw,nosuid".into(),
+                    mounted: true,
+                    in_fstab: false,
+                },
+                crate::storage::MountRow {
+                    source: "tmpfs".into(),
+                    target: "/run".into(),
+                    fstype: "tmpfs".into(),
+                    options: "rw".into(),
+                    mounted: true,
+                    in_fstab: false,
+                },
+            ],
+            ..Default::default()
+        });
+        app.storage.mounts_selected = 0;
+        app.storage.mounts_last_selected = None;
+        app.storage.mounts_scroll = 0;
+
+        let text = frame_text(&mut app, 120, 30);
+        for header in ["TARGET", "STATE", "SOURCE", "FSTYPE", "OPTIONS"] {
+            assert!(text.contains(header), "{header}: {text}");
+        }
+        assert!(text.contains("[v] Virtual: OFF"), "{text}");
+        assert!(text.contains("Options:"), "{text}");
+        assert!(!text.contains("/proc"), "{text}");
+        assert!(!text.contains("/run"), "{text}");
+
+        app.handle_key(KeyEvent::new(KeyCode::Char('v'), KeyModifiers::NONE));
+        let text = frame_text(&mut app, 120, 30);
+        assert!(text.contains("[v] Virtual: ON"), "{text}");
+        assert!(text.contains("/proc"), "{text}");
+        assert!(text.contains("/run"), "{text}");
+    }
+
+    #[test]
+    fn remaining_views_render_aligned_headers_with_dividers() {
+        let mut app = test_app();
+
+        app.switch_section(app::Section::Packages);
+        app.set_active_sub(0);
+        app.packages.updates_loaded = true;
+        app.packages.updates = vec![crate::packages::UpdatePkg {
+            name: "curl".into(),
+            current: "8.5.0-1".into(),
+            candidate: "8.5.0-2".into(),
+            repo: "updates".into(),
+            security: false,
+        }];
+        assert_header_divider(&mut app, "CANDIDATE");
+
+        app.set_active_sub(1);
+        app.packages.installed_loaded = true;
+        app.packages.installed = vec![crate::packages::InstalledPkg {
+            name: "nginx".into(),
+            version: "1.24.0-1".into(),
+            arch: "amd64".into(),
+            summary: "web server".into(),
+            held: false,
+        }];
+        assert_header_divider(&mut app, "SUMMARY");
+
+        app.switch_section(app::Section::Cron);
+        app.cron_sub = 0;
+        app.tools.cron.managed = vec![crate::cronjobs::ManagedCron {
+            slug: "backup".into(),
+            path: "/etc/cron.d/temper-backup".into(),
+            schedule: "0 3 * * *".into(),
+            user: "root".into(),
+            command: "/usr/local/bin/backup".into(),
+            enabled: true,
+        }];
+        assert_header_divider(&mut app, "SCHEDULE");
+
+        app.cron_sub = 1;
+        app.tools.cron.timers = vec![crate::cronjobs::TimerRow {
+            unit: "logrotate.timer".into(),
+            next: "soon".into(),
+            left: "1h".into(),
+            last: "yesterday".into(),
+            passed: "5m".into(),
+            activates: "logrotate.service".into(),
+            active: true,
+            enabled: true,
+        }];
+        assert_header_divider(&mut app, "ACTIVATES");
+
+        app.switch_section(app::Section::Containers);
+        app.set_active_sub(1);
+        app.containers.rows = vec![crate::containers::ContainerRow {
+            runtime: "docker".into(),
+            id: "abc123def456".into(),
+            name: "web".into(),
+            image: "nginx:latest".into(),
+            state: "running".into(),
+            status: "Up 2 hours".into(),
+            ports: "80/tcp".into(),
+        }];
+        assert_header_divider(&mut app, "RUNTIME");
+
+        app.set_active_sub(2);
+        app.containers.images_loaded = true;
+        app.containers.images = vec![crate::containers::ImageRow {
+            runtime: "docker".into(),
+            id: "sha256:abc123def456".into(),
+            repo: "nginx".into(),
+            tag: "latest".into(),
+            size: "100MB".into(),
+            created: "2 days ago".into(),
+        }];
+        assert_header_divider(&mut app, "CREATED");
+
+        app.switch_section(app::Section::Kernel);
+        app.kernel_sub = 1;
+        app.kernel.modules_loaded = true;
+        app.kernel.modules = vec![crate::kernel::ModuleRow {
+            name: "tun".into(),
+            size: 4096,
+            used_by: "openvpn".into(),
+        }];
+        assert_header_divider(&mut app, "MODULE");
+
+        app.switch_section(app::Section::Interfaces);
+        app.interfaces_sub = 1;
+        app.network.routes = vec![crate::netcfg::RouteRow {
+            dest: "default".into(),
+            via: "192.168.1.1".into(),
+            dev: "eth0".into(),
+            proto: "dhcp".into(),
+            metric: "100".into(),
+            raw: "default via 192.168.1.1 dev eth0 proto dhcp metric 100".into(),
+        }];
+        assert_header_divider(&mut app, "GATEWAY");
+
+        app.interfaces_sub = 2;
+        app.network.arp = vec![crate::netcfg::ArpRow {
+            ip: "192.168.1.1".into(),
+            dev: "eth0".into(),
+            lladdr: "aa:bb:cc:dd:ee:ff".into(),
+            state: "REACHABLE".into(),
+        }];
+        assert_header_divider(&mut app, "MAC ADDRESS");
+
+        app.switch_section(app::Section::Ssh);
+        app.ssh_sub = 1;
+        app.network.snapshot = Some(crate::netinfo::NetworkSnapshot {
+            logins: vec![crate::logs::LoginEvent {
+                accepted: true,
+                user: "root".into(),
+                source_ip: "203.0.113.4".into(),
+                method: "publickey".into(),
+                time: "Dec 20 12:00:00".into(),
+            }],
+            ..Default::default()
+        });
+        assert_header_divider(&mut app, "SOURCE IP");
+    }
+
+    #[test]
+    fn packages_repos_esc_clears_the_filter_before_the_sidebar() {
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+        let mut app = test_app();
+        app.switch_section(app::Section::Packages);
+        app.set_active_sub(2);
+        app.packages.filter = crate::tui::widgets::input::TextInput::new("docker");
+        app.packages.repo_selected = 3;
+        app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        assert!(app.packages.filter.value().is_empty());
+        assert_eq!(app.packages.repo_selected, 0);
+        assert_eq!(app.nav_focus, app::NavFocus::Content);
+        app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        assert_eq!(app.nav_focus, app::NavFocus::Sidebar);
+    }
 }
