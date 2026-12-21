@@ -206,19 +206,17 @@ pub fn format_rate(bps: f64) -> String {
 }
 
 /// Render a compact unicode bar, e.g. `[██░░░░]`.
+#[allow(dead_code)] // kept for tests and future views; the TUI now uses meter_spans
 pub fn bar(pct: f32, width: usize) -> String {
     let width = width.max(1);
     let pct = pct.clamp(0.0, 100.0);
-    let filled = (((pct / 100.0) * width as f32).round() as usize).min(width);
-    let mut out = String::from("[");
-    if filled == 0 && pct > 0.0 {
-        // Any non-zero load gets a visible thin mark instead of a blank box.
-        out.push('▏');
-        out.push_str(&"·".repeat(width - 1));
-    } else {
-        out.push_str(&"█".repeat(filled));
-        out.push_str(&"·".repeat(width - filled));
+    let mut filled = (((pct / 100.0) * width as f32).round() as usize).min(width);
+    if pct > 0.0 && filled == 0 {
+        filled = 1;
     }
+    let mut out = String::from("[");
+    out.push_str(&"█".repeat(filled));
+    out.push_str(&"·".repeat(width - filled));
     out.push(']');
     out
 }
@@ -473,9 +471,7 @@ Inter-|   Receive                                                |  Transmit
         assert_eq!(format_rate(3.0 * 1024.0 * 1024.0), "3.0M");
         assert_eq!(bar(50.0, 6), "[███···]");
         assert_eq!(bar(0.0, 6), "[······]");
-        let tiny = bar(1.0, 6);
-        assert!(tiny.starts_with("[▏"), "{tiny}");
-        assert_eq!(tiny.chars().filter(|c| *c == '·').count(), 5);
+        assert_eq!(bar(1.0, 6), "[█·····]");
         assert_eq!(level(10.0), 0);
         assert_eq!(level(70.0), 1);
         assert_eq!(level(95.0), 2);

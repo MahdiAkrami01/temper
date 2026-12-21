@@ -5,11 +5,11 @@ use crate::tui::app::{App, RunStatus};
 use crate::tui::hitmap::ScrollArea;
 use crate::tui::theme;
 use crate::tui::widgets::{
-    display_width, draw_scrollbar, padded_inner, split_scrollbar, title_with_spinner,
+    display_width, draw_scrollbar, meter_spans, padded_inner, split_scrollbar, title_with_spinner,
 };
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Borders, Gauge, Paragraph};
+use ratatui::widgets::{Block, Borders, Paragraph};
 use ratatui::Frame;
 
 fn truncate(text: &str, max: usize) -> String {
@@ -99,12 +99,16 @@ pub fn render(frame: &mut Frame, area: Rect, app: &mut App) {
         .title(Span::styled(format!(" {} ", gauge_title), theme::accent()));
     let gauge_inner = padded_inner(&gauge_block, chunks[0]);
     frame.render_widget(gauge_block, chunks[0]);
-    let gauge = Gauge::default()
-        .percent(pct)
-        .label(Span::styled(label, theme::bold()))
-        .gauge_style(theme::accent())
-        .style(theme::base());
-    frame.render_widget(gauge, gauge_inner);
+    let label_w = display_width(&label);
+    let meter_w = (gauge_inner.width as usize)
+        .saturating_sub(label_w + 2)
+        .clamp(4, 32);
+    let mut span_line = meter_spans(pct as f32, meter_w, app.glyphs.utf8, theme::accent());
+    span_line.push(Span::styled(format!(" {}", label), theme::bold()));
+    frame.render_widget(
+        Paragraph::new(Line::from(span_line)).style(theme::base()),
+        gauge_inner,
+    );
 
     let modules_block = Block::default()
         .borders(Borders::ALL)

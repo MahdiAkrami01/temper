@@ -17,6 +17,38 @@ use ratatui::Frame;
 use std::time::{SystemTime, UNIX_EPOCH};
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
+/// Shared framed meter: `[████······]` with visible muted empty track
+/// glyphs (never spaces). Non-zero percentages always show at least one
+/// filled cell.
+pub fn meter_spans(pct: f32, width: usize, utf8: bool, fill_style: Style) -> Vec<Span<'static>> {
+    let width = width.max(1);
+    let pct = if pct.is_finite() {
+        pct.clamp(0.0, 100.0)
+    } else {
+        0.0
+    };
+    let mut filled = ((pct / 100.0) * width as f32).round() as usize;
+    filled = filled.min(width);
+    if pct > 0.0 && filled == 0 {
+        filled = 1;
+    }
+    let fill_ch = if utf8 { '█' } else { '#' };
+    let empty_ch = if utf8 { '·' } else { '.' };
+    let mut spans: Vec<Span<'static>> = Vec::with_capacity(5);
+    spans.push(Span::styled("[", theme::muted()));
+    if filled > 0 {
+        spans.push(Span::styled(fill_ch.to_string().repeat(filled), fill_style));
+    }
+    if width > filled {
+        spans.push(Span::styled(
+            empty_ch.to_string().repeat(width - filled),
+            theme::dim(),
+        ));
+    }
+    spans.push(Span::styled("]", theme::muted()));
+    spans
+}
+
 /// Wrap text to a terminal display width. Breaks on word boundaries when
 /// possible and falls back to character boundaries for long tokens (URLs,
 /// paths, hashes) so no content is ever dropped.
@@ -933,51 +965,62 @@ pub fn render_telemetry(frame: &mut Frame, area: Rect, app: &App) {
     let right_w = display_width(&right_text);
     let budget = width.saturating_sub(right_w + 2);
 
-    let mut spans: Vec<Span> = Vec::new();
+    let mut spans: Vec<Span<'static>> = Vec::new();
     let mut used = 0usize;
-    let push = |text: String, style: Style, spans: &mut Vec<Span>, used: &mut usize| -> bool {
-        let w = display_width(&text);
-        if !spans.is_empty() {
-            if *used + sep_w + w > budget {
+    let push_seg =
+        |seg: Vec<Span<'static>>, spans: &mut Vec<Span<'static>>, used: &mut usize| -> bool {
+            let seg_w: usize = seg.iter().map(|s| display_width(&s.content)).sum();
+            if !spans.is_empty() {
+                if *used + sep_w + seg_w > budget {
+                    return false;
+                }
+                spans.push(Span::styled(sep, theme::dim()));
+                *used += sep_w;
+            } else if seg_w > budget {
                 return false;
             }
-            spans.push(Span::styled(sep, theme::dim()));
-            *used += sep_w;
-        } else if w > budget {
-            return false;
-        }
-        spans.push(Span::styled(text, style));
-        *used += w;
-        true
-    };
+            spans.extend(seg);
+            *used += seg_w;
+            true
+        };
 
-    let cpu = format!("CPU {} {:.0}%", metrics::bar(snap.cpu_pct, 6), snap.cpu_pct);
-    let ram = if snap.ram_total_mb > 0 {
-        format!(
-            "RAM {} {:.1}/{:.1}G {:.0}%",
-            metrics::bar(snap.ram_pct, 6),
-            snap.ram_used_mb as f64 / 1024.0,
-            snap.ram_total_mb as f64 / 1024.0,
-            snap.ram_pct
-        )
+    let cpu_style = level_style(snap.cpu_pct);
+    let mut cpu = vec![Span::styled("CPU ", cpu_style)];
+    cpu.extend(meter_spans(snap.cpu_pct, 6, g.utf8, cpu_style));
+    cpu.push(Span::styled(format!(" {:.0}%", snap.cpu_pct), cpu_style));
+
+    let ram_style = level_style(snap.ram_pct);
+    let mut ram = vec![Span::styled("RAM ", ram_style)];
+    ram.extend(meter_spans(snap.ram_pct, 6, g.utf8, ram_style));
+    if snap.ram_total_mb > 0 {
+        ram.push(Span::styled(
+            format!(
+                " {:.1}/{:.1}G {:.0}%",
+                snap.ram_used_mb as f64 / 1024.0,
+                snap.ram_total_mb as f64 / 1024.0,
+                snap.ram_pct
+            ),
+            ram_style,
+        ));
     } else {
-        format!("RAM {} {:.0}%", metrics::bar(snap.ram_pct, 6), snap.ram_pct)
-    };
-    let disk = if snap.disk_total_gb > 0.0 {
-        format!(
-            "Disk {} {:.0}/{:.0}G {:.0}%",
-            metrics::bar(snap.disk_pct, 6),
-            snap.disk_used_gb,
-            snap.disk_total_gb,
-            snap.disk_pct
-        )
+        ram.push(Span::styled(format!(" {:.0}%", snap.ram_pct), ram_style));
+    }
+
+    let disk_style = level_style(snap.disk_pct);
+    let mut disk = vec![Span::styled("Disk ", disk_style)];
+    disk.extend(meter_spans(snap.disk_pct, 6, g.utf8, disk_style));
+    if snap.disk_total_gb > 0.0 {
+        disk.push(Span::styled(
+            format!(
+                " {:.0}/{:.0}G {:.0}%",
+                snap.disk_used_gb, snap.disk_total_gb, snap.disk_pct
+            ),
+            disk_style,
+        ));
     } else {
-        format!(
-            "Disk {} {:.0}%",
-            metrics::bar(snap.disk_pct, 6),
-            snap.disk_pct
-        )
-    };
+        disk.push(Span::styled(format!(" {:.0}%", snap.disk_pct), disk_style));
+    }
+
     let load = format!("Load {:.2}", snap.load1);
     let net = format!(
         "↓{} ↑{}",
@@ -985,16 +1028,32 @@ pub fn render_telemetry(frame: &mut Frame, area: Rect, app: &App) {
         metrics::format_rate(snap.tx_bps)
     );
 
-    push(cpu, level_style(snap.cpu_pct), &mut spans, &mut used);
-    push(ram, level_style(snap.ram_pct), &mut spans, &mut used);
-    push(disk, level_style(snap.disk_pct), &mut spans, &mut used);
+    push_seg(cpu, &mut spans, &mut used);
+    push_seg(ram, &mut spans, &mut used);
+    push_seg(disk, &mut spans, &mut used);
     // Prefer throughput over load when only one of the two fits.
     let net_w = display_width(&net);
     if used + sep_w + display_width(&load) + sep_w + net_w <= budget {
-        push(load, theme::muted(), &mut spans, &mut used);
-        push(net, theme::muted(), &mut spans, &mut used);
-    } else if !push(net, theme::muted(), &mut spans, &mut used) {
-        push(load, theme::muted(), &mut spans, &mut used);
+        push_seg(
+            vec![Span::styled(load, theme::muted())],
+            &mut spans,
+            &mut used,
+        );
+        push_seg(
+            vec![Span::styled(net, theme::muted())],
+            &mut spans,
+            &mut used,
+        );
+    } else if !push_seg(
+        vec![Span::styled(net, theme::muted())],
+        &mut spans,
+        &mut used,
+    ) {
+        push_seg(
+            vec![Span::styled(load, theme::muted())],
+            &mut spans,
+            &mut used,
+        );
     }
 
     // One background color for every span plus the filler: no two-tone tail.
@@ -1279,6 +1338,7 @@ pub fn render_overlay(frame: &mut Frame, area: Rect, app: &mut App) {
     match &overlay {
         Overlay::Input(modal) => render_input(frame, area, app, modal),
         Overlay::Select(modal) => render_select(frame, area, app, modal),
+        Overlay::Choice(modal) => render_choice(frame, area, app, modal),
         Overlay::Presets(modal) => render_presets(frame, area, app, modal),
         Overlay::DnsPresets(modal) => render_dns_presets(frame, area, app, modal),
         Overlay::DnsMode(modal) => render_dns_mode(frame, area, app, modal),
@@ -1371,9 +1431,12 @@ fn render_select(
     app: &mut App,
     modal: &crate::tui::app::SelectModal,
 ) {
-    let SettingKind::Enum(options) = modal.meta.kind else {
-        return;
+    let options = match modal.meta.kind {
+        SettingKind::Enum(options) | SettingKind::SelectOrCustom(options) => options,
+        _ => return,
     };
+    let allow_custom = matches!(modal.meta.kind, SettingKind::SelectOrCustom(_));
+    let current = app.settings.get(modal.meta.key).to_string();
     let default = meta::default_value(modal.meta);
     let width = area
         .width
@@ -1422,6 +1485,41 @@ fn render_select(
             let count = 1 + desc_lines.len();
             option_rows.push((idx, line_idx, count));
         }
+        if allow_custom {
+            let idx = options.len();
+            let selected = idx == modal.selected;
+            let radio = if selected {
+                glyphs.radio_selected()
+            } else {
+                glyphs.radio_unselected()
+            };
+            let curated = options
+                .iter()
+                .any(|o| o.value.eq_ignore_ascii_case(&current));
+            let label = if !current.is_empty() && !curated {
+                format!("+ Custom value… (current: {})", current)
+            } else {
+                "+ Custom value…".to_string()
+            };
+            let line_idx = lines.len();
+            let style = if selected {
+                theme::selected()
+            } else {
+                theme::base()
+            };
+            lines.push(Line::from(Span::styled(
+                format!("{} {}", radio, label),
+                style,
+            )));
+            let desc_lines = wrap_text("Enter a custom value", w.saturating_sub(4).max(1));
+            for wrapped in &desc_lines {
+                lines.push(Line::from(Span::styled(
+                    format!("    {}", wrapped),
+                    theme::muted(),
+                )));
+            }
+            option_rows.push((idx, line_idx, 1 + desc_lines.len()));
+        }
         lines.push(Line::from(""));
         lines.push(Line::from(Span::styled(
             format!("Env: {}  •  Default: {}", modal.meta.env, default),
@@ -1468,6 +1566,176 @@ fn render_select(
                     (count as u16).min(content_rect.height.saturating_sub(rel as u16)),
                 ),
                 HitAction::SelectOption(idx),
+            );
+        }
+    }
+    frame.render_widget(
+        Paragraph::new(on_panel_lines(shown))
+            .style(theme::panel())
+            .wrap(Wrap { trim: false }),
+        content_rect,
+    );
+    if let Some(track) = track {
+        draw_panel_scrollbar(
+            frame,
+            track,
+            app.glyphs,
+            scroll,
+            total,
+            content_rect.height as usize,
+        );
+    }
+}
+
+fn render_choice(
+    frame: &mut Frame,
+    area: Rect,
+    app: &mut App,
+    modal: &crate::tui::app::ChoiceModal,
+) {
+    let width = area
+        .width
+        .saturating_sub(8)
+        .clamp(area.width.min(52), area.width.min(84));
+    let inner_w = width.saturating_sub(4).max(1) as usize;
+    let glyphs = app.glyphs;
+    let current = modal
+        .custom_input
+        .as_ref()
+        .map(|i| i.value().to_string())
+        .unwrap_or_default();
+    let build_lines = |w: usize| -> (Vec<Line<'static>>, Vec<(usize, usize, usize)>, usize) {
+        let w = w.max(1);
+        let mut lines: Vec<Line> = Vec::new();
+        for wrapped in wrap_text(&modal.prompt, w) {
+            lines.push(Line::from(Span::styled(
+                format!(" {}", wrapped),
+                theme::muted(),
+            )));
+        }
+        lines.push(Line::from(""));
+        let mut option_rows: Vec<(usize, usize, usize)> = Vec::new();
+        for (idx, (_value, label, desc)) in modal.options.iter().enumerate() {
+            let selected = idx == modal.selected;
+            let radio = if selected {
+                glyphs.radio_selected()
+            } else {
+                glyphs.radio_unselected()
+            };
+            let line_idx = lines.len();
+            let style = if selected {
+                theme::selected()
+            } else {
+                theme::base()
+            };
+            lines.push(Line::from(Span::styled(
+                format!("{} {}", radio, label),
+                style,
+            )));
+            let desc_lines = wrap_text(desc, w.saturating_sub(4).max(1));
+            for wrapped in &desc_lines {
+                lines.push(Line::from(Span::styled(
+                    format!("    {}", wrapped),
+                    theme::muted(),
+                )));
+            }
+            option_rows.push((idx, line_idx, 1 + desc_lines.len()));
+        }
+        if modal.allow_custom {
+            let idx = modal.options.len();
+            let selected = idx == modal.selected;
+            let radio = if selected {
+                glyphs.radio_selected()
+            } else {
+                glyphs.radio_unselected()
+            };
+            let curated = modal
+                .options
+                .iter()
+                .any(|(v, _, _)| v.eq_ignore_ascii_case(&current));
+            let label = if !current.is_empty() && !curated {
+                format!("+ Custom value… (current: {})", current)
+            } else {
+                "+ Custom value…".to_string()
+            };
+            let line_idx = lines.len();
+            let style = if selected {
+                theme::selected()
+            } else {
+                theme::base()
+            };
+            lines.push(Line::from(Span::styled(
+                format!("{} {}", radio, label),
+                style,
+            )));
+            let desc_lines = wrap_text("Enter a custom value", w.saturating_sub(4).max(1));
+            for wrapped in &desc_lines {
+                lines.push(Line::from(Span::styled(
+                    format!("    {}", wrapped),
+                    theme::muted(),
+                )));
+            }
+            option_rows.push((idx, line_idx, 1 + desc_lines.len()));
+        }
+        lines.push(Line::from(""));
+        let hint = "[Enter] Select    [Esc] Cancel";
+        let hint_idx = lines.len();
+        lines.push(Line::from(Span::styled(hint, theme::dim())));
+        (lines, option_rows, hint_idx)
+    };
+    let (mut lines, mut option_rows, mut hint_idx) = build_lines(inner_w);
+    let hint = "[Enter] Select    [Esc] Cancel";
+    let height = ((lines.len() as u16) + 2).max(10).min(area.height.max(1));
+    let modal_rect = centered_rect(area, width.min(area.width), height);
+    let inner = draw_modal_block(frame, modal_rect, &modal.title, theme::border_focus(), app);
+    let visible = inner.height as usize;
+    let (mut content_rect, mut track) = split_scrollbar(inner, lines.len(), visible);
+    if track.is_some() && content_rect.width > 0 {
+        (lines, option_rows, hint_idx) = build_lines(content_rect.width as usize);
+        (content_rect, track) = split_scrollbar(inner, lines.len(), visible);
+    }
+    let max_scroll = lines.len().saturating_sub(visible);
+    app.scroll_max.insert(ScrollArea::Modal, max_scroll);
+    app.scroll_max.insert(ScrollArea::ChoiceList, max_scroll);
+    // Keep the selected option in view.
+    let selected_span = option_rows
+        .iter()
+        .find(|(idx, _, _)| *idx == modal.selected)
+        .map(|(_, line_idx, count)| (*line_idx, *count));
+    let mut scroll = modal.scroll.min(max_scroll);
+    if let Some((line_idx, count)) = selected_span {
+        if line_idx < scroll {
+            scroll = line_idx;
+        } else if line_idx + count > scroll + visible {
+            scroll = (line_idx + count).saturating_sub(visible).min(max_scroll);
+        }
+    }
+    if scroll != modal.scroll {
+        if let Some(Overlay::Choice(m)) = app.overlay.as_mut() {
+            m.scroll = scroll;
+        }
+    }
+    register_hint_buttons(
+        app,
+        inner,
+        hint_idx.saturating_sub(scroll),
+        hint,
+        &[("[Enter] Select", "Enter"), ("[Esc] Cancel", "Esc")],
+    );
+    let total = lines.len();
+    let shown: Vec<Line> = lines.into_iter().skip(scroll).collect();
+    app.hitmap.add_scroll(content_rect, ScrollArea::ChoiceList);
+    for (idx, line_idx, count) in option_rows {
+        if line_idx + count > scroll && line_idx < scroll + visible {
+            let rel = line_idx.saturating_sub(scroll);
+            app.hitmap.add(
+                Rect::new(
+                    content_rect.x,
+                    content_rect.y + rel as u16,
+                    content_rect.width,
+                    (count as u16).min(content_rect.height.saturating_sub(rel as u16)),
+                ),
+                HitAction::ChoiceOption(idx),
             );
         }
     }

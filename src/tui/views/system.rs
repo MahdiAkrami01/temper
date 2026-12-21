@@ -6,13 +6,13 @@ use crate::tui::app::App;
 use crate::tui::hitmap::ScrollArea;
 use crate::tui::theme;
 use crate::tui::widgets::{
-    draw_scrollbar, loading_line, padded_inner, split_scrollbar, styled_value_lines,
+    draw_scrollbar, loading_line, meter_spans, padded_inner, split_scrollbar, styled_value_lines,
     title_with_spinner,
 };
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::Style;
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Borders, Gauge, Paragraph};
+use ratatui::widgets::{Block, Borders, Paragraph};
 use ratatui::Frame;
 use std::fs;
 use std::process::Command;
@@ -500,6 +500,7 @@ fn render_overview(frame: &mut Frame, area: Rect, app: &mut App) {
         let block = card_block(&title, theme::accent(), app.content_border());
         let mut scroll = app.system_state.scroll;
         let data = data.clone();
+        let utf8 = app.glyphs.utf8;
         render_scroll_card(
             frame,
             app,
@@ -518,36 +519,6 @@ fn render_overview(frame: &mut Frame, area: Rect, app: &mut App) {
                     ("Hostname", data.hostname.clone()),
                     ("Uptime", format!("{} | load {}", data.uptime, data.load)),
                     ("Timezone", format!("{} | NTP {}", data.timezone, data.ntp)),
-                    (
-                        "RAM",
-                        format!(
-                            "{} / {} ({:.0}%)",
-                            format_mb(live.ram_used_mb),
-                            format_mb(live.ram_total_mb),
-                            live.ram_pct
-                        ),
-                    ),
-                    (
-                        "Swap",
-                        if live.swap_configured() {
-                            format!(
-                                "{} / {} ({:.0}%) {}",
-                                format_mb(live.swap_used_mb),
-                                format_mb(live.swap_total_mb),
-                                live.swap_pct,
-                                data.swap_detail
-                            )
-                        } else {
-                            "Not configured".to_string()
-                        },
-                    ),
-                    (
-                        "Disk /",
-                        format!(
-                            "{:.1} GiB / {:.1} GiB ({:.0}%)",
-                            live.disk_used_gb, live.disk_total_gb, live.disk_pct
-                        ),
-                    ),
                     (
                         "SSH",
                         format!(
@@ -586,6 +557,66 @@ fn render_overview(frame: &mut Frame, area: Rect, app: &mut App) {
                         w,
                     ));
                 }
+                let ram_spans = {
+                    let mut spans = meter_spans(live.ram_pct, 12, utf8, theme::accent());
+                    spans.push(Span::styled(
+                        format!(
+                            " {} / {} ({:.0}%)",
+                            format_mb(live.ram_used_mb),
+                            format_mb(live.ram_total_mb),
+                            live.ram_pct
+                        ),
+                        theme::muted(),
+                    ));
+                    spans
+                };
+                lines.extend(crate::tui::widgets::styled_value_lines(
+                    &format!("{:<14}", "RAM"),
+                    ram_spans,
+                    w,
+                    false,
+                ));
+                let swap_spans = if live.swap_configured() {
+                    let mut spans = meter_spans(live.swap_pct, 12, utf8, theme::ok());
+                    spans.push(Span::styled(
+                        format!(
+                            " {} / {} ({:.0}%) {}",
+                            format_mb(live.swap_used_mb),
+                            format_mb(live.swap_total_mb),
+                            live.swap_pct,
+                            data.swap_detail
+                        ),
+                        theme::muted(),
+                    ));
+                    spans
+                } else {
+                    let mut spans = meter_spans(0.0, 12, utf8, theme::ok());
+                    spans.push(Span::styled(" Not configured", theme::muted()));
+                    spans
+                };
+                lines.extend(crate::tui::widgets::styled_value_lines(
+                    &format!("{:<14}", "Swap"),
+                    swap_spans,
+                    w,
+                    false,
+                ));
+                let disk_spans = {
+                    let mut spans = meter_spans(live.disk_pct, 12, utf8, theme::accent());
+                    spans.push(Span::styled(
+                        format!(
+                            " {:.1} GiB / {:.1} GiB ({:.0}%)",
+                            live.disk_used_gb, live.disk_total_gb, live.disk_pct
+                        ),
+                        theme::muted(),
+                    ));
+                    spans
+                };
+                lines.extend(crate::tui::widgets::styled_value_lines(
+                    &format!("{:<14}", "Disk /"),
+                    disk_spans,
+                    w,
+                    false,
+                ));
                 lines
             },
         );
@@ -643,9 +674,11 @@ fn render_overview(frame: &mut Frame, area: Rect, app: &mut App) {
     let res_block = card_block("Resources", theme::ok(), app.content_border());
     let res_inner = padded_inner(&res_block, top[1]);
     frame.render_widget(res_block, top[1]);
-    let mem_pct = live.ram_pct.round().clamp(0.0, 100.0) as u16;
-    let swap_pct = live.swap_pct.round().clamp(0.0, 100.0) as u16;
-    let disk_pct = live.disk_pct.round().clamp(0.0, 100.0) as u16;
+    let mem_pct = live.ram_pct;
+    let swap_pct = live.swap_pct;
+    let disk_pct = live.disk_pct;
+    let meter_w = (res_inner.width as usize).saturating_sub(2).max(1);
+    let utf8 = app.glyphs.utf8;
     let rows = Layout::vertical([
         Constraint::Length(1), // RAM label
         Constraint::Length(1), // RAM gauge
@@ -663,14 +696,13 @@ fn render_overview(frame: &mut Frame, area: Rect, app: &mut App) {
         Paragraph::new(Line::from(Span::styled(ram_title, theme::bold()))).style(theme::base()),
         rows[0],
     );
+    let mem_style = status_style(if mem_pct >= 85.0 {
+        theme::ERR
+    } else {
+        theme::ACCENT
+    });
     frame.render_widget(
-        Gauge::default()
-            .percent(mem_pct)
-            .gauge_style(status_style(if mem_pct >= 85 {
-                theme::ERR
-            } else {
-                theme::ACCENT
-            }))
+        Paragraph::new(Line::from(meter_spans(mem_pct, meter_w, utf8, mem_style)))
             .style(theme::panel()),
         rows[1],
     );
@@ -687,32 +719,28 @@ fn render_overview(frame: &mut Frame, area: Rect, app: &mut App) {
         .style(theme::base()),
         rows[3],
     );
-    if live.swap_configured() {
-        frame.render_widget(
-            Gauge::default()
-                .percent(swap_pct)
-                .gauge_style(status_style(if swap_pct >= 85 {
-                    theme::WARN
-                } else {
-                    theme::OK
-                }))
-                .style(theme::panel()),
-            rows[4],
-        );
-    }
+    let swap_style = status_style(if swap_pct >= 85.0 {
+        theme::WARN
+    } else {
+        theme::OK
+    });
+    frame.render_widget(
+        Paragraph::new(Line::from(meter_spans(swap_pct, meter_w, utf8, swap_style)))
+            .style(theme::panel()),
+        rows[4],
+    );
     let disk_title = live.disk_title();
     frame.render_widget(
         Paragraph::new(Line::from(Span::styled(disk_title, theme::bold()))).style(theme::base()),
         rows[6],
     );
+    let disk_style = status_style(if disk_pct >= 85.0 {
+        theme::ERR
+    } else {
+        theme::ACCENT
+    });
     frame.render_widget(
-        Gauge::default()
-            .percent(disk_pct)
-            .gauge_style(status_style(if disk_pct >= 85 {
-                theme::ERR
-            } else {
-                theme::ACCENT
-            }))
+        Paragraph::new(Line::from(meter_spans(disk_pct, meter_w, utf8, disk_style)))
             .style(theme::panel()),
         rows[7],
     );

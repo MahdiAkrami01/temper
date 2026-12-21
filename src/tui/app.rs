@@ -509,6 +509,88 @@ pub struct SelectModal {
     pub scroll: usize,
 }
 
+#[derive(Debug, Clone)]
+pub struct ChoiceModal {
+    pub title: String,
+    pub prompt: String,
+    /// `(value, label, description)`.
+    pub options: Vec<(String, String, String)>,
+    pub allow_custom: bool,
+    pub custom_input: Option<InputModal>,
+    pub selected: usize,
+    pub scroll: usize,
+    pub target_key: String,
+}
+
+fn make_choice_modal(
+    title: &str,
+    prompt: &str,
+    target_key: &str,
+    current: &str,
+    options: Vec<(String, String, String)>,
+    allow_custom: bool,
+) -> ChoiceModal {
+    let selected = options
+        .iter()
+        .position(|(value, _, _)| value.eq_ignore_ascii_case(current))
+        .unwrap_or(0);
+    let custom_input = if allow_custom {
+        Some(InputModal {
+            title: title.to_string(),
+            prompt: prompt.to_string(),
+            input: TextInput::new(current),
+            masked: false,
+            multiline: false,
+            key: target_key.to_string(),
+            env: None,
+            default: None,
+            hint: None,
+        })
+    } else {
+        None
+    };
+    ChoiceModal {
+        title: title.to_string(),
+        prompt: prompt.to_string(),
+        options,
+        allow_custom,
+        custom_input,
+        selected,
+        scroll: 0,
+        target_key: target_key.to_string(),
+    }
+}
+
+fn simple_choice_modal(
+    title: &str,
+    prompt: &str,
+    target_key: &str,
+    current: &str,
+    values: &[&str],
+    allow_custom: bool,
+) -> ChoiceModal {
+    let options = values
+        .iter()
+        .map(|v| {
+            let label = if v.is_empty() {
+                "(none)".to_string()
+            } else {
+                (*v).to_string()
+            };
+            (*v).to_string()
+                .pipe(|value| (value, label.clone(), format!("Use {}", label)))
+        })
+        .collect();
+    make_choice_modal(title, prompt, target_key, current, options, allow_custom)
+}
+
+trait Pipe: Sized {
+    fn pipe<R>(self, f: impl FnOnce(Self) -> R) -> R {
+        f(self)
+    }
+}
+impl<T> Pipe for T {}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PickerAction {
     Shell,
@@ -1100,6 +1182,7 @@ impl GuidedJob {
 pub enum Overlay {
     Input(InputModal),
     Select(SelectModal),
+    Choice(ChoiceModal),
     Presets(PresetModal),
     DnsPresets(DnsPresetModal),
     DnsMode(DnsModeModal),
@@ -3014,31 +3097,35 @@ impl App {
                             self.settings.zram_algo,
                             self.settings.zram_priority
                         );
-                        self.overlay = Some(Overlay::Input(InputModal {
-                            title: "Configure ZRAM".into(),
-                            prompt: "'off', 'on', or '<size> | <algorithm> | <priority> (e.g. 25% | lz4 | 100)'."
-                                .into(),
-                            input: TextInput::new(spec),
-                            masked: false,
-                            multiline: false,
-                            key: "zram-config".into(),
-                            env: None,
-                            default: None,
-                            hint: None,
-                        }));
+                        self.overlay = Some(Overlay::Choice(simple_choice_modal(
+                            "Configure ZRAM",
+                            "'off', 'on', or '<size> | <algorithm> | <priority> (e.g. 25% | lz4 | 100)'.",
+                            "zram-config",
+                            &spec,
+                            &[
+                                "min(ram / 2, 4096) | zstd | 100",
+                                "25% | lz4 | 100",
+                                "50% | zstd | 100",
+                                "50% | lz4 | 100",
+                                "off",
+                            ],
+                            true,
+                        )));
                     }
                     KeyCode::Char('a') => {
-                        self.overlay = Some(Overlay::Input(InputModal {
-                            title: "New swapfile".into(),
-                            prompt: "<path> <size>, for example /swapfile 2G".into(),
-                            input: TextInput::new("/swapfile 2G"),
-                            masked: false,
-                            multiline: false,
-                            key: "swap-create".into(),
-                            env: None,
-                            default: None,
-                            hint: None,
-                        }));
+                        self.overlay = Some(Overlay::Choice(simple_choice_modal(
+                            "New swapfile",
+                            "<path> <size>, for example /swapfile 2G",
+                            "swap-create",
+                            "/swapfile 2G",
+                            &[
+                                "/swapfile 1G",
+                                "/swapfile 2G",
+                                "/swapfile 4G",
+                                "/swapfile 8G",
+                            ],
+                            true,
+                        )));
                     }
                     KeyCode::Char('s') => {
                         if let Some(row) = self
@@ -4916,17 +5003,54 @@ impl App {
                     .get(idx)
                     .copied()
                     .unwrap_or("value");
-                self.overlay = Some(Overlay::Input(InputModal {
-                    title: format!("fail2ban — {}", label),
-                    prompt: "Value written to [DEFAULT] in 99-temper.local.".into(),
-                    input: TextInput::new(current),
-                    masked: false,
-                    multiline: false,
-                    key: format!("fail2ban-config:{}", idx),
-                    env: None,
-                    default: None,
-                    hint: None,
-                }));
+                let title = format!("fail2ban — {}", label);
+                let prompt = "Value written to [DEFAULT] in 99-temper.local.";
+                let key = format!("fail2ban-config:{}", idx);
+                let choice = match idx {
+                    0 => Some(("systemd", vec!["systemd", "auto", "polling"], false)),
+                    1 => Some((
+                        "auto",
+                        vec![
+                            "auto",
+                            "nftables-multiport",
+                            "iptables-multiport",
+                            "firewallcmd-rich-rules",
+                            "ufw",
+                        ],
+                        true,
+                    )),
+                    2 => Some(("1h", vec!["10m", "30m", "1h", "6h", "24h", "1w"], true)),
+                    3 => Some(("10m", vec!["5m", "10m", "15m", "30m", "1h"], true)),
+                    4 => Some(("5", vec!["3", "4", "5", "6", "10"], true)),
+                    _ => None,
+                };
+                if let Some((default_cur, values, allow_custom)) = choice {
+                    let cur = if current.is_empty() {
+                        default_cur
+                    } else {
+                        current.as_str()
+                    };
+                    self.overlay = Some(Overlay::Choice(simple_choice_modal(
+                        &title,
+                        prompt,
+                        &key,
+                        cur,
+                        &values,
+                        allow_custom,
+                    )));
+                } else {
+                    self.overlay = Some(Overlay::Input(InputModal {
+                        title,
+                        prompt: prompt.into(),
+                        input: TextInput::new(current),
+                        masked: false,
+                        multiline: false,
+                        key,
+                        env: None,
+                        default: None,
+                        hint: None,
+                    }));
+                }
             }
             KeyCode::Char('g') => {
                 if let Some(ip) = crate::sys::current_ssh_client_ip() {
@@ -5190,17 +5314,39 @@ impl App {
             14 => "Space-separated IP/CIDR entries; leave empty to unset.".to_string(),
             _ => "Enter the value for the selected directive.".to_string(),
         };
-        self.overlay = Some(Overlay::Input(InputModal {
-            title: format!("SSH — {}", label),
-            prompt,
-            input: TextInput::new(self.ssh_view.draft.get(idx)),
-            masked: false,
-            multiline: false,
-            key: format!("ssh-field:{}", idx),
-            env: None,
-            default: None,
-            hint: None,
-        }));
+        let title = format!("SSH — {}", label);
+        let key = format!("ssh-field:{}", idx);
+        let current = self.ssh_view.draft.get(idx);
+        let choices: Option<(&[&str], bool)> = match idx {
+            0 => Some((&["22", "2222", "2200", "22022"], true)),
+            5 => Some((&["3", "4", "5", "6"], true)),
+            6 => Some((&["30", "60", "120"], true)),
+            7 => Some((&["0", "60", "120", "300"], true)),
+            8 => Some((&["2", "3", "5"], true)),
+            _ => None,
+        };
+        if let Some((values, allow_custom)) = choices {
+            self.overlay = Some(Overlay::Choice(simple_choice_modal(
+                &title,
+                &prompt,
+                &key,
+                &current,
+                values,
+                allow_custom,
+            )));
+        } else {
+            self.overlay = Some(Overlay::Input(InputModal {
+                title,
+                prompt,
+                input: TextInput::new(current),
+                masked: false,
+                multiline: false,
+                key,
+                env: None,
+                default: None,
+                hint: None,
+            }));
+        }
     }
 
     fn key_ssh(&mut self, key: KeyEvent) {
@@ -5395,17 +5541,43 @@ impl App {
                                 StatusKind::Info,
                             );
                         } else {
-                            self.overlay = Some(Overlay::Input(InputModal {
-                                title: label.into(),
-                                prompt: "Applied to the container runtime configuration.".into(),
-                                input: TextInput::new(self.settings.get(key)),
-                                masked: false,
-                                multiline: false,
-                                key: format!("runtime-setting:{}", key),
-                                env: None,
-                                default: None,
-                                hint: None,
-                            }));
+                            let current = self.settings.get(key).to_string();
+                            let target = format!("runtime-setting:{}", key);
+                            let choices: Option<(&[&str], bool)> = match key {
+                                "podman_pasta" => Some((&["auto", "yes", "no"], false)),
+                                "registry_mirror" => Some((
+                                    &["", "docker.arvancloud.ir", "focker.ir", "mirror.gcr.io"],
+                                    true,
+                                )),
+                                "docker_log_max_size" => {
+                                    Some((&["10m", "20m", "50m", "100m"], true))
+                                }
+                                "docker_log_max_file" => Some((&["3", "5", "10"], true)),
+                                _ => None,
+                            };
+                            if let Some((values, allow_custom)) = choices {
+                                self.overlay = Some(Overlay::Choice(simple_choice_modal(
+                                    label,
+                                    "Applied to the container runtime configuration.",
+                                    &target,
+                                    &current,
+                                    values,
+                                    allow_custom,
+                                )));
+                            } else {
+                                self.overlay = Some(Overlay::Input(InputModal {
+                                    title: label.into(),
+                                    prompt: "Applied to the container runtime configuration."
+                                        .into(),
+                                    input: TextInput::new(current),
+                                    masked: false,
+                                    multiline: false,
+                                    key: target,
+                                    env: None,
+                                    default: None,
+                                    hint: None,
+                                }));
+                            }
                         }
                     }
                 }
@@ -5928,17 +6100,40 @@ impl App {
             on(&self.settings.unattended_auto_reboot),
             self.settings.unattended_reboot_time
         );
-        self.overlay = Some(Overlay::Input(InputModal {
-            title: "Automatic security updates".into(),
-            prompt: "updates on/off | reboot on/off | HH:MM".into(),
-            input: TextInput::new(spec),
-            masked: false,
-            multiline: false,
-            key: "auto-updates".into(),
-            env: None,
-            default: None,
-            hint: Some("Example: on | reboot off | 03:30".into()),
-        }));
+        let options = vec![
+            (
+                "on | reboot off | 03:30".to_string(),
+                "on | reboot off | 03:30".to_string(),
+                "Updates on, no automatic reboot at 03:30".to_string(),
+            ),
+            (
+                "on | reboot on | 03:30".to_string(),
+                "on | reboot on | 03:30".to_string(),
+                "Updates on, automatic reboot at 03:30".to_string(),
+            ),
+            (
+                "on | reboot on | 02:00".to_string(),
+                "on | reboot on | 02:00".to_string(),
+                "Updates on, automatic reboot at 02:00".to_string(),
+            ),
+            (
+                "off | reboot off | 03:30".to_string(),
+                "off | reboot off | 03:30".to_string(),
+                "Automatic updates off".to_string(),
+            ),
+        ];
+        let mut modal = make_choice_modal(
+            "Automatic security updates",
+            "updates on/off | reboot on/off | HH:MM",
+            "auto-updates",
+            &spec,
+            options,
+            true,
+        );
+        if let Some(input) = modal.custom_input.as_mut() {
+            input.hint = Some("Example: on | reboot off | 03:30".into());
+        }
+        self.overlay = Some(Overlay::Choice(modal));
     }
 
     fn open_pkg_install_modal(&mut self) {
@@ -6452,18 +6647,38 @@ impl App {
                     }
                     KeyCode::Enter => {
                         if let Some(row) = rows.get(self.kernel.sysctl_selected).cloned() {
-                            self.overlay = Some(Overlay::Input(InputModal {
-                                title: format!("Sysctl {}", row.key),
-                                prompt: "New value (applied live with sysctl -w and persisted)."
-                                    .into(),
-                                input: TextInput::new(row.value),
-                                masked: false,
-                                multiline: false,
-                                key: format!("sysctl-edit:{}", row.key),
-                                env: None,
-                                default: None,
-                                hint: None,
-                            }));
+                            let title = format!("Sysctl {}", row.key);
+                            let prompt = "New value (applied live with sysctl -w and persisted).";
+                            let target = format!("sysctl-edit:{}", row.key);
+                            let suffix = row.key.rsplit('.').next().unwrap_or(row.key.as_str());
+                            let choices: Option<&[&str]> = match suffix {
+                                "tcp_congestion_control" => Some(&["bbr", "cubic", "reno", "htcp"]),
+                                "default_qdisc" => Some(&["fq", "fq_codel", "cake", "pfifo_fast"]),
+                                "tcp_fastopen" => Some(&["3", "1", "2", "0"]),
+                                "tcp_tw_reuse" => Some(&["1", "0"]),
+                                "tcp_syncookies" => Some(&["1", "0"]),
+                                "ip_forward" => Some(&["1", "0"]),
+                                "rp_filter" => Some(&["2", "1", "0"]),
+                                "swappiness" => Some(&["100", "60", "10", "20", "180"]),
+                                _ => None,
+                            };
+                            if let Some(values) = choices {
+                                self.overlay = Some(Overlay::Choice(simple_choice_modal(
+                                    &title, prompt, &target, &row.value, values, true,
+                                )));
+                            } else {
+                                self.overlay = Some(Overlay::Input(InputModal {
+                                    title,
+                                    prompt: prompt.into(),
+                                    input: TextInput::new(row.value),
+                                    masked: false,
+                                    multiline: false,
+                                    key: target,
+                                    env: None,
+                                    default: None,
+                                    hint: None,
+                                }));
+                            }
                         }
                     }
                     KeyCode::Char('a') => {
@@ -6535,17 +6750,23 @@ impl App {
                         self.kernel.modules_last_selected = None;
                     }
                     KeyCode::Char('l') => {
-                        self.overlay = Some(Overlay::Input(InputModal {
-                            title: "Load kernel module".into(),
-                            prompt: "Module name for modprobe.".into(),
-                            input: TextInput::new(""),
-                            masked: false,
-                            multiline: false,
-                            key: "kernel-module-load".into(),
-                            env: None,
-                            default: None,
-                            hint: None,
-                        }));
+                        self.overlay = Some(Overlay::Choice(simple_choice_modal(
+                            "Load kernel module",
+                            "Module name for modprobe.",
+                            "kernel-module-load",
+                            "",
+                            &[
+                                "tcp_bbr",
+                                "wireguard",
+                                "overlay",
+                                "br_netfilter",
+                                "nf_conntrack",
+                                "tun",
+                                "zram",
+                                "veth",
+                            ],
+                            true,
+                        )));
                     }
                     KeyCode::Char('r') => {
                         self.kernel.modules_rx = None;
@@ -6574,17 +6795,21 @@ impl App {
                         .as_ref()
                         .map(|l| l.tuned.clone())
                         .unwrap_or_default();
-                    self.overlay = Some(Overlay::Input(InputModal {
-                        title: "Tuned profile".into(),
-                        prompt: "Profile name to activate (e.g. throughput-performance).".into(),
-                        input: TextInput::new(current),
-                        masked: false,
-                        multiline: false,
-                        key: "kernel-tuned-profile".into(),
-                        env: None,
-                        default: None,
-                        hint: None,
-                    }));
+                    self.overlay = Some(Overlay::Choice(simple_choice_modal(
+                        "Tuned profile",
+                        "Profile name to activate (e.g. throughput-performance).",
+                        "kernel-tuned-profile",
+                        &current,
+                        &[
+                            "virtual-guest",
+                            "throughput-performance",
+                            "balanced",
+                            "latency-performance",
+                            "network-throughput",
+                            "powersave",
+                        ],
+                        true,
+                    )));
                 }
                 KeyCode::Char('b') => {
                     let bbr_on = self
@@ -6596,30 +6821,30 @@ impl App {
                     self.spawn_kernel_action(KernelAction::ToggleBbr(!bbr_on));
                 }
                 KeyCode::Char('j') => {
-                    self.overlay = Some(Overlay::Input(InputModal {
-                        title: "Journald limits".into(),
-                        prompt: "SystemMaxUse | MaxRetentionSec (e.g. 200M | 2weeks).".into(),
-                        input: TextInput::new("200M | 2weeks"),
-                        masked: false,
-                        multiline: false,
-                        key: "kernel-journald".into(),
-                        env: None,
-                        default: None,
-                        hint: None,
-                    }));
+                    self.overlay = Some(Overlay::Choice(simple_choice_modal(
+                        "Journald limits",
+                        "SystemMaxUse | MaxRetentionSec (e.g. 200M | 2weeks).",
+                        "kernel-journald",
+                        "200M | 2weeks",
+                        &[
+                            "100M | 1week",
+                            "200M | 2weeks",
+                            "500M | 1month",
+                            "1G | 1month",
+                            "2G | 3months",
+                        ],
+                        true,
+                    )));
                 }
                 KeyCode::Char('l') => {
-                    self.overlay = Some(Overlay::Input(InputModal {
-                        title: "File limits".into(),
-                        prompt: "DefaultLimitNOFILE value (e.g. 65535).".into(),
-                        input: TextInput::new("65535"),
-                        masked: false,
-                        multiline: false,
-                        key: "kernel-nofile".into(),
-                        env: None,
-                        default: None,
-                        hint: None,
-                    }));
+                    self.overlay = Some(Overlay::Choice(simple_choice_modal(
+                        "File limits",
+                        "DefaultLimitNOFILE value (e.g. 65535).",
+                        "kernel-nofile",
+                        "65535",
+                        &["65535", "131072", "262144", "524288", "1048576"],
+                        true,
+                    )));
                 }
                 KeyCode::Up => {
                     self.kernel.limits_scroll = self.scroll_clamped(
@@ -9605,9 +9830,43 @@ impl App {
         }));
     }
 
+    fn commit_choice_value(&mut self, target_key: &str, value: &str) {
+        self.overlay = Some(Overlay::Input(InputModal {
+            title: String::new(),
+            prompt: String::new(),
+            input: TextInput::new(value),
+            masked: false,
+            multiline: false,
+            key: target_key.to_string(),
+            env: None,
+            default: None,
+            hint: None,
+        }));
+        self.handle_overlay_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    }
+
+    fn open_choice_custom(&mut self, modal: &ChoiceModal) {
+        let mut input = modal.custom_input.clone().unwrap_or_else(|| InputModal {
+            title: modal.title.clone(),
+            prompt: modal.prompt.clone(),
+            input: TextInput::new(""),
+            masked: false,
+            multiline: false,
+            key: modal.target_key.clone(),
+            env: None,
+            default: None,
+            hint: None,
+        });
+        if input.key.is_empty() {
+            input.key = modal.target_key.clone();
+        }
+        self.overlay = Some(Overlay::Input(input));
+    }
+
     fn open_enum_picker(&mut self, meta: &'static SettingMeta) {
-        let SettingKind::Enum(options) = meta.kind else {
-            return;
+        let options = match meta.kind {
+            SettingKind::Enum(options) | SettingKind::SelectOrCustom(options) => options,
+            _ => return,
         };
         let current = self.settings.get(meta.key).to_ascii_lowercase();
         let selected = options
@@ -9665,7 +9924,9 @@ impl App {
                 }
                 match meta.kind {
                     SettingKind::Bool => self.toggle_bool_key(meta.key),
-                    SettingKind::Enum(_) => self.open_enum_picker(meta),
+                    SettingKind::Enum(_) | SettingKind::SelectOrCustom(_) => {
+                        self.open_enum_picker(meta)
+                    }
                     SettingKind::Text | SettingKind::Password | SettingKind::MultilineText => {
                         self.open_setting_input(meta)
                     }
@@ -9693,7 +9954,10 @@ impl App {
                 if let Some(meta) = toggle {
                     if matches!(meta.kind, SettingKind::Bool) {
                         self.toggle_bool_key(meta.key);
-                    } else if matches!(meta.kind, SettingKind::Enum(_)) {
+                    } else if matches!(
+                        meta.kind,
+                        SettingKind::Enum(_) | SettingKind::SelectOrCustom(_)
+                    ) {
                         meta::cycle_enum(&mut self.settings, meta, true);
                     }
                 } else if open {
@@ -9710,7 +9974,7 @@ impl App {
                 }
                 match meta.kind {
                     SettingKind::Bool => self.toggle_bool_key(meta.key),
-                    SettingKind::Enum(_) => {
+                    SettingKind::Enum(_) | SettingKind::SelectOrCustom(_) => {
                         meta::cycle_enum(&mut self.settings, meta, true);
                     }
                     SettingKind::Text | SettingKind::Password | SettingKind::MultilineText => {
@@ -10689,8 +10953,13 @@ impl App {
                     Overlay::Select(modal) => {
                         let len = match modal.meta.kind {
                             SettingKind::Enum(options) => options.len(),
+                            SettingKind::SelectOrCustom(options) => options.len() + 1,
                             _ => 0,
                         };
+                        modal.selected = step_index(modal.selected, len, delta);
+                    }
+                    Overlay::Choice(modal) => {
+                        let len = modal.options.len() + usize::from(modal.allow_custom);
                         modal.selected = step_index(modal.selected, len, delta);
                     }
                     Overlay::Presets(modal) => {
@@ -10753,8 +11022,15 @@ impl App {
                 if let Some(Overlay::Select(modal)) = self.overlay.as_mut() {
                     let len = match modal.meta.kind {
                         SettingKind::Enum(options) => options.len(),
+                        SettingKind::SelectOrCustom(options) => options.len() + 1,
                         _ => 0,
                     };
+                    modal.selected = step_index(modal.selected, len, delta);
+                }
+            }
+            ScrollArea::ChoiceList => {
+                if let Some(Overlay::Choice(modal)) = self.overlay.as_mut() {
+                    let len = modal.options.len() + usize::from(modal.allow_custom);
                     modal.selected = step_index(modal.selected, len, delta);
                 }
             }
@@ -10923,6 +11199,7 @@ impl App {
                     | HitAction::ChecklistRow(_)
                     | HitAction::CommandRow(_)
                     | HitAction::SelectOption(_)
+                    | HitAction::ChoiceOption(_)
                     | HitAction::PresetOption(_)
                     | HitAction::OpenProxyTargets
                     | HitAction::OpenPackages
@@ -10973,7 +11250,9 @@ impl App {
                 self.logs.search_editing = true;
             }
             HitAction::FooterKey(key) => self.activate_footer_key(&key),
-            HitAction::SelectOption(_) | HitAction::PresetOption(_) => {
+            HitAction::SelectOption(_)
+            | HitAction::ChoiceOption(_)
+            | HitAction::PresetOption(_) => {
                 self.handle_modal_click(action);
             }
             HitAction::SecAuditRow(idx) => {
@@ -11495,15 +11774,66 @@ impl App {
     fn handle_modal_click(&mut self, action: HitAction) {
         match action {
             HitAction::SelectOption(idx) => {
-                if let Some(Overlay::Select(modal)) = self.overlay.as_mut() {
-                    if let SettingKind::Enum(options) = modal.meta.kind {
-                        if let Some(opt) = options.get(idx) {
-                            let value = opt.value;
-                            let key = modal.meta.key;
-                            self.settings.set(key, value);
+                let picked = if let Some(Overlay::Select(modal)) = self.overlay.as_ref() {
+                    match modal.meta.kind {
+                        SettingKind::Enum(options) => options
+                            .get(idx)
+                            .map(|opt| Ok((modal.meta.key, opt.value.to_string()))),
+                        SettingKind::SelectOrCustom(options) => {
+                            if let Some(opt) = options.get(idx) {
+                                Some(Ok((modal.meta.key, opt.value.to_string())))
+                            } else if idx == options.len() {
+                                Some(Err(modal.meta))
+                            } else {
+                                None
+                            }
+                        }
+                        _ => None,
+                    }
+                } else {
+                    None
+                };
+                match picked {
+                    Some(Ok((key, value))) => {
+                        self.settings.set(key, &value);
+                        self.overlay = None;
+                    }
+                    Some(Err(meta)) => {
+                        self.overlay = Some(Overlay::Select(SelectModal {
+                            title: format!("{} — {}", meta.module, meta.label),
+                            meta,
+                            selected: 0,
+                            scroll: 0,
+                        }));
+                        self.open_setting_input(meta);
+                    }
+                    None => {}
+                }
+            }
+            HitAction::ChoiceOption(idx) => {
+                let picked = if let Some(Overlay::Choice(modal)) = self.overlay.as_ref() {
+                    if let Some((value, _, _)) = modal.options.get(idx) {
+                        Some(Some((modal.target_key.clone(), value.clone())))
+                    } else if modal.allow_custom && idx == modal.options.len() {
+                        Some(None)
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+                match picked {
+                    Some(Some((key, value))) => {
+                        self.overlay = None;
+                        self.commit_choice_value(&key, &value);
+                    }
+                    Some(None) => {
+                        if let Some(Overlay::Choice(m)) = self.overlay.clone() {
                             self.overlay = None;
+                            self.open_choice_custom(&m);
                         }
                     }
+                    None => {}
                 }
             }
             HitAction::DnsPresetOption(idx) => {
@@ -12310,10 +12640,12 @@ impl App {
                 }
             },
             Overlay::Select(mut modal) => {
-                let SettingKind::Enum(options) = modal.meta.kind else {
-                    return;
+                let options = match modal.meta.kind {
+                    SettingKind::Enum(options) | SettingKind::SelectOrCustom(options) => options,
+                    _ => return,
                 };
-                let len = options.len();
+                let allow_custom = matches!(modal.meta.kind, SettingKind::SelectOrCustom(_));
+                let len = options.len() + usize::from(allow_custom);
                 match key.code {
                     KeyCode::Esc => {}
                     KeyCode::Up | KeyCode::Left | KeyCode::Char('k') => {
@@ -12322,6 +12654,7 @@ impl App {
                         } else {
                             modal.selected = len.saturating_sub(1);
                         }
+                        modal.scroll = modal.scroll.min(modal.selected);
                         self.overlay = Some(Overlay::Select(modal));
                     }
                     KeyCode::Down | KeyCode::Right | KeyCode::Tab | KeyCode::Char('j') => {
@@ -12332,12 +12665,66 @@ impl App {
                         }
                         self.overlay = Some(Overlay::Select(modal));
                     }
+                    KeyCode::PageUp => {
+                        modal.selected = modal.selected.saturating_sub(10);
+                        self.overlay = Some(Overlay::Select(modal));
+                    }
+                    KeyCode::PageDown => {
+                        modal.selected = (modal.selected + 10).min(len.saturating_sub(1));
+                        self.overlay = Some(Overlay::Select(modal));
+                    }
                     KeyCode::Enter | KeyCode::Char(' ') => {
                         if let Some(opt) = options.get(modal.selected) {
                             self.settings.set(modal.meta.key, opt.value);
+                        } else if allow_custom && modal.selected == options.len() {
+                            let meta = modal.meta;
+                            self.open_setting_input(meta);
                         }
                     }
                     _ => self.overlay = Some(Overlay::Select(modal)),
+                }
+            }
+            Overlay::Choice(mut modal) => {
+                let len = modal.options.len() + usize::from(modal.allow_custom);
+                if len == 0 {
+                    return;
+                }
+                match key.code {
+                    KeyCode::Esc => {}
+                    KeyCode::Up | KeyCode::Left | KeyCode::Char('k') => {
+                        if modal.selected > 0 {
+                            modal.selected -= 1;
+                        } else {
+                            modal.selected = len - 1;
+                        }
+                        self.overlay = Some(Overlay::Choice(modal));
+                    }
+                    KeyCode::Down | KeyCode::Right | KeyCode::Tab | KeyCode::Char('j') => {
+                        if modal.selected + 1 < len {
+                            modal.selected += 1;
+                        } else {
+                            modal.selected = 0;
+                        }
+                        self.overlay = Some(Overlay::Choice(modal));
+                    }
+                    KeyCode::PageUp => {
+                        modal.selected = modal.selected.saturating_sub(10);
+                        self.overlay = Some(Overlay::Choice(modal));
+                    }
+                    KeyCode::PageDown => {
+                        modal.selected = (modal.selected + 10).min(len - 1);
+                        self.overlay = Some(Overlay::Choice(modal));
+                    }
+                    KeyCode::Enter | KeyCode::Char(' ') => {
+                        if let Some((value, _, _)) = modal.options.get(modal.selected) {
+                            let value = value.clone();
+                            let key = modal.target_key.clone();
+                            self.commit_choice_value(&key, &value);
+                        } else if modal.allow_custom && modal.selected == modal.options.len() {
+                            self.open_choice_custom(&modal);
+                        }
+                    }
+                    _ => self.overlay = Some(Overlay::Choice(modal)),
                 }
             }
             Overlay::Presets(mut modal) => match key.code {
@@ -14091,17 +14478,14 @@ impl App {
                 }));
             }
             KeyCode::Char('D') if self.network.subview == 3 => {
-                self.overlay = Some(Overlay::Input(InputModal {
-                    title: "Default incoming policy".into(),
-                    prompt: "deny or reject".into(),
-                    input: TextInput::new("deny"),
-                    masked: false,
-                    multiline: false,
-                    key: "fw-policy".into(),
-                    env: None,
-                    default: None,
-                    hint: None,
-                }));
+                self.overlay = Some(Overlay::Choice(simple_choice_modal(
+                    "Default incoming policy",
+                    "deny or reject",
+                    "fw-policy",
+                    "deny",
+                    &["deny", "reject"],
+                    false,
+                )));
             }
             KeyCode::Char('s') if self.network.subview == 3 => {
                 let disable = self
@@ -14811,18 +15195,48 @@ impl App {
     fn quick_activate_selected(&mut self) {
         self.quick_prefill_selected();
         if let Some((field, label, desc)) = QUICK_FIELDS.get(self.tools.quick.selected) {
+            let field = *field;
             let value = self.quick_current_value(field);
-            self.overlay = Some(Overlay::Input(InputModal {
-                title: format!("Quick Host Settings — {}", label),
-                prompt: desc.to_string(),
-                input: TextInput::new(value),
-                masked: *field == "password",
-                multiline: false,
-                key: format!("quick:{}", field),
-                env: None,
-                default: None,
-                hint: None,
-            }));
+            let title = format!("Quick Host Settings — {}", label);
+            let key = format!("quick:{}", field);
+            let choices: Option<&[&str]> = match field {
+                "timezone" => Some(&[
+                    "UTC",
+                    "Asia/Tehran",
+                    "Europe/Berlin",
+                    "Europe/London",
+                    "America/New_York",
+                    "America/Los_Angeles",
+                    "Asia/Dubai",
+                    "Asia/Singapore",
+                ]),
+                "locale" => Some(&["en_US.UTF-8", "C.UTF-8", "en_GB.UTF-8", "de_DE.UTF-8"]),
+                "ntp" => Some(&[
+                    "pool.ntp.org",
+                    "time.cloudflare.com",
+                    "time.google.com",
+                    "ir.pool.ntp.org",
+                    "time.ir",
+                ]),
+                _ => None,
+            };
+            if let Some(values) = choices {
+                self.overlay = Some(Overlay::Choice(simple_choice_modal(
+                    &title, desc, &key, &value, values, true,
+                )));
+            } else {
+                self.overlay = Some(Overlay::Input(InputModal {
+                    title,
+                    prompt: desc.to_string(),
+                    input: TextInput::new(value),
+                    masked: field == "password",
+                    multiline: false,
+                    key,
+                    env: None,
+                    default: None,
+                    hint: None,
+                }));
+            }
         } else {
             self.quick_sync_now();
         }

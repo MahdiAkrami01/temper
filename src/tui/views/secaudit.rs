@@ -5,7 +5,8 @@ use crate::tui::app::App;
 use crate::tui::hitmap::{HitAction, ScrollArea};
 use crate::tui::theme;
 use crate::tui::widgets::{
-    draw_scrollbar, loading_line, padded_inner, split_scrollbar, title_with_spinner, wrap_text,
+    draw_scrollbar, loading_line, meter_spans, padded_inner, split_scrollbar, title_with_spinner,
+    wrap_text,
 };
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::Style;
@@ -62,15 +63,21 @@ pub fn render(frame: &mut Frame, area: Rect, app: &mut App) {
     } else {
         theme::err()
     };
-    let bar = crate::sys::metrics::bar(report.score as f32, 24);
-    let mut header = vec![Line::from(vec![
+    let mut score_line = vec![
         Span::styled("Security Score: ", theme::accent()),
         Span::styled(
             format!("{} / {}", report.score, report.max_score),
             score_style,
         ),
-        Span::styled(format!("  {}", bar), score_style),
-    ])];
+        Span::styled("  ", theme::base()),
+    ];
+    score_line.extend(meter_spans(
+        report.score as f32,
+        24,
+        app.glyphs.utf8,
+        score_style,
+    ));
+    let mut header = vec![Line::from(score_line)];
     if let Some(message) = &app.secaudit.message {
         header.push(Line::from(Span::styled(message.clone(), theme::muted())));
     }

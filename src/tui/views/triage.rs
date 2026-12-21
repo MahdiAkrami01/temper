@@ -5,8 +5,8 @@ use crate::tui::app::App;
 use crate::tui::hitmap::ScrollArea;
 use crate::tui::theme;
 use crate::tui::widgets::{
-    draw_scrollbar, loading_line, padded_inner, render_action_bar, split_scrollbar,
-    title_with_spinner, value_lines,
+    draw_scrollbar, loading_line, meter_spans, padded_inner, render_action_bar, split_scrollbar,
+    styled_value_lines, title_with_spinner, value_lines,
 };
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::Style;
@@ -35,14 +35,17 @@ fn build_lines(app: &App, width: usize) -> Vec<Line<'static>> {
         Span::styled("CPU pressure  ", theme::accent()),
         Span::styled(format!("[{}]", level.label()), level_style(level)),
     ]));
-    for (label, value) in [
-        ("User", format!("{:.1}%", report.cpu.user)),
-        ("System", format!("{:.1}%", report.cpu.system)),
-        ("I/O wait", format!("{:.1}%", report.cpu.iowait)),
-        ("Steal", format!("{:.1}%", report.cpu.steal)),
-        ("Idle", format!("{:.1}%", report.cpu.idle)),
+    let utf8 = app.glyphs.utf8;
+    for (label, value, pct) in [
+        ("User", report.cpu.user, report.cpu.user),
+        ("System", report.cpu.system, report.cpu.system),
+        ("I/O wait", report.cpu.iowait, report.cpu.iowait),
+        ("Steal", report.cpu.steal, report.cpu.steal),
+        ("Idle", report.cpu.idle, report.cpu.idle),
     ] {
-        lines.extend(value_lines(label, &value, width));
+        let mut spans = meter_spans(pct, 12, utf8, level_style(level));
+        spans.push(Span::styled(format!(" {:.1}%", value), theme::muted()));
+        lines.extend(styled_value_lines(label, spans, width, false));
     }
     for note in &report.cpu_notes {
         lines.push(Line::from(Span::styled(
@@ -61,22 +64,22 @@ fn build_lines(app: &App, width: usize) -> Vec<Line<'static>> {
     }
     for row in &report.inodes {
         let level = crate::triage::inode_level(row.pct);
-        lines.push(Line::from(vec![
-            Span::styled(
-                format!("{:<18} {:<8} ", row.mount, row.fs_type),
-                theme::muted(),
+        let mut spans = vec![Span::styled(
+            format!("{:<18} {:<8} ", row.mount, row.fs_type),
+            theme::muted(),
+        )];
+        spans.extend(meter_spans(row.pct, 12, utf8, level_style(level)));
+        spans.push(Span::styled(
+            format!(
+                " {} / {} inodes ({:.0}%) [{}]",
+                row.used,
+                row.total,
+                row.pct,
+                level.label()
             ),
-            Span::styled(
-                format!(
-                    "{} / {} inodes ({:.0}%) [{}]",
-                    row.used,
-                    row.total,
-                    row.pct,
-                    level.label()
-                ),
-                level_style(level),
-            ),
-        ]));
+            level_style(level),
+        ));
+        lines.push(Line::from(spans));
     }
 
     lines.push(Line::from(""));

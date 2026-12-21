@@ -15,6 +15,7 @@ pub struct EnumOption {
 pub enum SettingKind {
     Bool,
     Enum(&'static [EnumOption]),
+    SelectOrCustom(&'static [EnumOption]),
     Text,
     Password,
     MultilineText,
@@ -310,6 +311,275 @@ const COMPOSE_SOURCE_OPTS: &[EnumOption] = &[
         "Use the distribution's Compose package.",
     ),
 ];
+
+const TIMEZONE_OPTS: &[EnumOption] = &[
+    opt("", "[keep current]", "Keep the current value."),
+    opt("UTC", "UTC", "UTC"),
+    opt("Asia/Tehran", "Asia/Tehran", "Asia/Tehran"),
+    opt("Europe/Berlin", "Europe/Berlin", "Europe/Berlin"),
+    opt("Europe/London", "Europe/London", "Europe/London"),
+    opt("America/New_York", "America/New_York", "America/New_York"),
+    opt(
+        "America/Los_Angeles",
+        "America/Los_Angeles",
+        "America/Los_Angeles",
+    ),
+    opt("Asia/Dubai", "Asia/Dubai", "Asia/Dubai"),
+    opt("Asia/Singapore", "Asia/Singapore", "Asia/Singapore"),
+];
+const LOCALE_OPTS: &[EnumOption] = &[
+    opt("", "[keep current]", "Keep the current value."),
+    opt("en_US.UTF-8", "en_US.UTF-8", "en_US.UTF-8"),
+    opt("C.UTF-8", "C.UTF-8", "C.UTF-8"),
+    opt("en_GB.UTF-8", "en_GB.UTF-8", "en_GB.UTF-8"),
+    opt("de_DE.UTF-8", "de_DE.UTF-8", "de_DE.UTF-8"),
+];
+const ZRAM_SIZE_OPTS: &[EnumOption] = &[
+    opt(
+        "min(ram / 2, 4096)",
+        "min(ram / 2, 4096)",
+        "min(ram / 2, 4096)",
+    ),
+    opt("ram / 2", "ram / 2", "ram / 2"),
+    opt("ram / 4", "ram / 4", "ram / 4"),
+    opt("ram", "ram", "ram"),
+    opt("2048", "2048", "2048"),
+    opt("4096", "4096", "4096"),
+    opt("8192", "8192", "8192"),
+];
+const ZRAM_PRIORITY_OPTS: &[EnumOption] = &[
+    opt("100", "100", "100"),
+    opt("200", "200", "200"),
+    opt("50", "50", "50"),
+];
+const SWAPFILE_SIZE_OPTS: &[EnumOption] = &[
+    opt("1G", "1G", "1G"),
+    opt("2G", "2G", "2G"),
+    opt("4G", "4G", "4G"),
+    opt("8G", "8G", "8G"),
+    opt("512M", "512M", "512M"),
+];
+const SWAPFILE_PRIORITY_OPTS: &[EnumOption] = &[
+    opt("10", "10", "10"),
+    opt("0", "0", "0"),
+    opt("-2", "-2", "-2"),
+];
+const SOMAXCONN_OPTS: &[EnumOption] = &[
+    opt("4096", "4096", "4096"),
+    opt("8192", "8192", "8192"),
+    opt("16384", "16384", "16384"),
+    opt("32768", "32768", "32768"),
+    opt("65535", "65535", "65535"),
+];
+const NETDEV_MAX_BACKLOG_OPTS: &[EnumOption] = &[
+    opt("16384", "16384", "16384"),
+    opt("4096", "4096", "4096"),
+    opt("32768", "32768", "32768"),
+    opt("65535", "65535", "65535"),
+];
+const TCP_MAX_SYN_BACKLOG_OPTS: &[EnumOption] = &[
+    opt("8192", "8192", "8192"),
+    opt("4096", "4096", "4096"),
+    opt("16384", "16384", "16384"),
+    opt("32768", "32768", "32768"),
+];
+const INOTIFY_WATCHES_OPTS: &[EnumOption] = &[
+    opt("524288", "524288", "524288"),
+    opt("262144", "262144", "262144"),
+    opt("1048576", "1048576", "1048576"),
+];
+const INOTIFY_INSTANCES_OPTS: &[EnumOption] = &[
+    opt("1024", "1024", "1024"),
+    opt("512", "512", "512"),
+    opt("2048", "2048", "2048"),
+    opt("4096", "4096", "4096"),
+];
+const FILE_MAX_OPTS: &[EnumOption] = &[
+    opt("2097152", "2097152", "2097152"),
+    opt("1048576", "1048576", "1048576"),
+    opt("4194304", "4194304", "4194304"),
+];
+const SWAPPINESS_ZRAM_OPTS: &[EnumOption] = &[
+    opt("100", "100", "100"),
+    opt("150", "150", "150"),
+    opt("180", "180", "180"),
+    opt("60", "60", "60"),
+];
+const SWAPPINESS_DISK_OPTS: &[EnumOption] = &[
+    opt("10", "10", "10"),
+    opt("1", "1", "1"),
+    opt("20", "20", "20"),
+    opt("60", "60", "60"),
+];
+const VFS_CACHE_PRESSURE_OPTS: &[EnumOption] = &[
+    opt("50", "50", "50"),
+    opt("100", "100", "100"),
+    opt("25", "25", "25"),
+];
+const DIRTY_BACKGROUND_RATIO_OPTS: &[EnumOption] = &[
+    opt("5", "5", "5"),
+    opt("3", "3", "3"),
+    opt("10", "10", "10"),
+];
+const DIRTY_RATIO_OPTS: &[EnumOption] = &[
+    opt("15", "15", "15"),
+    opt("10", "10", "10"),
+    opt("20", "20", "20"),
+];
+const JOURNALD_SYSTEM_MAX_USE_OPTS: &[EnumOption] = &[
+    opt("200M", "200M", "200M"),
+    opt("500M", "500M", "500M"),
+    opt("1G", "1G", "1G"),
+    opt("2G", "2G", "2G"),
+    opt("100M", "100M", "100M"),
+];
+const JOURNALD_RUNTIME_MAX_USE_OPTS: &[EnumOption] = &[
+    opt("64M", "64M", "64M"),
+    opt("128M", "128M", "128M"),
+    opt("256M", "256M", "256M"),
+    opt("32M", "32M", "32M"),
+];
+const JOURNALD_MAX_RETENTION_OPTS: &[EnumOption] = &[
+    opt("2week", "2week", "2week"),
+    opt("1month", "1month", "1month"),
+    opt("90d", "90d", "90d"),
+    opt("7d", "7d", "7d"),
+];
+const JOURNALD_RATE_LIMIT_INTERVAL_OPTS: &[EnumOption] = &[
+    opt("30s", "30s", "30s"),
+    opt("10s", "10s", "10s"),
+    opt("60s", "60s", "60s"),
+    opt("0", "0", "0"),
+];
+const JOURNALD_RATE_LIMIT_BURST_OPTS: &[EnumOption] = &[
+    opt("10000", "10000", "10000"),
+    opt("5000", "5000", "5000"),
+    opt("20000", "20000", "20000"),
+    opt("0", "0", "0"),
+];
+const STOP_TIMEOUT_OPTS: &[EnumOption] = &[
+    opt("15s", "15s", "15s"),
+    opt("10s", "10s", "10s"),
+    opt("30s", "30s", "30s"),
+    opt("60s", "60s", "60s"),
+];
+const SYSTEM_NOFILE_OPTS: &[EnumOption] = &[
+    opt("65535", "65535", "65535"),
+    opt("131072", "131072", "131072"),
+    opt("262144", "262144", "262144"),
+    opt("524288", "524288", "524288"),
+    opt("1048576", "1048576", "1048576"),
+];
+const USER_NOFILE_OPTS: &[EnumOption] = &[
+    opt("65535", "65535", "65535"),
+    opt("131072", "131072", "131072"),
+    opt("262144", "262144", "262144"),
+    opt("524288", "524288", "524288"),
+    opt("1048576", "1048576", "1048576"),
+];
+const LIMITS_NOFILE_OPTS: &[EnumOption] = &[
+    opt("65535", "65535", "65535"),
+    opt("131072", "131072", "131072"),
+    opt("262144", "262144", "262144"),
+    opt("524288", "524288", "524288"),
+    opt("1048576", "1048576", "1048576"),
+];
+const SUDO_GROUP_OPTS: &[EnumOption] = &[
+    opt("auto", "auto", "auto"),
+    opt("sudo", "sudo", "sudo"),
+    opt("wheel", "wheel", "wheel"),
+];
+const SSH_PORT_OPTS: &[EnumOption] = &[
+    opt("22", "22", "22"),
+    opt("2222", "2222", "2222"),
+    opt("2200", "2200", "2200"),
+    opt("22022", "22022", "22022"),
+];
+const SSH_MAX_AUTH_TRIES_OPTS: &[EnumOption] = &[
+    opt("3", "3", "3"),
+    opt("4", "4", "4"),
+    opt("5", "5", "5"),
+    opt("6", "6", "6"),
+];
+const SSH_LOGIN_GRACE_TIME_OPTS: &[EnumOption] = &[
+    opt("30", "30", "30"),
+    opt("60", "60", "60"),
+    opt("120", "120", "120"),
+];
+const SSH_CLIENT_ALIVE_INTERVAL_OPTS: &[EnumOption] = &[
+    opt("300", "300", "300"),
+    opt("60", "60", "60"),
+    opt("120", "120", "120"),
+    opt("0", "0", "0"),
+];
+const SSH_CLIENT_ALIVE_COUNT_MAX_OPTS: &[EnumOption] =
+    &[opt("2", "2", "2"), opt("3", "3", "3"), opt("5", "5", "5")];
+const SSH_ROLLBACK_TIMEOUT_OPTS: &[EnumOption] = &[
+    opt("120", "120", "120"),
+    opt("60", "60", "60"),
+    opt("180", "180", "180"),
+    opt("300", "300", "300"),
+];
+const SSH_PENALTY_EXEMPT_OPTS: &[EnumOption] =
+    &[opt("auto", "auto", "auto"), opt("none", "none", "none")];
+const FAIL2BAN_BANTIME_OPTS: &[EnumOption] = &[
+    opt("1h", "1h", "1h"),
+    opt("30m", "30m", "30m"),
+    opt("6h", "6h", "6h"),
+    opt("24h", "24h", "24h"),
+    opt("1w", "1w", "1w"),
+];
+const FAIL2BAN_FINDTIME_OPTS: &[EnumOption] = &[
+    opt("10m", "10m", "10m"),
+    opt("5m", "5m", "5m"),
+    opt("15m", "15m", "15m"),
+    opt("30m", "30m", "30m"),
+    opt("1h", "1h", "1h"),
+];
+const FAIL2BAN_MAXRETRY_OPTS: &[EnumOption] = &[
+    opt("5", "5", "5"),
+    opt("3", "3", "3"),
+    opt("4", "4", "4"),
+    opt("6", "6", "6"),
+    opt("10", "10", "10"),
+];
+const UNATTENDED_REBOOT_TIME_OPTS: &[EnumOption] = &[
+    opt("02:00", "02:00", "02:00"),
+    opt("03:00", "03:00", "03:00"),
+    opt("03:30", "03:30", "03:30"),
+    opt("04:00", "04:00", "04:00"),
+    opt("05:00", "05:00", "05:00"),
+];
+const DOCKER_LOG_MAX_SIZE_OPTS: &[EnumOption] = &[
+    opt("10m", "10m", "10m"),
+    opt("20m", "20m", "20m"),
+    opt("50m", "50m", "50m"),
+    opt("100m", "100m", "100m"),
+];
+const DOCKER_LOG_MAX_FILE_OPTS: &[EnumOption] = &[
+    opt("3", "3", "3"),
+    opt("5", "5", "5"),
+    opt("10", "10", "10"),
+];
+const REGISTRY_MIRROR_OPTS: &[EnumOption] = &[
+    opt("", "[none]", "[none]"),
+    opt(
+        "docker.arvancloud.ir",
+        "docker.arvancloud.ir",
+        "docker.arvancloud.ir",
+    ),
+    opt("focker.ir", "focker.ir", "focker.ir"),
+    opt("mirror.gcr.io", "mirror.gcr.io", "mirror.gcr.io"),
+];
+const COMPOSE_VERSION_OPTS: &[EnumOption] = &[opt("latest", "latest", "latest")];
+const TCP_FASTOPEN_OPTS: &[EnumOption] = &[
+    opt("3", "3", "3"),
+    opt("1", "1", "1"),
+    opt("2", "2", "2"),
+    opt("0", "0", "0"),
+];
+const TCP_TW_REUSE_OPTS: &[EnumOption] = &[opt("1", "1", "1"), opt("0", "0", "0")];
+const RP_FILTER_OPTS: &[EnumOption] = &[opt("2", "2", "2"), opt("1", "1", "1"), opt("0", "0", "0")];
 
 const ONLY_PERSISTENT: &[&str] = &["persistent"];
 const ONLY_ON: &[&str] = &["1", "true", "yes", "on"];
@@ -870,7 +1140,7 @@ pub const METAS: &[SettingMeta] = &[
         "system_identity",
         "Timezone",
         "IANA timezone to configure; empty keeps the current timezone.",
-        TEXT,
+        SettingKind::SelectOrCustom(TIMEZONE_OPTS),
         "Example: UTC or Europe/Berlin",
     ),
     m(
@@ -900,7 +1170,7 @@ pub const METAS: &[SettingMeta] = &[
         "system_identity",
         "Locale",
         "UTF-8 locale to generate and configure; empty skips.",
-        TEXT,
+        SettingKind::SelectOrCustom(LOCALE_OPTS),
         "Example: en_US.UTF-8",
     ),
     m(
@@ -982,7 +1252,7 @@ pub const METAS: &[SettingMeta] = &[
         "memory_zram",
         "Size",
         "MiB number or formula: ram, ram / N, min(ram / N, M).",
-        TEXT,
+        SettingKind::SelectOrCustom(ZRAM_SIZE_OPTS),
         "Default: min(ram / 2, 4096)",
     ),
     m(
@@ -1002,7 +1272,7 @@ pub const METAS: &[SettingMeta] = &[
         "memory_zram",
         "Priority",
         "ZRAM swap priority (1-65535).",
-        TEXT,
+        SettingKind::SelectOrCustom(ZRAM_PRIORITY_OPTS),
         "Numeric port range 1-65535",
     ),
     m(
@@ -1032,7 +1302,7 @@ pub const METAS: &[SettingMeta] = &[
         "memory_swap",
         "Size",
         "Swapfile size in G/M or MiB (minimum 64M).",
-        TEXT,
+        SettingKind::SelectOrCustom(SWAPFILE_SIZE_OPTS),
         "Example: 2G or 512M",
     ),
     m(
@@ -1052,7 +1322,7 @@ pub const METAS: &[SettingMeta] = &[
         "memory_swap",
         "Priority",
         "Swapfile priority (1-65535).",
-        TEXT,
+        SettingKind::SelectOrCustom(SWAPFILE_PRIORITY_OPTS),
         "Default: 10",
     ),
     // tuned
@@ -1103,7 +1373,7 @@ pub const METAS: &[SettingMeta] = &[
         "tuned_network",
         "somaxconn",
         "net.core.somaxconn listen backlog.",
-        TEXT,
+        SettingKind::SelectOrCustom(SOMAXCONN_OPTS),
         "Integer",
     ),
     m(
@@ -1113,7 +1383,7 @@ pub const METAS: &[SettingMeta] = &[
         "tuned_network",
         "netdev_max_backlog",
         "Maximum packets queued per network interface.",
-        TEXT,
+        SettingKind::SelectOrCustom(NETDEV_MAX_BACKLOG_OPTS),
         "Integer",
     ),
     m(
@@ -1123,7 +1393,7 @@ pub const METAS: &[SettingMeta] = &[
         "tuned_network",
         "tcp_max_syn_backlog",
         "SYN queue length for connections waiting for ACK.",
-        TEXT,
+        SettingKind::SelectOrCustom(TCP_MAX_SYN_BACKLOG_OPTS),
         "Integer",
     ),
     m(
@@ -1133,7 +1403,7 @@ pub const METAS: &[SettingMeta] = &[
         "tuned_network",
         "tcp_fastopen",
         "TCP Fast Open client/server modes.",
-        TEXT,
+        SettingKind::Enum(TCP_FASTOPEN_OPTS),
         "0-3",
     ),
     m(
@@ -1143,7 +1413,7 @@ pub const METAS: &[SettingMeta] = &[
         "tuned_network",
         "tcp_tw_reuse",
         "Reuse TIME_WAIT sockets for new connections.",
-        TEXT,
+        SettingKind::Enum(TCP_TW_REUSE_OPTS),
         "0 or 1",
     ),
     m(
@@ -1153,7 +1423,7 @@ pub const METAS: &[SettingMeta] = &[
         "tuned_network",
         "rp_filter",
         "Reverse-path filter mode (loose mode keeps routing working).",
-        TEXT,
+        SettingKind::Enum(RP_FILTER_OPTS),
         "0 | 1 | 2",
     ),
     m(
@@ -1163,7 +1433,7 @@ pub const METAS: &[SettingMeta] = &[
         "tuned_limits",
         "inotify watches",
         "fs.inotify.max_user_watches.",
-        TEXT,
+        SettingKind::SelectOrCustom(INOTIFY_WATCHES_OPTS),
         "Integer",
     ),
     m(
@@ -1173,7 +1443,7 @@ pub const METAS: &[SettingMeta] = &[
         "tuned_limits",
         "inotify instances",
         "fs.inotify.max_user_instances.",
-        TEXT,
+        SettingKind::SelectOrCustom(INOTIFY_INSTANCES_OPTS),
         "Integer",
     ),
     m(
@@ -1183,7 +1453,7 @@ pub const METAS: &[SettingMeta] = &[
         "tuned_limits",
         "file-max",
         "fs.file-max global open-file ceiling.",
-        TEXT,
+        SettingKind::SelectOrCustom(FILE_MAX_OPTS),
         "Integer",
     ),
     m(
@@ -1193,7 +1463,7 @@ pub const METAS: &[SettingMeta] = &[
         "tuned_limits",
         "swappiness (ZRAM)",
         "vm.swappiness when only ZRAM swap is used.",
-        TEXT,
+        SettingKind::SelectOrCustom(SWAPPINESS_ZRAM_OPTS),
         "0-200",
     ),
     m(
@@ -1203,7 +1473,7 @@ pub const METAS: &[SettingMeta] = &[
         "tuned_limits",
         "swappiness (disk)",
         "vm.swappiness when disk swap exists or ZRAM is off.",
-        TEXT,
+        SettingKind::SelectOrCustom(SWAPPINESS_DISK_OPTS),
         "0-200",
     ),
     m(
@@ -1213,7 +1483,7 @@ pub const METAS: &[SettingMeta] = &[
         "tuned_limits",
         "vfs_cache_pressure",
         "Tendency to reclaim dentry and inode caches.",
-        TEXT,
+        SettingKind::SelectOrCustom(VFS_CACHE_PRESSURE_OPTS),
         "Integer",
     ),
     m(
@@ -1223,7 +1493,7 @@ pub const METAS: &[SettingMeta] = &[
         "tuned_limits",
         "dirty_background_ratio",
         "Background dirty page flush threshold percentage.",
-        TEXT,
+        SettingKind::SelectOrCustom(DIRTY_BACKGROUND_RATIO_OPTS),
         "Integer",
     ),
     m(
@@ -1233,7 +1503,7 @@ pub const METAS: &[SettingMeta] = &[
         "tuned_limits",
         "dirty_ratio",
         "Maximum dirty page ratio before blocking writes.",
-        TEXT,
+        SettingKind::SelectOrCustom(DIRTY_RATIO_OPTS),
         "Integer",
     ),
     // systemd
@@ -1264,7 +1534,7 @@ pub const METAS: &[SettingMeta] = &[
         "systemd_journald",
         "SystemMaxUse",
         "Maximum disk space for persistent journal files.",
-        TEXT,
+        SettingKind::SelectOrCustom(JOURNALD_SYSTEM_MAX_USE_OPTS),
         "Example: 500M or 2G",
     ),
     m(
@@ -1274,7 +1544,7 @@ pub const METAS: &[SettingMeta] = &[
         "systemd_journald",
         "RuntimeMaxUse",
         "Maximum memory for the runtime journal.",
-        TEXT,
+        SettingKind::SelectOrCustom(JOURNALD_RUNTIME_MAX_USE_OPTS),
         "Example: 64M",
     ),
     m(
@@ -1284,7 +1554,7 @@ pub const METAS: &[SettingMeta] = &[
         "systemd_journald",
         "MaxRetentionSec",
         "Maximum log retention period.",
-        TEXT,
+        SettingKind::SelectOrCustom(JOURNALD_MAX_RETENTION_OPTS),
         "Example: 1month or 90d",
     ),
     m(
@@ -1304,7 +1574,7 @@ pub const METAS: &[SettingMeta] = &[
         "systemd_journald",
         "RateLimitIntervalSec",
         "Window for journal message rate limiting.",
-        TEXT,
+        SettingKind::SelectOrCustom(JOURNALD_RATE_LIMIT_INTERVAL_OPTS),
         "Example: 30s",
     ),
     m(
@@ -1314,7 +1584,7 @@ pub const METAS: &[SettingMeta] = &[
         "systemd_journald",
         "RateLimitBurst",
         "Burst messages allowed per rate-limit interval.",
-        TEXT,
+        SettingKind::SelectOrCustom(JOURNALD_RATE_LIMIT_BURST_OPTS),
         "Integer",
     ),
     m(
@@ -1324,7 +1594,7 @@ pub const METAS: &[SettingMeta] = &[
         "systemd_manager",
         "DefaultTimeoutStopSec",
         "Default timeout for stopping services.",
-        TEXT,
+        SettingKind::SelectOrCustom(STOP_TIMEOUT_OPTS),
         "Example: 15s",
     ),
     m(
@@ -1334,7 +1604,7 @@ pub const METAS: &[SettingMeta] = &[
         "systemd_limits",
         "System nofile",
         "DefaultLimitNOFILE in system.conf.d.",
-        TEXT,
+        SettingKind::SelectOrCustom(SYSTEM_NOFILE_OPTS),
         "Integer",
     ),
     m(
@@ -1344,7 +1614,7 @@ pub const METAS: &[SettingMeta] = &[
         "systemd_limits",
         "User nofile",
         "DefaultLimitNOFILE in user.conf.d.",
-        TEXT,
+        SettingKind::SelectOrCustom(USER_NOFILE_OPTS),
         "Integer",
     ),
     m(
@@ -1354,7 +1624,7 @@ pub const METAS: &[SettingMeta] = &[
         "systemd_limits",
         "Limits nofile",
         "nofile soft/hard limit in /etc/security/limits.d.",
-        TEXT,
+        SettingKind::SelectOrCustom(LIMITS_NOFILE_OPTS),
         "Integer",
     ),
     // ssh
@@ -1385,7 +1655,7 @@ pub const METAS: &[SettingMeta] = &[
         "ssh_admin",
         "Sudo group",
         "Sudo group name or auto (sudo/wheel).",
-        TEXT,
+        SettingKind::SelectOrCustom(SUDO_GROUP_OPTS),
         "auto or group name",
     ),
     m(
@@ -1465,7 +1735,7 @@ pub const METAS: &[SettingMeta] = &[
         "ssh_harden",
         "Port",
         "SSH listening port (service, socket, SELinux, firewall).",
-        TEXT,
+        SettingKind::SelectOrCustom(SSH_PORT_OPTS),
         "1-65535",
     ),
     m(
@@ -1525,7 +1795,7 @@ pub const METAS: &[SettingMeta] = &[
         "ssh_harden",
         "Max auth tries",
         "Maximum authentication attempts per connection.",
-        TEXT,
+        SettingKind::SelectOrCustom(SSH_MAX_AUTH_TRIES_OPTS),
         "Integer",
     ),
     m(
@@ -1535,7 +1805,7 @@ pub const METAS: &[SettingMeta] = &[
         "ssh_harden",
         "Login grace time",
         "Seconds allowed for successful authentication.",
-        TEXT,
+        SettingKind::SelectOrCustom(SSH_LOGIN_GRACE_TIME_OPTS),
         "Seconds",
     ),
     m(
@@ -1545,7 +1815,7 @@ pub const METAS: &[SettingMeta] = &[
         "ssh_harden",
         "Client alive interval",
         "Seconds between keepalive messages.",
-        TEXT,
+        SettingKind::SelectOrCustom(SSH_CLIENT_ALIVE_INTERVAL_OPTS),
         "Seconds",
     ),
     m(
@@ -1555,7 +1825,7 @@ pub const METAS: &[SettingMeta] = &[
         "ssh_harden",
         "Client alive count",
         "Keepalive messages before disconnect.",
-        TEXT,
+        SettingKind::SelectOrCustom(SSH_CLIENT_ALIVE_COUNT_MAX_OPTS),
         "Integer",
     ),
     m(
@@ -1585,7 +1855,7 @@ pub const METAS: &[SettingMeta] = &[
         "ssh_rollback",
         "Timeout (s)",
         "Seconds before an unverified SSH change is rolled back.",
-        TEXT,
+        SettingKind::SelectOrCustom(SSH_ROLLBACK_TIMEOUT_OPTS),
         "10-3600 (default 120)",
     ),
     m(
@@ -1595,7 +1865,7 @@ pub const METAS: &[SettingMeta] = &[
         "ssh_rollback",
         "Penalty exempt list",
         "PerSourcePenaltyExemptList: auto, none, or IP/CIDR list (OpenSSH 9.9+ only).",
-        TEXT,
+        SettingKind::SelectOrCustom(SSH_PENALTY_EXEMPT_OPTS),
         "auto | none | 203.0.113.5,10.0.0.0/8",
     ),
     m(
@@ -1676,7 +1946,7 @@ pub const METAS: &[SettingMeta] = &[
         "security_fail2ban",
         "Ban time",
         "Initial ban duration (increment enabled).",
-        TEXT,
+        SettingKind::SelectOrCustom(FAIL2BAN_BANTIME_OPTS),
         "Example: 1h or 3600",
     ),
     m(
@@ -1686,7 +1956,7 @@ pub const METAS: &[SettingMeta] = &[
         "security_fail2ban",
         "Find time",
         "Window used to count failed login attempts.",
-        TEXT,
+        SettingKind::SelectOrCustom(FAIL2BAN_FINDTIME_OPTS),
         "Example: 10m",
     ),
     m(
@@ -1696,7 +1966,7 @@ pub const METAS: &[SettingMeta] = &[
         "security_fail2ban",
         "Max retry",
         "Failed attempts before an IP is banned.",
-        TEXT,
+        SettingKind::SelectOrCustom(FAIL2BAN_MAXRETRY_OPTS),
         "Integer",
     ),
     m(
@@ -1746,7 +2016,7 @@ pub const METAS: &[SettingMeta] = &[
         "security_updates",
         "Reboot time",
         "Time of day for automatic reboot (HH:MM).",
-        TEXT,
+        SettingKind::SelectOrCustom(UNATTENDED_REBOOT_TIME_OPTS),
         "HH:MM, default 02:00",
     ),
     m(
@@ -1797,7 +2067,7 @@ pub const METAS: &[SettingMeta] = &[
         "containers_docker",
         "Log max size",
         "daemon.json log-opts.max-size.",
-        TEXT,
+        SettingKind::SelectOrCustom(DOCKER_LOG_MAX_SIZE_OPTS),
         "Example: 10m",
     ),
     m(
@@ -1807,7 +2077,7 @@ pub const METAS: &[SettingMeta] = &[
         "containers_docker",
         "Log max files",
         "daemon.json log-opts.max-file.",
-        TEXT,
+        SettingKind::SelectOrCustom(DOCKER_LOG_MAX_FILE_OPTS),
         "Integer",
     ),
     m(
@@ -1857,7 +2127,7 @@ pub const METAS: &[SettingMeta] = &[
         "containers_podman",
         "Compose version",
         "Latest or pinned vX.Y.Z official Compose version.",
-        TEXT,
+        SettingKind::SelectOrCustom(COMPOSE_VERSION_OPTS),
         "latest or vX.Y.Z",
     ),
     m(
@@ -1897,7 +2167,7 @@ pub const METAS: &[SettingMeta] = &[
         "containers_main",
         "Registry mirror",
         "Optional Docker Hub mirror host or URL.",
-        TEXT,
+        SettingKind::SelectOrCustom(REGISTRY_MIRROR_OPTS),
         "docker.arvancloud.ir or https://mirror.example.com",
     ),
     m(
@@ -1986,8 +2256,9 @@ pub fn reset_module(settings: &mut Settings, module: &str) -> usize {
 }
 
 pub fn cycle_enum(settings: &mut Settings, meta: &SettingMeta, forward: bool) -> bool {
-    let SettingKind::Enum(options) = meta.kind else {
-        return false;
+    let options = match meta.kind {
+        SettingKind::Enum(options) | SettingKind::SelectOrCustom(options) => options,
+        _ => return false,
     };
     if options.is_empty() {
         return false;
@@ -2031,6 +2302,13 @@ pub fn formatted_value(settings: &Settings, meta: &SettingMeta) -> String {
             }
         }
         SettingKind::Enum(_) => raw.to_string(),
+        SettingKind::SelectOrCustom(_) => {
+            if raw.is_empty() {
+                "(empty)".into()
+            } else {
+                raw.replace(['\r', '\n'], " ↵ ")
+            }
+        }
         SettingKind::Text | SettingKind::MultilineText => {
             if raw.is_empty() {
                 "(empty)".into()

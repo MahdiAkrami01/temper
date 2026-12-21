@@ -1896,15 +1896,15 @@ mod tests {
         assert!(text.contains("[r] Refresh"), "{text}");
         assert!(!text.contains('…'), "{text}");
 
-        // Firewall `D` opens the policy input, prefilled deny.
+        // Firewall `D` opens the policy picker, defaulting to deny.
         app.switch_section(app::Section::Firewall);
         app.handle_key(KeyEvent::new(KeyCode::Char('D'), KeyModifiers::NONE));
         match &app.overlay {
-            Some(app::Overlay::Input(modal)) => {
-                assert_eq!(modal.key, "fw-policy");
-                assert_eq!(modal.input.value(), "deny");
+            Some(app::Overlay::Choice(modal)) => {
+                assert_eq!(modal.target_key, "fw-policy");
+                assert_eq!(modal.selected, 0);
             }
-            other => panic!("expected fw-policy input, got {other:?}"),
+            other => panic!("expected fw-policy choice, got {other:?}"),
         }
         app.overlay = None;
     }
