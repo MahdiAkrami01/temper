@@ -64,6 +64,8 @@ pub struct ModuleRow {
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct LimitsSnapshot {
     pub tuned: String,
+    /// `/proc/sys/net/ipv4/tcp_congestion_control` is `bbr`.
+    pub bbr_active: bool,
     pub osrelease: String,
     pub cmdline: String,
     pub limits: Vec<(String, String)>,
@@ -379,6 +381,9 @@ pub fn collect_limits() -> LimitsSnapshot {
     }
     LimitsSnapshot {
         tuned: tuned_profile(),
+        bbr_active: fs::read_to_string("/proc/sys/net/ipv4/tcp_congestion_control")
+            .map(|t| t.trim().eq_ignore_ascii_case("bbr"))
+            .unwrap_or(false),
         osrelease: fs::read_to_string("/proc/sys/kernel/osrelease")
             .map(|s| s.trim().to_string())
             .unwrap_or_default(),

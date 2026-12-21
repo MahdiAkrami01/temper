@@ -101,6 +101,7 @@ pub enum HitAction {
     ContainerRow(usize),
     ImageRow(usize),
     Fail2banJailRow(usize),
+    Fail2banConfigRow(usize),
     Fail2banIpRow(usize),
     TimerRow(usize),
     SshFieldRow(usize),

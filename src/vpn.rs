@@ -272,6 +272,10 @@ pub struct VpnSnapshot {
     /// Cached `wg` presence so render never shells out.
     pub wg_installed: bool,
     pub wg: Vec<WgInterface>,
+    /// `/etc/wireguard/*.conf` (stopped interfaces included).
+    pub configs: Vec<WgInterfaceConfig>,
+    /// `wg-quick@<iface>` boot state.
+    pub boot_enabled: BTreeMap<String, bool>,
     pub tunnels: Vec<TunnelIface>,
     pub services: Vec<VpnService>,
     pub collected: String,
@@ -292,9 +296,34 @@ pub fn collect_snapshot() -> VpnSnapshot {
         "systemctl",
         &["list-units", "--no-legend", "--no-pager", "--all"],
     ));
+    let mut configs = Vec::new();
+    let mut boot_enabled = BTreeMap::new();
+    if let Ok(rd) = fs::read_dir("/etc/wireguard") {
+        let mut files: Vec<std::path::PathBuf> = rd.flatten().map(|e| e.path()).collect();
+        files.sort();
+        for file in files {
+            if file.extension().and_then(|e| e.to_str()) != Some("conf") {
+                continue;
+            }
+            let Some(name) = file.file_stem().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            if let Ok(text) = fs::read_to_string(&file) {
+                configs.push(parse_wg_config(name, &text));
+            }
+            let enabled = Command::new("systemctl")
+                .args(["is-enabled", &format!("wg-quick@{}", name)])
+                .output()
+                .map(|o| o.status.success())
+                .unwrap_or(false);
+            boot_enabled.insert(name.to_string(), enabled);
+        }
+    }
     VpnSnapshot {
         wg_installed: crate::sys::cmd::have("wg"),
         wg,
+        configs,
+        boot_enabled,
         tunnels: collect_tunnels(),
         services,
         collected: chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string(),
@@ -701,5 +730,262 @@ mod tests {
         assert_eq!(rows.len(), 2);
         assert_eq!(rows[0].unit, "tailscaled.service");
         assert_eq!(rows[1].unit, "wg-quick@wg0.service");
+    }
+}
+
+/// One `/etc/wireguard/<name>.conf` interface. Secret keys are only ever
+/// rendered back into a 0600 file, never logged.
+#[derive(Clone, Default, PartialEq, Eq)]
+pub struct WgInterfaceConfig {
+    pub name: String,
+    pub address: String,
+    pub listen_port: String,
+    pub private_key: String,
+    pub public_key: String,
+    pub dns: String,
+    pub mtu: String,
+    pub table: String,
+    pub pre_up: String,
+    pub post_up: String,
+    pub pre_down: String,
+    pub post_down: String,
+    pub save_config: bool,
+    pub peers: Vec<WgPeerConfig>,
+    /// Comment lines kept verbatim so a rewrite does not drop operator notes.
+    pub comments: Vec<String>,
+}
+
+#[derive(Clone, Default, PartialEq, Eq)]
+pub struct WgPeerConfig {
+    pub name: String,
+    pub public_key: String,
+    pub preshared_key: String,
+    pub allowed_ips: String,
+    pub endpoint: String,
+    pub persistent_keepalive: String,
+}
+
+impl std::fmt::Debug for WgInterfaceConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("WgInterfaceConfig")
+            .field("name", &self.name)
+            .field("address", &self.address)
+            .field("listen_port", &self.listen_port)
+            .field(
+                "private_key",
+                &if self.private_key.is_empty() {
+                    ""
+                } else {
+                    "<redacted>"
+                },
+            )
+            .field("public_key", &self.public_key)
+            .field("peers", &self.peers.len())
+            .finish_non_exhaustive()
+    }
+}
+
+impl std::fmt::Debug for WgPeerConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("WgPeerConfig")
+            .field("name", &self.name)
+            .field("public_key", &self.public_key)
+            .field(
+                "preshared_key",
+                &if self.preshared_key.is_empty() {
+                    ""
+                } else {
+                    "<redacted>"
+                },
+            )
+            .field("allowed_ips", &self.allowed_ips)
+            .field("endpoint", &self.endpoint)
+            .finish()
+    }
+}
+
+fn wg_kv(line: &str) -> Option<(&str, &str)> {
+    let (key, value) = line.split_once('=')?;
+    Some((key.trim(), value.trim()))
+}
+
+/// Parse a `wg-quick` interface file. Comments are collected, `# Name = x`
+/// right above a `[Peer]` names it.
+pub fn parse_wg_config(name: &str, text: &str) -> WgInterfaceConfig {
+    let mut cfg = WgInterfaceConfig {
+        name: name.to_string(),
+        ..Default::default()
+    };
+    let mut in_peer = false;
+    let mut pending_name = String::new();
+    for raw in text.lines() {
+        let line = raw.trim();
+        if line.is_empty() {
+            continue;
+        }
+        if let Some(comment) = line.strip_prefix('#') {
+            let comment = comment.trim();
+            if let Some(rest) = comment.strip_prefix("Name") {
+                let name = rest
+                    .trim()
+                    .trim_start_matches([':', '='])
+                    .trim()
+                    .to_string();
+                if in_peer {
+                    if let Some(peer) = cfg.peers.last_mut() {
+                        peer.name = name;
+                    }
+                } else {
+                    pending_name = name;
+                }
+            } else if !in_peer {
+                cfg.comments.push(format!("# {}", comment));
+            }
+            continue;
+        }
+        match line.to_ascii_lowercase().as_str() {
+            "[interface]" => {
+                in_peer = false;
+                continue;
+            }
+            "[peer]" => {
+                in_peer = true;
+                cfg.peers.push(WgPeerConfig {
+                    name: std::mem::take(&mut pending_name),
+                    ..Default::default()
+                });
+                continue;
+            }
+            _ => {}
+        }
+        let Some((key, value)) = wg_kv(line) else {
+            continue;
+        };
+        let key = key.to_ascii_lowercase();
+        if in_peer {
+            let Some(peer) = cfg.peers.last_mut() else {
+                continue;
+            };
+            match key.as_str() {
+                "publickey" => peer.public_key = value.to_string(),
+                "presharedkey" => peer.preshared_key = value.to_string(),
+                "allowedips" => peer.allowed_ips = value.to_string(),
+                "endpoint" => peer.endpoint = value.to_string(),
+                "persistentkeepalive" => peer.persistent_keepalive = value.to_string(),
+                _ => {}
+            }
+        } else {
+            match key.as_str() {
+                "address" => cfg.address = value.to_string(),
+                "listenport" => cfg.listen_port = value.to_string(),
+                "privatekey" => cfg.private_key = value.to_string(),
+                "publickey" => cfg.public_key = value.to_string(),
+                "dns" => cfg.dns = value.to_string(),
+                "mtu" => cfg.mtu = value.to_string(),
+                "table" => cfg.table = value.to_string(),
+                "preup" => cfg.pre_up = value.to_string(),
+                "postup" => cfg.post_up = value.to_string(),
+                "predown" => cfg.pre_down = value.to_string(),
+                "postdown" => cfg.post_down = value.to_string(),
+                "saveconfig" => cfg.save_config = value.eq_ignore_ascii_case("true"),
+                _ => {}
+            }
+        }
+    }
+    cfg
+}
+
+/// Serialize back to a `wg-quick` file (`0600` when written).
+pub fn render_wg_config(cfg: &WgInterfaceConfig) -> String {
+    let mut out = String::new();
+    for comment in &cfg.comments {
+        out.push_str(comment);
+        out.push('\n');
+    }
+    out.push_str("[Interface]\n");
+    fn push_field(out: &mut String, key: &str, value: &str) {
+        if !value.is_empty() {
+            out.push_str(&format!("{} = {}\n", key, value));
+        }
+    }
+    push_field(&mut out, "Address", &cfg.address);
+    push_field(&mut out, "ListenPort", &cfg.listen_port);
+    push_field(&mut out, "PrivateKey", &cfg.private_key);
+    push_field(&mut out, "DNS", &cfg.dns);
+    push_field(&mut out, "MTU", &cfg.mtu);
+    push_field(&mut out, "Table", &cfg.table);
+    push_field(&mut out, "PreUp", &cfg.pre_up);
+    push_field(&mut out, "PostUp", &cfg.post_up);
+    push_field(&mut out, "PreDown", &cfg.pre_down);
+    push_field(&mut out, "PostDown", &cfg.post_down);
+    if cfg.save_config {
+        out.push_str("SaveConfig = true\n");
+    }
+    for peer in &cfg.peers {
+        out.push_str("\n[Peer]\n");
+        if !peer.name.is_empty() {
+            out.push_str(&format!("# Name = {}\n", peer.name));
+        }
+        push_field(&mut out, "PublicKey", &peer.public_key);
+        push_field(&mut out, "PresharedKey", &peer.preshared_key);
+        push_field(&mut out, "AllowedIPs", &peer.allowed_ips);
+        push_field(&mut out, "Endpoint", &peer.endpoint);
+        push_field(&mut out, "PersistentKeepalive", &peer.persistent_keepalive);
+    }
+    out
+}
+
+#[cfg(test)]
+mod wg_config_tests {
+    use super::*;
+
+    #[test]
+    fn wg_config_round_trips_hooks_comments_and_psk() {
+        let text = "\
+# managed by hand
+[Interface]
+Address = 10.8.0.1/24, fd00::1/64
+ListenPort = 51820
+PrivateKey = server-private==
+PostUp = iptables -A FORWARD -i %i -j ACCEPT
+PostDown = iptables -D FORWARD -i %i -j ACCEPT
+
+[Peer]
+# Name = laptop
+PublicKey = peer-public==
+PresharedKey = shared-psk==
+AllowedIPs = 10.8.0.2/32
+Endpoint = vpn.example.com:51820
+PersistentKeepalive = 25
+";
+        let cfg = parse_wg_config("wg0", text);
+        assert_eq!(cfg.name, "wg0");
+        assert!(cfg.address.contains("10.8.0.1/24"));
+        assert_eq!(cfg.listen_port, "51820");
+        assert!(cfg.post_up.contains("iptables"));
+        assert_eq!(cfg.peers.len(), 1);
+        assert_eq!(cfg.peers[0].name, "laptop");
+        assert_eq!(cfg.peers[0].preshared_key, "shared-psk==");
+        let rendered = render_wg_config(&cfg);
+        assert!(rendered.contains("# managed by hand"), "{rendered}");
+        assert!(
+            rendered.contains("PresharedKey = shared-psk=="),
+            "{rendered}"
+        );
+        assert!(rendered.contains("PostDown = iptables"), "{rendered}");
+        let reparsed = parse_wg_config("wg0", &rendered);
+        assert_eq!(reparsed, cfg);
+    }
+
+    #[test]
+    fn wg_config_debug_redacts_secrets() {
+        let cfg = parse_wg_config(
+            "wg0",
+            "[Interface]\nPrivateKey = super-secret\n[Peer]\nPresharedKey = psk-secret\n",
+        );
+        let debug = format!("{:?} {:?}", cfg, cfg.peers[0]);
+        assert!(!debug.contains("super-secret"), "{debug}");
+        assert!(!debug.contains("psk-secret"), "{debug}");
+        assert!(debug.contains("<redacted>"), "{debug}");
     }
 }

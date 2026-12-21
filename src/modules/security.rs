@@ -281,13 +281,16 @@ fn firewall_configure_docker_protection(ctx: &mut Ctx) -> Result<()> {
     if !is_truthy(&ctx.settings.firewall_docker_protect) {
         return Ok(());
     }
-    if !ctx
-        .settings
-        .container_runtime
-        .eq_ignore_ascii_case("docker")
-    {
+    let docker_present = crate::sys::cmd::have("docker")
+        || Path::new("/etc/systemd/system/docker.service").exists()
+        || Path::new("/usr/lib/systemd/system/docker.service").exists()
+        || ctx
+            .settings
+            .container_runtime
+            .eq_ignore_ascii_case("docker");
+    if !docker_present {
         ctx.log
-            .info("Docker runtime not selected; skipping DOCKER-USER protection");
+            .info("Docker not detected; skipping DOCKER-USER protection");
         return Ok(());
     }
     let script = "/usr/local/sbin/temper-docker-firewall.sh";
@@ -799,7 +802,27 @@ pub fn summary(settings: &Settings, ssh_port_effective: &str, os_family: &str) -
 }
 
 pub fn run(ctx: &mut Ctx) -> Result<()> {
-    if valid_port(&ctx.settings.ssh_port) {
+    let ssh_selected = {
+        let raw = ctx.settings.modules.trim();
+        raw.is_empty()
+            || raw.eq_ignore_ascii_case("all")
+            || raw
+                .split([',', ' '])
+                .any(|m| m.trim().eq_ignore_ascii_case("ssh"))
+    };
+    if ssh_selected && valid_port(&ctx.settings.ssh_port) {
+        ctx.ssh_port_effective = ctx.settings.ssh_port.clone();
+    } else if let Some(live) = crate::sshcfg::collect_ssh_config("")
+        .config
+        .get(0)
+        .parse::<u16>()
+        .ok()
+        .filter(|p| valid_port(&p.to_string()))
+    {
+        // The ssh module is not selected: protect the port sshd actually
+        // listens on, never a stale default.
+        ctx.ssh_port_effective = live.to_string();
+    } else if valid_port(&ctx.settings.ssh_port) {
         ctx.ssh_port_effective = ctx.settings.ssh_port.clone();
     }
     let mut rc = false;

@@ -40,7 +40,7 @@ fn module_row_spans(app: &App, module: &'static str) -> Vec<Span<'static>> {
     let info = meta::module_info(module);
     let idx = MODULE_ORDER.iter().position(|m| *m == module).unwrap_or(0);
     let selected = app.selected.get(idx).copied().unwrap_or(false);
-    let modified = meta::module_modified_count(&app.settings, module);
+    let modified = meta::module_modified_count(&app.settings, &app.applied_settings, module);
     let check = if selected {
         g.box_checked()
     } else {
@@ -60,6 +60,9 @@ fn module_row_spans(app: &App, module: &'static str) -> Vec<Span<'static>> {
             },
         ),
     ];
+    if app.applied_modules[idx] {
+        spans.push(Span::styled("✓ ".to_string(), fg(theme::OK)));
+    }
     if modified > 0 {
         spans.push(Span::styled(
             format!("{}{}", g.modified_dot(), modified),

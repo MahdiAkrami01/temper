@@ -531,7 +531,7 @@ fn render_swaps(frame: &mut Frame, area: Rect, app: &mut App) {
         app.storage.swap_scroll = start;
     }
     if msg_h > 0 {
-        frame.render_widget(Paragraph::new(msg_lines).style(theme::base()), chunks[1]);
+        frame.render_widget(Paragraph::new(msg_lines).style(theme::base()), chunks[2]);
     }
     frame.render_widget(
         Paragraph::new(table_divider(width)).style(theme::base()),

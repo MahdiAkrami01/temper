@@ -360,14 +360,16 @@ fn render_config(frame: &mut Frame, area: Rect, app: &mut App) {
         .fail2ban
         .config_selected
         .min(rows.len().saturating_sub(1));
-    let build = |width: usize| -> Vec<Line<'static>> {
+    let build = |width: usize| -> (Vec<Line<'static>>, Vec<(usize, usize)>) {
         let mut lines: Vec<Line<'static>> = Vec::new();
+        let mut row_positions: Vec<(usize, usize)> = Vec::new();
         lines.push(Line::from(Span::styled(
             "Managed [DEFAULT] keys (same as Setup > fail2ban):",
             theme::muted(),
         )));
         lines.push(Line::from(""));
         for (idx, (label, value)) in rows.iter().enumerate() {
+            row_positions.push((idx, lines.len()));
             let display = if value.trim().is_empty() {
                 "(unset)".to_string()
             } else {
@@ -397,13 +399,13 @@ fn render_config(frame: &mut Frame, area: Rect, app: &mut App) {
             "The [sshd] jail and any unmanaged keys are preserved on apply.",
             theme::dim(),
         )));
-        lines
+        (lines, row_positions)
     };
     let view_h = body.height as usize;
-    let mut lines = build(width);
+    let (mut lines, mut row_positions) = build(width);
     let (mut content_rect, mut track) = split_scrollbar(body, lines.len(), view_h);
     if track.is_some() && content_rect.width > 0 {
-        lines = build(content_rect.width as usize);
+        (lines, row_positions) = build(content_rect.width as usize);
         (content_rect, track) = split_scrollbar(body, lines.len(), view_h);
     }
     let max_scroll = lines.len().saturating_sub(view_h);
@@ -413,6 +415,19 @@ fn render_config(frame: &mut Frame, area: Rect, app: &mut App) {
     let total = lines.len();
     let offset = app.fail2ban.detail_scroll.min(max_scroll);
     app.fail2ban.detail_scroll = offset;
+    for (idx, row) in row_positions.drain(..) {
+        if row >= offset && row < offset + view_h {
+            app.hitmap.add(
+                Rect::new(
+                    content_rect.x,
+                    content_rect.y + (row - offset) as u16,
+                    content_rect.width,
+                    1,
+                ),
+                HitAction::Fail2banConfigRow(idx),
+            );
+        }
+    }
     let visible: Vec<Line> = lines.into_iter().skip(offset).take(view_h).collect();
     frame.render_widget(Paragraph::new(visible).style(theme::base()), content_rect);
     if let Some(track) = track {
@@ -432,7 +447,7 @@ fn render_config(frame: &mut Frame, area: Rect, app: &mut App) {
         &[
             ("[Enter] Edit", "Enter"),
             ("[a] Apply & Reload", "a"),
-            ("[i] Ignore SSH IP", "i"),
+            ("[g] Ignore SSH IP", "g"),
             ("[r] Reload", "r"),
         ],
     );

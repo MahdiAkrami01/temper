@@ -399,21 +399,26 @@ fn write_podman(ctx: &mut Ctx) -> Result<()> {
 }
 
 fn configure_containers(ctx: &mut Ctx) -> Result<()> {
-    match ctx.settings.container_runtime.to_ascii_lowercase().as_str() {
-        "docker" => write_docker(ctx),
-        "podman" => write_podman(ctx),
-        _ => {
-            ctx.log.info(&format!(
-                "Container runtime is '{}'; skipping container proxy configuration",
-                if ctx.settings.container_runtime.is_empty() {
-                    "none"
-                } else {
-                    &ctx.settings.container_runtime
-                }
-            ));
-            Ok(())
-        }
+    // Configure every runtime actually installed: the proxy module must not
+    // depend on the containers module being selected or on one runtime name.
+    let docker = crate::sys::cmd::have("docker")
+        || Path::new("/etc/systemd/system/docker.service").exists()
+        || Path::new("/usr/lib/systemd/system/docker.service").exists();
+    let podman = crate::sys::cmd::have("podman");
+    let mut configured = false;
+    if docker {
+        write_docker(ctx)?;
+        configured = true;
     }
+    if podman {
+        write_podman(ctx)?;
+        configured = true;
+    }
+    if !configured {
+        ctx.log
+            .info("No container runtime detected; skipping container proxy configuration");
+    }
+    Ok(())
 }
 
 pub fn proxychains_conf_path(settings: &Settings, os_family: &str) -> String {

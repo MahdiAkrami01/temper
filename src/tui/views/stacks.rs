@@ -38,7 +38,18 @@ fn render_list(frame: &mut Frame, area: Rect, app: &mut App) {
     frame.render_widget(block, area);
     if app.stacks.stacks.is_empty() {
         app.hitmap.add_scroll(inner, ScrollArea::StacksList);
-        let line = if app.stacks.rx.is_some() {
+        let no_runtime = app
+            .containers
+            .runtime
+            .as_ref()
+            .map(|r| !r.docker.installed && !r.podman.installed)
+            .unwrap_or(false);
+        let line = if no_runtime {
+            Line::from(Span::styled(
+                "No container runtime installed. Press [I] to install Podman or [D] for Docker.",
+                theme::warn(),
+            ))
+        } else if app.stacks.rx.is_some() {
             loading_line(app, "Discovering compose stacks")
         } else {
             Line::from(Span::styled("No compose stacks found.", theme::muted()))

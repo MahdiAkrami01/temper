@@ -67,6 +67,7 @@ pub fn render(frame: &mut Frame, area: Rect, app: &mut App) {
             "Installed (running different binary)".to_string(),
             theme::warn(),
         ),
+        InstallStatus::RestartPending => ("Installed (restart required)".to_string(), theme::ok()),
     };
     let logs_path = if app.dry_run {
         "${TMPDIR}/temper.<...>/temper-dry-run.log".to_string()
@@ -91,10 +92,19 @@ pub fn render(frame: &mut Frame, area: Rect, app: &mut App) {
                 current_exe, INSTALL_PATH
             )),
             InstallStatus::Installed => None,
+            InstallStatus::RestartPending => Some(
+                "✓ temper was updated on disk — restart temper to run the new version."
+                    .to_string(),
+            ),
         };
         if let Some(banner) = banner {
+            let style = if install_status == InstallStatus::RestartPending {
+                theme::ok()
+            } else {
+                theme::warn()
+            };
             for part in wrap_text(&banner, width.max(1)) {
-                lines.push(Line::from(Span::styled(part, theme::warn())));
+                lines.push(Line::from(Span::styled(part, style)));
             }
             lines.push(Line::from(""));
         }
@@ -169,7 +179,7 @@ pub fn render(frame: &mut Frame, area: Rect, app: &mut App) {
     let install_label = match install_status {
         InstallStatus::NotInstalled => Some("[I] Install".to_string()),
         InstallStatus::InstalledDifferent => Some("[I] Reinstall".to_string()),
-        InstallStatus::Installed => None,
+        InstallStatus::Installed | InstallStatus::RestartPending => None,
     };
     let update_label = app
         .tools

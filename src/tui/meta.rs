@@ -1945,21 +1945,23 @@ pub fn default_value(meta: &SettingMeta) -> String {
     Settings::default().get(meta.key).to_string()
 }
 
-pub fn is_modified(settings: &Settings, meta: &SettingMeta) -> bool {
-    let default = Settings::default();
-    let current = settings.get(meta.key);
-    let def = default.get(meta.key);
-    if matches!(meta.kind, SettingKind::Bool) {
-        is_truthy(current) != is_truthy(def)
-    } else {
-        current != def
+/// True when `key` differs from the last applied baseline (not from the
+/// compiled default): an applied value is not "modified" any more.
+pub fn setting_is_dirty(current: &Settings, baseline: &Settings, key: &str) -> bool {
+    let cur = current.get(key);
+    let base = baseline.get(key);
+    if let Some(meta) = setting_meta_by_key(key) {
+        if matches!(meta.kind, SettingKind::Bool) {
+            return is_truthy(cur) != is_truthy(base);
+        }
     }
+    cur != base
 }
 
-pub fn module_modified_count(settings: &Settings, module: &str) -> usize {
+pub fn module_modified_count(settings: &Settings, baseline: &Settings, module: &str) -> usize {
     METAS
         .iter()
-        .filter(|m| m.module == module && is_modified(settings, m))
+        .filter(|m| m.module == module && setting_is_dirty(settings, baseline, m.key))
         .count()
 }
 
@@ -2137,6 +2139,7 @@ pub fn clamp_index(idx: &mut usize, len: usize) {
 
 pub fn build_tree(
     settings: &Settings,
+    baseline: &Settings,
     module: &str,
     collapsed: &BTreeSet<String>,
     filter: &str,
@@ -2213,12 +2216,12 @@ pub fn build_tree(
         let open = !collapsed.contains(group.id);
         let should_show_children = !collapsed.contains(group.id);
         let modified_count = toggle
-            .filter(|meta| is_modified(settings, meta))
+            .filter(|meta| setting_is_dirty(settings, baseline, meta.key))
             .map(|_| 1usize)
             .unwrap_or(0)
             + visible_children
                 .iter()
-                .filter(|meta| is_modified(settings, meta))
+                .filter(|meta| setting_is_dirty(settings, baseline, meta.key))
                 .count();
         if group.title.is_empty() {
             // A title-less group is just a container: emit its toggle first so
@@ -2231,7 +2234,7 @@ pub fn build_tree(
                     meta,
                     depth: 0,
                     dimmed,
-                    modified: is_modified(settings, meta),
+                    modified: setting_is_dirty(settings, baseline, meta.key),
                     last_child: visible_children.is_empty(),
                     leaf: true,
                 });
@@ -2242,7 +2245,7 @@ pub fn build_tree(
                     meta,
                     depth: 0,
                     dimmed,
-                    modified: is_modified(settings, meta),
+                    modified: setting_is_dirty(settings, baseline, meta.key),
                     last_child: emitted + idx + 1 == total,
                     leaf: true,
                 });
@@ -2262,7 +2265,7 @@ pub fn build_tree(
                     meta,
                     depth: 1,
                     dimmed,
-                    modified: is_modified(settings, meta),
+                    modified: setting_is_dirty(settings, baseline, meta.key),
                     last_child: idx + 1 == visible_children.len(),
                     leaf: false,
                 });
@@ -2459,7 +2462,7 @@ mod tests {
     fn tree_grouping_and_conditional_groups() {
         let mut s = Settings::default();
         let closed = BTreeSet::new();
-        let rows = build_tree(&s, "security", &closed, "");
+        let rows = build_tree(&s, &Settings::default(), "security", &closed, "");
         assert!(matches!(rows[0], TreeRow::Group { group, .. } if group.title == "Firewall"));
         assert!(rows.iter().any(
             |r| matches!(r, TreeRow::Setting { meta, depth: 1, .. } if meta.key == "firewall_ports")
@@ -2469,7 +2472,7 @@ mod tests {
         ));
 
         s.container_runtime = "docker".into();
-        let docker_rows = build_tree(&s, "containers", &closed, "");
+        let docker_rows = build_tree(&s, &Settings::default(), "containers", &closed, "");
         assert!(docker_rows
             .iter()
             .any(|r| matches!(r, TreeRow::Group { group, .. } if group.id == "containers_docker")));
@@ -2477,7 +2480,7 @@ mod tests {
             .iter()
             .any(|r| matches!(r, TreeRow::Group { group, .. } if group.id == "containers_podman")));
         s.container_runtime = "podman".into();
-        let podman_rows = build_tree(&s, "containers", &closed, "");
+        let podman_rows = build_tree(&s, &Settings::default(), "containers", &closed, "");
         assert!(podman_rows
             .iter()
             .any(|r| matches!(r, TreeRow::Group { group, .. } if group.id == "containers_podman")));
@@ -2489,7 +2492,7 @@ mod tests {
             systemd: "0".into(),
             ..Default::default()
         };
-        let off_rows = build_tree(&s_off, "systemd", &closed, "");
+        let off_rows = build_tree(&s_off, &Settings::default(), "systemd", &closed, "");
         assert!(off_rows.iter().any(|r| matches!(
             r,
             TreeRow::Setting {
@@ -2503,11 +2506,11 @@ mod tests {
     #[test]
     fn empty_title_groups_keep_their_toggle() {
         let s = Settings::default();
-        let rows = build_tree(&s, "systemd", &BTreeSet::new(), "");
+        let rows = build_tree(&s, &Settings::default(), "systemd", &BTreeSet::new(), "");
         assert!(rows
             .iter()
             .any(|r| matches!(r, TreeRow::Setting { meta, .. } if meta.key == "systemd")));
-        let proxy_rows = build_tree(&s, "proxy", &BTreeSet::new(), "");
+        let proxy_rows = build_tree(&s, &Settings::default(), "proxy", &BTreeSet::new(), "");
         assert!(proxy_rows
             .iter()
             .any(|r| matches!(r, TreeRow::Setting { meta, .. } if meta.key == "proxy_enabled")));
@@ -2524,15 +2527,21 @@ mod tests {
             container_runtime: "podman".into(),
             ..Default::default()
         };
-        let rows = build_tree(&s, "containers", &BTreeSet::new(), "");
+        let rows = build_tree(&s, &Settings::default(), "containers", &BTreeSet::new(), "");
         let mut cursor = rows.len().saturating_sub(1);
         s.container_runtime = "none".into();
-        let shrunk = build_tree(&s, "containers", &BTreeSet::new(), "");
+        let shrunk = build_tree(&s, &Settings::default(), "containers", &BTreeSet::new(), "");
         assert!(shrunk.len() < rows.len());
         clamp_index(&mut cursor, shrunk.len());
         assert!(cursor < shrunk.len());
         let mut filtered_cursor = 4usize;
-        let filtered = build_tree(&s, "containers", &BTreeSet::new(), "no-such-setting-xyz");
+        let filtered = build_tree(
+            &s,
+            &Settings::default(),
+            "containers",
+            &BTreeSet::new(),
+            "no-such-setting-xyz",
+        );
         assert!(filtered.is_empty());
         clamp_index(&mut filtered_cursor, filtered.len());
         assert_eq!(filtered_cursor, 0);
@@ -2541,18 +2550,30 @@ mod tests {
     #[test]
     fn modified_highlight_and_reset_field_and_module() {
         let mut s = Settings::default();
-        assert_eq!(module_modified_count(&s, "security"), 0);
+        assert_eq!(
+            module_modified_count(&s, &Settings::default(), "security"),
+            0
+        );
         s.firewall = "0".into();
         let meta = setting_meta_by_key("firewall").unwrap();
-        assert!(is_modified(&s, meta));
-        assert_eq!(module_modified_count(&s, "security"), 1);
+        assert!(setting_is_dirty(&s, &Settings::default(), meta.key));
+        assert_eq!(
+            module_modified_count(&s, &Settings::default(), "security"),
+            1
+        );
         assert!(reset_setting(&mut s, "firewall"));
-        assert!(!is_modified(&s, meta));
+        assert!(!setting_is_dirty(&s, &Settings::default(), meta.key));
         s.fail2ban_bantime = "2h".into();
         s.firewall_ports = "80/tcp".into();
-        assert_eq!(module_modified_count(&s, "security"), 2);
+        assert_eq!(
+            module_modified_count(&s, &Settings::default(), "security"),
+            2
+        );
         assert_eq!(reset_module(&mut s, "security"), 2);
-        assert_eq!(module_modified_count(&s, "security"), 0);
+        assert_eq!(
+            module_modified_count(&s, &Settings::default(), "security"),
+            0
+        );
     }
 
     #[test]

@@ -1662,17 +1662,18 @@ fn render_dns_mode(
             .enumerate()
         {
             if i == 0 {
-                lines.push(Line::from(vec![
-                    Span::styled(format!("{} ", radio), theme::accent()),
-                    Span::styled(
-                        part,
-                        if selected {
-                            theme::bold()
-                        } else {
-                            theme::base()
-                        },
-                    ),
-                ]));
+                let text = format!("{} {}", radio, part);
+                if selected {
+                    lines.push(Line::from(Span::styled(
+                        pad_to_width(&text, inner_w),
+                        theme::selected(),
+                    )));
+                } else {
+                    lines.push(Line::from(vec![
+                        Span::styled(format!("{} ", radio), theme::accent()),
+                        Span::styled(part, theme::base()),
+                    ]));
+                }
             } else {
                 lines.push(Line::from(Span::styled(
                     format!("   {}", part),

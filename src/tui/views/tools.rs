@@ -156,7 +156,7 @@ pub fn render_cleanup(frame: &mut Frame, area: Rect, app: &mut App) {
         frame.render_widget(Paragraph::new(line).style(theme::base()), inner);
         render_action_bar(
             frame,
-            chunks[1],
+            chunks[2],
             app,
             &[
                 ("[a] All", "a"),

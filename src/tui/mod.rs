@@ -822,20 +822,35 @@ mod tests {
         app.switch_section(app::Section::Vpn);
         app.vpn.snapshot = Some(crate::vpn::VpnSnapshot {
             wg_installed: true,
+            configs: Vec::new(),
+            boot_enabled: std::collections::BTreeMap::new(),
             wg: vec![crate::vpn::WgInterface {
                 name: "wg0".into(),
                 listen_port: 51820,
-                peers: vec![crate::vpn::WgPeer {
-                    public_key: "peer-public".into(),
-                    endpoint: "1.2.3.4:51820".into(),
-                    allowed_ips: "10.0.0.2/32".into(),
-                    latest_handshake: 1,
-                    rx_bytes: 1024,
-                    tx_bytes: 2048,
-                    persistent_keepalive: "25".into(),
-                    handshake: crate::vpn::Handshake::Online,
-                    age: "12s ago".into(),
-                }],
+                peers: vec![
+                    crate::vpn::WgPeer {
+                        public_key: "peer-public".into(),
+                        endpoint: "1.2.3.4:51820".into(),
+                        allowed_ips: "10.0.0.2/32".into(),
+                        latest_handshake: 1,
+                        rx_bytes: 1024,
+                        tx_bytes: 2048,
+                        persistent_keepalive: "25".into(),
+                        handshake: crate::vpn::Handshake::Online,
+                        age: "12s ago".into(),
+                    },
+                    crate::vpn::WgPeer {
+                        public_key: "peer-public-2".into(),
+                        endpoint: "5.6.7.8:51820".into(),
+                        allowed_ips: "10.0.0.3/32".into(),
+                        latest_handshake: 1,
+                        rx_bytes: 1,
+                        tx_bytes: 2,
+                        persistent_keepalive: "25".into(),
+                        handshake: crate::vpn::Handshake::Online,
+                        age: "3s ago".into(),
+                    },
+                ],
             }],
             tunnels: vec![crate::vpn::TunnelIface {
                 name: "throne-tun".into(),
@@ -854,9 +869,14 @@ mod tests {
         });
         let text = frame_text(&mut app, 110, 30);
         assert!(text.contains("WireGuard"), "{text}");
+        app.set_active_sub(1);
+        let text = frame_text(&mut app, 110, 30);
+        assert!(text.contains("peer-public"), "{text}");
+        assert!(!text.contains('…'), "{text}");
+        app.set_active_sub(2);
+        let text = frame_text(&mut app, 110, 30);
         assert!(text.contains("Tunnel interfaces"), "{text}");
         assert!(text.contains("VPN services"), "{text}");
-        assert!(text.contains("peer-public"), "{text}");
         assert!(!text.contains('…'), "{text}");
 
         app.switch_section(app::Section::Services);
@@ -1412,6 +1432,7 @@ mod tests {
         app.kernel.limits_loaded = true;
         app.kernel.limits = Some(crate::kernel::LimitsSnapshot {
             tuned: "virtual-guest".into(),
+            bbr_active: true,
             osrelease: "6.6.0-test".into(),
             cmdline: "BOOT_IMAGE=/vmlinuz".into(),
             limits: vec![(
@@ -1757,6 +1778,8 @@ mod tests {
         app.switch_section(app::Section::Vpn);
         app.vpn.snapshot = Some(crate::vpn::VpnSnapshot {
             wg_installed: true,
+            configs: Vec::new(),
+            boot_enabled: std::collections::BTreeMap::new(),
             wg: vec![crate::vpn::WgInterface {
                 name: "wg0".into(),
                 listen_port: 51820,
@@ -1777,9 +1800,17 @@ mod tests {
         app.vpn.last_selected = None;
         let text = frame_text(&mut app, 110, 30);
         assert!(text.contains("VPN / WireGuard"), "{text}");
+        assert!(text.contains("INTERFACE"), "{text}");
+        app.set_active_sub(1);
+        let text = frame_text(&mut app, 110, 30);
         assert!(text.contains("peer-public-key"), "{text}");
         assert!(text.contains("[a] Add peer"), "{text}");
         assert!(text.contains("[g] Gen key"), "{text}");
+        assert!(!text.contains('…'), "{text}");
+        app.set_active_sub(2);
+        let text = frame_text(&mut app, 110, 30);
+        assert!(text.contains("Tunnel interfaces"), "{text}");
+        assert!(text.contains("VPN services"), "{text}");
         assert!(!text.contains('…'), "{text}");
 
         app.switch_section(app::Section::Certs);
@@ -2729,10 +2760,12 @@ mod tests {
         );
         assert_eq!(fg_at(&buffer, &text, "10.0.0.2"), crate::tui::theme::ERR);
 
-        // VPN: online handshake green, IPv4 endpoint magenta.
+        // VPN: online handshake green, IPv4 endpoint magenta (Peers tab).
         app.switch_section(app::Section::Vpn);
         app.vpn.snapshot = Some(crate::vpn::VpnSnapshot {
             wg_installed: true,
+            configs: Vec::new(),
+            boot_enabled: std::collections::BTreeMap::new(),
             wg: vec![crate::vpn::WgInterface {
                 name: "wg0".into(),
                 listen_port: 51820,
@@ -2752,10 +2785,22 @@ mod tests {
             services: Vec::new(),
             collected: "now".into(),
         });
+        if let Some(snap) = app.vpn.snapshot.as_mut() {
+            if let Some(iface) = snap.wg.first_mut() {
+                let mut second = iface.peers[0].clone();
+                second.public_key = "peer-public-2".into();
+                second.endpoint = "5.6.7.8:51820".into();
+                iface.peers.push(second);
+            }
+        }
+        app.set_active_sub(1);
         let (buffer, text) = frame_cells(&mut app, 120, 30);
-        assert_eq!(fg_at(&buffer, &text, "ONLINE"), crate::tui::theme::OK);
         assert_eq!(
-            fg_at(&buffer, &text, "1.2.3.4:51820"),
+            fg_after(&buffer, &text, "peer-public-2", "ONLINE"),
+            crate::tui::theme::OK
+        );
+        assert_eq!(
+            fg_at(&buffer, &text, "5.6.7.8:51820"),
             crate::tui::theme::ipv4().fg.unwrap()
         );
 
@@ -3555,6 +3600,8 @@ mod tests {
         assert!(text.contains("99-temper.local"), "{text}");
         assert!(text.contains("Backend"), "{text}");
         assert!(text.contains("[a] Apply & Reload"), "{text}");
+        assert!(text.contains("[g] Ignore SSH IP"), "{text}");
+        assert!(!text.contains("[i] Ignore SSH IP"), "{text}");
     }
 
     #[test]
@@ -3583,6 +3630,27 @@ mod tests {
         assert!(text.contains("[P] Presets"), "{text}");
         assert!(text.contains("[m] Switch Mode"), "{text}");
         assert!(text.contains("Plain /etc/resolv.conf"), "{text}");
+
+        // "Keep systemd-resolved" is a no-op: it must not start a worker.
+        app.dns_hosts.snapshot = Some(crate::dns::DnsSnapshot {
+            resolved_active: true,
+            mode: crate::dns::DnsMode::SystemdResolved,
+            resolved_installed: true,
+            ..Default::default()
+        });
+        app.dns_hosts.action_rx = None;
+        app.handle_key(crossterm::event::KeyEvent::new(
+            crossterm::event::KeyCode::Char('m'),
+            crossterm::event::KeyModifiers::NONE,
+        ));
+        let keep = app.dns_mode_options().len() - 1;
+        app.overlay = Some(app::Overlay::DnsMode(app::DnsModeModal { selected: keep }));
+        app.handle_key(crossterm::event::KeyEvent::new(
+            crossterm::event::KeyCode::Enter,
+            crossterm::event::KeyModifiers::NONE,
+        ));
+        assert!(app.overlay.is_none(), "{:?}", app.overlay);
+        assert!(app.dns_hosts.action_rx.is_none());
     }
 
     #[test]
@@ -3633,6 +3701,9 @@ mod tests {
         let text = frame_text(&mut app, 120, 30);
         assert!(text.contains("tuned is not installed"), "{text}");
         assert!(text.contains("[I] Install tuned"), "{text}");
+        for needle in ["[b] Toggle BBR", "[j] Journald limits", "[l] File limits"] {
+            assert!(text.contains(needle), "{needle}: {text}");
+        }
 
         app.switch_section(app::Section::Storage);
         app.set_active_sub(2);
@@ -3645,5 +3716,122 @@ mod tests {
         let text = frame_text(&mut app, 160, 30);
         assert!(text.contains("[k] Curated"), "{text}");
         assert!(text.contains("[A] Auto-updates"), "{text}");
+        app.env.os_family = "rhel".into();
+        let text = frame_text(&mut app, 160, 30);
+        assert!(text.contains("[E] EPEL"), "{text}");
+    }
+
+    #[test]
+    fn about_restart_pending_hides_install_and_shows_green_banner() {
+        use crate::selfupdate::InstallStatus;
+        let mut app = test_app();
+        app.switch_section(app::Section::About);
+        app.tools.update.install_status = InstallStatus::RestartPending;
+        app.tools.update.current_exe = "/usr/local/bin/temper (deleted)".into();
+        app.tools.update.latest = None;
+        let (buffer, text) = frame_cells(&mut app, 120, 34);
+        assert!(text.contains("Installed (restart required)"), "{text}");
+        assert!(
+            text.contains("restart temper to run the new version"),
+            "{text}"
+        );
+        assert!(!text.contains("[I] Reinstall"), "{text}");
+        let byte = text.find("restart temper to run").unwrap();
+        assert_eq!(
+            buffer.content()[text[..byte].chars().count()].fg,
+            crate::tui::theme::OK
+        );
+        app.handle_key(crossterm::event::KeyEvent::new(
+            crossterm::event::KeyCode::Char('I'),
+            crossterm::event::KeyModifiers::NONE,
+        ));
+        assert!(app.overlay.is_none(), "{:?}", app.overlay);
+    }
+
+    #[test]
+    fn refresh_key_keeps_the_in_flight_receiver() {
+        let mut app = test_app();
+        app.switch_section(app::Section::Interfaces);
+        app.interfaces_sub = 1;
+        let (tx, rx) = std::sync::mpsc::channel::<Vec<crate::netcfg::RouteRow>>();
+        app.network.routes_rx = Some(rx);
+        app.handle_key(crossterm::event::KeyEvent::new(
+            crossterm::event::KeyCode::Char('r'),
+            crossterm::event::KeyModifiers::NONE,
+        ));
+        assert!(
+            app.status
+                .as_ref()
+                .map(|s| s.text.contains("already in progress"))
+                .unwrap_or(false),
+            "{:?}",
+            app.status
+        );
+        // The original receiver is still installed: its result is accepted.
+        tx.send(vec![crate::netcfg::RouteRow {
+            dest: "default".into(),
+            via: "192.0.2.1".into(),
+            dev: "eth0".into(),
+            proto: "static".into(),
+            metric: "100".into(),
+            raw: "default via 192.0.2.1 dev eth0".into(),
+        }])
+        .unwrap();
+        app.poll_background();
+        assert_eq!(app.network.routes.len(), 1);
+        assert_eq!(app.network.routes[0].dest, "default");
+    }
+
+    #[test]
+    fn security_audit_recommends_targets_for_warn_and_fail() {
+        let report = crate::secaudit::run_audit(&crate::config::Settings::default());
+        let mut checked = 0;
+        for check in &report.checks {
+            if matches!(
+                check.status,
+                crate::secaudit::AuditStatus::Warn | crate::secaudit::AuditStatus::Fail
+            ) {
+                checked += 1;
+                assert!(
+                    check.detail.contains("recommended:"),
+                    "{}: {}",
+                    check.id,
+                    check.detail
+                );
+            }
+        }
+        assert!(checked > 0, "the audit should report at least one issue");
+    }
+
+    #[test]
+    fn setup_dirty_markers_follow_the_applied_baseline() {
+        let mut app = test_app();
+        app.switch_section(app::Section::Setup);
+        app.applied_settings = app.settings.clone();
+        app.applied_modules = [false; 9];
+        let text = frame_text(&mut app, 140, 40);
+        assert!(
+            !text.contains('●'),
+            "a fresh applied setup has no dots: {text}"
+        );
+        app.applied_modules[app.setup.module_idx] = true;
+        let text = frame_text(&mut app, 140, 40);
+        assert!(text.contains('✓'), "applied module marker missing: {text}");
+        let meta = app
+            .current_tree_rows()
+            .into_iter()
+            .find_map(|row| match row {
+                crate::tui::meta::TreeRow::Setting { meta, .. } => Some(meta),
+                _ => None,
+            })
+            .expect("a setting in the current module");
+        if matches!(meta.kind, crate::tui::meta::SettingKind::Bool) {
+            let on = crate::config::is_truthy(app.settings.get(meta.key));
+            app.settings.set(meta.key, if on { "0" } else { "1" });
+        } else {
+            app.settings.set(meta.key, "dirty-value");
+        }
+        let text = frame_text(&mut app, 140, 40);
+        assert!(text.contains("●1"), "dirty count missing: {text}");
     }
 }

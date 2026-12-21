@@ -197,7 +197,18 @@ fn ssh_checks(settings: &Settings) -> Vec<AuditCheck> {
         "PermitRootLogin",
         root_status,
         20,
-        ssh_value_detail("PermitRootLogin", &root),
+        if root_status == AuditStatus::Pass {
+            ssh_value_detail("PermitRootLogin", &root)
+        } else {
+            format!(
+                "PermitRootLogin is '{}' — recommended: 'no'",
+                if root.is_empty() {
+                    "unknown"
+                } else {
+                    root.as_str()
+                }
+            )
+        },
         None,
     ));
     let pw = eff
@@ -214,16 +225,15 @@ fn ssh_checks(settings: &Settings) -> Vec<AuditCheck> {
             AuditStatus::Warn
         },
         12,
-        if pw.is_empty() {
-            ssh_value_detail("PasswordAuthentication", "")
+        if pw.eq_ignore_ascii_case("no") {
+            "PasswordAuthentication is 'no'".to_string()
         } else {
             format!(
-                "PasswordAuthentication is '{}'{}",
-                pw,
-                if pw.eq_ignore_ascii_case("yes") {
-                    " (prefer key-only auth)"
+                "PasswordAuthentication is '{}' — recommended: 'no' (key-only auth)",
+                if pw.is_empty() {
+                    "unknown"
                 } else {
-                    ""
+                    pw.as_str()
                 }
             )
         },
@@ -240,7 +250,13 @@ fn ssh_checks(settings: &Settings) -> Vec<AuditCheck> {
             AuditStatus::Pass
         },
         18,
-        ssh_value_detail("PermitEmptyPasswords", &empty),
+        if empty.eq_ignore_ascii_case("yes") {
+            "PermitEmptyPasswords is 'yes' — recommended: 'no'".to_string()
+        } else if empty.is_empty() {
+            ssh_value_detail("PermitEmptyPasswords", "")
+        } else {
+            format!("PermitEmptyPasswords is '{}'", empty)
+        },
         None,
     ));
     let tries: u32 = eff
@@ -257,7 +273,11 @@ fn ssh_checks(settings: &Settings) -> Vec<AuditCheck> {
             AuditStatus::Warn
         },
         8,
-        format!("MaxAuthTries is {}", tries),
+        if tries <= 4 {
+            format!("MaxAuthTries is {}", tries)
+        } else {
+            format!("MaxAuthTries is {} — recommended: 3 or less", tries)
+        },
         None,
     ));
     out
@@ -376,10 +396,17 @@ pub fn run_audit(settings: &Settings) -> SecurityAuditReport {
             AuditStatus::Fail
         },
         18,
-        fw.lines()
-            .next()
-            .unwrap_or("firewall status unknown")
-            .to_string(),
+        {
+            let line = fw.lines().next().unwrap_or("firewall status unknown");
+            if fw_active {
+                line.to_string()
+            } else {
+                format!(
+                    "{} — recommended: enable ufw or firewalld and allow only the ports you serve",
+                    line
+                )
+            }
+        },
         if !fw_active && have("firewall-cmd") && !have("ufw") {
             Some(FixAction::EnableService {
                 unit: "firewalld".into(),
@@ -402,7 +429,7 @@ pub fn run_audit(settings: &Settings) -> SecurityAuditReport {
         if f2b {
             "fail2ban.service is active".into()
         } else {
-            "fail2ban.service is not active".into()
+            "fail2ban.service is not active — recommended: install fail2ban and enable it".into()
         },
         if !f2b && service_installed("fail2ban") {
             Some(FixAction::EnableService {
@@ -429,7 +456,8 @@ pub fn run_audit(settings: &Settings) -> SecurityAuditReport {
         if auto {
             "automatic updates are active".into()
         } else {
-            "no unattended-upgrades / dnf-automatic timer is active".into()
+            "no unattended-upgrades / dnf-automatic timer is active — recommended: enable automatic security updates"
+                .into()
         },
         if !auto && service_installed("dnf-automatic.timer") {
             Some(FixAction::EnableService {
@@ -468,7 +496,7 @@ pub fn run_audit(settings: &Settings) -> SecurityAuditReport {
                 AuditStatus::Fail,
                 16,
                 format!(
-                    "Port {}/{} listens publicly and is not blocked by the firewall.",
+                    "Port {}/{} listens publicly and is not blocked by the firewall — recommended: block it or bind it to localhost.",
                     port, proto
                 ),
                 Some(FixAction::BlockPort { port, proto }),
@@ -491,7 +519,10 @@ pub fn run_audit(settings: &Settings) -> SecurityAuditReport {
         if dup.is_empty() {
             "No duplicate UID 0 account.".into()
         } else {
-            format!("Non-root UID 0 accounts: {}", dup.join(", "))
+            format!(
+                "Non-root UID 0 accounts: {} — recommended: remove UID 0 from them",
+                dup.join(", ")
+            )
         },
         None,
     ));
@@ -511,7 +542,10 @@ pub fn run_audit(settings: &Settings) -> SecurityAuditReport {
                 if empty.is_empty() {
                     "No account has an empty password hash.".into()
                 } else {
-                    format!("Accounts with empty password: {}", empty.join(", "))
+                    format!(
+                        "Accounts with empty password: {} — recommended: lock them or set a password",
+                        empty.join(", ")
+                    )
                 },
                 None,
             ));
@@ -522,7 +556,7 @@ pub fn run_audit(settings: &Settings) -> SecurityAuditReport {
             "No empty password hashes",
             AuditStatus::Warn,
             15,
-            "Cannot read /etc/shadow without root.".into(),
+            "Cannot read /etc/shadow without root — recommended: re-run the audit as root.".into(),
             None,
         )),
     }
@@ -544,7 +578,7 @@ pub fn run_audit(settings: &Settings) -> SecurityAuditReport {
                 &format!("Permissions on {}", ssh.display()),
                 AuditStatus::Warn,
                 8,
-                format!("Directory is {:04o}, should be 0700.", mode),
+                format!("Directory is {:04o} — recommended: 0700.", mode),
                 Some(FixAction::FixSshPerms {
                     path: ssh.display().to_string(),
                     mode: 0o700,
@@ -559,7 +593,7 @@ pub fn run_audit(settings: &Settings) -> SecurityAuditReport {
                 &format!("Permissions on {}", auth.display()),
                 AuditStatus::Warn,
                 8,
-                format!("File is {:04o}, should be 0600.", mode),
+                format!("File is {:04o} — recommended: 0600.", mode),
                 Some(FixAction::FixSshPerms {
                     path: auth.display().to_string(),
                     mode: 0o600,
@@ -597,10 +631,12 @@ pub fn run_audit(settings: &Settings) -> SecurityAuditReport {
                 AuditStatus::Warn
             },
             6,
-            if value.is_empty() {
-                "value unavailable".into()
-            } else {
+            if ok {
                 format!("current value {}", value)
+            } else if value.is_empty() {
+                format!("value unavailable — recommended: {}", want)
+            } else {
+                format!("current value {} — recommended: {}", value, want)
             },
             if ok {
                 None

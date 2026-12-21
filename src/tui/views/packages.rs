@@ -152,7 +152,7 @@ fn render_updates(frame: &mut Frame, area: Rect, app: &mut App) {
         ("[k] Curated", "k"),
         ("[A] Auto-updates", "A"),
     ];
-    if app.env.os_family == "redhat" {
+    if app.env.os_family == "rhel" {
         actions.push(("[E] EPEL", "E"));
     }
     render_action_bar(frame, chunks[4], app, &actions);
@@ -307,7 +307,7 @@ fn render_installed(frame: &mut Frame, area: Rect, app: &mut App) {
         ("[k] Curated", "k"),
         ("[A] Auto-updates", "A"),
     ];
-    if app.env.os_family == "redhat" {
+    if app.env.os_family == "rhel" {
         actions.push(("[E] EPEL", "E"));
     }
     render_action_bar(frame, chunks[5], app, &actions);

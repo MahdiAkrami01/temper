@@ -25,6 +25,9 @@ pub enum InstallStatus {
     NotInstalled,
     Installed,
     InstalledDifferent,
+    /// The binary on disk was replaced while this process still runs the old
+    /// (deleted) image: a restart is all that is left.
+    RestartPending,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -275,6 +278,18 @@ pub fn detect_install_status_from(
     current_exe: Option<&Path>,
     install_path: &Path,
 ) -> InstallStatus {
+    if let Some(exe) = current_exe {
+        let text = exe.to_string_lossy();
+        if let Some(stripped) = text.strip_suffix(" (deleted)") {
+            let stripped = Path::new(stripped);
+            if stripped == install_path
+                || stripped == Path::new(USR_BIN_LINK)
+                || install_path.exists()
+            {
+                return InstallStatus::RestartPending;
+            }
+        }
+    }
     if !install_path.exists() {
         return InstallStatus::NotInstalled;
     }
@@ -352,6 +367,12 @@ pub fn ensure_usr_bin_symlink(
 /// Writes nothing to stdout/stderr: it is called from the TUI.
 pub fn install_current_binary(dry_run: bool) -> Result<PathBuf> {
     let src = std::env::current_exe().context("cannot resolve the running binary")?;
+    let src_text = src.to_string_lossy();
+    if src_text.ends_with(" (deleted)") || !src.exists() {
+        return Err(anyhow!(
+            "the running binary was replaced on disk; restart temper and try again"
+        ));
+    }
     let dest = Path::new(INSTALL_PATH);
     if dry_run {
         return Ok(dest.to_path_buf());
@@ -597,6 +618,12 @@ bbbb  temper-linux-arm64
         assert_eq!(
             detect_install_status_from(None, &installed),
             InstallStatus::InstalledDifferent
+        );
+        // A process whose binary was replaced on disk only needs a restart.
+        let deleted = installed.with_file_name("temper (deleted)");
+        assert_eq!(
+            detect_install_status_from(Some(&deleted), &installed),
+            InstallStatus::RestartPending
         );
         let _ = fs::remove_dir_all(&dir);
     }

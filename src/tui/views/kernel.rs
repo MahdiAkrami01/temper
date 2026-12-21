@@ -367,6 +367,15 @@ fn limits_lines(app: &App, width: usize) -> Vec<Line<'static>> {
         snapshot.cmdline.as_str()
     };
     lines.extend(value_lines("Kernel cmdline", cmdline, width));
+    lines.extend(value_lines(
+        "TCP Congestion",
+        if snapshot.bbr_active {
+            "bbr"
+        } else {
+            "cubic / system default"
+        },
+        width,
+    ));
     lines.push(Line::from(""));
     lines.push(Line::from(Span::styled("Tuned", theme::accent())));
     let tuned_missing = snapshot.tuned.trim().is_empty()
@@ -453,27 +462,16 @@ fn render_limits(frame: &mut Frame, area: Rect, app: &mut App) {
                 || l.tuned.eq_ignore_ascii_case("none")
         })
         .unwrap_or(false);
-    if tuned_missing {
-        render_action_bar(
-            frame,
-            chunks[2],
-            app,
-            &[("[I] Install tuned", "I"), ("[r] Refresh", "r")],
-        );
+    let mut actions: Vec<(&str, &str)> = if tuned_missing {
+        vec![("[I] Install tuned", "I")]
     } else {
-        render_action_bar(
-            frame,
-            chunks[2],
-            app,
-            &[
-                ("[p] Tuned profile", "p"),
-                ("[b] Toggle BBR", "b"),
-                ("[j] Journald limits", "j"),
-                ("[l] File limits", "l"),
-                ("[r] Refresh", "r"),
-            ],
-        );
-    }
+        vec![("[p] Tuned profile", "p")]
+    };
+    actions.push(("[b] Toggle BBR", "b"));
+    actions.push(("[j] Journald limits", "j"));
+    actions.push(("[l] File limits", "l"));
+    actions.push(("[r] Refresh", "r"));
+    render_action_bar(frame, chunks[2], app, &actions);
 }
 
 pub fn render(frame: &mut Frame, area: Rect, app: &mut App) {
