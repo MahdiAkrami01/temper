@@ -142,19 +142,20 @@ fn render_updates(frame: &mut Frame, area: Rect, app: &mut App) {
         Paragraph::new(Line::from(Span::styled(detail, theme::muted()))).style(theme::base()),
         chunks[3],
     );
-    render_action_bar(
-        frame,
-        chunks[4],
-        app,
-        &[
-            ("[u] Upgrade", "u"),
-            ("[U] All", "U"),
-            ("[a] Install", "a"),
-            ("[s] Search", "s"),
-            ("[v] Info", "v"),
-            ("[r] Refresh", "r"),
-        ],
-    );
+    let mut actions: Vec<(&str, &str)> = vec![
+        ("[u] Upgrade", "u"),
+        ("[U] All", "U"),
+        ("[a] Install", "a"),
+        ("[s] Search", "s"),
+        ("[v] Info", "v"),
+        ("[r] Refresh", "r"),
+        ("[k] Curated", "k"),
+        ("[A] Auto-updates", "A"),
+    ];
+    if app.env.os_family == "redhat" {
+        actions.push(("[E] EPEL", "E"));
+    }
+    render_action_bar(frame, chunks[4], app, &actions);
 }
 
 fn render_installed(frame: &mut Frame, area: Rect, app: &mut App) {
@@ -288,27 +289,28 @@ fn render_installed(frame: &mut Frame, area: Rect, app: &mut App) {
         chunks[4],
     );
     let held_selected = current.map(|pkg| pkg.held).unwrap_or(false);
-    render_action_bar(
-        frame,
-        chunks[5],
-        app,
-        &[
-            ("[/] Filter", "/"),
-            ("[a] Install", "a"),
-            (
-                if held_selected {
-                    "[h] Unhold"
-                } else {
-                    "[h] Hold"
-                },
-                "h",
-            ),
-            ("[v] Info", "v"),
-            ("[s] Search", "s"),
-            ("[x] Del", "x"),
-            ("[r] Refresh", "r"),
-        ],
-    );
+    let mut actions: Vec<(&str, &str)> = vec![
+        ("[/] Filter", "/"),
+        ("[a] Install", "a"),
+        (
+            if held_selected {
+                "[h] Unhold"
+            } else {
+                "[h] Hold"
+            },
+            "h",
+        ),
+        ("[v] Info", "v"),
+        ("[s] Search", "s"),
+        ("[x] Del", "x"),
+        ("[r] Refresh", "r"),
+        ("[k] Curated", "k"),
+        ("[A] Auto-updates", "A"),
+    ];
+    if app.env.os_family == "redhat" {
+        actions.push(("[E] EPEL", "E"));
+    }
+    render_action_bar(frame, chunks[5], app, &actions);
 }
 
 fn render_repos(frame: &mut Frame, area: Rect, app: &mut App) {

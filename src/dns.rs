@@ -6,6 +6,7 @@
 //! `/etc/resolv.conf` fallback when resolved is not active.
 
 use crate::audit;
+use crate::sys::cmd::have;
 use crate::sys::Ctx;
 use anyhow::{anyhow, Result};
 use std::fs;
@@ -379,40 +380,82 @@ pub struct DnsPreset {
     pub dns_over_tls: &'static str,
     pub dnssec: &'static str,
     pub dns_stub_listener: &'static str,
+    /// Servers written to a plain `/etc/resolv.conf`.
+    pub plain_nameservers: &'static [&'static str],
 }
 
 pub const DNS_PRESETS: &[DnsPreset] = &[
     DnsPreset {
-        name: "Cloudflare (1.1.1.1 / 1.0.0.1)",
+        name: "Cloudflare",
         desc: "Fast public resolver over plain DNS.",
         dns: "1.1.1.1 1.0.0.1",
         dns_over_tls: "",
         dnssec: "",
         dns_stub_listener: "",
+        plain_nameservers: &["1.1.1.1", "1.0.0.1"],
     },
     DnsPreset {
-        name: "Cloudflare DoT (Strict)",
+        name: "Cloudflare DoT",
         desc: "Encrypted DNS-over-TLS with strict certificate validation.",
         dns: "1.1.1.1#cloudflare-dns.com 1.0.0.1#cloudflare-dns.com",
         dns_over_tls: "yes",
         dnssec: "",
         dns_stub_listener: "",
+        plain_nameservers: &["1.1.1.1", "1.0.0.1"],
     },
     DnsPreset {
-        name: "Quad9 DoT (Malware Blocking + DNSSEC)",
+        name: "Quad9 DoT",
         desc: "Malware-blocking resolver over strict DNS-over-TLS.",
         dns: "9.9.9.9#dns.quad9.net 149.112.112.112#dns.quad9.net",
         dns_over_tls: "yes",
         dnssec: "allow-downgrade",
         dns_stub_listener: "",
+        plain_nameservers: &["9.9.9.9", "149.112.112.112"],
     },
     DnsPreset {
-        name: "Google DoT",
-        desc: "Google Public DNS over strict DNS-over-TLS.",
-        dns: "8.8.8.8#dns.google 8.8.4.4#dns.google",
-        dns_over_tls: "yes",
+        name: "Google",
+        desc: "Google Public DNS.",
+        dns: "8.8.8.8 8.8.4.4",
+        dns_over_tls: "",
         dnssec: "",
         dns_stub_listener: "",
+        plain_nameservers: &["8.8.8.8", "8.8.4.4"],
+    },
+    DnsPreset {
+        name: "Shecan (IR — شکن)",
+        desc: "Iranian public resolver (Shecan).",
+        dns: "185.51.200.1 178.22.122.101",
+        dns_over_tls: "no",
+        dnssec: "",
+        dns_stub_listener: "",
+        plain_nameservers: &["185.51.200.1", "178.22.122.101"],
+    },
+    DnsPreset {
+        name: "IR DNS (212.80.8.8)",
+        desc: "Iranian public DNS resolver.",
+        dns: "212.80.8.8",
+        dns_over_tls: "no",
+        dnssec: "",
+        dns_stub_listener: "",
+        plain_nameservers: &["212.80.8.8"],
+    },
+    DnsPreset {
+        name: "403.online (IR)",
+        desc: "Iranian 403.online resolver.",
+        dns: "10.202.10.202 10.202.10.102",
+        dns_over_tls: "no",
+        dnssec: "",
+        dns_stub_listener: "",
+        plain_nameservers: &["10.202.10.202", "10.202.10.102"],
+    },
+    DnsPreset {
+        name: "Electro (IR)",
+        desc: "Iranian Electro resolver.",
+        dns: "78.157.42.100 78.157.42.101",
+        dns_over_tls: "no",
+        dnssec: "",
+        dns_stub_listener: "",
+        plain_nameservers: &["78.157.42.100", "78.157.42.101"],
     },
     DnsPreset {
         name: "Mullvad Ad-Block DoT",
@@ -421,6 +464,7 @@ pub const DNS_PRESETS: &[DnsPreset] = &[
         dns_over_tls: "yes",
         dnssec: "",
         dns_stub_listener: "",
+        plain_nameservers: &["194.242.2.3"],
     },
     DnsPreset {
         name: "Disable Stub Listener (Free Port 53)",
@@ -429,10 +473,11 @@ pub const DNS_PRESETS: &[DnsPreset] = &[
         dns_over_tls: "",
         dnssec: "",
         dns_stub_listener: "no",
+        plain_nameservers: &[],
     },
 ];
 
-pub fn apply_preset(cfg: &mut ResolvedConfig, idx: usize) {
+pub fn apply_preset(cfg: &mut ResolvedConfig, resolv: &mut ResolvConf, idx: usize) {
     let Some(preset) = DNS_PRESETS.get(idx) else {
         return;
     };
@@ -444,6 +489,13 @@ pub fn apply_preset(cfg: &mut ResolvedConfig, idx: usize) {
         cfg.dnssec = preset.dnssec.to_string();
     } else if !preset.dns_stub_listener.is_empty() {
         cfg.dns_stub_listener = preset.dns_stub_listener.to_string();
+    }
+    if !preset.plain_nameservers.is_empty() {
+        resolv.nameservers = preset
+            .plain_nameservers
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
     }
 }
 
@@ -739,9 +791,29 @@ pub struct CacheStats {
     pub misses: String,
 }
 
+/// Which resolver stack owns name resolution right now.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum DnsMode {
+    #[default]
+    SystemdResolved,
+    PlainResolvConf,
+}
+
+impl DnsMode {
+    pub fn label(self) -> &'static str {
+        match self {
+            DnsMode::SystemdResolved => "systemd-resolved",
+            DnsMode::PlainResolvConf => "Plain /etc/resolv.conf",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct DnsSnapshot {
+    pub resolved_installed: bool,
     pub resolved_active: bool,
+    pub mode: DnsMode,
+    pub resolv_is_symlink: bool,
     pub backend: String,
     pub global_dns: Vec<String>,
     pub current_dns: String,
@@ -884,14 +956,133 @@ fn resolved_is_active() -> bool {
     Path::new("/run/systemd/resolve").exists()
 }
 
+/// Current upstream resolvers, read before disabling resolved so the plain
+/// `/etc/resolv.conf` never ends up empty.
+fn current_upstreams() -> Vec<String> {
+    if let Ok(out) = Command::new("resolvectl").arg("status").output() {
+        let text = String::from_utf8_lossy(&out.stdout);
+        let (global, _, _, links) = parse_resolvectl_status(&text);
+        let mut all = global;
+        for link in links {
+            all.extend(link.dns);
+        }
+        if !all.is_empty() {
+            return all;
+        }
+    }
+    ResolvConf::parse(&fs::read_to_string("/etc/resolv.conf").unwrap_or_default()).nameservers
+}
+
+fn audit_mode(ctx: &Ctx, action: &str, detail: &str) {
+    audit::append(
+        "dns",
+        action,
+        "resolver-mode",
+        true,
+        if ctx.dry_run {
+            format!("dry-run: {}", detail)
+        } else {
+            detail.to_string()
+        },
+    );
+}
+
+/// Switch between systemd-resolved and a plain `/etc/resolv.conf`.
+pub fn switch_dns_mode(ctx: &mut Ctx, target: DnsMode, remove_resolved: bool) -> Result<String> {
+    let resolv = Path::new("/etc/resolv.conf");
+    match target {
+        DnsMode::SystemdResolved => {
+            if !have("resolvectl") && !Path::new("/usr/lib/systemd/systemd-resolved").exists() {
+                crate::sys::pkg::pm_install(ctx, &["systemd-resolved".to_string()])?;
+            }
+            ctx.run_cmd(
+                "Enable and start systemd-resolved",
+                &["systemctl", "enable", "--now", "systemd-resolved"],
+            )?;
+            if ctx.dry_run {
+                ctx.log.info(
+                    "[dry-run] would back up /etc/resolv.conf and link it to /run/systemd/resolve/stub-resolv.conf",
+                );
+            } else {
+                if let Ok(meta) = fs::symlink_metadata(resolv) {
+                    if !meta.file_type().is_symlink() {
+                        let backup = Path::new("/etc/resolv.conf.temper-backup");
+                        if !backup.exists() {
+                            let _ = fs::copy(resolv, backup);
+                        }
+                    }
+                }
+                let _ = fs::remove_file(resolv);
+                std::os::unix::fs::symlink("/run/systemd/resolve/stub-resolv.conf", resolv)?;
+            }
+            audit_mode(ctx, "mode-resolved", "switched to systemd-resolved");
+            Ok("Switched to systemd-resolved".into())
+        }
+        DnsMode::PlainResolvConf => {
+            let upstreams = current_upstreams();
+            ctx.run_cmd(
+                "Stop and disable systemd-resolved",
+                &["systemctl", "disable", "--now", "systemd-resolved"],
+            )?;
+            if remove_resolved {
+                let _ = crate::sys::pkg::pm_remove(ctx, &["systemd-resolved".to_string()]);
+            }
+            let servers = if upstreams.is_empty() {
+                vec!["1.1.1.1".to_string(), "9.9.9.9".to_string()]
+            } else {
+                upstreams
+            };
+            if ctx.dry_run {
+                ctx.log.info(&format!(
+                    "[dry-run] would write a plain /etc/resolv.conf with {}",
+                    servers.join(" ")
+                ));
+            } else {
+                if let Ok(meta) = fs::symlink_metadata(resolv) {
+                    if meta.file_type().is_symlink() {
+                        let _ = fs::remove_file(resolv);
+                    }
+                }
+                let mut body = String::from("# Managed by temper: plain resolver mode\n");
+                for server in &servers {
+                    body.push_str(&format!("nameserver {}\n", server));
+                }
+                fs::write(resolv, body)?;
+            }
+            audit_mode(
+                ctx,
+                "mode-plain",
+                &format!(
+                    "switched to plain /etc/resolv.conf (remove_resolved={})",
+                    remove_resolved
+                ),
+            );
+            Ok("Switched to plain /etc/resolv.conf".into())
+        }
+    }
+}
+
 /// Collect live DNS runtime state. Runs on a worker thread (spawns commands).
 pub fn collect_snapshot() -> DnsSnapshot {
     let active = resolved_is_active();
     let config = ResolvedConfig::load();
     let resolv_conf =
         ResolvConf::parse(&fs::read_to_string("/etc/resolv.conf").unwrap_or_default());
+    let resolved_installed = have("resolvectl")
+        || Path::new("/usr/lib/systemd/systemd-resolved").exists()
+        || Path::new("/lib/systemd/systemd-resolved").exists();
+    let resolv_is_symlink = fs::symlink_metadata("/etc/resolv.conf")
+        .map(|m| m.file_type().is_symlink())
+        .unwrap_or(false);
     let mut snap = DnsSnapshot {
+        resolved_installed,
         resolved_active: active,
+        mode: if active {
+            DnsMode::SystemdResolved
+        } else {
+            DnsMode::PlainResolvConf
+        },
+        resolv_is_symlink,
         backend: if active {
             "systemd-resolved (active)".to_string()
         } else {
@@ -1019,11 +1210,11 @@ mod tests {
     fn presets_cover_expected_providers_and_validate() {
         assert!(DNS_PRESETS.len() >= 6);
         let mut cfg = ResolvedConfig::default();
-        apply_preset(&mut cfg, 1);
+        apply_preset(&mut cfg, &mut ResolvConf::default(), 1);
         assert!(cfg.dns.contains("cloudflare-dns.com"));
         assert_eq!(cfg.dns_over_tls, "yes");
         assert!(validate_config(&cfg).is_ok());
-        apply_preset(&mut cfg, 2);
+        apply_preset(&mut cfg, &mut ResolvConf::default(), 2);
         assert_eq!(cfg.dnssec, "allow-downgrade");
         assert!(validate_config(&cfg).is_ok());
         let before_toggle = (
@@ -1031,7 +1222,11 @@ mod tests {
             cfg.dns_over_tls.clone(),
             cfg.dnssec.clone(),
         );
-        apply_preset(&mut cfg, 5);
+        let stub_idx = DNS_PRESETS
+            .iter()
+            .position(|p| !p.dns_stub_listener.is_empty())
+            .unwrap();
+        apply_preset(&mut cfg, &mut ResolvConf::default(), stub_idx);
         assert_eq!(cfg.dns_stub_listener, "no");
         assert_eq!(
             (
@@ -1049,11 +1244,41 @@ mod tests {
     }
 
     #[test]
+    fn presets_include_iranian_servers_and_fill_both_resolver_views() {
+        let shecan = DNS_PRESETS
+            .iter()
+            .find(|p| p.name.contains("Shecan"))
+            .expect("Shecan preset");
+        assert!(shecan.plain_nameservers.contains(&"185.51.200.1"));
+        assert!(shecan.plain_nameservers.contains(&"178.22.122.101"));
+        assert!(DNS_PRESETS
+            .iter()
+            .any(|p| p.plain_nameservers.contains(&"212.80.8.8")));
+        let mut cfg = ResolvedConfig::default();
+        let mut resolv = ResolvConf::default();
+        let idx = DNS_PRESETS
+            .iter()
+            .position(|p| p.name.contains("Shecan"))
+            .unwrap();
+        apply_preset(&mut cfg, &mut resolv, idx);
+        assert!(cfg.dns.contains("185.51.200.1"));
+        assert_eq!(resolv.nameservers, vec!["185.51.200.1", "178.22.122.101"]);
+    }
+
+    #[test]
+    fn switch_dns_mode_honors_dry_run() {
+        let mut ctx = Ctx::new(crate::config::Settings::default(), false, true, false);
+        assert!(switch_dns_mode(&mut ctx, DnsMode::SystemdResolved, false).is_ok());
+        assert!(switch_dns_mode(&mut ctx, DnsMode::PlainResolvConf, false).is_ok());
+        assert!(switch_dns_mode(&mut ctx, DnsMode::PlainResolvConf, true).is_ok());
+    }
+
+    #[test]
     fn cloudflare_dot_to_plain_clears_dns_over_tls() {
         let mut cfg = ResolvedConfig::default();
-        apply_preset(&mut cfg, 1);
+        apply_preset(&mut cfg, &mut ResolvConf::default(), 1);
         assert_eq!(cfg.dns_over_tls, "yes");
-        apply_preset(&mut cfg, 0);
+        apply_preset(&mut cfg, &mut ResolvConf::default(), 0);
         assert_eq!(cfg.dns, "1.1.1.1 1.0.0.1");
         assert_eq!(cfg.dns_over_tls, "");
         assert_eq!(cfg.dnssec, "");
@@ -1062,10 +1287,10 @@ mod tests {
     #[test]
     fn quad9_dot_to_cloudflare_clears_dns_over_tls_and_dnssec() {
         let mut cfg = ResolvedConfig::default();
-        apply_preset(&mut cfg, 2);
+        apply_preset(&mut cfg, &mut ResolvConf::default(), 2);
         assert_eq!(cfg.dns_over_tls, "yes");
         assert_eq!(cfg.dnssec, "allow-downgrade");
-        apply_preset(&mut cfg, 0);
+        apply_preset(&mut cfg, &mut ResolvConf::default(), 0);
         assert_eq!(cfg.dns_over_tls, "");
         assert_eq!(cfg.dnssec, "");
         assert_eq!(cfg.dns, "1.1.1.1 1.0.0.1");

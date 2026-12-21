@@ -385,7 +385,7 @@ fn setup_native_unit(ctx: &mut Ctx, algo: &str) -> Result<()> {
     Ok(())
 }
 
-fn setup_zram(ctx: &mut Ctx) -> Result<()> {
+pub fn setup_zram(ctx: &mut Ctx) -> Result<()> {
     if !is_truthy(&ctx.settings.zram) {
         ctx.log.info("ZRAM disabled (TEMPER_ZRAM=0)");
         return Ok(());

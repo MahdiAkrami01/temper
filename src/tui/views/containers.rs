@@ -25,6 +25,14 @@ fn frame_block(title: &str, app: &App) -> Block<'static> {
         ))
 }
 
+fn no_runtime(app: &App) -> bool {
+    app.containers
+        .runtime
+        .as_ref()
+        .map(|r| !r.docker.installed && !r.podman.installed)
+        .unwrap_or(false)
+}
+
 fn state_style(state: &str) -> Style {
     let lower = state.trim().to_ascii_lowercase();
     if lower.starts_with("restarting") {
@@ -100,6 +108,11 @@ fn render_list(frame: &mut Frame, area: Rect, app: &mut App) {
         app.scroll_max.insert(ScrollArea::ContainersList, 0);
         let line = if app.containers.rx.is_some() {
             loading_line(app, "Querying Docker and Podman")
+        } else if no_runtime(app) {
+            Line::from(Span::styled(
+                "No container runtime installed. Press [I] to install Podman or [D] for Docker.",
+                theme::warn(),
+            ))
         } else {
             Line::from(Span::styled("No containers found.", theme::muted()))
         };
@@ -187,12 +200,13 @@ fn render_list(frame: &mut Frame, area: Rect, app: &mut App) {
     }
     let running = rows.get(selected).map(|r| r.is_running()).unwrap_or(false);
     let start_stop = if running { "[s] Stop" } else { "[s] Start" };
-    let entries: Vec<(&str, &str)> = vec![
-        (start_stop, "s"),
-        ("[R] Restart", "R"),
-        ("[l] Logs", "l"),
-        ("[r] Refresh", "r"),
-    ];
+    let mut entries: Vec<(&str, &str)> = vec![(start_stop, "s"), ("[R] Restart", "R")];
+    if no_runtime(app) {
+        entries.push(("[I] Install Podman", "I"));
+        entries.push(("[D] Install Docker", "D"));
+    }
+    entries.push(("[l] Logs", "l"));
+    entries.push(("[r] Refresh", "r"));
     render_action_bar(frame, chunks[2], app, &entries);
 }
 
@@ -262,6 +276,11 @@ fn render_images(frame: &mut Frame, area: Rect, app: &mut App) {
         app.scroll_max.insert(ScrollArea::ContainersImages, 0);
         let line = if !app.containers.images_loaded && app.containers.images_rx.is_some() {
             loading_line(app, "Querying Docker and Podman images")
+        } else if no_runtime(app) {
+            Line::from(Span::styled(
+                "No container runtime installed. Press [I] to install Podman or [D] for Docker.",
+                theme::warn(),
+            ))
         } else {
             Line::from(Span::styled("No container images found.", theme::muted()))
         };
@@ -299,21 +318,29 @@ fn render_images(frame: &mut Frame, area: Rect, app: &mut App) {
         Paragraph::new(Line::from(Span::styled(detail, theme::muted()))).style(theme::base()),
         chunks[3],
     );
-    render_action_bar(
-        frame,
-        chunks[4],
-        app,
-        &[
-            ("[p] Pull", "p"),
-            ("[x] Remove", "x"),
-            ("[P] Prune dangling", "P"),
-            ("[r] Refresh", "r"),
-        ],
-    );
+    render_action_bar(frame, chunks[4], app, &{
+        let mut entries = vec![("[p] Pull", "p"), ("[x] Remove", "x")];
+        if no_runtime(app) {
+            entries.push(("[I] Install Podman", "I"));
+            entries.push(("[D] Install Docker", "D"));
+        }
+        entries.push(("[P] Prune dangling", "P"));
+        entries.push(("[r] Refresh", "r"));
+        entries
+    });
 }
 
-fn runtime_lines(snapshot: &RuntimeSnapshot, width: usize) -> Vec<Line<'static>> {
+fn runtime_lines(app: &App, snapshot: &RuntimeSnapshot, width: usize) -> Vec<Line<'static>> {
     let mut lines: Vec<Line> = Vec::new();
+    if !snapshot.docker.installed && !snapshot.podman.installed {
+        for part in wrap_text(
+            "Neither Docker nor Podman is installed. Press [I] to install Podman or [D] for Docker.",
+            width.max(1),
+        ) {
+            lines.push(Line::from(Span::styled(part, theme::warn())));
+        }
+        lines.push(Line::from(""));
+    }
     for runtime in [&snapshot.docker, &snapshot.podman] {
         lines.push(Line::from(Span::styled(
             runtime.name.clone(),
@@ -363,6 +390,28 @@ fn runtime_lines(snapshot: &RuntimeSnapshot, width: usize) -> Vec<Line<'static>>
         lines.extend(value_lines(label, value, width));
     }
     lines.push(Line::from(""));
+    lines.push(Line::from(Span::styled(
+        "Editable settings",
+        theme::accent(),
+    )));
+    for (idx, (key, label)) in crate::tui::app::RUNTIME_SETTINGS.iter().enumerate() {
+        let value = app.settings.get(key);
+        let display = if value.trim().is_empty() {
+            "(unset)".to_string()
+        } else {
+            value.to_string()
+        };
+        let style = if idx == app.containers.runtime_selected {
+            theme::selected()
+        } else {
+            theme::base()
+        };
+        lines.push(Line::from(Span::styled(
+            format!("{} ── {}", label, display),
+            style,
+        )));
+    }
+    lines.push(Line::from(""));
     lines.push(Line::from(Span::styled("Disk Usage", theme::accent())));
     if snapshot.disk.is_empty() {
         lines.push(Line::from(Span::styled(
@@ -409,15 +458,16 @@ fn render_runtime(frame: &mut Frame, area: Rect, app: &mut App) {
         render_action_bar(frame, chunks[1], app, &[("[r] Refresh", "r")]);
         return;
     };
+    let none_installed = !snapshot.docker.installed && !snapshot.podman.installed;
     let view = body.height as usize;
-    let mut lines = runtime_lines(&snapshot, width);
+    let mut lines = runtime_lines(app, &snapshot, width);
     let mut content_rect = body;
     let mut track: Option<Rect> = None;
     if lines.len() > view && body.width > 2 {
         let (cr, t) = split_scrollbar(body, lines.len(), view);
         content_rect = cr;
         track = t;
-        lines = runtime_lines(&snapshot, content_rect.width as usize);
+        lines = runtime_lines(app, &snapshot, content_rect.width as usize);
     }
     let total = lines.len();
     let max_scroll = total.saturating_sub(view);
@@ -436,7 +486,20 @@ fn render_runtime(frame: &mut Frame, area: Rect, app: &mut App) {
     if let Some(track) = track {
         draw_scrollbar(frame, track, app.glyphs, offset, total, view);
     }
-    render_action_bar(frame, chunks[1], app, &[("[r] Refresh", "r")]);
+    if none_installed {
+        render_action_bar(
+            frame,
+            chunks[1],
+            app,
+            &[
+                ("[I] Install Podman", "I"),
+                ("[D] Install Docker", "D"),
+                ("[r] Refresh", "r"),
+            ],
+        );
+    } else {
+        render_action_bar(frame, chunks[1], app, &[("[r] Refresh", "r")]);
+    }
 }
 
 pub fn render(frame: &mut Frame, area: Rect, app: &mut App) {

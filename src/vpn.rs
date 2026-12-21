@@ -269,6 +269,8 @@ pub fn vpn_service_rows(text: &str) -> Vec<VpnService> {
 
 #[derive(Debug, Clone, Default)]
 pub struct VpnSnapshot {
+    /// Cached `wg` presence so render never shells out.
+    pub wg_installed: bool,
     pub wg: Vec<WgInterface>,
     pub tunnels: Vec<TunnelIface>,
     pub services: Vec<VpnService>,
@@ -291,6 +293,7 @@ pub fn collect_snapshot() -> VpnSnapshot {
         &["list-units", "--no-legend", "--no-pager", "--all"],
     ));
     VpnSnapshot {
+        wg_installed: crate::sys::cmd::have("wg"),
         wg,
         tunnels: collect_tunnels(),
         services,
@@ -552,6 +555,23 @@ pub fn wg_generate_keypair() -> Result<(String, String)> {
     }
     audit::append("vpn", "genkey", "-", true, "generated (secret omitted)");
     Ok((public, private))
+}
+
+/// Install WireGuard userspace tools. Honors `--dry-run`.
+pub fn install_wireguard(ctx: &mut Ctx) -> Result<String> {
+    crate::sys::pkg::pm_install(ctx, &["wireguard-tools".to_string()])?;
+    audit::append(
+        "vpn",
+        "install",
+        "wireguard-tools",
+        true,
+        if ctx.dry_run { "dry-run" } else { "installed" },
+    );
+    Ok(if ctx.dry_run {
+        "[dry-run] would install wireguard-tools".into()
+    } else {
+        "wireguard-tools installed".into()
+    })
 }
 
 #[cfg(test)]

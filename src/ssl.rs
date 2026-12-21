@@ -769,6 +769,26 @@ pub fn certbot_delete(ctx: &mut Ctx, cert_name: &str) -> Result<String> {
     })
 }
 
+/// Install certbot (EPEL first on the RHEL family). Honors `--dry-run`.
+pub fn install_certbot(ctx: &mut Ctx) -> Result<String> {
+    if ctx.env.pkg_mgr == "dnf" && !crate::sys::pkg::pkg_is_installed(ctx, "epel-release") {
+        let _ = crate::sys::pkg::pm_install(ctx, &["epel-release".to_string()]);
+    }
+    crate::sys::pkg::pm_install(ctx, &["certbot".to_string()])?;
+    audit::append(
+        "ssl",
+        "install",
+        "certbot",
+        true,
+        if ctx.dry_run { "dry-run" } else { "installed" },
+    );
+    Ok(if ctx.dry_run {
+        "[dry-run] would install certbot".into()
+    } else {
+        "certbot installed".into()
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

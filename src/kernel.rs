@@ -389,6 +389,166 @@ pub fn collect_limits() -> LimitsSnapshot {
     }
 }
 
+/// Install tuned and enable its service. Honors `--dry-run`.
+pub fn install_tuned(ctx: &mut Ctx) -> Result<String> {
+    crate::sys::pkg::pm_install(ctx, &["tuned".to_string()])?;
+    ctx.run_cmd(
+        "Enable and start tuned",
+        &["systemctl", "enable", "--now", "tuned"],
+    )?;
+    audit::append(
+        "kernel",
+        "install",
+        "tuned",
+        true,
+        if ctx.dry_run { "dry-run" } else { "installed" },
+    );
+    Ok(if ctx.dry_run {
+        "[dry-run] would install tuned".into()
+    } else {
+        "tuned installed".into()
+    })
+}
+
+fn write_managed_file(path: &str, content: &str) -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    let target = std::path::Path::new(path);
+    if let Some(parent) = target.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let tmp = format!("{}.temper-{}.tmp", path, std::process::id());
+    fs::write(&tmp, content)?;
+    fs::set_permissions(&tmp, fs::Permissions::from_mode(0o644))?;
+    fs::rename(&tmp, path)?;
+    Ok(())
+}
+
+/// Switch the active tuned profile. Honors `--dry-run`.
+pub fn set_tuned_profile(ctx: &mut Ctx, profile: &str) -> Result<String> {
+    let profile = profile.trim();
+    if profile.is_empty()
+        || profile.len() > 64
+        || !profile
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+    {
+        return Err(anyhow!("invalid tuned profile '{}'", profile));
+    }
+    ctx.run_cmd("Switch tuned profile", &["tuned-adm", "profile", profile])?;
+    audit::append(
+        "kernel",
+        "tuned-profile",
+        profile,
+        true,
+        if ctx.dry_run { "dry-run" } else { "applied" },
+    );
+    Ok(if ctx.dry_run {
+        format!("[dry-run] would switch tuned to {}", profile)
+    } else {
+        format!("Tuned profile: {}", profile)
+    })
+}
+
+/// Enable or disable BBR congestion control live and persisted.
+pub fn toggle_bbr(ctx: &mut Ctx, enable: bool) -> Result<String> {
+    if enable {
+        apply_sysctl(ctx, "net.core.default_qdisc", "fq")?;
+        apply_sysctl(ctx, "net.ipv4.tcp_congestion_control", "bbr")?;
+    } else {
+        apply_sysctl(ctx, "net.core.default_qdisc", "fq_codel")?;
+        apply_sysctl(ctx, "net.ipv4.tcp_congestion_control", "cubic")?;
+    }
+    audit::append(
+        "kernel",
+        "bbr",
+        if enable { "enable" } else { "disable" },
+        true,
+        if ctx.dry_run { "dry-run" } else { "applied" },
+    );
+    Ok(if ctx.dry_run {
+        format!(
+            "[dry-run] would {} BBR",
+            if enable { "enable" } else { "disable" }
+        )
+    } else {
+        format!("BBR {}", if enable { "enabled" } else { "disabled" })
+    })
+}
+
+fn valid_journald_value(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= 32
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'%'))
+}
+
+/// Persist journald disk limits and restart the service.
+pub fn set_journald_limits(ctx: &mut Ctx, max_use: &str, retention: &str) -> Result<String> {
+    let max_use = max_use.trim();
+    let retention = retention.trim();
+    if !valid_journald_value(max_use) || !valid_journald_value(retention) {
+        return Err(anyhow!("invalid journald limit"));
+    }
+    let path = "/etc/systemd/journald.conf.d/99-temper.conf";
+    if ctx.dry_run {
+        ctx.log.info(&format!("[dry-run] would write {}", path));
+    } else {
+        write_managed_file(
+            path,
+            &format!(
+                "[Journal]\nSystemMaxUse={}\nMaxRetentionSec={}\n",
+                max_use, retention
+            ),
+        )?;
+    }
+    ctx.run_cmd(
+        "Restart systemd-journald",
+        &["systemctl", "restart", "systemd-journald"],
+    )?;
+    audit::append(
+        "kernel",
+        "journald-limits",
+        path,
+        true,
+        if ctx.dry_run { "dry-run" } else { "applied" },
+    );
+    Ok(format!("Journald limits: {} / {}", max_use, retention))
+}
+
+/// Persist the default open-file limit for systemd and login shells.
+pub fn set_nofile_limit(ctx: &mut Ctx, value: &str) -> Result<String> {
+    let value = value.trim();
+    if value.is_empty() || !value.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(anyhow!("invalid nofile limit '{}'", value));
+    }
+    let system_conf = "/etc/systemd/system.conf.d/99-temper.conf";
+    let limits_conf = "/etc/security/limits.d/99-temper.conf";
+    if ctx.dry_run {
+        ctx.log.info(&format!(
+            "[dry-run] would write {} and {}",
+            system_conf, limits_conf
+        ));
+    } else {
+        write_managed_file(
+            system_conf,
+            &format!("[Manager]\nDefaultLimitNOFILE={}\n", value),
+        )?;
+        write_managed_file(
+            limits_conf,
+            &format!("* soft nofile {}\n* hard nofile {}\n", value, value),
+        )?;
+    }
+    audit::append(
+        "kernel",
+        "nofile-limit",
+        value,
+        true,
+        if ctx.dry_run { "dry-run" } else { "applied" },
+    );
+    Ok(format!("DefaultLimitNOFILE={}", value))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

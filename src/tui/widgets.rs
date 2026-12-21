@@ -785,6 +785,7 @@ fn subtab_specs(app: &App) -> Vec<SubTab> {
         Section::DnsHosts => (&["DNS", "Hosts"], app.dns_sub),
         Section::Ssh => (&["Config", "Logins"], app.ssh_sub),
         Section::State => (&["Config", "Manifest", "Activity"], app.state_sub),
+        Section::Fail2ban => (&["Jails", "Config"], app.fail2ban_sub),
         _ => return Vec::new(),
     };
     labels
@@ -1279,6 +1280,7 @@ pub fn render_overlay(frame: &mut Frame, area: Rect, app: &mut App) {
         Overlay::Select(modal) => render_select(frame, area, app, modal),
         Overlay::Presets(modal) => render_presets(frame, area, app, modal),
         Overlay::DnsPresets(modal) => render_dns_presets(frame, area, app, modal),
+        Overlay::DnsMode(modal) => render_dns_mode(frame, area, app, modal),
         Overlay::Plan(modal) => render_plan(frame, area, app, modal),
         Overlay::Help(modal) => render_help(frame, area, app, modal),
         Overlay::Confirm(modal) => render_confirm(frame, area, app, modal),
@@ -1624,6 +1626,90 @@ fn render_dns_presets(
     );
 }
 
+fn render_dns_mode(
+    frame: &mut Frame,
+    area: Rect,
+    app: &mut App,
+    modal: &crate::tui::app::DnsModeModal,
+) {
+    let width = area
+        .width
+        .saturating_sub(10)
+        .clamp(area.width.min(56), area.width.min(88));
+    let options = app.dns_mode_options();
+    let inner_w = width.saturating_sub(4).max(1) as usize;
+    let mut lines: Vec<Line> = Vec::new();
+    lines.push(Line::from(Span::styled(
+        "Switch how this server resolves DNS.",
+        theme::muted(),
+    )));
+    lines.push(Line::from(Span::styled(
+        "The current upstreams are preserved when switching to a plain resolv.conf.",
+        theme::muted(),
+    )));
+    lines.push(Line::from(""));
+    let mut option_rows = Vec::new();
+    for (idx, (_, _, label)) in options.iter().enumerate() {
+        option_rows.push(lines.len());
+        let selected = idx == modal.selected;
+        let radio = if selected {
+            app.glyphs.radio_selected()
+        } else {
+            app.glyphs.radio_unselected()
+        };
+        for (i, part) in wrap_text(label, inner_w.saturating_sub(3))
+            .into_iter()
+            .enumerate()
+        {
+            if i == 0 {
+                lines.push(Line::from(vec![
+                    Span::styled(format!("{} ", radio), theme::accent()),
+                    Span::styled(
+                        part,
+                        if selected {
+                            theme::bold()
+                        } else {
+                            theme::base()
+                        },
+                    ),
+                ]));
+            } else {
+                lines.push(Line::from(Span::styled(
+                    format!("   {}", part),
+                    theme::muted(),
+                )));
+            }
+        }
+    }
+    let hint = "[Enter] Switch    [Esc] Cancel";
+    let hint_idx = lines.len();
+    lines.push(Line::from(Span::styled(hint, theme::dim())));
+    let height = ((lines.len() as u16) + 2).max(10).min(area.height.max(1));
+    let modal_rect = centered_rect(area, width.min(area.width), height);
+    let inner = draw_modal_block(frame, modal_rect, "DNS Mode", theme::border_focus(), app);
+    register_hint_buttons(
+        app,
+        inner,
+        hint_idx,
+        hint,
+        &[("[Enter] Switch", "Enter"), ("[Esc] Cancel", "Esc")],
+    );
+    for (idx, row) in option_rows.into_iter().enumerate() {
+        if (row as u16) < inner.height {
+            app.hitmap.add(
+                Rect::new(inner.x, inner.y + row as u16, inner.width, 1),
+                HitAction::DnsModeOption(idx),
+            );
+        }
+    }
+    frame.render_widget(
+        Paragraph::new(on_panel_lines(lines))
+            .style(theme::panel())
+            .wrap(Wrap { trim: false }),
+        inner,
+    );
+}
+
 fn render_plan(frame: &mut Frame, area: Rect, app: &mut App, modal: &crate::tui::app::PlanModal) {
     let width = area
         .width
@@ -1785,14 +1871,14 @@ fn render_help(frame: &mut Frame, area: Rect, app: &mut App, modal: &crate::tui:
         "  SSH: ←/→ Config|Logins; Config: Enter/Space edit/cycle, a apply safely, t sshd -t, r refresh; Logins: r refresh",
         "  Proxy: o ON, f OFF, u URL, n no_proxy, t targets, s scope",
         "  Users: Tab/←/→ panes, ↑↓ select, Enter action, s system accounts, linger/sessions shown in details",
-        "  Fail2ban: Tab/←/→ panes, b ban IP, u unban, r refresh",
+        "  Fail2ban: ←/→ Jails|Config; Jails: Tab/←/→ panes, b ban IP, u unban, r refresh; Config: ↑↓ select, Enter edit, a apply & reload, i ignore SSH IP, r reload",
         "  Logs: ↑↓ source, Tab/→ viewer, s/f severity, / search, L live follow, Esc back",
         "  Interfaces: ←/→ Interfaces|Routes|ARP; s up/down, a add IP, d del IP, r refresh",
         "  Routes: a add, x delete (default route guarded over SSH) | ARP: f flush stale, r refresh",
         "  Firewall: a add rule, d delete, b ban, u unban, t enable/disable, D default policy (deny|reject), p presets, s ping, g guard, r refresh",
         "  Ports: ←/→ Listening|Connections, a allow, x block/remove, k kill (guarded)",
 
-        "  Import/Export: n name, 1/2/3 or f format, t secrets, c copy, w save, p import",
+        "  Import/Export: ↑↓ select, Enter run, Tab preview, n name, 1/2/3 format, t secrets, c copy, w save, p import",
         "  State: ←/→ Config|Manifest|Activity; Tab file, b backup /etc, n preset name, f filter, r refresh",
         "  VPN: ↑↓ peer, a add peer, x remove, g gen key, s up/down, r refresh",
         "  Certs: p probe, n issue, R renew, x delete (LE only), r rescan | Audit: f fix, r rescan | Revert: p/r/u",
@@ -2180,7 +2266,7 @@ fn render_packages(
                     if focused {
                         theme::selected()
                     } else {
-                        theme::accent()
+                        theme::accent().add_modifier(Modifier::BOLD)
                     },
                 )
             }
@@ -3102,7 +3188,6 @@ mod tests {
             Section::Setup,
             Section::Services,
             Section::Firewall,
-            Section::Fail2ban,
             Section::Host,
             Section::Revert,
             Section::Audit,
@@ -3124,6 +3209,7 @@ mod tests {
             Section::Kernel,
             Section::Interfaces,
             Section::Ssh,
+            Section::Fail2ban,
         ] {
             app.switch_section(section);
             assert_eq!(subtabs_height(&app), 3, "{:?}", section);

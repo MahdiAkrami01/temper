@@ -102,6 +102,14 @@ pub fn render(frame: &mut Frame, area: Rect, app: &mut App) {
         let mut lines: Vec<Line> = Vec::new();
         let mut peer_blocks: Vec<(usize, usize, usize)> = Vec::new();
         lines.push(Line::from(Span::styled("WireGuard", theme::accent())));
+        if !snap.wg_installed {
+            for part in crate::tui::widgets::wrap_text(
+                "WireGuard tools (`wg`) are not installed. Press [I] to install `wireguard-tools`.",
+                width.max(1),
+            ) {
+                lines.push(Line::from(Span::styled(part, theme::warn())));
+            }
+        }
         if snap.wg.is_empty() {
             lines.push(Line::from(Span::styled(
                 "  no WireGuard interfaces",
@@ -327,16 +335,25 @@ pub fn render(frame: &mut Frame, area: Rect, app: &mut App) {
     if let Some(track) = track {
         draw_scrollbar(frame, track, app.glyphs, scroll, total, view_h);
     }
-    render_action_bar(
-        frame,
-        chunks[1],
-        app,
-        &[
-            ("[a] Add peer", "a"),
-            ("[x] Remove", "x"),
-            ("[g] Gen key", "g"),
-            ("[s] Up/Down", "s"),
-            ("[r] Refresh", "r"),
-        ],
-    );
+    if snap.wg_installed {
+        render_action_bar(
+            frame,
+            chunks[1],
+            app,
+            &[
+                ("[a] Add peer", "a"),
+                ("[x] Remove", "x"),
+                ("[g] Gen key", "g"),
+                ("[s] Up/Down", "s"),
+                ("[r] Refresh", "r"),
+            ],
+        );
+    } else {
+        render_action_bar(
+            frame,
+            chunks[1],
+            app,
+            &[("[I] Install WireGuard", "I"), ("[r] Refresh", "r")],
+        );
+    }
 }

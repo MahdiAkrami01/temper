@@ -43,13 +43,21 @@ pub fn render(frame: &mut Frame, area: Rect, app: &mut App) {
         return;
     }
     let status_h = u16::from(app.ssl_view.message.is_some());
+    let certbot_missing = app
+        .ssl_view
+        .certbot
+        .as_ref()
+        .map(|s| !s.installed)
+        .unwrap_or(false);
+    let strip_h = if certbot_missing { 2 } else { 1 };
     let chunks = Layout::vertical([
-        Constraint::Length(1),
+        Constraint::Length(strip_h),
         Constraint::Min(0),
         Constraint::Length(status_h),
         Constraint::Length(1),
     ])
     .split(inner);
+    let mut strip: Vec<Line> = Vec::new();
     match app.ssl_view.certbot.as_ref() {
         Some(status) => {
             let installed_style = if status.installed {
@@ -84,10 +92,7 @@ pub fn render(frame: &mut Frame, area: Rect, app: &mut App) {
                     timer_style,
                 ),
             ];
-            frame.render_widget(
-                Paragraph::new(Line::from(spans)).style(theme::base()),
-                chunks[0],
-            );
+            strip.push(Line::from(spans));
         }
         None => {
             let line = if app.ssl_view.certbot_rx.is_some() {
@@ -98,9 +103,16 @@ pub fn render(frame: &mut Frame, area: Rect, app: &mut App) {
                     Span::styled("unknown", theme::muted()),
                 ])
             };
-            frame.render_widget(Paragraph::new(line).style(theme::base()), chunks[0]);
+            strip.push(line);
         }
     }
+    if certbot_missing {
+        strip.push(Line::from(Span::styled(
+            "certbot is not installed — press [I] to install it for Let's Encrypt issuance & auto-renewal",
+            theme::warn(),
+        )));
+    }
+    frame.render_widget(Paragraph::new(strip).style(theme::base()), chunks[0]);
     let content_area = chunks[1];
     if app.ssl_view.certs.is_empty() {
         let line = if app.ssl_view.rx.is_some() || app.ssl_view.action_rx.is_some() {
@@ -259,16 +271,30 @@ pub fn render(frame: &mut Frame, area: Rect, app: &mut App) {
             chunks[2],
         );
     }
-    render_action_bar(
-        frame,
-        chunks[3],
-        app,
-        &[
-            ("[p] Probe", "p"),
-            ("[n] Issue", "n"),
-            ("[R] Renew", "R"),
-            ("[x] Delete", "x"),
-            ("[r] Rescan", "r"),
-        ],
-    );
+    if certbot_missing {
+        render_action_bar(
+            frame,
+            chunks[3],
+            app,
+            &[
+                ("[I] Install certbot", "I"),
+                ("[p] Probe", "p"),
+                ("[x] Delete", "x"),
+                ("[r] Rescan", "r"),
+            ],
+        );
+    } else {
+        render_action_bar(
+            frame,
+            chunks[3],
+            app,
+            &[
+                ("[p] Probe", "p"),
+                ("[n] Issue", "n"),
+                ("[R] Renew", "R"),
+                ("[x] Delete", "x"),
+                ("[r] Rescan", "r"),
+            ],
+        );
+    }
 }

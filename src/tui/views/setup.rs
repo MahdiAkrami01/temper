@@ -5,9 +5,11 @@ use crate::tui::app::{App, Focus};
 use crate::tui::hitmap::{HitAction, ScrollArea};
 use crate::tui::meta::{self, SettingKind, SettingMeta, TreeRow};
 use crate::tui::theme;
-use crate::tui::widgets::{display_width, draw_scrollbar, padded_inner, split_scrollbar};
+use crate::tui::widgets::{
+    display_width, draw_scrollbar, pad_to_width, padded_inner, split_scrollbar, wrap_styled_spans,
+};
 use ratatui::layout::{Constraint, Layout, Rect};
-use ratatui::style::Style;
+use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Paragraph};
 use ratatui::Frame;
@@ -251,6 +253,72 @@ fn dim_lines(lines: Vec<Line<'static>>) -> Vec<Line<'static>> {
         .collect()
 }
 
+fn semantic_spans(app: &App, text: &str) -> Vec<Span<'static>> {
+    let g = app.glyphs;
+    if text.is_empty() {
+        return vec![Span::styled("(empty)".to_string(), theme::muted())];
+    }
+    let style = if text == g.box_checked() {
+        theme::ok()
+    } else if text == g.box_unchecked() || (text.starts_with('(') && text.ends_with(')')) {
+        theme::muted()
+    } else {
+        theme::base()
+    };
+    vec![Span::styled(text.to_string(), style)]
+}
+
+fn selected_line(line: Line<'static>, width: usize) -> Line<'static> {
+    let text: String = line.spans.iter().map(|s| s.content.as_ref()).collect();
+    Line::from(Span::styled(pad_to_width(&text, width), theme::selected()))
+}
+
+/// `label ──── value` with styled label segments and styled value spans.
+fn leader_lines(
+    label_spans: Vec<Span<'static>>,
+    value_spans: Vec<Span<'static>>,
+    width: usize,
+    selected: bool,
+) -> Vec<Line<'static>> {
+    let width = width.max(1);
+    let label_w: usize = label_spans.iter().map(|s| display_width(&s.content)).sum();
+    let value_w: usize = value_spans.iter().map(|s| display_width(&s.content)).sum();
+    if width >= 4 && label_w + 3 + value_w <= width {
+        let fill = width.saturating_sub(label_w + value_w + 2).max(1);
+        let mut spans = label_spans;
+        spans.push(Span::styled(" ".to_string(), theme::border()));
+        spans.push(Span::styled("─".repeat(fill), theme::border()));
+        spans.push(Span::styled(" ".to_string(), theme::border()));
+        spans.extend(value_spans);
+        let line = Line::from(spans);
+        return vec![if selected {
+            selected_line(line, width)
+        } else {
+            line
+        }];
+    }
+    let hanging = label_w + 4;
+    let chunks = wrap_styled_spans(value_spans, width.saturating_sub(hanging).max(1));
+    let mut out = Vec::new();
+    for (i, chunk) in chunks.into_iter().enumerate() {
+        let mut spans: Vec<Span<'static>> = Vec::new();
+        if i == 0 {
+            spans.extend(label_spans.clone());
+            spans.push(Span::styled(" ── ".to_string(), theme::border()));
+        } else {
+            spans.push(Span::styled(" ".repeat(hanging), theme::border()));
+        }
+        spans.extend(chunk);
+        let line = Line::from(spans);
+        out.push(if selected {
+            selected_line(line, width)
+        } else {
+            line
+        });
+    }
+    out
+}
+
 fn tree_row_lines(app: &App, row: &TreeRow, width: usize, selected: bool) -> Vec<Line<'static>> {
     let g = app.glyphs;
     match row {
@@ -271,22 +339,20 @@ fn tree_row_lines(app: &App, row: &TreeRow, width: usize, selected: bool) -> Vec
             if *modified_count > 0 {
                 label.push_str(&format!(" {}{}", g.modified_dot(), modified_count));
             }
-            let value = toggle.map(|m| tree_value_text(app, m)).unwrap_or_default();
-            let lines = if value.is_empty() {
-                let style = if selected {
-                    theme::selected()
-                } else {
-                    theme::accent()
-                };
-                crate::tui::widgets::wrap_text(&label, width)
-                    .into_iter()
-                    .map(|t| Line::from(Span::styled(t, style)))
-                    .collect()
-            } else if selected {
-                crate::tui::widgets::value_lines_selected(&label, &value, width)
+            let label_style = if selected {
+                theme::selected()
             } else {
-                crate::tui::widgets::value_lines(&label, &value, width)
+                theme::accent().add_modifier(Modifier::BOLD)
             };
+            let value_spans = toggle
+                .map(|m| semantic_spans(app, &tree_value_text(app, m)))
+                .unwrap_or_default();
+            let lines = leader_lines(
+                vec![Span::styled(label, label_style)],
+                value_spans,
+                width,
+                selected,
+            );
             if *dimmed && !selected {
                 dim_lines(lines)
             } else {
@@ -316,23 +382,23 @@ fn tree_row_lines(app: &App, row: &TreeRow, width: usize, selected: bool) -> Vec
             } else {
                 String::new()
             };
-            let label = format!("{}{}{}", prefix, marker, meta.label);
-            let value = tree_value_text(app, meta);
-            let lines = if value.is_empty() {
-                let style = if selected {
-                    theme::selected()
-                } else {
-                    theme::base()
-                };
-                crate::tui::widgets::wrap_text(&label, width)
-                    .into_iter()
-                    .map(|t| Line::from(Span::styled(t, style)))
-                    .collect()
-            } else if selected {
-                crate::tui::widgets::value_lines_selected(&label, &value, width)
+            let label_style = if selected {
+                theme::selected()
+            } else if *dimmed {
+                theme::muted()
             } else {
-                crate::tui::widgets::value_lines(&label, &value, width)
+                theme::base()
             };
+            let mut label_spans: Vec<Span<'static>> = Vec::new();
+            if !prefix.is_empty() {
+                label_spans.push(Span::styled(prefix, theme::border()));
+            }
+            if !marker.is_empty() {
+                label_spans.push(Span::styled(marker, theme::warn()));
+            }
+            label_spans.push(Span::styled(meta.label.to_string(), label_style));
+            let value_spans = semantic_spans(app, &tree_value_text(app, meta));
+            let lines = leader_lines(label_spans, value_spans, width, selected);
             if *dimmed && !selected {
                 dim_lines(lines)
             } else {
@@ -365,29 +431,44 @@ fn render_tree(frame: &mut Frame, area: Rect, app: &mut App) {
     let rows = app.current_tree_rows();
     let row_h = rows_area.height as usize;
     let selected_row = app.setup.selected_row;
-    let build = |width: usize| -> Vec<(usize, Vec<Line<'static>>)> {
-        rows.iter()
-            .enumerate()
-            .map(|(idx, row)| (idx, tree_row_lines(app, row, width, idx == selected_row)))
-            .collect()
+    let build = |width: usize| -> Vec<(Option<usize>, Line<'static>)> {
+        let mut flat: Vec<(Option<usize>, Line<'static>)> = Vec::new();
+        for (idx, row) in rows.iter().enumerate() {
+            // Visual break between top-level groups so they scan as blocks.
+            if idx > 0 && matches!(row, TreeRow::Group { .. }) {
+                flat.push((None, Line::from("")));
+            }
+            for line in tree_row_lines(app, row, width, idx == selected_row) {
+                flat.push((Some(idx), line));
+            }
+        }
+        flat
     };
-    let mut rendered = build(rows_area.width as usize);
-    let mut total: usize = rendered.iter().map(|(_, ls)| ls.len()).sum();
-    let (mut content_rect, mut track) = split_scrollbar(rows_area, total, row_h);
+    let mut flat = build(rows_area.width as usize);
+    let (mut content_rect, mut track) = split_scrollbar(rows_area, flat.len(), row_h);
     if track.is_some() && content_rect.width > 0 {
-        rendered = build(content_rect.width as usize);
-        total = rendered.iter().map(|(_, ls)| ls.len()).sum();
-        (content_rect, track) = split_scrollbar(rows_area, total, row_h);
+        flat = build(content_rect.width as usize);
+        (content_rect, track) = split_scrollbar(rows_area, flat.len(), row_h);
     }
     let main_w = content_rect.width.max(1);
-    let heights: Vec<usize> = rendered.iter().map(|(_, ls)| ls.len()).collect();
+    let mut heights = vec![0usize; rows.len()];
+    let mut starts = vec![0usize; rows.len()];
+    for (pos, (idx, _)) in flat.iter().enumerate() {
+        if let Some(idx) = idx {
+            if heights[*idx] == 0 {
+                starts[*idx] = pos;
+            }
+            heights[*idx] += 1;
+        }
+    }
+    let total = flat.len();
     let max_scroll = total.saturating_sub(row_h);
     app.scroll_max.insert(ScrollArea::SetupTree, max_scroll);
     if row_h > 0 {
         // Follow the selection only when it moved; wheel scrolling changes
         // tree_scroll alone and must persist across frames.
         if app.setup.last_tree_row != selected_row {
-            let start: usize = heights.iter().take(selected_row).sum();
+            let start = starts.get(selected_row).copied().unwrap_or(0);
             let h = heights.get(selected_row).copied().unwrap_or(1);
             if start < app.setup.tree_scroll {
                 app.setup.tree_scroll = start;
@@ -398,10 +479,6 @@ fn render_tree(frame: &mut Frame, area: Rect, app: &mut App) {
         }
         app.setup.tree_scroll = app.setup.tree_scroll.min(max_scroll);
         app.hitmap.add_scroll(content_rect, ScrollArea::SetupTree);
-        let flat: Vec<(usize, Line)> = rendered
-            .into_iter()
-            .flat_map(|(idx, ls)| ls.into_iter().map(move |l| (idx, l)))
-            .collect();
         let mut lines: Vec<Line> = Vec::new();
         let mut runs: Vec<(usize, u16, u16)> = Vec::new();
         for (rel, (idx, line)) in flat
@@ -411,9 +488,11 @@ fn render_tree(frame: &mut Frame, area: Rect, app: &mut App) {
             .enumerate()
         {
             lines.push(line.clone());
-            match runs.last_mut() {
-                Some(last) if last.0 == *idx => last.2 += 1,
-                _ => runs.push((*idx, rel as u16, 1)),
+            if let Some(idx) = idx {
+                match runs.last_mut() {
+                    Some(last) if last.0 == *idx => last.2 += 1,
+                    _ => runs.push((*idx, rel as u16, 1)),
+                }
             }
         }
         for (idx, y, h) in runs {

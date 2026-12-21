@@ -106,6 +106,51 @@ fn render_dns(frame: &mut Frame, area: Rect, app: &mut App) {
         let mut lines: Vec<Line<'static>> = Vec::new();
         let mut entry_spans: Vec<(usize, usize, usize)> = Vec::new();
         let snapshot = app.dns_hosts.snapshot.clone();
+        let mode_spans: Vec<Span<'static>> = match snapshot.as_ref() {
+            Some(snap) => match snap.mode {
+                crate::dns::DnsMode::SystemdResolved => vec![
+                    Span::styled("Mode: ", theme::muted()),
+                    Span::styled(snap.mode.label().to_string(), theme::ok()),
+                    Span::styled(" (active)", theme::muted()),
+                    Span::styled("  •  [m] Switch DNS mode", theme::accent()),
+                ],
+                crate::dns::DnsMode::PlainResolvConf => vec![
+                    Span::styled("Mode: ", theme::muted()),
+                    Span::styled(snap.mode.label().to_string(), theme::warn()),
+                    Span::styled(
+                        format!(
+                            " ({}; resolv.conf is {})",
+                            if snap.resolved_installed {
+                                "systemd-resolved disabled"
+                            } else {
+                                "systemd-resolved not installed"
+                            },
+                            if snap.resolv_is_symlink {
+                                "a symlink"
+                            } else {
+                                "a regular file"
+                            }
+                        ),
+                        theme::muted(),
+                    ),
+                    Span::styled("  •  [m] Switch DNS mode", theme::accent()),
+                ],
+            },
+            None => vec![
+                Span::styled("Mode: ", theme::muted()),
+                Span::styled(
+                    if active {
+                        "systemd-resolved"
+                    } else {
+                        "Plain /etc/resolv.conf"
+                    },
+                    theme::accent(),
+                ),
+                Span::styled("  •  [m] Switch DNS mode", theme::accent()),
+            ],
+        };
+        lines.push(Line::from(mode_spans));
+        lines.push(Line::from(""));
         if let Some(snap) = &snapshot {
             let backend_style = if snap.resolved_active {
                 theme::ok()
@@ -342,6 +387,7 @@ fn render_dns(frame: &mut Frame, area: Rect, app: &mut App) {
             &[
                 ("[a] Apply & Restart", "a"),
                 ("[P] Presets", "P"),
+                ("[m] Switch Mode", "m"),
                 ("[F] Flush Cache", "F"),
                 ("[r] Refresh", "r"),
             ],
@@ -351,7 +397,12 @@ fn render_dns(frame: &mut Frame, area: Rect, app: &mut App) {
             frame,
             chunks[1],
             app,
-            &[("[a] Apply", "a"), ("[r] Refresh", "r")],
+            &[
+                ("[a] Apply", "a"),
+                ("[P] Presets", "P"),
+                ("[m] Switch Mode", "m"),
+                ("[r] Refresh", "r"),
+            ],
         );
     }
 }

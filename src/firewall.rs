@@ -1066,6 +1066,41 @@ pub fn docker_guard_status() -> String {
     }
 }
 
+/// Install and enable a firewall backend (ufw on Debian/Ubuntu, firewalld on
+/// the RHEL family), protecting the SSH port before it is enabled.
+pub fn install_firewall(ctx: &mut Ctx, ssh_port: &str) -> Result<String> {
+    if ctx.env.pkg_mgr == "apt" {
+        crate::sys::pkg::pm_install(ctx, &["ufw".to_string()])?;
+        for args in enable_ufw_commands(ssh_port) {
+            ctx.run_cmd("Enable ufw", &args)?;
+        }
+    } else {
+        crate::sys::pkg::pm_install(ctx, &["firewalld".to_string()])?;
+        ctx.run_cmd(
+            "Enable firewalld",
+            &["systemctl", "enable", "--now", "firewalld"],
+        )?;
+        let port_spec = format!("--add-port={}/tcp", ssh_port);
+        ctx.run_cmd(
+            "Allow SSH",
+            &["firewall-cmd", "--permanent", port_spec.as_str()],
+        )?;
+        ctx.run_cmd("Reload firewalld", &["firewall-cmd", "--reload"])?;
+    }
+    audit::append(
+        "firewall",
+        "install",
+        "firewall",
+        true,
+        if ctx.dry_run { "dry-run" } else { "installed" },
+    );
+    Ok(if ctx.dry_run {
+        "[dry-run] would install and enable the firewall".into()
+    } else {
+        "Firewall installed and enabled".into()
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

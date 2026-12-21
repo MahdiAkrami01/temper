@@ -227,7 +227,7 @@ pub fn render_cleanup(frame: &mut Frame, area: Rect, app: &mut App) {
                 None,
                 Line::from(Span::styled(
                     format!("{} {}", app.glyphs.tree_open(), section.label()),
-                    theme::accent(),
+                    theme::accent().add_modifier(ratatui::style::Modifier::BOLD),
                 )),
             ));
             for idx in items {

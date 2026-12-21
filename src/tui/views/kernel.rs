@@ -369,7 +369,22 @@ fn limits_lines(app: &App, width: usize) -> Vec<Line<'static>> {
     lines.extend(value_lines("Kernel cmdline", cmdline, width));
     lines.push(Line::from(""));
     lines.push(Line::from(Span::styled("Tuned", theme::accent())));
-    lines.extend(value_lines("Active profile", &snapshot.tuned, width));
+    let tuned_missing = snapshot.tuned.trim().is_empty()
+        || snapshot
+            .tuned
+            .to_ascii_lowercase()
+            .contains("not installed")
+        || snapshot.tuned.eq_ignore_ascii_case("none");
+    if tuned_missing {
+        for part in crate::tui::widgets::wrap_text(
+            "tuned is not installed. Press [I] to install it for profile-based tuning.",
+            width.max(1),
+        ) {
+            lines.push(Line::from(Span::styled(part, theme::warn())));
+        }
+    } else {
+        lines.extend(value_lines("Active profile", &snapshot.tuned, width));
+    }
     lines.push(Line::from(""));
     lines.push(Line::from(Span::styled("Limits", theme::accent())));
     if snapshot.limits.is_empty() {
@@ -428,7 +443,37 @@ fn render_limits(frame: &mut Frame, area: Rect, app: &mut App) {
     if msg_h > 0 {
         frame.render_widget(Paragraph::new(msg_lines).style(theme::base()), chunks[1]);
     }
-    render_action_bar(frame, chunks[2], app, &[("[r] Refresh", "r")]);
+    let tuned_missing = app
+        .kernel
+        .limits
+        .as_ref()
+        .map(|l| {
+            l.tuned.trim().is_empty()
+                || l.tuned.to_ascii_lowercase().contains("not installed")
+                || l.tuned.eq_ignore_ascii_case("none")
+        })
+        .unwrap_or(false);
+    if tuned_missing {
+        render_action_bar(
+            frame,
+            chunks[2],
+            app,
+            &[("[I] Install tuned", "I"), ("[r] Refresh", "r")],
+        );
+    } else {
+        render_action_bar(
+            frame,
+            chunks[2],
+            app,
+            &[
+                ("[p] Tuned profile", "p"),
+                ("[b] Toggle BBR", "b"),
+                ("[j] Journald limits", "j"),
+                ("[l] File limits", "l"),
+                ("[r] Refresh", "r"),
+            ],
+        );
+    }
 }
 
 pub fn render(frame: &mut Frame, area: Rect, app: &mut App) {

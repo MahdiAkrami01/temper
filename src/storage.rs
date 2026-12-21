@@ -122,6 +122,9 @@ pub struct StorageSnapshot {
     pub disks: StorageDisks,
     pub mounts: Vec<MountRow>,
     pub swaps: Vec<SwapRow>,
+    pub zram_active: bool,
+    pub zram_size: String,
+    pub zram_algo: String,
 }
 
 pub fn format_bytes(bytes: u64) -> String {
@@ -825,10 +828,28 @@ pub fn collect_snapshot() -> StorageSnapshot {
     let mounts = build_mount_rows(&proc_mounts, &fstab);
     let swap_text = fs::read_to_string("/proc/swaps").unwrap_or_default();
     let swaps = parse_proc_swaps_rows(&swap_text);
+    let zram_active = crate::sys::is_zram_active();
+    let zram_size = fs::read_to_string("/sys/block/zram0/disksize")
+        .ok()
+        .and_then(|t| t.trim().parse::<u64>().ok())
+        .map(format_bytes)
+        .unwrap_or_default();
+    let zram_algo = fs::read_to_string("/sys/block/zram0/comp_algorithm")
+        .map(|t| {
+            let t = t.trim();
+            t.split_whitespace()
+                .find(|w| w.starts_with('['))
+                .map(|w| w.trim_matches(['[', ']']).to_string())
+                .unwrap_or_else(|| t.split_whitespace().next().unwrap_or("").to_string())
+        })
+        .unwrap_or_default();
     StorageSnapshot {
         disks,
         mounts,
         swaps,
+        zram_active,
+        zram_size,
+        zram_algo,
     }
 }
 

@@ -1199,7 +1199,7 @@ dependencies = [
 
 [[package]]
 name = "temper"
-version = "0.6.0-pre.10"
+version = "0.6.0-pre.11"
 dependencies = [
  "anyhow",
  "chrono",

@@ -35,6 +35,30 @@ struct TableShell {
     lines: Vec<TableRow>,
 }
 
+fn firewall_guidance(snapshot: &crate::netinfo::NetworkSnapshot) -> Option<Line<'static>> {
+    let backend = snapshot.firewall_backend.trim();
+    let not_installed =
+        backend.is_empty() || backend.contains("not installed") || backend == "none";
+    let active = snapshot.firewall_active
+        || snapshot
+            .firewall_status
+            .to_ascii_lowercase()
+            .contains("active");
+    if not_installed {
+        Some(Line::from(Span::styled(
+            "No firewall backend detected. [I] installs ufw (Debian/Ubuntu) or firewalld (RHEL family), allows the SSH port first and enables it.",
+            theme::warn(),
+        )))
+    } else if !active {
+        Some(Line::from(Span::styled(
+            "Firewall is installed but inactive. Press [t] Enable (the SSH port is protected automatically).",
+            theme::warn(),
+        )))
+    } else {
+        None
+    }
+}
+
 fn build_header(table: &TableShell, width: usize) -> Vec<Line<'static>> {
     let mut header: Vec<Line> = Vec::new();
     if let Some(spans) = &table.status_spans {
@@ -527,6 +551,11 @@ pub fn render(frame: &mut Frame, area: Rect, app: &mut App) {
 
     let inner_h = inner.height as usize;
     let mut header = build_header(&table, width);
+    if subview == 3 {
+        if let Some(line) = app.network.snapshot.as_ref().and_then(firewall_guidance) {
+            header.push(line);
+        }
+    }
     let mut sortable_row = table.columns.is_some().then_some(header.len());
     if sortable_row.is_some() {
         header.push(Line::from(""));
@@ -570,6 +599,11 @@ pub fn render(frame: &mut Frame, area: Rect, app: &mut App) {
         track = t;
         let render_width = content_rect.width as usize;
         header = build_header(&table, render_width);
+        if subview == 3 {
+            if let Some(line) = app.network.snapshot.as_ref().and_then(firewall_guidance) {
+                header.push(line);
+            }
+        }
         sortable_row = table.columns.is_some().then_some(header.len());
         if sortable_row.is_some() {
             header.push(Line::from(""));
@@ -690,23 +724,41 @@ pub fn render(frame: &mut Frame, area: Rect, app: &mut App) {
                 ],
             );
         } else {
-            render_action_bar(
-                frame,
-                bar_area,
-                app,
-                &[
-                    ("[a] Add rule", "a"),
-                    ("[d] Delete", "d"),
-                    ("[b] Ban", "b"),
-                    ("[u] Unban", "u"),
-                    ("[t] Enable/Disable", "t"),
-                    ("[D] Policy", "D"),
-                    ("[p] Presets", "p"),
-                    ("[s] Ping", "s"),
-                    ("[g] Guard", "g"),
-                    ("[r] Refresh", "r"),
-                ],
-            );
+            let not_installed = app
+                .network
+                .snapshot
+                .as_ref()
+                .map(|s| {
+                    let backend = s.firewall_backend.trim();
+                    backend.is_empty() || backend.contains("not installed") || backend == "none"
+                })
+                .unwrap_or(false);
+            if not_installed {
+                render_action_bar(
+                    frame,
+                    bar_area,
+                    app,
+                    &[("[I] Install firewall", "I"), ("[r] Refresh", "r")],
+                );
+            } else {
+                render_action_bar(
+                    frame,
+                    bar_area,
+                    app,
+                    &[
+                        ("[a] Add rule", "a"),
+                        ("[d] Delete", "d"),
+                        ("[b] Ban", "b"),
+                        ("[u] Unban", "u"),
+                        ("[t] Enable/Disable", "t"),
+                        ("[D] Policy", "D"),
+                        ("[p] Presets", "p"),
+                        ("[s] Ping", "s"),
+                        ("[g] Guard", "g"),
+                        ("[r] Refresh", "r"),
+                    ],
+                );
+            }
         }
     }
 }

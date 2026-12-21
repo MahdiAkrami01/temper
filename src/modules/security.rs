@@ -644,7 +644,7 @@ pub fn valid_reboot_time(value: &str) -> bool {
         .unwrap_or(false)
 }
 
-fn unattended_upgrades_configure(ctx: &mut Ctx) -> Result<()> {
+pub fn unattended_upgrades_configure(ctx: &mut Ctx) -> Result<()> {
     if !is_truthy(&ctx.settings.unattended_upgrades) {
         ctx.log
             .info("Automatic security updates disabled (TEMPER_UNATTENDED_UPGRADES=0)");

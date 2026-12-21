@@ -821,6 +821,7 @@ mod tests {
 
         app.switch_section(app::Section::Vpn);
         app.vpn.snapshot = Some(crate::vpn::VpnSnapshot {
+            wg_installed: true,
             wg: vec![crate::vpn::WgInterface {
                 name: "wg0".into(),
                 listen_port: 51820,
@@ -1536,6 +1537,7 @@ mod tests {
                 priority: -2,
                 active: true,
             }],
+            ..Default::default()
         });
         app.storage.mounts_last_selected = None;
         app.storage.swap_last_selected = None;
@@ -1754,6 +1756,7 @@ mod tests {
 
         app.switch_section(app::Section::Vpn);
         app.vpn.snapshot = Some(crate::vpn::VpnSnapshot {
+            wg_installed: true,
             wg: vec![crate::vpn::WgInterface {
                 name: "wg0".into(),
                 listen_port: 51820,
@@ -2729,6 +2732,7 @@ mod tests {
         // VPN: online handshake green, IPv4 endpoint magenta.
         app.switch_section(app::Section::Vpn);
         app.vpn.snapshot = Some(crate::vpn::VpnSnapshot {
+            wg_installed: true,
             wg: vec![crate::vpn::WgInterface {
                 name: "wg0".into(),
                 listen_port: 51820,
@@ -3467,5 +3471,179 @@ mod tests {
         assert_eq!(app.nav_focus, app::NavFocus::Content);
         app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
         assert_eq!(app.nav_focus, app::NavFocus::Sidebar);
+    }
+
+    #[test]
+    fn import_export_uses_row_navigation_without_next_format() {
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+        let mut app = test_app();
+        app.switch_section(app::Section::Presets);
+        let text = frame_text(&mut app, 120, 30);
+        assert!(!text.contains("[f] Next format"), "{text}");
+        assert!(text.contains("[Enter] Select/Run"), "{text}");
+        assert_eq!(app.sync_view.format, app::SyncFormat::Json);
+        app.sync_view.focus = app::SyncFocus::Controls;
+        app.sync_view.selected = 1;
+        app.handle_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
+        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert_eq!(app.sync_view.format, app::SyncFormat::Env);
+    }
+
+    #[test]
+    fn setup_group_labels_are_bold_accent_and_distinct_from_children() {
+        use ratatui::style::Modifier;
+        let mut app = test_app();
+        app.switch_section(app::Section::Setup);
+        let (buffer, text) = frame_cells(&mut app, 120, 40);
+        let rows = frame_lines(&mut app, 120, 40);
+        let width = 120usize;
+        let cell_at = |row: &str, needle: &str, extra: usize| {
+            let byte = row.find(needle).unwrap();
+            let x = row[..byte].chars().count() + extra;
+            let y = rows.iter().position(|r| r == row).unwrap();
+            &buffer.content()[y * width + x]
+        };
+        let group_row = rows
+            .iter()
+            .find(|r| r.contains("▼ ") && r.contains('─'))
+            .unwrap_or_else(|| panic!("no group row: {rows:?}"))
+            .clone();
+        let group_cell = cell_at(&group_row, "▼ ", 2);
+        assert_eq!(group_cell.fg, crate::tui::theme::ACCENT, "{group_row}");
+        assert!(group_cell.modifier.contains(Modifier::BOLD), "{group_row}");
+        let child_row = rows
+            .iter()
+            .find(|r| r.contains("├─ ") || r.contains("└─ ") || r.contains("• "))
+            .unwrap_or_else(|| panic!("no child row: {rows:?}"))
+            .clone();
+        let connector = if child_row.contains("├─ ") {
+            "├─ "
+        } else if child_row.contains("└─ ") {
+            "└─ "
+        } else {
+            "• "
+        };
+        let child_cell = cell_at(&child_row, connector, 2);
+        assert!(
+            child_cell.fg != crate::tui::theme::ACCENT
+                || !child_cell.modifier.contains(Modifier::BOLD),
+            "child should not look like a group header: {child_row}"
+        );
+        let _ = text;
+    }
+
+    #[test]
+    fn fail2ban_missing_dependency_is_guided_once_with_config_subtab() {
+        let mut app = test_app();
+        app.switch_section(app::Section::Fail2ban);
+        app.fail2ban.snapshot = Some(crate::fail2ban::Fail2banSnapshot {
+            installed: false,
+            active: false,
+            jails: Vec::new(),
+        });
+        let text = frame_text(&mut app, 120, 30);
+        assert!(text.contains("Jails"), "{text}");
+        assert!(text.contains("Config"), "{text}");
+        assert!(text.contains("[I] Install fail2ban"), "{text}");
+        assert!(!text.contains("[b] Ban IP"), "{text}");
+        assert!(
+            text.matches("not installed").count() <= 1,
+            "duplicated missing-dependency text: {text}"
+        );
+        app.set_active_sub(1);
+        let text = frame_text(&mut app, 120, 30);
+        assert!(text.contains("99-temper.local"), "{text}");
+        assert!(text.contains("Backend"), "{text}");
+        assert!(text.contains("[a] Apply & Reload"), "{text}");
+    }
+
+    #[test]
+    fn dns_view_offers_presets_and_mode_switch_in_both_modes() {
+        let mut app = test_app();
+        app.switch_section(app::Section::DnsHosts);
+        app.dns_sub = 0;
+        app.dns_hosts.snapshot = Some(crate::dns::DnsSnapshot {
+            resolved_active: true,
+            mode: crate::dns::DnsMode::SystemdResolved,
+            resolved_installed: true,
+            ..Default::default()
+        });
+        let text = frame_text(&mut app, 120, 30);
+        assert!(text.contains("[P] Presets"), "{text}");
+        assert!(text.contains("[m] Switch Mode"), "{text}");
+        assert!(text.contains("systemd-resolved"), "{text}");
+        app.dns_hosts.snapshot = Some(crate::dns::DnsSnapshot {
+            resolved_active: false,
+            mode: crate::dns::DnsMode::PlainResolvConf,
+            resolved_installed: true,
+            resolv_is_symlink: false,
+            ..Default::default()
+        });
+        let text = frame_text(&mut app, 120, 30);
+        assert!(text.contains("[P] Presets"), "{text}");
+        assert!(text.contains("[m] Switch Mode"), "{text}");
+        assert!(text.contains("Plain /etc/resolv.conf"), "{text}");
+    }
+
+    #[test]
+    fn missing_dependencies_render_guided_actions() {
+        let mut app = test_app();
+
+        app.switch_section(app::Section::Certs);
+        app.ssl_view.certbot = Some(crate::ssl::CertbotStatus {
+            installed: false,
+            timer_active: false,
+        });
+        let text = frame_text(&mut app, 120, 30);
+        assert!(text.contains("certbot is not installed"), "{text}");
+        assert!(text.contains("[I] Install certbot"), "{text}");
+
+        app.switch_section(app::Section::Vpn);
+        app.vpn.snapshot = Some(crate::vpn::VpnSnapshot {
+            wg_installed: false,
+            ..Default::default()
+        });
+        let text = frame_text(&mut app, 120, 30);
+        assert!(text.contains("wireguard-tools"), "{text}");
+        assert!(text.contains("[I] Install WireGuard"), "{text}");
+
+        app.switch_section(app::Section::Firewall);
+        app.network.snapshot = Some(crate::netinfo::NetworkSnapshot {
+            firewall_backend: "none".into(),
+            ..Default::default()
+        });
+        let text = frame_text(&mut app, 120, 30);
+        assert!(text.contains("No firewall backend detected"), "{text}");
+        assert!(text.contains("[I] Install firewall"), "{text}");
+
+        app.switch_section(app::Section::Containers);
+        app.set_active_sub(3);
+        app.containers.runtime = Some(crate::containers::RuntimeSnapshot::default());
+        let text = frame_text(&mut app, 120, 30);
+        assert!(
+            text.contains("Neither Docker nor Podman is installed"),
+            "{text}"
+        );
+        assert!(text.contains("[I] Install Podman"), "{text}");
+        assert!(text.contains("[D] Install Docker"), "{text}");
+
+        app.switch_section(app::Section::Kernel);
+        app.kernel_sub = 2;
+        app.kernel.limits = Some(crate::kernel::LimitsSnapshot::default());
+        let text = frame_text(&mut app, 120, 30);
+        assert!(text.contains("tuned is not installed"), "{text}");
+        assert!(text.contains("[I] Install tuned"), "{text}");
+
+        app.switch_section(app::Section::Storage);
+        app.set_active_sub(2);
+        let text = frame_text(&mut app, 120, 30);
+        assert!(text.contains("ZRAM:"), "{text}");
+        assert!(text.contains("[z] Configure ZRAM"), "{text}");
+
+        app.switch_section(app::Section::Packages);
+        app.set_active_sub(0);
+        let text = frame_text(&mut app, 160, 30);
+        assert!(text.contains("[k] Curated"), "{text}");
+        assert!(text.contains("[A] Auto-updates"), "{text}");
     }
 }

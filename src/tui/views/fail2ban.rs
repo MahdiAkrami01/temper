@@ -53,18 +53,14 @@ fn render_jails(frame: &mut Frame, area: Rect, app: &mut App) {
         let line = if app.fail2ban.snapshot.is_none() && app.fail2ban.rx.is_some() {
             loading_line(app, "Checking fail2ban")
         } else {
-            let (text, style) = match &app.fail2ban.snapshot {
-                None => ("Press r to inspect fail2ban.".to_string(), theme::muted()),
+            match &app.fail2ban.snapshot {
+                None => Line::from(Span::styled("Press r to inspect fail2ban.", theme::muted())),
+                // The details pane explains the missing dependency once.
                 Some(s) if !s.installed => {
-                    ("fail2ban is not installed.".to_string(), theme::muted())
+                    Line::from(Span::styled("No jails to show.", theme::muted()))
                 }
-                Some(s) if !s.active => (
-                    "fail2ban is installed but the service is not running.".to_string(),
-                    theme::warn(),
-                ),
-                Some(_) => ("No jails configured.".to_string(), theme::muted()),
-            };
-            Line::from(Span::styled(text, style))
+                Some(_) => Line::from(Span::styled("No jails configured.", theme::muted())),
+            }
         };
         frame.render_widget(Paragraph::new(line).style(theme::base()), inner);
         return;
@@ -187,14 +183,14 @@ fn render_details(frame: &mut Frame, area: Rect, app: &mut App) {
                 Span::styled("fail2ban: ", theme::muted()),
                 Span::styled(status.to_string(), style),
             ]));
-            if snap.jails.is_empty() && !snap.installed {
+            if !snap.installed {
                 lines.push(Line::from(Span::styled(
-                    "fail2ban is not installed.",
+                    "fail2ban monitors SSH/service logs and bans brute-force IPs. On RHEL/AlmaLinux, EPEL is enabled automatically if needed. Press [I] to install it.",
                     theme::muted(),
                 )));
-            } else if snap.jails.is_empty() && !snap.active {
+            } else if !snap.active {
                 lines.push(Line::from(Span::styled(
-                    "fail2ban is installed but the service is not running.",
+                    "fail2ban is installed but inactive. Press [s] to start and enable it.",
                     theme::warn(),
                 )));
             }
@@ -299,23 +295,158 @@ fn render_details(frame: &mut Frame, area: Rect, app: &mut App) {
     if let Some(track) = track {
         draw_scrollbar(frame, track, app.glyphs, start, total, view);
     }
+    let (installed, active) = app
+        .fail2ban
+        .snapshot
+        .as_ref()
+        .map(|s| (s.installed, s.active))
+        .unwrap_or((true, true));
+    if !installed {
+        render_action_bar(
+            frame,
+            chunks[1],
+            app,
+            &[("[I] Install fail2ban", "I"), ("[r] Refresh", "r")],
+        );
+    } else if !active {
+        render_action_bar(
+            frame,
+            chunks[1],
+            app,
+            &[("[s] Start & Enable", "s"), ("[r] Refresh", "r")],
+        );
+    } else {
+        render_action_bar(
+            frame,
+            chunks[1],
+            app,
+            &[
+                ("[b] Ban IP", "b"),
+                ("[u] Unban", "u"),
+                ("[r] Refresh", "r"),
+            ],
+        );
+    }
+}
+
+fn render_config(frame: &mut Frame, area: Rect, app: &mut App) {
+    let loading = app.fail2ban.action_rx.is_some();
+    let title = title_with_spinner(
+        app,
+        &format!("Fail2ban Config — {}", crate::fail2ban::TEMPER_JAIL),
+        loading,
+    );
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_style(app.content_border())
+        .style(theme::base())
+        .title(Span::styled(format!(" {} ", title), theme::accent()));
+    let inner = padded_inner(&block, area);
+    frame.render_widget(block, area);
+    if inner.width == 0 || inner.height == 0 {
+        return;
+    }
+    let msg_h = u16::from(app.fail2ban.message.is_some());
+    let chunks = Layout::vertical([
+        Constraint::Min(0),
+        Constraint::Length(msg_h),
+        Constraint::Length(1),
+    ])
+    .split(inner);
+    let body = chunks[0];
+    let width = body.width as usize;
+    let rows = app.fail2ban.config.rows();
+    let selected = app
+        .fail2ban
+        .config_selected
+        .min(rows.len().saturating_sub(1));
+    let build = |width: usize| -> Vec<Line<'static>> {
+        let mut lines: Vec<Line<'static>> = Vec::new();
+        lines.push(Line::from(Span::styled(
+            "Managed [DEFAULT] keys (same as Setup > fail2ban):",
+            theme::muted(),
+        )));
+        lines.push(Line::from(""));
+        for (idx, (label, value)) in rows.iter().enumerate() {
+            let display = if value.trim().is_empty() {
+                "(unset)".to_string()
+            } else {
+                value.clone()
+            };
+            let style = match idx {
+                0 | 1 => theme::accent(),
+                5 if display != "(unset)" => theme::ipv4(),
+                _ if display == "(unset)" => theme::muted(),
+                _ => theme::base(),
+            };
+            let lines_for_row = if idx == selected {
+                crate::tui::widgets::value_lines_selected(label, &display, width)
+            } else {
+                let mut row = crate::tui::widgets::value_lines(label, &display, width);
+                if let Some(line) = row.first_mut() {
+                    if let Some(last) = line.spans.last_mut() {
+                        last.style = style;
+                    }
+                }
+                row
+            };
+            lines.extend(lines_for_row);
+        }
+        lines.push(Line::from(""));
+        lines.push(Line::from(Span::styled(
+            "The [sshd] jail and any unmanaged keys are preserved on apply.",
+            theme::dim(),
+        )));
+        lines
+    };
+    let view_h = body.height as usize;
+    let mut lines = build(width);
+    let (mut content_rect, mut track) = split_scrollbar(body, lines.len(), view_h);
+    if track.is_some() && content_rect.width > 0 {
+        lines = build(content_rect.width as usize);
+        (content_rect, track) = split_scrollbar(body, lines.len(), view_h);
+    }
+    let max_scroll = lines.len().saturating_sub(view_h);
+    app.scroll_max.insert(ScrollArea::Fail2banJails, max_scroll);
+    app.hitmap
+        .add_scroll(content_rect, ScrollArea::Fail2banJails);
+    let total = lines.len();
+    let offset = app.fail2ban.detail_scroll.min(max_scroll);
+    app.fail2ban.detail_scroll = offset;
+    let visible: Vec<Line> = lines.into_iter().skip(offset).take(view_h).collect();
+    frame.render_widget(Paragraph::new(visible).style(theme::base()), content_rect);
+    if let Some(track) = track {
+        draw_scrollbar(frame, track, app.glyphs, offset, total, view_h);
+    }
+    if msg_h > 0 {
+        let msg = app.fail2ban.message.clone().unwrap_or_default();
+        frame.render_widget(
+            Paragraph::new(Line::from(Span::styled(msg, theme::ok()))).style(theme::base()),
+            chunks[1],
+        );
+    }
     render_action_bar(
         frame,
-        chunks[1],
+        chunks[2],
         app,
         &[
-            ("[b] Ban IP", "b"),
-            ("[u] Unban", "u"),
-            ("[r] Refresh", "r"),
+            ("[Enter] Edit", "Enter"),
+            ("[a] Apply & Reload", "a"),
+            ("[i] Ignore SSH IP", "i"),
+            ("[r] Reload", "r"),
         ],
     );
 }
 
 pub fn render(frame: &mut Frame, area: Rect, app: &mut App) {
-    let left_w = if area.width < 100 { 28 } else { 34 };
-    let chunks = Layout::horizontal([Constraint::Length(left_w), Constraint::Min(0)])
-        .spacing(1)
-        .split(area);
-    render_jails(frame, chunks[0], app);
-    render_details(frame, chunks[1], app);
+    if app.fail2ban_sub == 0 {
+        let left_w = if area.width < 100 { 28 } else { 34 };
+        let chunks = Layout::horizontal([Constraint::Length(left_w), Constraint::Min(0)])
+            .spacing(1)
+            .split(area);
+        render_jails(frame, chunks[0], app);
+        render_details(frame, chunks[1], app);
+    } else {
+        render_config(frame, area, app);
+    }
 }

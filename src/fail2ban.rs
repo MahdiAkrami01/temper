@@ -253,6 +253,236 @@ pub fn unban_ip(ctx: &mut Ctx, jail: &str, ip: &str) -> Result<()> {
     result
 }
 
+/// Install fail2ban (EPEL first on the RHEL family), seed a baseline drop-in
+/// and enable its service. Honors `--dry-run`.
+pub fn install_fail2ban(ctx: &mut Ctx) -> Result<String> {
+    if ctx.env.pkg_mgr == "dnf" && !crate::sys::pkg::pkg_is_installed(ctx, "epel-release") {
+        let _ = crate::sys::pkg::pm_install(ctx, &["epel-release".to_string()]);
+    }
+    crate::sys::pkg::pm_install(ctx, &["fail2ban".to_string()])?;
+    let dropin = std::path::Path::new("/etc/fail2ban/jail.d/99-temper.local");
+    if !dropin.exists() && !ctx.dry_run {
+        if let Some(parent) = dropin.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let _ = std::fs::write(
+            dropin,
+            "[DEFAULT]\nbackend = systemd\nbantime = 1h\nfindtime = 10m\nmaxretry = 5\n\n[sshd]\nenabled = true\n",
+        );
+    }
+    ctx.run_cmd(
+        "Enable and start fail2ban",
+        &["systemctl", "enable", "--now", "fail2ban"],
+    )?;
+    audit::append(
+        "fail2ban",
+        "install",
+        "fail2ban",
+        true,
+        if ctx.dry_run { "dry-run" } else { "installed" },
+    );
+    Ok(if ctx.dry_run {
+        "[dry-run] would install and start fail2ban".into()
+    } else {
+        "fail2ban installed and started".into()
+    })
+}
+
+/// Enable and start an already-installed fail2ban.
+pub fn start_fail2ban(ctx: &mut Ctx) -> Result<String> {
+    ctx.run_cmd(
+        "Enable and start fail2ban",
+        &["systemctl", "enable", "--now", "fail2ban"],
+    )?;
+    audit::append(
+        "fail2ban",
+        "start",
+        "fail2ban",
+        true,
+        if ctx.dry_run { "dry-run" } else { "enabled" },
+    );
+    Ok(if ctx.dry_run {
+        "[dry-run] would enable and start fail2ban".into()
+    } else {
+        "fail2ban enabled and started".into()
+    })
+}
+
+/// Drop-in whose `[DEFAULT]` keys mirror the Setup > fail2ban settings.
+pub const TEMPER_JAIL: &str = "/etc/fail2ban/jail.d/99-temper.local";
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Fail2banConfig {
+    pub backend: String,
+    pub banaction: String,
+    pub bantime: String,
+    pub findtime: String,
+    pub maxretry: String,
+    pub ignoreip: String,
+}
+
+pub const CONFIG_ROWS: &[&str] = &[
+    "Backend",
+    "Ban action",
+    "Bantime",
+    "Findtime",
+    "Max retries",
+    "Ignore IPs",
+];
+
+impl Fail2banConfig {
+    pub fn rows(&self) -> Vec<(&'static str, String)> {
+        vec![
+            (CONFIG_ROWS[0], self.backend.clone()),
+            (CONFIG_ROWS[1], self.banaction.clone()),
+            (CONFIG_ROWS[2], self.bantime.clone()),
+            (CONFIG_ROWS[3], self.findtime.clone()),
+            (CONFIG_ROWS[4], self.maxretry.clone()),
+            (CONFIG_ROWS[5], self.ignoreip.clone()),
+        ]
+    }
+
+    pub fn set(&mut self, idx: usize, value: &str) {
+        match idx {
+            0 => self.backend = value.to_string(),
+            1 => self.banaction = value.to_string(),
+            2 => self.bantime = value.to_string(),
+            3 => self.findtime = value.to_string(),
+            4 => self.maxretry = value.to_string(),
+            5 => self.ignoreip = value.to_string(),
+            _ => {}
+        }
+    }
+}
+
+pub fn parse_config(text: &str) -> Fail2banConfig {
+    let mut cfg = Fail2banConfig::default();
+    for raw in text.lines() {
+        let line = raw.trim();
+        if line.is_empty()
+            || line.starts_with('#')
+            || line.starts_with(';')
+            || line.starts_with('[')
+        {
+            continue;
+        }
+        let Some((key, value)) = line.split_once('=') else {
+            continue;
+        };
+        let value = value.trim();
+        match key.trim().to_ascii_lowercase().as_str() {
+            "backend" => cfg.backend = value.to_string(),
+            "banaction" => cfg.banaction = value.to_string(),
+            "bantime" => cfg.bantime = value.to_string(),
+            "findtime" => cfg.findtime = value.to_string(),
+            "maxretry" => cfg.maxretry = value.to_string(),
+            "ignoreip" => {
+                if cfg.ignoreip.is_empty() {
+                    cfg.ignoreip = value.to_string();
+                } else if !cfg.ignoreip.split_whitespace().any(|ip| ip == value) {
+                    cfg.ignoreip.push(' ');
+                    cfg.ignoreip.push_str(value);
+                }
+            }
+            _ => {}
+        }
+    }
+    cfg
+}
+
+pub fn read_config() -> Fail2banConfig {
+    parse_config(&std::fs::read_to_string(TEMPER_JAIL).unwrap_or_default())
+}
+
+/// Update the managed keys in the `[DEFAULT]` section, preserving every other
+/// key and section. Missing keys are inserted right under the header.
+pub fn merge_config_text(content: &str, cfg: &Fail2banConfig) -> String {
+    let pairs = [
+        ("backend", cfg.backend.as_str()),
+        ("banaction", cfg.banaction.as_str()),
+        ("bantime", cfg.bantime.as_str()),
+        ("findtime", cfg.findtime.as_str()),
+        ("maxretry", cfg.maxretry.as_str()),
+        ("ignoreip", cfg.ignoreip.as_str()),
+    ];
+    let mut lines: Vec<String> = content.split('\n').map(str::to_string).collect();
+    let mut in_default = false;
+    let mut insert_at: Option<usize> = None;
+    let mut seen: Vec<&'static str> = Vec::new();
+    let mut changes: Vec<(usize, String, &'static str)> = Vec::new();
+    for (idx, line) in lines.iter().enumerate() {
+        let trimmed = line.trim();
+        if trimmed.starts_with('[') && trimmed.ends_with(']') {
+            in_default = trimmed.eq_ignore_ascii_case("[DEFAULT]");
+            if in_default {
+                insert_at = Some(idx + 1);
+            }
+            continue;
+        }
+        if !in_default {
+            continue;
+        }
+        if let Some((key, _)) = trimmed.split_once('=') {
+            let key = key.trim().to_ascii_lowercase();
+            if let Some((name, value)) = pairs.iter().find(|(n, _)| *n == key) {
+                changes.push((idx, format!("{} = {}", name, value), name));
+            }
+        }
+    }
+    for (idx, text, name) in changes {
+        lines[idx] = text;
+        if !seen.contains(&name) {
+            seen.push(name);
+        }
+    }
+    let mut at = match insert_at {
+        Some(at) => at,
+        None => {
+            lines.insert(0, "[DEFAULT]".to_string());
+            1
+        }
+    };
+    for (name, value) in pairs {
+        if !seen.contains(&name) {
+            lines.insert(at, format!("{} = {}", name, value));
+            at += 1;
+        }
+    }
+    lines.join("\n")
+}
+
+/// Write the managed drop-in and reload fail2ban. Honors `--dry-run`.
+pub fn write_config(ctx: &mut Ctx, cfg: &Fail2banConfig) -> Result<String> {
+    let content = std::fs::read_to_string(TEMPER_JAIL).unwrap_or_default();
+    let merged = merge_config_text(&content, cfg);
+    if ctx.dry_run {
+        ctx.log
+            .info(&format!("[dry-run] would write {}", TEMPER_JAIL));
+    } else {
+        if let Some(parent) = std::path::Path::new(TEMPER_JAIL).parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let tmp = format!("{}.temper-{}.tmp", TEMPER_JAIL, std::process::id());
+        std::fs::write(&tmp, &merged)?;
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o644))?;
+        std::fs::rename(&tmp, TEMPER_JAIL)?;
+    }
+    ctx.run_cmd("Reload fail2ban", &["systemctl", "reload", "fail2ban"])?;
+    audit::append(
+        "fail2ban",
+        "apply-config",
+        TEMPER_JAIL,
+        true,
+        if ctx.dry_run { "dry-run" } else { "applied" },
+    );
+    Ok(if ctx.dry_run {
+        "[dry-run] would apply the fail2ban configuration".into()
+    } else {
+        "fail2ban configuration applied and reloaded".into()
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

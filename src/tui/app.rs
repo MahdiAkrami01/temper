@@ -537,6 +537,11 @@ pub struct DnsPresetModal {
     pub selected: usize,
 }
 
+#[derive(Debug, Clone, Default)]
+pub struct DnsModeModal {
+    pub selected: usize,
+}
+
 #[derive(Debug, Clone)]
 pub struct PlanModal {
     pub scroll: usize,
@@ -565,6 +570,9 @@ pub struct PackagesModal {
     pub cursor: usize,
     pub adding_custom: bool,
     pub new_custom: TextInput,
+    /// `[k] Curated` installs the checked packages on confirm; the Setup
+    /// checklist only saves the list for the next apply.
+    pub install_on_confirm: bool,
 }
 
 impl PackagesModal {
@@ -592,6 +600,7 @@ impl PackagesModal {
             cursor: 0,
             adding_custom: false,
             new_custom: TextInput::new(""),
+            install_on_confirm: false,
         }
     }
 
@@ -931,6 +940,14 @@ pub enum ConfirmAction {
     InstallBinary,
     RepoToggle { idx: usize, enable: bool },
     RepoRemove { idx: usize },
+    Fail2banInstall,
+    Fail2banStart,
+    FirewallInstall,
+    CertbotInstall,
+    WireguardInstall,
+    TunedInstall,
+    ContainerRuntimeInstall { runtime: String },
+    EnableEpel,
     IfaceToggle { iface: String, up: bool },
     RouteDelete { raw: String, dest: String },
     ArpFlush,
@@ -989,12 +1006,17 @@ enum PackagesAction {
     },
     AddRepo(String),
     RemoveRepo(crate::packages::RepoEntry),
+    InstallMany(Vec<String>),
 }
 
 #[derive(Debug, Clone)]
 enum KernelAction {
     ApplySysctl { key: String, value: String },
     LoadModule(String),
+    TunedProfile(String),
+    ToggleBbr(bool),
+    JournaldLimits { max_use: String, retention: String },
+    FileLimit(String),
 }
 
 #[derive(Debug, Clone)]
@@ -1035,11 +1057,50 @@ enum NetAction {
 }
 
 #[derive(Debug, Clone)]
+enum GuidedJob {
+    Fail2banInstall,
+    Fail2banStart,
+    FirewallInstall,
+    CertbotInstall,
+    WireguardInstall,
+    TunedInstall,
+    ContainerRuntime(String),
+    ContainerApply,
+    EnableEpel,
+    AutoUpdates,
+    Zram {
+        enable: bool,
+        size: String,
+        algo: String,
+        priority: String,
+    },
+}
+
+impl GuidedJob {
+    fn label(&self) -> &'static str {
+        match self {
+            GuidedJob::Fail2banInstall => "Installing fail2ban",
+            GuidedJob::Fail2banStart => "Starting fail2ban",
+            GuidedJob::FirewallInstall => "Installing firewall",
+            GuidedJob::CertbotInstall => "Installing certbot",
+            GuidedJob::WireguardInstall => "Installing WireGuard",
+            GuidedJob::TunedInstall => "Installing tuned",
+            GuidedJob::ContainerRuntime(_) => "Installing container runtime",
+            GuidedJob::ContainerApply => "Applying container runtime settings",
+            GuidedJob::EnableEpel => "Enabling EPEL",
+            GuidedJob::AutoUpdates => "Applying automatic update policy",
+            GuidedJob::Zram { .. } => "Applying ZRAM configuration",
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
 pub enum Overlay {
     Input(InputModal),
     Select(SelectModal),
     Presets(PresetModal),
     DnsPresets(DnsPresetModal),
+    DnsMode(DnsModeModal),
     Plan(PlanModal),
     Help(HelpModal),
     Confirm(ConfirmModal),
@@ -1336,6 +1397,9 @@ pub enum Fail2banFocus {
 #[derive(Debug, Default)]
 pub struct Fail2banState {
     pub snapshot: Option<crate::fail2ban::Fail2banSnapshot>,
+    /// Editable view of the managed jail drop-in.
+    pub config: crate::fail2ban::Fail2banConfig,
+    pub config_selected: usize,
     pub rx: Option<Receiver<crate::fail2ban::Fail2banSnapshot>>,
     pub selected: usize,
     pub focus: Fail2banFocus,
@@ -1345,6 +1409,16 @@ pub struct Fail2banState {
     pub message: Option<String>,
     pub action_rx: Option<Receiver<Result<(), String>>>,
 }
+
+/// Settings edited from `Containers > Runtime`.
+pub const RUNTIME_SETTINGS: &[(&str, &str)] = &[
+    ("registry_mirror", "Registry mirror"),
+    ("registry_mirror_insecure", "Insecure mirror"),
+    ("podman_unprivileged_ports", "Podman unprivileged ports"),
+    ("podman_pasta", "Podman pasta"),
+    ("docker_log_max_size", "Docker log max-size"),
+    ("docker_log_max_file", "Docker log max-file"),
+];
 
 #[derive(Debug, Default)]
 pub struct ContainersState {
@@ -1365,6 +1439,7 @@ pub struct ContainersState {
     pub image_scroll: usize,
     pub image_action_rx: Option<Receiver<Result<String, String>>>,
     pub runtime: Option<crate::containers::RuntimeSnapshot>,
+    pub runtime_selected: usize,
     pub runtime_rx: Option<Receiver<crate::containers::RuntimeSnapshot>>,
     pub runtime_scroll: usize,
 }
@@ -1547,6 +1622,8 @@ pub struct DnsHostsState {
     pub resolv: crate::dns::ResolvConf,
     /// On-disk `/etc/resolv.conf` fallback used to detect unsaved edits.
     pub loaded_resolv: crate::dns::ResolvConf,
+    /// Resolver-mode switch running on a worker thread.
+    pub action_rx: Option<Receiver<Result<String, String>>>,
 }
 
 #[derive(Debug, Default)]
@@ -1572,13 +1649,13 @@ impl SyncFormat {
             SyncFormat::B64 => "curl+b64",
         }
     }
-    pub fn next(self) -> Self {
-        match self {
-            SyncFormat::Json => SyncFormat::Env,
-            SyncFormat::Env => SyncFormat::B64,
-            SyncFormat::B64 => SyncFormat::Json,
-        }
-    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SyncFocus {
+    #[default]
+    Controls,
+    Preview,
 }
 
 #[derive(Debug, Default)]
@@ -1587,6 +1664,10 @@ pub struct SyncState {
     pub include_secrets: bool,
     pub scroll: usize,
     pub controls_scroll: usize,
+    pub focus: SyncFocus,
+    /// Highlighted control row: 0 Preset, 1..=3 formats, 4 Secrets,
+    /// 5 Copy, 6 Save, 7 Import.
+    pub selected: usize,
     pub message: Option<String>,
     pub pending_import: Option<crate::sync::Preset>,
 }
@@ -1902,6 +1983,8 @@ pub struct App {
     pub last_run: Option<RunFinished>,
     pub temp_dirs: Vec<PathBuf>,
     pending_ctx: Option<Ctx>,
+    /// One shared worker channel for guided install/start actions.
+    guided_rx: Option<Receiver<Result<String, String>>>,
     pub should_quit: bool,
     pub aborted: bool,
     pub hitmap: HitMap,
@@ -1924,6 +2007,7 @@ pub struct App {
     pub state_sub: usize,
     pub containers_sub: usize,
     pub cron_sub: usize,
+    pub fail2ban_sub: usize,
     pub interfaces_sub: usize,
     pub packages_sub: usize,
     pub kernel_sub: usize,
@@ -2078,11 +2162,13 @@ impl App {
             state_sub: 0,
             containers_sub: 0,
             cron_sub: 0,
+            fail2ban_sub: 0,
             interfaces_sub: 0,
             packages_sub: 0,
             kernel_sub: 0,
             ssh_sub: 0,
             pending_service: None,
+            guided_rx: None,
         };
         app.network.remote_sort_col = 1;
         app.network.remote_sort_dir = crate::tui::hitmap::SortDir::Desc;
@@ -2178,7 +2264,11 @@ impl App {
             | Section::Packages
             | Section::Kernel
             | Section::Interfaces => Some(3),
-            Section::Ports | Section::DnsHosts | Section::Cron | Section::Ssh => Some(2),
+            Section::Ports
+            | Section::DnsHosts
+            | Section::Cron
+            | Section::Ssh
+            | Section::Fail2ban => Some(2),
             _ => None,
         }
     }
@@ -2196,6 +2286,7 @@ impl App {
             Section::Packages => self.packages_sub,
             Section::Kernel => self.kernel_sub,
             Section::Ssh => self.ssh_sub,
+            Section::Fail2ban => self.fail2ban_sub,
             _ => 0,
         }
     }
@@ -2303,6 +2394,13 @@ impl App {
                     }
                 } else if !self.tools.cron.timers_loaded {
                     self.refresh_timers();
+                }
+            }
+            Section::Fail2ban => {
+                self.fail2ban_sub = idx;
+                if idx == 1 {
+                    self.fail2ban.config = crate::fail2ban::read_config();
+                    self.fail2ban.config_selected = 0;
                 }
             }
             Section::Ssh => {
@@ -2624,6 +2722,26 @@ impl App {
                     KeyCode::End => {
                         self.storage.swap_selected = len.saturating_sub(1);
                         self.storage.swap_last_selected = None;
+                    }
+                    KeyCode::Char('z') => {
+                        let spec = format!(
+                            "{} | {} | {}",
+                            self.settings.zram_size,
+                            self.settings.zram_algo,
+                            self.settings.zram_priority
+                        );
+                        self.overlay = Some(Overlay::Input(InputModal {
+                            title: "Configure ZRAM".into(),
+                            prompt: "'off', 'on', or '<size> | <algorithm> | <priority> (e.g. 25% | lz4 | 100)'."
+                                .into(),
+                            input: TextInput::new(spec),
+                            masked: false,
+                            multiline: false,
+                            key: "zram-config".into(),
+                            env: None,
+                            default: None,
+                            hint: None,
+                        }));
                     }
                     KeyCode::Char('a') => {
                         self.overlay = Some(Overlay::Input(InputModal {
@@ -2986,6 +3104,9 @@ impl App {
                 self.overlay = Some(Overlay::DnsPresets(DnsPresetModal { selected: 0 }));
             }
             KeyCode::Char('F') => self.dns_flush_cache(),
+            KeyCode::Char('m') => {
+                self.overlay = Some(Overlay::DnsMode(DnsModeModal { selected: 0 }));
+            }
             KeyCode::Char('r') => self.refresh_dns_hosts(),
             _ => {}
         }
@@ -3068,9 +3189,67 @@ impl App {
         }
     }
 
+    pub fn dns_mode_options(&self) -> Vec<(crate::dns::DnsMode, bool, &'static str)> {
+        use crate::dns::DnsMode;
+        let mode = self.dns_hosts.snapshot.as_ref().map(|s| s.mode).unwrap_or(
+            if self.dns_resolved_active() {
+                DnsMode::SystemdResolved
+            } else {
+                DnsMode::PlainResolvConf
+            },
+        );
+        match mode {
+            DnsMode::SystemdResolved => vec![
+                (
+                    DnsMode::PlainResolvConf,
+                    false,
+                    "Plain /etc/resolv.conf (disable systemd-resolved)",
+                ),
+                (
+                    DnsMode::PlainResolvConf,
+                    true,
+                    "Plain /etc/resolv.conf (disable & remove systemd-resolved)",
+                ),
+                (DnsMode::SystemdResolved, false, "Keep systemd-resolved"),
+            ],
+            DnsMode::PlainResolvConf => vec![
+                (
+                    DnsMode::SystemdResolved,
+                    false,
+                    "systemd-resolved (install & enable)",
+                ),
+                (
+                    DnsMode::PlainResolvConf,
+                    false,
+                    "Keep plain /etc/resolv.conf",
+                ),
+            ],
+        }
+    }
+
+    fn spawn_dns_mode_switch(&mut self, target: crate::dns::DnsMode, remove_resolved: bool) {
+        if self.dns_hosts.action_rx.is_some() {
+            self.dns_hosts.message = Some("A DNS action is still running".into());
+            return;
+        }
+        let mut ctx = self.make_action_ctx();
+        let (tx, rx) = channel::<Result<String, String>>();
+        self.dns_hosts.action_rx = Some(rx);
+        self.dns_hosts.message = Some("Switching DNS mode".into());
+        std::thread::spawn(move || {
+            let res = crate::dns::switch_dns_mode(&mut ctx, target, remove_resolved)
+                .map_err(|e| e.to_string());
+            let _ = tx.send(res);
+        });
+    }
+
     fn dns_apply_preset(&mut self, idx: usize) {
         if let Some(preset) = crate::dns::DNS_PRESETS.get(idx) {
-            crate::dns::apply_preset(&mut self.dns_hosts.resolved, idx);
+            crate::dns::apply_preset(
+                &mut self.dns_hosts.resolved,
+                &mut self.dns_hosts.resolv,
+                idx,
+            );
             self.set_status(
                 format!("Preset loaded: {} (press a to apply)", preset.name),
                 StatusKind::Ok,
@@ -3245,7 +3424,9 @@ impl App {
                     || (self.tools.active == Some(ToolKind::Stacks)
                         && self.stacks.focus == StacksFocus::Details)
                     || (self.tools.active == Some(ToolKind::Fail2ban)
-                        && self.fail2ban.focus == Fail2banFocus::BannedIps))
+                        && self.fail2ban.focus == Fail2banFocus::BannedIps)
+                    || (self.tools.active == Some(ToolKind::Sync)
+                        && self.sync_view.focus == SyncFocus::Preview))
             }
             _ => true,
         }
@@ -4408,7 +4589,132 @@ impl App {
         }));
     }
 
+    fn key_fail2ban_config(&mut self, key: KeyEvent) {
+        let rows = crate::fail2ban::CONFIG_ROWS.len();
+        match key.code {
+            KeyCode::Up | KeyCode::Char('k') => {
+                self.fail2ban.config_selected = self.fail2ban.config_selected.saturating_sub(1)
+            }
+            KeyCode::Down | KeyCode::Char('j') => {
+                self.fail2ban.config_selected =
+                    (self.fail2ban.config_selected + 1).min(rows.saturating_sub(1))
+            }
+            KeyCode::Enter | KeyCode::Char(' ') | KeyCode::Char('e') => {
+                let idx = self.fail2ban.config_selected;
+                let current = self
+                    .fail2ban
+                    .config
+                    .rows()
+                    .get(idx)
+                    .map(|(_, value)| value.clone())
+                    .unwrap_or_default();
+                let label = crate::fail2ban::CONFIG_ROWS
+                    .get(idx)
+                    .copied()
+                    .unwrap_or("value");
+                self.overlay = Some(Overlay::Input(InputModal {
+                    title: format!("fail2ban — {}", label),
+                    prompt: "Value written to [DEFAULT] in 99-temper.local.".into(),
+                    input: TextInput::new(current),
+                    masked: false,
+                    multiline: false,
+                    key: format!("fail2ban-config:{}", idx),
+                    env: None,
+                    default: None,
+                    hint: None,
+                }));
+            }
+            KeyCode::Char('i') => {
+                if let Some(ip) = crate::sys::current_ssh_client_ip() {
+                    let mut ips: Vec<String> = self
+                        .fail2ban
+                        .config
+                        .ignoreip
+                        .split_whitespace()
+                        .map(str::to_string)
+                        .collect();
+                    if !ips.iter().any(|existing| existing == &ip) {
+                        ips.push(ip);
+                        self.fail2ban.config.ignoreip = ips.join(" ");
+                        self.set_status("Current SSH client IP added to ignoreip", StatusKind::Ok);
+                    } else {
+                        self.set_status(
+                            "Current SSH client IP is already ignored",
+                            StatusKind::Info,
+                        );
+                    }
+                } else {
+                    self.set_status("Not an SSH session", StatusKind::Warn);
+                }
+            }
+            KeyCode::Char('a') => self.spawn_fail2ban_config_apply(),
+            KeyCode::Char('r') => {
+                self.fail2ban.config = crate::fail2ban::read_config();
+                self.set_status("fail2ban configuration reloaded", StatusKind::Ok);
+            }
+            _ => {}
+        }
+    }
+
+    fn spawn_fail2ban_config_apply(&mut self) {
+        if self.fail2ban.action_rx.is_some() {
+            self.fail2ban.message = Some("Another fail2ban action is still running".into());
+            return;
+        }
+        let mut ctx = self.make_action_ctx();
+        let cfg = self.fail2ban.config.clone();
+        let (tx, rx) = channel::<Result<(), String>>();
+        self.fail2ban.action_rx = Some(rx);
+        self.fail2ban.message = Some("Applying fail2ban configuration".into());
+        std::thread::spawn(move || {
+            let res = crate::fail2ban::write_config(&mut ctx, &cfg)
+                .map(|_| ())
+                .map_err(|e| e.to_string());
+            let _ = tx.send(res);
+        });
+    }
+
     fn key_fail2ban(&mut self, key: KeyEvent) {
+        if key.code == KeyCode::Tab {
+            self.set_active_sub((self.fail2ban_sub + 1) % 2);
+            return;
+        }
+        if self.fail2ban_sub == 1 {
+            self.key_fail2ban_config(key);
+            return;
+        }
+        let (installed, active) = self
+            .fail2ban
+            .snapshot
+            .as_ref()
+            .map(|s| (s.installed, s.active))
+            .unwrap_or((true, true));
+        if key.code == KeyCode::Char('I') && !installed {
+            self.overlay = Some(Overlay::Confirm(ConfirmModal {
+                title: "Install fail2ban".into(),
+                lines: vec![
+                    "Install fail2ban (EPEL is enabled first on the RHEL family)?".to_string(),
+                    "The service is enabled and started, and a baseline jail is written."
+                        .to_string(),
+                    "Honors --dry-run and is recorded in the audit trail.".to_string(),
+                ],
+                action: ConfirmAction::Fail2banInstall,
+                scroll: 0,
+            }));
+            return;
+        }
+        if key.code == KeyCode::Char('s') && installed && !active {
+            self.overlay = Some(Overlay::Confirm(ConfirmModal {
+                title: "Start fail2ban".into(),
+                lines: vec![
+                    "Enable and start the fail2ban service?".to_string(),
+                    "Honors --dry-run and is recorded in the audit trail.".to_string(),
+                ],
+                action: ConfirmAction::Fail2banStart,
+                scroll: 0,
+            }));
+            return;
+        }
         let jail_len = self
             .fail2ban
             .snapshot
@@ -4706,16 +5012,58 @@ impl App {
             self.set_active_sub((self.containers_sub + 1) % 4);
             return;
         }
+        if self.containers_sub != 0 {
+            let runtime = match key.code {
+                KeyCode::Char('I') => Some("podman"),
+                KeyCode::Char('D') => Some("docker"),
+                _ => None,
+            };
+            if let Some(runtime) = runtime {
+                self.overlay = Some(Overlay::Confirm(ConfirmModal {
+                    title: format!(
+                        "Install {}",
+                        if runtime == "podman" {
+                            "Podman"
+                        } else {
+                            "Docker"
+                        }
+                    ),
+                    lines: vec![
+                        format!(
+                            "Install and configure {} on this server?",
+                            if runtime == "podman" {
+                                "Podman"
+                            } else {
+                                "Docker"
+                            }
+                        ),
+                        "The containers module runs with that runtime selected.".to_string(),
+                        "Honors --dry-run and is recorded in the audit trail.".to_string(),
+                    ],
+                    action: ConfirmAction::ContainerRuntimeInstall {
+                        runtime: runtime.to_string(),
+                    },
+                    scroll: 0,
+                }));
+                return;
+            }
+        }
         match self.containers_sub {
             0 => self.key_stacks(key),
             1 => self.key_container_list(key),
             2 => self.key_container_images(key),
             _ => match key.code {
                 KeyCode::Up => {
+                    self.containers.runtime_selected =
+                        self.containers.runtime_selected.saturating_sub(1);
                     self.containers.runtime_scroll =
                         self.containers.runtime_scroll.saturating_sub(1)
                 }
-                KeyCode::Down => self.containers.runtime_scroll += 1,
+                KeyCode::Down => {
+                    self.containers.runtime_selected = (self.containers.runtime_selected + 1)
+                        .min(RUNTIME_SETTINGS.len().saturating_sub(1));
+                    self.containers.runtime_scroll += 1
+                }
                 KeyCode::PageUp => {
                     self.containers.runtime_scroll =
                         self.containers.runtime_scroll.saturating_sub(10)
@@ -4726,6 +5074,40 @@ impl App {
                     self.containers.runtime_rx = None;
                     self.refresh_runtime();
                 }
+                KeyCode::Enter | KeyCode::Char('e') => {
+                    let idx = self
+                        .containers
+                        .runtime_selected
+                        .min(RUNTIME_SETTINGS.len().saturating_sub(1));
+                    if let Some((key, label)) = RUNTIME_SETTINGS.get(idx) {
+                        let key = *key;
+                        let label = *label;
+                        if matches!(
+                            key,
+                            "registry_mirror_insecure" | "podman_unprivileged_ports"
+                        ) {
+                            let current = crate::config::is_truthy(self.settings.get(key));
+                            self.settings.set(key, if current { "0" } else { "1" });
+                            self.set_status(
+                                format!("{}: {}", label, if current { "off" } else { "on" }),
+                                StatusKind::Info,
+                            );
+                        } else {
+                            self.overlay = Some(Overlay::Input(InputModal {
+                                title: label.into(),
+                                prompt: "Applied to the container runtime configuration.".into(),
+                                input: TextInput::new(self.settings.get(key)),
+                                masked: false,
+                                multiline: false,
+                                key: format!("runtime-setting:{}", key),
+                                env: None,
+                                default: None,
+                                hint: None,
+                            }));
+                        }
+                    }
+                }
+                KeyCode::Char('a') => self.spawn_guided(GuidedJob::ContainerApply),
                 _ => {}
             },
         }
@@ -4971,6 +5353,121 @@ impl App {
         });
     }
 
+    fn spawn_guided(&mut self, job: GuidedJob) {
+        if self.guided_rx.is_some() {
+            self.set_status("Another install is still running", StatusKind::Warn);
+            return;
+        }
+        let label = job.label();
+        let mut ctx = self.make_action_ctx();
+        let ssh_port = {
+            let port = ctx.settings.ssh_port.trim().to_string();
+            if port.is_empty() {
+                "22".to_string()
+            } else {
+                port
+            }
+        };
+        let (tx, rx) = channel::<Result<String, String>>();
+        self.guided_rx = Some(rx);
+        self.set_status(format!("{}…", label), StatusKind::Info);
+        std::thread::spawn(move || {
+            let res = match job {
+                GuidedJob::Fail2banInstall => crate::fail2ban::install_fail2ban(&mut ctx),
+                GuidedJob::Fail2banStart => crate::fail2ban::start_fail2ban(&mut ctx),
+                GuidedJob::FirewallInstall => {
+                    crate::firewall::install_firewall(&mut ctx, &ssh_port)
+                }
+                GuidedJob::CertbotInstall => crate::ssl::install_certbot(&mut ctx),
+                GuidedJob::WireguardInstall => crate::vpn::install_wireguard(&mut ctx),
+                GuidedJob::TunedInstall => crate::kernel::install_tuned(&mut ctx),
+                GuidedJob::ContainerRuntime(runtime) => {
+                    ctx.settings.container_runtime = runtime;
+                    crate::modules::containers::run(&mut ctx)
+                        .map(|_| "Container runtime installed".to_string())
+                }
+                GuidedJob::ContainerApply => crate::modules::containers::run(&mut ctx)
+                    .map(|_| "Container runtime settings applied".to_string()),
+                GuidedJob::EnableEpel => {
+                    crate::sys::pkg::pm_install(&mut ctx, &["epel-release".to_string()])
+                        .map(|_| "EPEL enabled".to_string())
+                }
+                GuidedJob::AutoUpdates => {
+                    crate::modules::security::unattended_upgrades_configure(&mut ctx)
+                        .map(|_| "Automatic update policy applied".to_string())
+                }
+                GuidedJob::Zram {
+                    enable,
+                    size,
+                    algo,
+                    priority,
+                } => {
+                    ctx.settings.zram = if enable { "1".into() } else { "0".into() };
+                    if !size.is_empty() {
+                        ctx.settings.zram_size = size;
+                    }
+                    if !algo.is_empty() {
+                        ctx.settings.zram_algo = algo;
+                    }
+                    if !priority.is_empty() {
+                        ctx.settings.zram_priority = priority;
+                    }
+                    crate::modules::memory::setup_zram(&mut ctx)
+                        .map(|_| "ZRAM configuration applied".to_string())
+                }
+            }
+            .map_err(|e| e.to_string());
+            let _ = tx.send(res);
+        });
+    }
+
+    fn refresh_after_guided(&mut self) {
+        match self.section {
+            Section::Fail2ban => {
+                self.fail2ban.rx = None;
+                self.refresh_fail2ban();
+            }
+            Section::Firewall => {
+                self.network.rx = None;
+                self.refresh_network();
+            }
+            Section::Certs => {
+                self.ssl_view.rx = None;
+                self.refresh_ssl();
+            }
+            Section::Vpn => {
+                self.vpn.rx = None;
+                self.refresh_vpn();
+            }
+            Section::Kernel => {
+                self.kernel.limits_rx = None;
+                self.refresh_kernel_limits();
+            }
+            Section::Storage => {
+                self.storage.rx = None;
+                self.refresh_storage();
+            }
+            Section::Packages => {
+                self.packages.updates_rx = None;
+                self.packages.updates_loaded = false;
+                self.refresh_packages_updates();
+                self.packages.repos_rx = None;
+                self.packages.repos_loaded = false;
+                self.refresh_packages_repos();
+            }
+            Section::Containers => {
+                self.containers.rx = None;
+                self.refresh_containers();
+                self.containers.runtime_rx = None;
+                self.refresh_runtime();
+                self.containers.images_rx = None;
+                self.refresh_images();
+                self.refresh_runtime();
+            }
+            _ => {}
+        }
+    }
+
     fn spawn_packages_action(&mut self, action: PackagesAction) {
         if self.packages.action_rx.is_some() {
             self.packages.message = Some("Another package action is still running".into());
@@ -4995,6 +5492,19 @@ impl App {
                 }
                 PackagesAction::AddRepo(raw) => crate::packages::add_repo(&mut ctx, &raw),
                 PackagesAction::RemoveRepo(repo) => crate::packages::remove_repo(&mut ctx, &repo),
+                PackagesAction::InstallMany(names) => {
+                    let mut result: anyhow::Result<String> = Ok(String::new());
+                    for name in names {
+                        match crate::packages::install_pkg(&mut ctx, &name) {
+                            Ok(msg) => result = Ok(msg),
+                            Err(e) => {
+                                result = Err(e);
+                                break;
+                            }
+                        }
+                    }
+                    result
+                }
             }
             .map_err(|e| e.to_string());
             let _ = tx.send(res);
@@ -5097,10 +5607,45 @@ impl App {
                     crate::kernel::apply_sysctl(&mut ctx, &key, &value)
                 }
                 KernelAction::LoadModule(name) => crate::kernel::load_module(&mut ctx, &name),
+                KernelAction::TunedProfile(profile) => {
+                    crate::kernel::set_tuned_profile(&mut ctx, &profile)
+                }
+                KernelAction::ToggleBbr(enable) => crate::kernel::toggle_bbr(&mut ctx, enable),
+                KernelAction::JournaldLimits { max_use, retention } => {
+                    crate::kernel::set_journald_limits(&mut ctx, &max_use, &retention)
+                }
+                KernelAction::FileLimit(value) => crate::kernel::set_nofile_limit(&mut ctx, &value),
             }
             .map_err(|e| e.to_string());
             let _ = tx.send(res);
         });
+    }
+
+    fn open_auto_updates_modal(&mut self) {
+        let on = |v: &str| {
+            if crate::config::is_truthy(v) {
+                "on"
+            } else {
+                "off"
+            }
+        };
+        let spec = format!(
+            "{} | reboot {} | {}",
+            on(&self.settings.unattended_upgrades),
+            on(&self.settings.unattended_auto_reboot),
+            self.settings.unattended_reboot_time
+        );
+        self.overlay = Some(Overlay::Input(InputModal {
+            title: "Automatic security updates".into(),
+            prompt: "updates on/off | reboot on/off | HH:MM".into(),
+            input: TextInput::new(spec),
+            masked: false,
+            multiline: false,
+            key: "auto-updates".into(),
+            env: None,
+            default: None,
+            hint: Some("Example: on | reboot off | 03:30".into()),
+        }));
     }
 
     fn open_pkg_install_modal(&mut self) {
@@ -5149,6 +5694,13 @@ impl App {
             self.set_active_sub((self.packages_sub + 1) % 3);
             return;
         }
+        if key.code == KeyCode::Char('k') {
+            self.overlay = Some(Overlay::Packages(PackagesModal {
+                install_on_confirm: true,
+                ..PackagesModal::open(&self.settings.packages)
+            }));
+            return;
+        }
         match self.packages_sub {
             0 => {
                 let len = self.packages.updates.len();
@@ -5158,7 +5710,7 @@ impl App {
                     self.packages.update_selected = 0;
                 }
                 match key.code {
-                    KeyCode::Up | KeyCode::Char('k') => {
+                    KeyCode::Up => {
                         self.packages.update_selected =
                             self.packages.update_selected.saturating_sub(1);
                         self.packages.update_last_selected = None;
@@ -5232,6 +5784,19 @@ impl App {
                             self.spawn_pkg_info(pkg.name.clone());
                         }
                     }
+                    KeyCode::Char('A') => self.open_auto_updates_modal(),
+                    KeyCode::Char('E') if self.env.os_family == "redhat" => {
+                        self.overlay = Some(Overlay::Confirm(ConfirmModal {
+                            title: "Enable EPEL".into(),
+                            lines: vec![
+                                "Install and enable the EPEL repository for extra packages?"
+                                    .to_string(),
+                                "Honors --dry-run and is recorded in the audit trail.".to_string(),
+                            ],
+                            action: ConfirmAction::EnableEpel,
+                            scroll: 0,
+                        }));
+                    }
                     KeyCode::Char('r') => self.spawn_packages_action(PackagesAction::RefreshCache),
                     _ => {}
                 }
@@ -5245,7 +5810,7 @@ impl App {
                     self.packages.installed_selected = 0;
                 }
                 match key.code {
-                    KeyCode::Up | KeyCode::Char('k') => {
+                    KeyCode::Up => {
                         self.packages.installed_selected =
                             self.packages.installed_selected.saturating_sub(1);
                         self.packages.installed_last_selected = None;
@@ -5341,6 +5906,19 @@ impl App {
                                 }));
                             }
                         }
+                    }
+                    KeyCode::Char('A') => self.open_auto_updates_modal(),
+                    KeyCode::Char('E') if self.env.os_family == "redhat" => {
+                        self.overlay = Some(Overlay::Confirm(ConfirmModal {
+                            title: "Enable EPEL".into(),
+                            lines: vec![
+                                "Install and enable the EPEL repository for extra packages?"
+                                    .to_string(),
+                                "Honors --dry-run and is recorded in the audit trail.".to_string(),
+                            ],
+                            action: ConfirmAction::EnableEpel,
+                            scroll: 0,
+                        }));
                     }
                     KeyCode::Char('r') => {
                         self.packages.installed_rx = None;
@@ -5683,14 +6261,83 @@ impl App {
                 }
             }
             _ => match key.code {
-                KeyCode::Up | KeyCode::Char('k') => {
+                KeyCode::Char('I') => {
+                    self.overlay = Some(Overlay::Confirm(ConfirmModal {
+                        title: "Install tuned".into(),
+                        lines: vec![
+                            "Install tuned and enable its service?".to_string(),
+                            "Honors --dry-run and is recorded in the audit trail.".to_string(),
+                        ],
+                        action: ConfirmAction::TunedInstall,
+                        scroll: 0,
+                    }));
+                }
+                KeyCode::Char('p') => {
+                    let current = self
+                        .kernel
+                        .limits
+                        .as_ref()
+                        .map(|l| l.tuned.clone())
+                        .unwrap_or_default();
+                    self.overlay = Some(Overlay::Input(InputModal {
+                        title: "Tuned profile".into(),
+                        prompt: "Profile name to activate (e.g. throughput-performance).".into(),
+                        input: TextInput::new(current),
+                        masked: false,
+                        multiline: false,
+                        key: "kernel-tuned-profile".into(),
+                        env: None,
+                        default: None,
+                        hint: None,
+                    }));
+                }
+                KeyCode::Char('b') => {
+                    let bbr_on = self
+                        .kernel
+                        .limits
+                        .as_ref()
+                        .map(|l| {
+                            l.limits
+                                .iter()
+                                .any(|(_, v)| v.to_ascii_lowercase().contains("bbr"))
+                        })
+                        .unwrap_or(false);
+                    self.spawn_kernel_action(KernelAction::ToggleBbr(!bbr_on));
+                }
+                KeyCode::Char('j') => {
+                    self.overlay = Some(Overlay::Input(InputModal {
+                        title: "Journald limits".into(),
+                        prompt: "SystemMaxUse | MaxRetentionSec (e.g. 200M | 2weeks).".into(),
+                        input: TextInput::new("200M | 2weeks"),
+                        masked: false,
+                        multiline: false,
+                        key: "kernel-journald".into(),
+                        env: None,
+                        default: None,
+                        hint: None,
+                    }));
+                }
+                KeyCode::Char('l') => {
+                    self.overlay = Some(Overlay::Input(InputModal {
+                        title: "File limits".into(),
+                        prompt: "DefaultLimitNOFILE value (e.g. 65535).".into(),
+                        input: TextInput::new("65535"),
+                        masked: false,
+                        multiline: false,
+                        key: "kernel-nofile".into(),
+                        env: None,
+                        default: None,
+                        hint: None,
+                    }));
+                }
+                KeyCode::Up => {
                     self.kernel.limits_scroll = self.scroll_clamped(
                         self.kernel.limits_scroll,
                         -1,
                         ScrollArea::KernelLimits,
                     );
                 }
-                KeyCode::Down | KeyCode::Char('j') => {
+                KeyCode::Down => {
                     self.kernel.limits_scroll =
                         self.scroll_clamped(self.kernel.limits_scroll, 1, ScrollArea::KernelLimits);
                 }
@@ -5999,6 +6646,18 @@ impl App {
     }
 
     fn key_vpn(&mut self, key: KeyEvent) {
+        if key.code == KeyCode::Char('I') {
+            self.overlay = Some(Overlay::Confirm(ConfirmModal {
+                title: "Install WireGuard".into(),
+                lines: vec![
+                    "Install wireguard-tools (`wg`)?".to_string(),
+                    "Honors --dry-run and is recorded in the audit trail.".to_string(),
+                ],
+                action: ConfirmAction::WireguardInstall,
+                scroll: 0,
+            }));
+            return;
+        }
         let peers = self.vpn_peers();
         let len = peers.len();
         if len > 0 {
@@ -6212,6 +6871,17 @@ impl App {
 
     fn key_ssl(&mut self, key: KeyEvent) {
         match key.code {
+            KeyCode::Char('I') => {
+                self.overlay = Some(Overlay::Confirm(ConfirmModal {
+                    title: "Install certbot".into(),
+                    lines: vec![
+                        "Install certbot for Let's Encrypt issuance and auto-renewal?".to_string(),
+                        "EPEL is enabled first on the RHEL family. Honors --dry-run.".to_string(),
+                    ],
+                    action: ConfirmAction::CertbotInstall,
+                    scroll: 0,
+                }));
+            }
             KeyCode::Up => self.ssl_view.selected = self.ssl_view.selected.saturating_sub(1),
             KeyCode::Down => {
                 if !self.ssl_view.certs.is_empty() {
@@ -6306,6 +6976,101 @@ impl App {
         self.overlay = None;
     }
 
+    fn sync_open_name_modal(&mut self) {
+        let current = self.settings.preset_name.clone();
+        self.overlay = Some(Overlay::Input(InputModal {
+            title: "Preset Name".into(),
+            prompt: "Shown in the header badge and embedded in every export format.".into(),
+            input: TextInput::new(current),
+            masked: false,
+            multiline: false,
+            key: "preset_name".into(),
+            env: Some("TEMPER_PRESET_NAME".into()),
+            default: None,
+            hint: None,
+        }));
+    }
+
+    fn sync_toggle_secrets(&mut self) {
+        if self.sync_view.include_secrets {
+            self.sync_view.include_secrets = false;
+            self.sync_view.message = Some("Secrets excluded from the export".into());
+        } else {
+            self.overlay = Some(Overlay::Confirm(ConfirmModal {
+                title: "Include secrets?".into(),
+                lines: vec![
+                    "The export will contain passwords, SSH public keys and proxy credentials in plain text."
+                        .to_string(),
+                    "Only do this on a trusted machine and never paste it into a public place."
+                        .to_string(),
+                    "Continue with secrets included?".to_string(),
+                ],
+                action: ConfirmAction::SyncIncludeSecrets,
+                scroll: 0,
+            }));
+        }
+    }
+
+    fn sync_copy(&mut self) {
+        let payload = self.sync_payload();
+        let seq = crate::sync::osc52(&payload);
+        use std::io::Write;
+        let mut out = std::io::stdout();
+        let _ = out.write_all(seq.as_bytes());
+        let _ = out.flush();
+        self.sync_view.message = Some(format!(
+            "Copied {} to clipboard (OSC 52)",
+            self.sync_view.format.label()
+        ));
+    }
+
+    fn sync_save(&mut self) {
+        let preset = self.sync_preset();
+        let (name, body) = match self.sync_view.format {
+            SyncFormat::Json => ("temper-preset.json", preset.to_json()),
+            SyncFormat::Env => ("temper-preset.env.sh", preset.to_env_command()),
+            SyncFormat::B64 => ("temper-preset.b64.sh", preset.to_b64_command()),
+        };
+        let path = std::env::current_dir()
+            .unwrap_or_else(|_| PathBuf::from("."))
+            .join(name);
+        match fs::write(&path, body) {
+            Ok(()) => {
+                self.sync_view.message = Some(format!("Saved {}", path.display()));
+            }
+            Err(e) => {
+                self.sync_view.message = Some(format!("Could not save {}: {}", path.display(), e));
+            }
+        }
+    }
+
+    fn sync_open_import(&mut self) {
+        self.overlay = Some(Overlay::Input(InputModal {
+            title: "Import preset".into(),
+            prompt: "Paste JSON, a base64 --config-b64 payload or TEMPER_*=... lines.".into(),
+            input: TextInput::multiline(""),
+            masked: false,
+            multiline: true,
+            key: "sync-import".into(),
+            env: None,
+            default: None,
+            hint: None,
+        }));
+    }
+
+    fn sync_activate_row(&mut self) {
+        match self.sync_view.selected {
+            0 => self.sync_open_name_modal(),
+            1 => self.sync_view.format = SyncFormat::Json,
+            2 => self.sync_view.format = SyncFormat::Env,
+            3 => self.sync_view.format = SyncFormat::B64,
+            4 => self.sync_toggle_secrets(),
+            5 => self.sync_copy(),
+            6 => self.sync_save(),
+            _ => self.sync_open_import(),
+        }
+    }
+
     fn key_sync(&mut self, key: KeyEvent) {
         let max = self
             .scroll_max
@@ -6313,95 +7078,55 @@ impl App {
             .copied()
             .unwrap_or(0);
         match key.code {
-            KeyCode::Up => self.sync_view.scroll = self.sync_view.scroll.saturating_sub(1),
-            KeyCode::Down => self.sync_view.scroll = (self.sync_view.scroll + 1).min(max),
-            KeyCode::PageUp => self.sync_view.scroll = self.sync_view.scroll.saturating_sub(10),
-            KeyCode::PageDown => self.sync_view.scroll = (self.sync_view.scroll + 10).min(max),
-            KeyCode::Home => self.sync_view.scroll = 0,
-            KeyCode::Char('1') => self.sync_view.format = SyncFormat::Json,
-            KeyCode::Char('2') => self.sync_view.format = SyncFormat::Env,
-            KeyCode::Char('3') => self.sync_view.format = SyncFormat::B64,
-            KeyCode::Char('f') => self.sync_view.format = self.sync_view.format.next(),
-            KeyCode::Char('n') => {
-                let current = self.settings.preset_name.clone();
-                self.overlay = Some(Overlay::Input(InputModal {
-                    title: "Preset Name".into(),
-                    prompt: "Shown in the header badge and embedded in every export format.".into(),
-                    input: TextInput::new(current),
-                    masked: false,
-                    multiline: false,
-                    key: "preset_name".into(),
-                    env: Some("TEMPER_PRESET_NAME".into()),
-                    default: None,
-                    hint: None,
-                }));
-            }
-            KeyCode::Char('t') => {
-                if self.sync_view.include_secrets {
-                    self.sync_view.include_secrets = false;
-                    self.sync_view.message = Some("Secrets excluded from the export".into());
-                } else {
-                    self.overlay = Some(Overlay::Confirm(ConfirmModal {
-                        title: "Include secrets?".into(),
-                        lines: vec![
-                            "The export will contain passwords, SSH public keys and proxy credentials in plain text."
-                                .to_string(),
-                            "Only do this on a trusted machine and never paste it into a public place."
-                                .to_string(),
-                            "Continue with secrets included?".to_string(),
-                        ],
-                        action: ConfirmAction::SyncIncludeSecrets,
-                        scroll: 0,
-                    }));
-                }
-            }
-            KeyCode::Char('c') => {
-                let payload = self.sync_payload();
-                let seq = crate::sync::osc52(&payload);
-                use std::io::Write;
-                let mut out = std::io::stdout();
-                let _ = out.write_all(seq.as_bytes());
-                let _ = out.flush();
-                self.sync_view.message = Some(format!(
-                    "Copied {} to clipboard (OSC 52)",
-                    self.sync_view.format.label()
-                ));
-            }
-            KeyCode::Char('w') => {
-                let preset = self.sync_preset();
-                let (name, body) = match self.sync_view.format {
-                    SyncFormat::Json => ("temper-preset.json", preset.to_json()),
-                    SyncFormat::Env => ("temper-preset.env.sh", preset.to_env_command()),
-                    SyncFormat::B64 => ("temper-preset.b64.sh", preset.to_b64_command()),
+            KeyCode::Tab => {
+                self.sync_view.focus = match self.sync_view.focus {
+                    SyncFocus::Controls => SyncFocus::Preview,
+                    SyncFocus::Preview => SyncFocus::Controls,
                 };
-                let path = std::env::current_dir()
-                    .unwrap_or_else(|_| PathBuf::from("."))
-                    .join(name);
-                match fs::write(&path, body) {
-                    Ok(()) => {
-                        self.sync_view.message = Some(format!("Saved {}", path.display()));
-                    }
-                    Err(e) => {
-                        self.sync_view.message =
-                            Some(format!("Could not save {}: {}", path.display(), e));
-                    }
-                }
+                return;
             }
-            KeyCode::Char('p') => {
-                self.overlay = Some(Overlay::Input(InputModal {
-                    title: "Import preset".into(),
-                    prompt: "Paste JSON, a base64 --config-b64 payload or TEMPER_*=... lines."
-                        .into(),
-                    input: TextInput::multiline(""),
-                    masked: false,
-                    multiline: true,
-                    key: "sync-import".into(),
-                    env: None,
-                    default: None,
-                    hint: None,
-                }));
+            KeyCode::Right if self.sync_view.focus == SyncFocus::Controls => {
+                self.sync_view.focus = SyncFocus::Preview;
+                return;
+            }
+            KeyCode::Left | KeyCode::Esc if self.sync_view.focus == SyncFocus::Preview => {
+                self.sync_view.focus = SyncFocus::Controls;
+                return;
             }
             _ => {}
+        }
+        match self.sync_view.focus {
+            SyncFocus::Controls => match key.code {
+                KeyCode::Up | KeyCode::Char('k') => {
+                    self.sync_view.selected = self.sync_view.selected.saturating_sub(1)
+                }
+                KeyCode::Down | KeyCode::Char('j') => {
+                    self.sync_view.selected = (self.sync_view.selected + 1).min(7)
+                }
+                KeyCode::Enter | KeyCode::Char(' ') => self.sync_activate_row(),
+                KeyCode::Char('1') => self.sync_view.format = SyncFormat::Json,
+                KeyCode::Char('2') => self.sync_view.format = SyncFormat::Env,
+                KeyCode::Char('3') => self.sync_view.format = SyncFormat::B64,
+                KeyCode::Char('n') => self.sync_open_name_modal(),
+                KeyCode::Char('t') => self.sync_toggle_secrets(),
+                KeyCode::Char('c') => self.sync_copy(),
+                KeyCode::Char('w') => self.sync_save(),
+                KeyCode::Char('p') => self.sync_open_import(),
+                _ => {}
+            },
+            SyncFocus::Preview => match key.code {
+                KeyCode::Up | KeyCode::Char('k') => {
+                    self.sync_view.scroll = self.sync_view.scroll.saturating_sub(1)
+                }
+                KeyCode::Down | KeyCode::Char('j') => {
+                    self.sync_view.scroll = (self.sync_view.scroll + 1).min(max)
+                }
+                KeyCode::PageUp => self.sync_view.scroll = self.sync_view.scroll.saturating_sub(10),
+                KeyCode::PageDown => self.sync_view.scroll = (self.sync_view.scroll + 10).min(max),
+                KeyCode::Home => self.sync_view.scroll = 0,
+                KeyCode::End => self.sync_view.scroll = max,
+                _ => {}
+            },
         }
     }
 
@@ -7310,6 +8035,31 @@ impl App {
                 Err(TryRecvError::Empty) => {}
             }
         }
+        let mut dns_action_done: Option<Result<String, String>> = None;
+        if let Some(rx) = &self.dns_hosts.action_rx {
+            match rx.try_recv() {
+                Ok(res) => {
+                    dns_action_done = Some(res);
+                    self.dns_hosts.action_rx = None;
+                }
+                Err(TryRecvError::Disconnected) => self.dns_hosts.action_rx = None,
+                Err(TryRecvError::Empty) => {}
+            }
+        }
+        if let Some(res) = dns_action_done {
+            match res {
+                Ok(msg) => {
+                    self.dns_hosts.message = Some(msg.clone());
+                    self.set_status(msg, StatusKind::Ok);
+                }
+                Err(e) => {
+                    self.dns_hosts.message = Some(format!("DNS mode switch failed: {}", e));
+                    self.set_status(format!("DNS mode switch failed: {}", e), StatusKind::Error);
+                }
+            }
+            self.dns_hosts.rx = None;
+            self.refresh_dns_hosts();
+        }
         if let Some(rx) = &self.users.rx {
             match rx.try_recv() {
                 Ok(accounts) => {
@@ -7896,6 +8646,24 @@ impl App {
                     self.set_status(format!("Install failed: {}", e), StatusKind::Error);
                 }
             }
+        }
+        let mut guided_done: Option<Result<String, String>> = None;
+        if let Some(rx) = &self.guided_rx {
+            match rx.try_recv() {
+                Ok(res) => {
+                    guided_done = Some(res);
+                    self.guided_rx = None;
+                }
+                Err(TryRecvError::Disconnected) => self.guided_rx = None,
+                Err(TryRecvError::Empty) => {}
+            }
+        }
+        if let Some(res) = guided_done {
+            match res {
+                Ok(msg) => self.set_status(msg, StatusKind::Ok),
+                Err(e) => self.set_status(format!("Action failed: {}", e), StatusKind::Error),
+            }
+            self.refresh_after_guided();
         }
     }
 
@@ -8501,6 +9269,13 @@ impl App {
                 self.toggle_about();
                 return;
             }
+            if self.active_tab == Tab::Tools
+                && self.tools.active == Some(ToolKind::Sync)
+                && self.sync_view.focus == SyncFocus::Preview
+            {
+                self.sync_view.focus = SyncFocus::Controls;
+                return;
+            }
             if self.nav_focus == NavFocus::Sidebar {
                 self.nav_focus = NavFocus::Content;
                 return;
@@ -8657,6 +9432,7 @@ impl App {
                 Section::Packages => self.key_packages(key),
                 Section::Kernel => self.key_kernel(key),
                 Section::Ssh => self.key_ssh(key),
+                Section::Fail2ban => self.key_fail2ban(key),
                 _ => {}
             }
             return;
@@ -9101,6 +9877,7 @@ impl App {
                     .get(&ScrollArea::Modal)
                     .copied()
                     .unwrap_or(0);
+                let dns_mode_len = self.dns_mode_options().len();
                 let Some(overlay) = self.overlay.as_mut() else {
                     return;
                 };
@@ -9127,6 +9904,9 @@ impl App {
                     Overlay::DnsPresets(modal) => {
                         modal.selected =
                             step_index(modal.selected, crate::dns::DNS_PRESETS.len(), delta);
+                    }
+                    Overlay::DnsMode(modal) => {
+                        modal.selected = step_index(modal.selected, dns_mode_len, delta);
                     }
                     Overlay::Checklist(modal) => {
                         modal.cursor = step_index(modal.cursor, checklist_len, delta);
@@ -9425,6 +10205,13 @@ impl App {
                 self.overlay = None;
                 self.dns_apply_preset(idx);
             }
+            HitAction::DnsModeOption(idx) => {
+                if let Some(Overlay::DnsMode(mut modal)) = self.overlay.take() {
+                    let len = self.dns_mode_options().len();
+                    modal.selected = idx.min(len.saturating_sub(1));
+                    self.overlay = Some(Overlay::DnsMode(modal));
+                }
+            }
             HitAction::ProxyTarget(idx) => {
                 if let Some((key, _, _)) = PROXY_TARGET_KEYS.get(idx) {
                     let next = if is_truthy(self.settings.get(key)) {
@@ -9538,6 +10325,11 @@ impl App {
                     self.packages.repo_selected = idx;
                     self.packages.repo_last_selected = None;
                 }
+            }
+            HitAction::SyncControlRow(idx) => {
+                self.sync_view.focus = SyncFocus::Controls;
+                self.sync_view.selected = idx.min(7);
+                self.sync_activate_row();
             }
             HitAction::SysctlRow(idx) => {
                 if idx < self.sysctl_rows().len() {
@@ -10147,6 +10939,27 @@ impl App {
                                 );
                             }
                         }
+                    } else if modal.key == "zram-config" {
+                        let lower = raw.trim().to_ascii_lowercase();
+                        let (enable, size, algo, priority) = if lower == "off" {
+                            (false, String::new(), String::new(), String::new())
+                        } else if lower == "on" || lower.is_empty() {
+                            (true, String::new(), String::new(), String::new())
+                        } else {
+                            let mut parts = raw.split('|').map(str::trim);
+                            (
+                                true,
+                                parts.next().unwrap_or("").to_string(),
+                                parts.next().unwrap_or("").to_string(),
+                                parts.next().unwrap_or("").to_string(),
+                            )
+                        };
+                        self.spawn_guided(GuidedJob::Zram {
+                            enable,
+                            size,
+                            algo,
+                            priority,
+                        });
                     } else if modal.key == "swap-create" {
                         match crate::storage::parse_swapfile_input(&raw) {
                             Ok((path, size_mb)) => {
@@ -10305,6 +11118,50 @@ impl App {
                                 self.set_status(msg, StatusKind::Error);
                             }
                         }
+                    } else if modal.key == "auto-updates" {
+                        let mut parts = raw.split('|').map(str::trim);
+                        let updates = parts.next().unwrap_or("on").to_ascii_lowercase();
+                        let reboot = parts.next().unwrap_or("off").to_ascii_lowercase();
+                        let time = parts.next().unwrap_or("03:30").to_string();
+                        if !crate::modules::security::valid_reboot_time(&time) {
+                            self.set_status(
+                                "Invalid reboot time (expected HH:MM)",
+                                StatusKind::Warn,
+                            );
+                        } else {
+                            let updates_on =
+                                !matches!(updates.as_str(), "off" | "0" | "no" | "false");
+                            let reboot_on = reboot.contains("on")
+                                || reboot.contains('1')
+                                || reboot.contains("yes")
+                                || reboot.contains("true");
+                            self.settings.unattended_upgrades =
+                                if updates_on { "1" } else { "0" }.into();
+                            self.settings.unattended_auto_reboot =
+                                if reboot_on { "1" } else { "0" }.into();
+                            self.settings.unattended_reboot_time = time;
+                            self.spawn_guided(GuidedJob::AutoUpdates);
+                        }
+                    } else if let Some(key) = modal.key.strip_prefix("runtime-setting:") {
+                        let key = key.to_string();
+                        self.settings.set(&key, &raw);
+                    } else if let Some(idx) = modal.key.strip_prefix("fail2ban-config:") {
+                        if let Ok(idx) = idx.parse::<usize>() {
+                            self.fail2ban.config.set(idx, &raw);
+                        }
+                    } else if modal.key == "kernel-tuned-profile" {
+                        self.spawn_kernel_action(KernelAction::TunedProfile(raw));
+                    } else if modal.key == "kernel-journald" {
+                        let (max_use, retention) = raw
+                            .split_once('|')
+                            .map(|(a, b)| (a.trim().to_string(), b.trim().to_string()))
+                            .unwrap_or((raw.trim().to_string(), "2weeks".to_string()));
+                        self.spawn_kernel_action(KernelAction::JournaldLimits {
+                            max_use,
+                            retention,
+                        });
+                    } else if modal.key == "kernel-nofile" {
+                        self.spawn_kernel_action(KernelAction::FileLimit(raw));
                     } else if modal.key == "kernel-module-load" {
                         match crate::kernel::validate_module_name(&raw) {
                             Ok(()) => self.spawn_kernel_action(KernelAction::LoadModule(raw)),
@@ -10647,6 +11504,30 @@ impl App {
                 }
                 _ => self.overlay = Some(Overlay::DnsPresets(modal)),
             },
+            Overlay::DnsMode(mut modal) => {
+                let len = self.dns_mode_options().len();
+                match key.code {
+                    KeyCode::Esc => {}
+                    KeyCode::Up => {
+                        modal.selected = modal.selected.saturating_sub(1);
+                        self.overlay = Some(Overlay::DnsMode(modal));
+                    }
+                    KeyCode::Down => {
+                        if len > 0 {
+                            modal.selected = (modal.selected + 1).min(len - 1);
+                        }
+                        self.overlay = Some(Overlay::DnsMode(modal));
+                    }
+                    KeyCode::Enter | KeyCode::Char(' ') => {
+                        if let Some((target, remove, _)) =
+                            self.dns_mode_options().get(modal.selected).copied()
+                        {
+                            self.spawn_dns_mode_switch(target, remove);
+                        }
+                    }
+                    _ => self.overlay = Some(Overlay::DnsMode(modal)),
+                }
+            }
             Overlay::Plan(mut modal) => match key.code {
                 KeyCode::Esc | KeyCode::Char('b') | KeyCode::Char('q') => {}
                 KeyCode::Up => {
@@ -10859,17 +11740,22 @@ impl App {
                     }
                     KeyCode::Enter => {
                         self.settings.packages = modal.to_csv();
-                        self.set_status(
-                            format!(
-                                "Saved {} package(s) to TEMPER_PACKAGES",
-                                self.settings
-                                    .packages
-                                    .split(',')
-                                    .filter(|s| !s.is_empty())
-                                    .count()
-                            ),
-                            StatusKind::Ok,
-                        );
+                        let install: Vec<String> = modal.selected.iter().cloned().collect();
+                        if modal.install_on_confirm && !install.is_empty() {
+                            self.spawn_packages_action(PackagesAction::InstallMany(install));
+                        } else {
+                            self.set_status(
+                                format!(
+                                    "Saved {} package(s) to TEMPER_PACKAGES",
+                                    self.settings
+                                        .packages
+                                        .split(',')
+                                        .filter(|s| !s.is_empty())
+                                        .count()
+                                ),
+                                StatusKind::Ok,
+                            );
+                        }
                     }
                     _ => self.overlay = Some(Overlay::Packages(modal)),
                 }
@@ -11434,6 +12320,16 @@ impl App {
                 self.spawn_image_action(ImageAction::Prune { runtime });
             }
             ConfirmAction::Noop => {}
+            ConfirmAction::Fail2banInstall => self.spawn_guided(GuidedJob::Fail2banInstall),
+            ConfirmAction::Fail2banStart => self.spawn_guided(GuidedJob::Fail2banStart),
+            ConfirmAction::FirewallInstall => self.spawn_guided(GuidedJob::FirewallInstall),
+            ConfirmAction::CertbotInstall => self.spawn_guided(GuidedJob::CertbotInstall),
+            ConfirmAction::WireguardInstall => self.spawn_guided(GuidedJob::WireguardInstall),
+            ConfirmAction::TunedInstall => self.spawn_guided(GuidedJob::TunedInstall),
+            ConfirmAction::ContainerRuntimeInstall { runtime } => {
+                self.spawn_guided(GuidedJob::ContainerRuntime(runtime))
+            }
+            ConfirmAction::EnableEpel => self.spawn_guided(GuidedJob::EnableEpel),
             ConfirmAction::RepoToggle { idx, enable } => {
                 if let Some(repo) = self.repo_rows().get(idx).cloned() {
                     self.spawn_packages_action(PackagesAction::ToggleRepo { repo, enable });
@@ -12106,6 +13002,19 @@ impl App {
             KeyCode::Char('a') if self.network.subview == 1 => self.confirm_port_allow(),
             KeyCode::Char('x') if self.network.subview == 1 => self.confirm_port_block(),
             KeyCode::Char('k') if self.network.subview == 1 => self.confirm_port_kill(),
+            KeyCode::Char('I') if self.network.subview == 3 => {
+                self.overlay = Some(Overlay::Confirm(ConfirmModal {
+                    title: "Install firewall".into(),
+                    lines: vec![
+                        "Install and enable ufw (Debian/Ubuntu) or firewalld (RHEL family)?"
+                            .to_string(),
+                        "The active SSH port is allowed before the firewall starts.".to_string(),
+                        "Honors --dry-run and is recorded in the audit trail.".to_string(),
+                    ],
+                    action: ConfirmAction::FirewallInstall,
+                    scroll: 0,
+                }));
+            }
             KeyCode::Char('p') if self.network.subview == 3 => {
                 self.open_checklist(ChecklistKind::FirewallPresets);
             }

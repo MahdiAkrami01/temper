@@ -417,6 +417,7 @@ fn render_swaps(frame: &mut Frame, area: Rect, app: &mut App) {
     let width = inner.width as usize;
     let (msg_lines, msg_h) = message_lines(app, width);
     let chunks = Layout::vertical([
+        Constraint::Length(1),
         Constraint::Min(0),
         Constraint::Length(msg_h),
         Constraint::Length(1),
@@ -424,6 +425,49 @@ fn render_swaps(frame: &mut Frame, area: Rect, app: &mut App) {
         Constraint::Length(1),
     ])
     .split(inner);
+    let zram_active = app
+        .storage
+        .snapshot
+        .as_ref()
+        .map(|s| s.zram_active)
+        .unwrap_or(false);
+    let zram_size = app
+        .storage
+        .snapshot
+        .as_ref()
+        .map(|s| s.zram_size.clone())
+        .unwrap_or_default();
+    let zram_algo = app
+        .storage
+        .snapshot
+        .as_ref()
+        .map(|s| s.zram_algo.clone())
+        .unwrap_or_default();
+    let zram_line = Line::from(vec![
+        Span::styled("ZRAM: ", theme::muted()),
+        if zram_active {
+            Span::styled(
+                format!(
+                    "active ({}{})",
+                    if zram_size.is_empty() {
+                        "enabled"
+                    } else {
+                        zram_size.as_str()
+                    },
+                    if zram_algo.is_empty() {
+                        String::new()
+                    } else {
+                        format!(", {}", zram_algo)
+                    }
+                ),
+                theme::ok(),
+            )
+        } else {
+            Span::styled("off", theme::muted())
+        },
+        Span::styled("  •  [z] Configure ZRAM", theme::accent()),
+    ]);
+    frame.render_widget(Paragraph::new(zram_line).style(theme::base()), chunks[0]);
     let selected = app.storage.swap_selected.min(rows.len().saturating_sub(1));
     let columns: Vec<(&'static str, usize)> = vec![
         ("DEVICE / FILE", 28),
@@ -469,14 +513,14 @@ fn render_swaps(frame: &mut Frame, area: Rect, app: &mut App) {
         } else {
             Line::from(Span::styled("No active swap devices.", theme::muted()))
         };
-        app.hitmap.add_scroll(chunks[0], ScrollArea::StorageSwaps);
+        app.hitmap.add_scroll(chunks[1], ScrollArea::StorageSwaps);
         app.scroll_max.insert(ScrollArea::StorageSwaps, 0);
-        frame.render_widget(Paragraph::new(line).style(theme::base()), chunks[0]);
+        frame.render_widget(Paragraph::new(line).style(theme::base()), chunks[1]);
     } else {
         let start = draw_table(
             frame,
             app,
-            chunks[0],
+            chunks[1],
             &columns,
             &cells,
             selected,
@@ -491,7 +535,7 @@ fn render_swaps(frame: &mut Frame, area: Rect, app: &mut App) {
     }
     frame.render_widget(
         Paragraph::new(table_divider(width)).style(theme::base()),
-        chunks[2],
+        chunks[3],
     );
     let detail = match rows.get(selected) {
         Some(row) => format!(
@@ -502,13 +546,14 @@ fn render_swaps(frame: &mut Frame, area: Rect, app: &mut App) {
     };
     frame.render_widget(
         Paragraph::new(Line::from(Span::styled(detail, theme::muted()))).style(theme::base()),
-        chunks[3],
+        chunks[4],
     );
     render_action_bar(
         frame,
-        chunks[4],
+        chunks[5],
         app,
         &[
+            ("[z] Configure ZRAM", "z"),
             ("[a] New swapfile", "a"),
             ("[s] On/Off", "s"),
             ("[r] Refresh", "r"),
