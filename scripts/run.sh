@@ -99,6 +99,17 @@ if [ "$expected" != "$actual" ]; then
 fi
 mv "$tmpdir/$asset" "$tmpdir/temper"
 chmod 0755 "$tmpdir/temper"
+# RHEL-family sudo secure_path excludes /usr/local/bin: keep a safe bridge so
+# `sudo temper` resolves. Never overwrite a regular file at /usr/bin/temper.
+install_path=/usr/local/bin/temper
+usr_bin_link=/usr/bin/temper
+if [ -e "$install_path" ]; then
+  if [ ! -e "$usr_bin_link" ] && [ ! -L "$usr_bin_link" ]; then
+    ln -sf "$install_path" "$usr_bin_link" 2>/dev/null || true
+  elif [ -L "$usr_bin_link" ] && [ "$(readlink "$usr_bin_link")" = "$install_path" ]; then
+    ln -sf "$install_path" "$usr_bin_link" 2>/dev/null || true
+  fi
+fi
 if [ -t 0 ]; then
   "$tmpdir/temper" "$@"
 elif (: </dev/tty) 2>/dev/null; then

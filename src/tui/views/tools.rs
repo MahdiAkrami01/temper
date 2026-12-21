@@ -116,6 +116,7 @@ fn render_quick(frame: &mut Frame, area: Rect, app: &mut App) {
         chunks[1],
         app,
         &[
+            ("[Enter] Edit", "Enter"),
             ("[s] Sync clock", "s"),
             ("[R] Reboot", "R"),
             ("[P] Poweroff", "P"),
@@ -322,6 +323,8 @@ pub fn render_vps(frame: &mut Frame, area: Rect, app: &mut App) {
     if inner.width == 0 || inner.height == 0 {
         return;
     }
+    let chunks = Layout::vertical([Constraint::Min(0), Constraint::Length(1)]).split(inner);
+    let inner = chunks[0];
     let height = inner.height as usize;
     let Some(info) = &app.tools.vps.info else {
         app.scroll_max.insert(ScrollArea::ToolsBody, 0);
@@ -331,6 +334,7 @@ pub fn render_vps(frame: &mut Frame, area: Rect, app: &mut App) {
             "Collecting hardware, virtualization, disk and kernel diagnostics",
         );
         frame.render_widget(Paragraph::new(line).style(theme::base()), inner);
+        render_action_bar(frame, chunks[1], app, &[("[r] Refresh", "r")]);
         return;
     };
     let build_lines = |width: usize| -> Vec<Line> {
@@ -426,6 +430,7 @@ pub fn render_vps(frame: &mut Frame, area: Rect, app: &mut App) {
     if let Some(track) = track {
         draw_scrollbar(frame, track, app.glyphs, scroll, total, height);
     }
+    render_action_bar(frame, chunks[1], app, &[("[r] Refresh", "r")]);
 }
 
 pub fn render_audit(frame: &mut Frame, area: Rect, app: &mut App) {
@@ -444,7 +449,12 @@ pub fn render_audit(frame: &mut Frame, area: Rect, app: &mut App) {
     if inner.width == 0 || inner.height == 0 {
         return;
     }
-    let split = Layout::vertical([Constraint::Length(1), Constraint::Min(0)]).split(inner);
+    let split = Layout::vertical([
+        Constraint::Length(1),
+        Constraint::Min(0),
+        Constraint::Length(1),
+    ])
+    .split(inner);
     let list_area = split[1];
     let height = list_area.height as usize;
     let time_w = 19usize;
@@ -587,6 +597,17 @@ pub fn render_audit(frame: &mut Frame, area: Rect, app: &mut App) {
     if let Some(track) = track {
         draw_scrollbar(frame, track, app.glyphs, start, total, view_rows);
     }
+    render_action_bar(
+        frame,
+        split[2],
+        app,
+        &[
+            ("[f] Filter", "f"),
+            ("[o] Sort", "o"),
+            ("[O] Dir", "O"),
+            ("[r] Refresh", "r"),
+        ],
+    );
 }
 
 pub fn render(frame: &mut Frame, area: Rect, app: &mut App) {

@@ -205,10 +205,9 @@ fn render_modules(frame: &mut Frame, area: Rect, app: &mut App) {
     }
     if action_row > 0 {
         let y = inner.y + inner.height.saturating_sub(1);
-        let items: [(&str, HitAction); 3] = [
-            ("[p] Presets", HitAction::OpenPresets),
-            ("[k] Packages", HitAction::OpenPackages),
-            ("[t] Proxy Targets", HitAction::OpenProxyTargets),
+        let items: [(&str, HitAction); 2] = [
+            ("[a] All", HitAction::FooterKey("a".into())),
+            ("[n] None", HitAction::FooterKey("n".into())),
         ];
         let mut spans: Vec<Span<'static>> = Vec::new();
         let mut col = 0u16;
@@ -443,13 +442,83 @@ fn render_tree(frame: &mut Frame, area: Rect, app: &mut App) {
     }
 }
 
+fn render_setup_actions(frame: &mut Frame, area: Rect, app: &mut App) {
+    if area.width == 0 || area.height == 0 {
+        return;
+    }
+    let count = app.selection_count();
+    let mut entries: Vec<(String, Style, HitAction)> = vec![
+        (
+            format!("[r] Review & Apply ({})", count),
+            if count > 0 {
+                theme::ok()
+            } else {
+                theme::muted()
+            },
+            HitAction::FooterKey("r".into()),
+        ),
+        (
+            "[p] Presets".to_string(),
+            theme::accent(),
+            HitAction::OpenPresets,
+        ),
+        (
+            "[k] Packages".to_string(),
+            theme::accent(),
+            HitAction::OpenPackages,
+        ),
+        (
+            "[/] Filter".to_string(),
+            theme::accent(),
+            HitAction::FooterKey("/".into()),
+        ),
+        (
+            "[R] Reset".to_string(),
+            theme::accent(),
+            HitAction::FooterKey("R".into()),
+        ),
+    ];
+    if app.current_module() == "proxy" {
+        entries.push((
+            "[o] Proxy ON".to_string(),
+            theme::accent(),
+            HitAction::FooterKey("o".into()),
+        ));
+        entries.push((
+            "[f] Proxy OFF".to_string(),
+            theme::accent(),
+            HitAction::FooterKey("f".into()),
+        ));
+        entries.push((
+            "[t] Targets".to_string(),
+            theme::accent(),
+            HitAction::OpenProxyTargets,
+        ));
+    }
+    let mut x = 0u16;
+    let mut spans: Vec<Span<'static>> = Vec::new();
+    for (label, style, action) in entries {
+        let w = display_width(&label) as u16;
+        if x + w > area.width {
+            break;
+        }
+        app.hitmap.add(Rect::new(area.x + x, area.y, w, 1), action);
+        spans.push(Span::styled(label, style));
+        spans.push(Span::styled("  ".to_string(), theme::base()));
+        x += w + 2;
+    }
+    frame.render_widget(Paragraph::new(Line::from(spans)).style(theme::base()), area);
+}
+
 pub fn render(frame: &mut Frame, area: Rect, app: &mut App) {
     app.ensure_visible_module();
     app.clamp_tree_selection();
-    let left_w = if area.width < 90 { 24 } else { 26 };
+    let rows = Layout::vertical([Constraint::Min(0), Constraint::Length(1)]).split(area);
+    let left_w = if rows[0].width < 90 { 24 } else { 26 };
     let chunks = Layout::horizontal([Constraint::Length(left_w), Constraint::Min(0)])
         .spacing(1)
-        .split(area);
+        .split(rows[0]);
     render_modules(frame, chunks[0], app);
     render_tree(frame, chunks[1], app);
+    render_setup_actions(frame, rows[1], app);
 }

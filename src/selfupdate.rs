@@ -9,9 +9,23 @@ use crate::sys::Logger;
 use anyhow::{anyhow, Context, Result};
 use std::cmp::Ordering;
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 pub const REPO: &str = "MahdiAkrami01/temper";
+
+/// Where the release binary is installed.
+pub const INSTALL_PATH: &str = "/usr/local/bin/temper";
+/// Compatibility link for sudoers whose `secure_path` omits `/usr/local/bin`
+/// (the RHEL family default).
+pub const USR_BIN_LINK: &str = "/usr/bin/temper";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum InstallStatus {
+    #[default]
+    NotInstalled,
+    Installed,
+    InstalledDifferent,
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SemVer {
@@ -255,6 +269,129 @@ pub fn replace_self(bytes: &[u8], dest: &Path) -> Result<()> {
     result
 }
 
+/// Classify the installation by comparing the running executable with the
+/// installed binary. Pure so it can be tested without touching the host.
+pub fn detect_install_status_from(
+    current_exe: Option<&Path>,
+    install_path: &Path,
+) -> InstallStatus {
+    if !install_path.exists() {
+        return InstallStatus::NotInstalled;
+    }
+    let Some(exe) = current_exe else {
+        return InstallStatus::InstalledDifferent;
+    };
+    if exe == install_path {
+        return InstallStatus::Installed;
+    }
+    match (fs::canonicalize(exe), fs::canonicalize(install_path)) {
+        (Ok(a), Ok(b)) if a == b => InstallStatus::Installed,
+        _ => InstallStatus::InstalledDifferent,
+    }
+}
+
+/// Detect the installation status of this process and the path it runs from.
+pub fn detect_install_status() -> (InstallStatus, String) {
+    let current = std::env::current_exe().ok();
+    let display = current
+        .as_ref()
+        .map(|p| p.display().to_string())
+        .unwrap_or_else(|| "temper".to_string());
+    (
+        detect_install_status_from(current.as_deref(), Path::new(INSTALL_PATH)),
+        display,
+    )
+}
+
+/// Make sure `/usr/bin/temper` points at the installed binary so `sudo temper`
+/// works when sudoers' `secure_path` excludes `/usr/local/bin`.
+///
+/// Returns `Ok(true)` when the link is (or was made) correct, `Ok(false)` when
+/// something unrelated already occupies the path and was deliberately left
+/// alone. Never overwrites a regular file.
+pub fn ensure_usr_bin_symlink(
+    install_path: &Path,
+    usr_bin_link: &Path,
+    dry_run: bool,
+) -> Result<bool> {
+    use std::os::unix::fs::symlink;
+    match fs::symlink_metadata(usr_bin_link) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            if !dry_run {
+                symlink(install_path, usr_bin_link)
+                    .with_context(|| format!("failed to link {}", usr_bin_link.display()))?;
+            }
+            Ok(true)
+        }
+        Err(e) => Err(e).with_context(|| format!("failed to inspect {}", usr_bin_link.display())),
+        Ok(meta) => {
+            if !meta.file_type().is_symlink() {
+                return Ok(false);
+            }
+            let target = fs::read_link(usr_bin_link)?;
+            let points_here = target == install_path
+                || matches!(
+                    (fs::canonicalize(&target), fs::canonicalize(install_path)),
+                    (Ok(a), Ok(b)) if a == b
+                );
+            if !points_here {
+                return Ok(false);
+            }
+            if target != install_path && !dry_run {
+                fs::remove_file(usr_bin_link)?;
+                symlink(install_path, usr_bin_link)?;
+            }
+            Ok(true)
+        }
+    }
+}
+
+/// Install the running binary to [`INSTALL_PATH`] atomically (same-directory
+/// stage, so `rename` never hits `EXDEV`) and bridge [`USR_BIN_LINK`].
+///
+/// Writes nothing to stdout/stderr: it is called from the TUI.
+pub fn install_current_binary(dry_run: bool) -> Result<PathBuf> {
+    let src = std::env::current_exe().context("cannot resolve the running binary")?;
+    let dest = Path::new(INSTALL_PATH);
+    if dry_run {
+        return Ok(dest.to_path_buf());
+    }
+    let parent = dest
+        .parent()
+        .ok_or_else(|| anyhow!("install path has no parent"))?;
+    fs::create_dir_all(parent)?;
+    let tmp = update_tmp_path(dest);
+    let result = (|| -> Result<()> {
+        fs::copy(&src, &tmp)?;
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&tmp, fs::Permissions::from_mode(0o755))?;
+        fs::rename(&tmp, dest)?;
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    result?;
+    let _ = crate::sys::files::selinux_relabel(dest);
+    let bridged = ensure_usr_bin_symlink(dest, Path::new(USR_BIN_LINK), false)?;
+    crate::audit::append(
+        "self-update",
+        "install-binary",
+        dest.display().to_string(),
+        true,
+        if bridged {
+            format!("installed from {}; linked {}", src.display(), USR_BIN_LINK)
+        } else {
+            format!(
+                "installed from {}; {} left untouched",
+                src.display(),
+                USR_BIN_LINK
+            )
+        },
+    );
+    Ok(dest.to_path_buf())
+}
+
 /// Download, verify and install the requested release version.
 pub fn perform_update(version: &str, proxy: Option<&str>, log: &Logger) -> Result<()> {
     let tag = if version.starts_with('v') {
@@ -281,9 +418,18 @@ pub fn perform_update(version: &str, proxy: Option<&str>, log: &Logger) -> Resul
             actual
         ));
     }
-    let dest = Path::new("/usr/local/bin/temper");
+    let dest = Path::new(INSTALL_PATH);
     replace_self(&bytes, dest)?;
     let _ = crate::sys::files::selinux_relabel(dest);
+    match ensure_usr_bin_symlink(dest, Path::new(USR_BIN_LINK), false) {
+        Ok(true) => {}
+        Ok(false) => log.warn(&format!(
+            "{} exists and is not a temper link; run temper via {}",
+            USR_BIN_LINK,
+            dest.display()
+        )),
+        Err(e) => log.warn(&format!("Could not create {}: {}", USR_BIN_LINK, e)),
+    }
     log.ok(&format!("Updated temper to {} at {}", tag, dest.display()));
     Ok(())
 }
@@ -416,6 +562,88 @@ bbbb  temper-linux-arm64
             "temporary files left: {:?}",
             leftovers
         );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn install_status_compares_running_binary_with_install_path() {
+        let dir =
+            std::env::temp_dir().join(format!("temper-install-status-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let installed = dir.join("temper");
+        assert_eq!(
+            detect_install_status_from(Some(&installed), &installed),
+            InstallStatus::NotInstalled
+        );
+        fs::write(&installed, b"binary").unwrap();
+        assert_eq!(
+            detect_install_status_from(Some(&installed), &installed),
+            InstallStatus::Installed
+        );
+        let other = dir.join("other");
+        fs::write(&other, b"binary").unwrap();
+        assert_eq!(
+            detect_install_status_from(Some(&other), &installed),
+            InstallStatus::InstalledDifferent
+        );
+        // A symlink that resolves to the installed binary counts as installed.
+        let link = dir.join("link");
+        std::os::unix::fs::symlink(&installed, &link).unwrap();
+        assert_eq!(
+            detect_install_status_from(Some(&link), &installed),
+            InstallStatus::Installed
+        );
+        assert_eq!(
+            detect_install_status_from(None, &installed),
+            InstallStatus::InstalledDifferent
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn install_current_binary_dry_run_writes_nothing() {
+        let before = fs::metadata(INSTALL_PATH).ok().map(|m| m.len());
+        let path = install_current_binary(true).unwrap();
+        assert_eq!(path, Path::new(INSTALL_PATH));
+        assert_eq!(fs::metadata(INSTALL_PATH).ok().map(|m| m.len()), before);
+    }
+
+    #[test]
+    fn usr_bin_symlink_creates_refreshes_and_never_clobbers_files() {
+        let dir = std::env::temp_dir().join(format!("temper-usr-bin-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let install = dir.join("temper");
+        fs::write(&install, b"binary").unwrap();
+        let link = dir.join("temper-link");
+
+        // Missing link: created.
+        assert!(ensure_usr_bin_symlink(&install, &link, false).unwrap());
+        assert_eq!(fs::read_link(&link).unwrap(), install);
+
+        // Symlink that resolves to the install path via another spelling:
+        // refreshed to point at install_path directly.
+        let alias = dir.join(".").join("temper");
+        fs::remove_file(&link).unwrap();
+        std::os::unix::fs::symlink(&alias, &link).unwrap();
+        assert!(ensure_usr_bin_symlink(&install, &link, false).unwrap());
+        assert_eq!(fs::read_link(&link).unwrap(), install);
+
+        // Symlink to something unrelated: refused, untouched.
+        let stale = dir.join("stale");
+        fs::write(&stale, b"old").unwrap();
+        fs::remove_file(&link).unwrap();
+        std::os::unix::fs::symlink(&stale, &link).unwrap();
+        assert!(!ensure_usr_bin_symlink(&install, &link, false).unwrap());
+        assert_eq!(fs::read_link(&link).unwrap(), stale);
+
+        // Regular file: refused, untouched.
+        fs::remove_file(&link).unwrap();
+        fs::write(&link, b"keep me").unwrap();
+        assert!(!ensure_usr_bin_symlink(&install, &link, false).unwrap());
+        assert_eq!(fs::read(&link).unwrap(), b"keep me");
+
         let _ = fs::remove_dir_all(&dir);
     }
 

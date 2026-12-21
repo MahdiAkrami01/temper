@@ -928,6 +928,7 @@ pub enum ConfirmAction {
     HostReboot,
     HostPoweroff,
     BackupEtcConfigs,
+    InstallBinary,
     IfaceToggle { iface: String, up: bool },
     RouteDelete { raw: String, dest: String },
     ArpFlush,
@@ -1727,6 +1728,13 @@ pub struct UpdateState {
     pub rx: Option<Receiver<Result<Option<String>, String>>>,
     pub installing: bool,
     pub install_rx: Option<Receiver<Result<String, String>>>,
+    /// Whether the running binary is the installed one.
+    pub install_status: crate::selfupdate::InstallStatus,
+    /// Path of the running executable, shown in the About banner.
+    pub current_exe: String,
+    /// An in-TUI `[I]` install to /usr/local/bin/temper is in flight.
+    pub installing_binary: bool,
+    pub binary_install_rx: Option<Receiver<Result<String, String>>>,
 }
 
 #[derive(Debug, Default)]
@@ -2063,6 +2071,7 @@ impl App {
         app.network.remote_sort_col = 1;
         app.network.remote_sort_dir = crate::tui::hitmap::SortDir::Desc;
         app.tools.audit.sort_dir = crate::tui::hitmap::SortDir::Desc;
+        app.refresh_install_status();
         if !app.no_state {
             if let Some(saved) = crate::uistate::load() {
                 app.restore_ui_state(&saved);
@@ -6155,9 +6164,16 @@ impl App {
         self.tools.quick.values = QUICK_FIELDS
             .iter()
             .map(|(field, _, _)| match *field {
-                // Never render a secret, and NTP is applied on keypress.
+                // Never render a secret; NTP shows the configured servers.
                 "password" => "(hidden)".to_string(),
-                "ntp" => "(keypress applies)".to_string(),
+                "ntp" => {
+                    let current = self.quick_current_value("ntp");
+                    if current.trim().is_empty() {
+                        "(system default)".to_string()
+                    } else {
+                        current
+                    }
+                }
                 _ => self.quick_current_value(field),
             })
             .collect();
@@ -6404,6 +6420,12 @@ impl App {
         }
     }
 
+    fn refresh_install_status(&mut self) {
+        let (status, current_exe) = crate::selfupdate::detect_install_status();
+        self.tools.update.install_status = status;
+        self.tools.update.current_exe = current_exe;
+    }
+
     fn refresh_update_check(&mut self) {
         if self.tools.update.rx.is_some() {
             return;
@@ -6439,7 +6461,8 @@ impl App {
         let (tx, rx) = channel::<Result<String, String>>();
         self.tools.update.install_rx = Some(rx);
         std::thread::spawn(move || {
-            let log = crate::sys::Logger::new(None, false, true, None);
+            // console = false: nothing may write to the TUI's stdout/stderr.
+            let log = crate::sys::Logger::new(None, false, false, None);
             let res = crate::selfupdate::perform_update(&version, proxy.as_deref(), &log)
                 .map(|_| version)
                 .map_err(|e| e.to_string());
@@ -7580,12 +7603,46 @@ impl App {
             self.tools.update.installing = false;
             match res {
                 Ok(v) => {
-                    self.tools.update.message = format!("Updated temper to v{}", v);
-                    self.set_status(format!("Updated temper to v{}", v), StatusKind::Ok);
+                    self.tools.update.latest = None;
+                    self.refresh_install_status();
+                    self.tools.update.message =
+                        format!("Updated to v{} — restart temper to run the new version", v);
+                    self.set_status(
+                        format!("Updated to v{} — restart temper to run the new version", v),
+                        StatusKind::Ok,
+                    );
                 }
                 Err(e) => {
                     self.tools.update.message = format!("Update failed: {}", e);
                     self.set_status(format!("Update failed: {}", e), StatusKind::Error);
+                }
+            }
+        }
+        let mut binary_installed: Option<Result<String, String>> = None;
+        if let Some(rx) = &self.tools.update.binary_install_rx {
+            match rx.try_recv() {
+                Ok(res) => {
+                    binary_installed = Some(res);
+                    self.tools.update.binary_install_rx = None;
+                }
+                Err(TryRecvError::Disconnected) => {
+                    self.tools.update.installing_binary = false;
+                    self.tools.update.binary_install_rx = None;
+                }
+                Err(TryRecvError::Empty) => {}
+            }
+        }
+        if let Some(res) = binary_installed {
+            self.tools.update.installing_binary = false;
+            match res {
+                Ok(path) => {
+                    self.refresh_install_status();
+                    self.tools.update.message = format!("Installed temper to {}", path);
+                    self.set_status(format!("Installed temper to {}", path), StatusKind::Ok);
+                }
+                Err(e) => {
+                    self.tools.update.message = format!("Install failed: {}", e);
+                    self.set_status(format!("Install failed: {}", e), StatusKind::Error);
                 }
             }
         }
@@ -7620,6 +7677,9 @@ impl App {
         self.active_tab = section.tab();
         self.nav_focus = NavFocus::Content;
         self.status = None;
+        if section == Section::About {
+            self.refresh_install_status();
+        }
         match section {
             Section::Dashboard => {
                 self.system_state.subview = 0;
@@ -9493,9 +9553,16 @@ impl App {
             HitAction::PresetOption(idx) => {
                 if let Some(preset) = PRESETS.get(idx) {
                     meta::apply_preset(&mut self.settings, &mut self.selected, preset);
-                    self.set_status(format!("Preset applied: {}", preset.name), StatusKind::Ok);
                     self.ensure_visible_module();
                     self.clamp_tree_selection();
+                    let modules = self.selection_count();
+                    self.set_status(
+                        format!(
+                            "Preset '{}' loaded ({} modules) — press [r] Review & Apply",
+                            preset.name, modules
+                        ),
+                        StatusKind::Ok,
+                    );
                     self.overlay = None;
                 }
             }
@@ -10249,9 +10316,26 @@ impl App {
                 KeyCode::Enter | KeyCode::Char(' ') => {
                     if let Some(preset) = PRESETS.get(modal.selected) {
                         meta::apply_preset(&mut self.settings, &mut self.selected, preset);
-                        self.set_status(format!("Preset applied: {}", preset.name), StatusKind::Ok);
                         self.ensure_visible_module();
                         self.clamp_tree_selection();
+                        let modules = self.selection_count();
+                        self.set_status(
+                            format!(
+                                "Preset '{}' loaded ({} modules) — press [r] Review & Apply",
+                                preset.name, modules
+                            ),
+                            StatusKind::Ok,
+                        );
+                    }
+                }
+                KeyCode::Char('r') => {
+                    if let Some(preset) = PRESETS.get(modal.selected) {
+                        meta::apply_preset(&mut self.settings, &mut self.selected, preset);
+                        self.ensure_visible_module();
+                        self.clamp_tree_selection();
+                        self.open_plan();
+                    } else {
+                        self.overlay = Some(Overlay::Presets(modal));
                     }
                 }
                 _ => self.overlay = Some(Overlay::Presets(modal)),
@@ -11066,6 +11150,22 @@ impl App {
                 self.spawn_image_action(ImageAction::Prune { runtime });
             }
             ConfirmAction::Noop => {}
+            ConfirmAction::InstallBinary => {
+                if self.tools.update.binary_install_rx.is_some() {
+                    self.set_status("An install is already running", StatusKind::Warn);
+                } else {
+                    self.tools.update.installing_binary = true;
+                    let dry_run = self.dry_run;
+                    let (tx, rx) = channel::<Result<String, String>>();
+                    self.tools.update.binary_install_rx = Some(rx);
+                    std::thread::spawn(move || {
+                        let res = crate::selfupdate::install_current_binary(dry_run)
+                            .map(|p| p.display().to_string())
+                            .map_err(|e| e.to_string());
+                        let _ = tx.send(res);
+                    });
+                }
+            }
             ConfirmAction::BackupEtcConfigs => {
                 if self.config_view.backup_rx.is_some() {
                     self.set_status("A backup is already running", StatusKind::Warn);
@@ -13189,6 +13289,25 @@ impl App {
             KeyCode::PageDown => self.about_scroll = self.about_scroll.saturating_add(10),
             KeyCode::Home => self.about_scroll = 0,
             KeyCode::Char('u') => self.refresh_update_check(),
+            KeyCode::Char('I') => {
+                if self.tools.update.install_status != crate::selfupdate::InstallStatus::Installed {
+                    let path = crate::selfupdate::INSTALL_PATH;
+                    self.overlay = Some(Overlay::Confirm(ConfirmModal {
+                        title: "Install temper".into(),
+                        lines: vec![
+                            format!("Install the running binary to {}?", path),
+                            format!("Running from: {}", self.tools.update.current_exe),
+                            "The file is staged beside the target and renamed atomically.".into(),
+                            format!(
+                                "A compatibility link {} is created when the path is free.",
+                                crate::selfupdate::USR_BIN_LINK
+                            ),
+                        ],
+                        action: ConfirmAction::InstallBinary,
+                        scroll: 0,
+                    }));
+                }
+            }
             KeyCode::Char('U') => {
                 if let Some(version) = self.tools.update.latest.clone() {
                     self.install_update(version);

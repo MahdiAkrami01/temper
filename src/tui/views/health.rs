@@ -5,9 +5,10 @@ use crate::tui::app::App;
 use crate::tui::hitmap::ScrollArea;
 use crate::tui::theme;
 use crate::tui::widgets::{
-    draw_scrollbar, loading_line, padded_inner, split_scrollbar, title_with_spinner, wrap_text,
+    draw_scrollbar, loading_line, padded_inner, render_action_bar, split_scrollbar,
+    title_with_spinner, wrap_text,
 };
-use ratatui::layout::Rect;
+use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::Style;
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Paragraph};
@@ -106,6 +107,8 @@ pub fn render(frame: &mut Frame, area: Rect, app: &mut App) {
         return;
     }
 
+    let chunks = Layout::vertical([Constraint::Min(0), Constraint::Length(1)]).split(inner);
+    let inner = chunks[0];
     let inner_h = inner.height as usize;
     let mut lines = build_lines(app, inner.width as usize);
     let (mut content_rect, mut track) = split_scrollbar(inner, lines.len(), inner_h);
@@ -126,4 +129,5 @@ pub fn render(frame: &mut Frame, area: Rect, app: &mut App) {
     if let Some(track) = track {
         draw_scrollbar(frame, track, app.glyphs, scroll, total, inner_h);
     }
+    render_action_bar(frame, chunks[1], app, &[("[r] Refresh", "r")]);
 }

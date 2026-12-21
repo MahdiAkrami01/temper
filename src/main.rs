@@ -380,6 +380,27 @@ fn real_main() -> i32 {
         return 0;
     }
 
+    // Root is required for anything that can change the system, but this check
+    // must run before the file logger creates /tmp/temper.*: a non-root run
+    // used to leak an empty temp dir and print a confusing WARN. Read-only
+    // reports (--health/--audit/--check-update) stay available to everyone.
+    let read_only = cli.health || cli.audit || cli.check_update;
+    if !dry_run && !read_only && unsafe { libc::geteuid() } != 0 {
+        let current = std::env::current_exe()
+            .map(|p| p.display().to_string())
+            .unwrap_or_else(|_| "temper".to_string());
+        let on_secure_path = Path::new(crate::selfupdate::USR_BIN_LINK).exists()
+            || ["/sbin", "/bin", "/usr/sbin", "/usr/bin"]
+                .iter()
+                .any(|dir| current.starts_with(&format!("{}/", dir)));
+        if on_secure_path {
+            eprintln!("temper: ERROR must run as root. Try: sudo temper");
+        } else {
+            eprintln!("temper: ERROR must run as root. Try: sudo {}", current);
+        }
+        return 1;
+    }
+
     let mut ctx = Ctx::new(settings, unattended, dry_run, verbose);
     ctx.config_set_proxy_url = config_set_proxy_url;
     if let Some(msg) = state_warn {
@@ -462,12 +483,6 @@ fn real_main() -> i32 {
                 .error("stdin is not a TTY and /dev/tty is unavailable; re-run with --unattended for non-interactive use");
             return 1;
         }
-    }
-
-    if unsafe { libc::geteuid() } != 0 && !dry_run {
-        ctx.log
-            .error("temper must be run as root (use sudo). Use --dry-run to preview without root.");
-        return 1;
     }
 
     if cli.install {

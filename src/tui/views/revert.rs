@@ -164,6 +164,8 @@ pub fn render(frame: &mut Frame, area: Rect, app: &mut App) {
             ("[r] Revert", "r"),
             ("[u] Uninstall", "u"),
             ("[p] Purge packages", "p"),
+            ("[a] All", "a"),
+            ("[n] None", "n"),
         ],
     );
 }

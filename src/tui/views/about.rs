@@ -1,20 +1,24 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
 use crate::config;
+use crate::selfupdate::{InstallStatus, INSTALL_PATH};
 use crate::tui::app::App;
 use crate::tui::hitmap::ScrollArea;
 use crate::tui::theme;
 use crate::tui::widgets::{
-    draw_scrollbar, padded_inner, render_action_bar, split_scrollbar, title_with_spinner,
-    value_lines,
+    draw_scrollbar, padded_inner, render_action_bar, split_scrollbar, styled_value_lines,
+    title_with_spinner, value_lines, wrap_text,
 };
 use ratatui::layout::{Constraint, Layout, Rect};
-use ratatui::text::{Line, Span};
+use ratatui::text::Line;
+use ratatui::text::Span;
 use ratatui::widgets::{Block, Borders, Paragraph};
 use ratatui::Frame;
 
 pub fn render(frame: &mut Frame, area: Rect, app: &mut App) {
-    let loading = app.tools.update.checking || app.tools.update.installing;
+    let loading = app.tools.update.checking
+        || app.tools.update.installing
+        || app.tools.update.installing_binary;
     let title = format!(" {} ", title_with_spinner(app, "About", loading));
     let block = Block::default()
         .borders(Borders::ALL)
@@ -29,19 +33,38 @@ pub fn render(frame: &mut Frame, area: Rect, app: &mut App) {
     let chunks = Layout::vertical([Constraint::Min(0), Constraint::Length(1)]).split(inner);
     let body = chunks[0];
     let version = env!("CARGO_PKG_VERSION");
-    let update_text = {
+    let install_status = app.tools.update.install_status;
+    let current_exe = app.tools.update.current_exe.clone();
+    let (update_text, update_style) = {
         let st = &app.tools.update;
         if st.installing {
-            "Installing update".to_string()
+            (
+                format!("Installing v{}…", st.latest.clone().unwrap_or_default()),
+                theme::accent(),
+            )
+        } else if st.installing_binary {
+            ("Installing temper…".to_string(), theme::accent())
         } else if st.checking {
-            "Checking GitHub releases".to_string()
-        } else if let Some(latest) = &st.latest {
-            format!("Update available: v{}", latest)
+            ("Checking GitHub releases…".to_string(), theme::accent())
+        } else if st.message.starts_with("Updated to v") {
+            (st.message.clone(), theme::ok())
+        } else if st.message.to_ascii_lowercase().contains("failed") {
+            (st.message.clone(), theme::err())
+        } else if st.message.starts_with("Update available") {
+            (st.message.clone(), theme::warn())
         } else if !st.message.is_empty() {
-            st.message.clone()
+            (st.message.clone(), theme::muted())
         } else {
-            "Not checked yet".to_string()
+            ("Not checked yet".to_string(), theme::muted())
         }
+    };
+    let (install_text, install_style) = match install_status {
+        InstallStatus::Installed => (format!("Installed ({})", INSTALL_PATH), theme::ok()),
+        InstallStatus::NotInstalled => ("Not installed (portable)".to_string(), theme::warn()),
+        InstallStatus::InstalledDifferent => (
+            "Installed (running different binary)".to_string(),
+            theme::warn(),
+        ),
     };
     let logs_path = if app.dry_run {
         "${TMPDIR}/temper.<...>/temper-dry-run.log".to_string()
@@ -56,16 +79,44 @@ pub fn render(frame: &mut Frame, area: Rect, app: &mut App) {
             )),
             Line::from(""),
         ];
+        let banner = match install_status {
+            InstallStatus::NotInstalled => Some(format!(
+                "⚠ temper is not installed — running in temporary mode ({}). Press [I] to install to {}.",
+                current_exe, INSTALL_PATH
+            )),
+            InstallStatus::InstalledDifferent => Some(format!(
+                "⚠ Running from {} (installed binary at {}). Press [I] to replace it.",
+                current_exe, INSTALL_PATH
+            )),
+            InstallStatus::Installed => None,
+        };
+        if let Some(banner) = banner {
+            for part in wrap_text(&banner, width.max(1)) {
+                lines.push(Line::from(Span::styled(part, theme::warn())));
+            }
+            lines.push(Line::from(""));
+        }
+        lines.extend(styled_value_lines(
+            "Installation",
+            vec![Span::styled(install_text.clone(), install_style)],
+            width,
+            false,
+        ));
         for (label, value) in [
             ("License", "GNU AGPLv3 (AGPL-3.0-or-later)".to_string()),
             (
                 "Repository",
                 "https://github.com/MahdiAkrami01/temper".to_string(),
             ),
-            ("Updates", update_text.clone()),
         ] {
             lines.extend(value_lines(label, &value, width));
         }
+        lines.extend(styled_value_lines(
+            "Updates",
+            vec![Span::styled(update_text.clone(), update_style)],
+            width,
+            false,
+        ));
         lines.push(Line::from(""));
         lines.push(Line::from(Span::styled("Active paths", theme::accent())));
         for (label, value) in [
@@ -87,7 +138,7 @@ pub fn render(frame: &mut Frame, area: Rect, app: &mut App) {
             lines.extend(value_lines(label, &value, width));
         }
         lines.push(Line::from(""));
-        for part in crate::tui::widgets::wrap_text(
+        for part in wrap_text(
             "The temporary SSH rollback guard only exists while an SSH configuration change is unconfirmed.",
             width.max(1),
         ) {
@@ -112,10 +163,25 @@ pub fn render(frame: &mut Frame, area: Rect, app: &mut App) {
     if let Some(track) = track {
         draw_scrollbar(frame, track, app.glyphs, scroll, total, view_h);
     }
-    render_action_bar(
-        frame,
-        chunks[1],
-        app,
-        &[("[u] Check updates", "u"), ("[U] Install update", "U")],
-    );
+
+    let install_label = match install_status {
+        InstallStatus::NotInstalled => Some("[I] Install".to_string()),
+        InstallStatus::InstalledDifferent => Some("[I] Reinstall".to_string()),
+        InstallStatus::Installed => None,
+    };
+    let update_label = app
+        .tools
+        .update
+        .latest
+        .as_ref()
+        .map(|v| format!("[U] Update to v{}", v));
+    let mut entries: Vec<(&str, &str)> = Vec::new();
+    if let Some(label) = install_label.as_deref() {
+        entries.push((label, "I"));
+    }
+    entries.push(("[u] Check updates", "u"));
+    if let Some(label) = update_label.as_deref() {
+        entries.push((label, "U"));
+    }
+    render_action_bar(frame, chunks[1], app, &entries);
 }

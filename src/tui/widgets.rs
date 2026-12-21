@@ -1371,7 +1371,7 @@ fn render_presets(
             )));
         }
     }
-    let hint = "[Enter] Apply    [Esc] Cancel";
+    let hint = "[Enter] Load    [r] Load & Apply    [Esc] Cancel";
     let hint_idx = lines.len();
     lines.push(Line::from(Span::styled(hint, theme::dim())));
     let height = ((lines.len() as u16) + 2).max(10).min(area.height.max(1));
@@ -1382,7 +1382,11 @@ fn render_presets(
         inner,
         hint_idx,
         hint,
-        &[("[Enter] Apply", "Enter"), ("[Esc] Cancel", "Esc")],
+        &[
+            ("[Enter] Load", "Enter"),
+            ("[r] Load & Apply", "r"),
+            ("[Esc] Cancel", "Esc"),
+        ],
     );
     app.hitmap.add_scroll(inner, ScrollArea::PresetsList);
     app.scroll_max.insert(ScrollArea::PresetsList, 0);
@@ -1485,7 +1489,9 @@ fn render_plan(frame: &mut Frame, area: Rect, app: &mut App, modal: &crate::tui:
         app,
     );
     let plan_text = app.plan_text();
-    let build_lines = |w: usize| -> (Vec<Line<'static>>, usize) {
+    let chunks = Layout::vertical([Constraint::Min(0), Constraint::Length(1)]).split(inner);
+    let body = chunks[0];
+    let build_lines = |w: usize| -> Vec<Line<'static>> {
         let w = w.max(1);
         let mut lines: Vec<Line> = Vec::new();
         for raw in plan_text.lines() {
@@ -1506,22 +1512,16 @@ fn render_plan(frame: &mut Frame, area: Rect, app: &mut App, modal: &crate::tui:
                 lines.push(Line::from(Span::styled(wrapped, style)));
             }
         }
-        lines.push(Line::from(""));
-        let hint_idx = lines.len();
-        lines.push(Line::from(Span::styled(
-            "[Enter] Run    [Esc] Back",
-            theme::accent(),
-        )));
-        (lines, hint_idx)
+        lines
     };
-    let (mut lines, mut hint_idx) = build_lines(inner.width.max(1) as usize);
-    let visible = inner.height as usize;
-    let (mut content_rect, mut track) = split_scrollbar(inner, lines.len(), visible);
+    let mut lines = build_lines(body.width.max(1) as usize);
+    let visible = body.height as usize;
+    let (mut content_rect, mut track) = split_scrollbar(body, lines.len(), visible);
     if track.is_some() && content_rect.width > 0 {
-        (lines, hint_idx) = build_lines(content_rect.width as usize);
-        (content_rect, track) = split_scrollbar(inner, lines.len(), visible);
+        lines = build_lines(content_rect.width as usize);
+        (content_rect, track) = split_scrollbar(body, lines.len(), visible);
     }
-    let hint = "[Enter] Run    [Esc] Back";
+    let hint = "[Enter] Apply Now    [Esc] Back";
     let total = lines.len();
     let max_scroll = total.saturating_sub(visible);
     app.scroll_max.insert(ScrollArea::Modal, max_scroll);
@@ -1529,10 +1529,10 @@ fn render_plan(frame: &mut Frame, area: Rect, app: &mut App, modal: &crate::tui:
     let scroll = modal.scroll.min(max_scroll) as u16;
     register_hint_buttons(
         app,
-        inner,
-        hint_idx.saturating_sub(scroll as usize),
+        chunks[1],
+        0,
         hint,
-        &[("[Enter] Run", "Enter"), ("[Esc] Back", "Esc")],
+        &[("[Enter] Apply Now", "Enter"), ("[Esc] Back", "Esc")],
     );
     frame.render_widget(
         Paragraph::new(on_panel_lines(lines))
@@ -1543,6 +1543,14 @@ fn render_plan(frame: &mut Frame, area: Rect, app: &mut App, modal: &crate::tui:
     if let Some(track) = track {
         draw_panel_scrollbar(frame, track, app.glyphs, scroll as usize, total, visible);
     }
+    frame.render_widget(
+        Paragraph::new(Line::from(Span::styled(
+            hint,
+            theme::on_panel(theme::accent()),
+        )))
+        .style(theme::panel()),
+        chunks[1],
+    );
 }
 
 fn render_help(frame: &mut Frame, area: Rect, app: &mut App, modal: &crate::tui::app::HelpModal) {
@@ -1577,7 +1585,7 @@ fn render_help(frame: &mut Frame, area: Rect, app: &mut App, modal: &crate::tui:
         "  Space           Select / deselect the highlighted module",
         "  Enter / Tab     Move focus to the settings tree",
         "  /               Filter modules or settings by name / env var",
-        "  p               Open Presets modal",
+        "  p               Open Presets (Enter loads, r loads & applies)",
         "  k               Packages checklist (TEMPER_PACKAGES)",
         "  t               Proxy Targets checklist (when on the proxy module)",
         "  a / n           Select all / no modules",
@@ -1590,7 +1598,7 @@ fn render_help(frame: &mut Frame, area: Rect, app: &mut App, modal: &crate::tui:
         "                  → expands a collapsed group",
         "  Backspace / d   Reset highlighted field to default",
         "  R               Reset current module to defaults (with confirm)",
-        "  r               Review & Confirm Plan, then run",
+        "  r               Review & Apply the selected modules",
         "  o / f           Proxy module: apply proxy ON / OFF immediately",
         "  Tab             Return focus to the module list",
         "  Esc             Clear filter, or return focus to modules",
@@ -1638,14 +1646,14 @@ fn render_help(frame: &mut Frame, area: Rect, app: &mut App, modal: &crate::tui:
         "  State: ←/→ Config|Manifest|Activity; Tab file, b backup /etc, n preset name, f filter, r refresh",
         "  VPN: ↑↓ peer, a add peer, x remove, g gen key, s up/down, r refresh",
         "  Certs: p probe, n issue, R renew, x delete (LE only), r rescan | Audit: f fix, r rescan | Revert: p/r/u",
-        "  About: u check for updates, U install available update",
+        "  About: u check for updates, U update, I install/reinstall",
         "",
         "SSH VERIFICATION COUNTDOWN",
         "  Enter / y       Confirm the new SSH login manually and disarm guard",
         "  r               Roll back SSH configuration immediately",
         "  Second session  Any new successful SSH login auto-disarms the guard",
     ];
-    let build_lines = |w: usize| -> (Vec<Line<'static>>, usize) {
+    let build_lines = |w: usize| -> Vec<Line<'static>> {
         let w = w.max(1);
         let mut lines: Vec<Line> = Vec::new();
         for raw in lines_data.iter().copied() {
@@ -1666,36 +1674,38 @@ fn render_help(frame: &mut Frame, area: Rect, app: &mut App, modal: &crate::tui:
                 lines.push(Line::from(Span::styled(wrapped, style)));
             }
         }
-        let hint_idx = lines.len();
-        lines.push(Line::from(Span::styled("[Esc] Close", theme::dim())));
-        (lines, hint_idx)
+        lines
     };
-    let (mut lines, mut hint_idx) = build_lines(inner.width.max(1) as usize);
+    let chunks = Layout::vertical([Constraint::Min(0), Constraint::Length(1)]).split(inner);
+    let body = chunks[0];
+    let mut lines = build_lines(body.width.max(1) as usize);
     let hint = "[Esc] Close";
-    let visible = inner.height as usize;
-    let (mut content_rect, mut track) = split_scrollbar(inner, lines.len(), visible);
+    let visible = body.height as usize;
+    let (mut content_rect, mut track) = split_scrollbar(body, lines.len(), visible);
     if track.is_some() && content_rect.width > 0 {
-        (lines, hint_idx) = build_lines(content_rect.width as usize);
-        (content_rect, track) = split_scrollbar(inner, lines.len(), visible);
+        lines = build_lines(content_rect.width as usize);
+        (content_rect, track) = split_scrollbar(body, lines.len(), visible);
     }
     let total = lines.len();
     let max_scroll = total.saturating_sub(visible);
     app.scroll_max.insert(ScrollArea::Modal, max_scroll);
     app.hitmap.add_scroll(content_rect, ScrollArea::Modal);
     let scroll = modal.scroll.min(max_scroll) as u16;
-    register_hint_buttons(
-        app,
-        inner,
-        hint_idx.saturating_sub(scroll as usize),
-        hint,
-        &[("[Esc] Close", "Esc")],
-    );
+    register_hint_buttons(app, chunks[1], 0, hint, &[("[Esc] Close", "Esc")]);
     frame.render_widget(
         Paragraph::new(on_panel_lines(lines))
             .style(theme::panel())
             .scroll((scroll, 0))
             .wrap(Wrap { trim: false }),
         content_rect,
+    );
+    frame.render_widget(
+        Paragraph::new(Line::from(Span::styled(
+            hint,
+            theme::on_panel(theme::dim()),
+        )))
+        .style(theme::panel()),
+        chunks[1],
     );
     if let Some(track) = track {
         draw_panel_scrollbar(frame, track, app.glyphs, scroll as usize, total, visible);
@@ -1945,9 +1955,9 @@ fn render_packages(
         inner.width,
         inner.height.saturating_sub(1),
     );
-    let visible = inner.height.saturating_sub(2) as usize;
-    // Match the rows actually drawn (`take(visible)`), not the taller body:
-    // otherwise a one-row overflow renders no scrollbar at all.
+    // The drawable rows are the body minus nothing: the hint line is already
+    // outside `body`, so a one-row overflow must still show the scrollbar.
+    let visible = body.height as usize;
     let (content_rect, track) = split_scrollbar(body, rows.len(), visible);
     let inner_w = content_rect.width.max(1) as usize;
     let max_scroll = rows.len().saturating_sub(visible);

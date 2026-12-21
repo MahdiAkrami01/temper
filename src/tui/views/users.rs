@@ -4,8 +4,8 @@ use crate::tui::app::{App, UsersFocus};
 use crate::tui::hitmap::{HitAction, ScrollArea};
 use crate::tui::theme;
 use crate::tui::widgets::{
-    draw_scrollbar, loading_line, padded_inner, split_scrollbar, styled_value_lines,
-    title_with_spinner, value_lines, wrap_text,
+    draw_scrollbar, loading_line, padded_inner, render_action_bar, split_scrollbar,
+    styled_value_lines, title_with_spinner, value_lines, wrap_text,
 };
 use crate::users::{SudoPolicy, UserAccount};
 use ratatui::layout::{Constraint, Layout, Rect};
@@ -75,6 +75,8 @@ fn render_accounts(frame: &mut Frame, area: Rect, app: &mut App) {
     if inner.width == 0 || inner.height == 0 {
         return;
     }
+    let chunks = Layout::vertical([Constraint::Min(0), Constraint::Length(1)]).split(inner);
+    let inner = chunks[0];
     if app.users.accounts.is_empty() {
         app.hitmap.add_scroll(inner, ScrollArea::UsersAccounts);
         let line = if app.users.rx.is_some() {
@@ -83,6 +85,12 @@ fn render_accounts(frame: &mut Frame, area: Rect, app: &mut App) {
             Line::from(Span::styled("No user accounts found.", theme::muted()))
         };
         frame.render_widget(Paragraph::new(line).style(theme::base()), inner);
+        render_action_bar(
+            frame,
+            chunks[1],
+            app,
+            &[("[s] System", "s"), ("[r] Refresh", "r")],
+        );
         return;
     }
     let view = inner.height as usize;
@@ -148,6 +156,12 @@ fn render_accounts(frame: &mut Frame, area: Rect, app: &mut App) {
     if let Some(track) = track {
         draw_scrollbar(frame, track, app.glyphs, start, total, view);
     }
+    render_action_bar(
+        frame,
+        chunks[1],
+        app,
+        &[("[s] System", "s"), ("[r] Refresh", "r")],
+    );
 }
 
 fn render_details(frame: &mut Frame, area: Rect, app: &mut App) {

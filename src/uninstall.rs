@@ -10,6 +10,29 @@ use std::fs;
 use std::path::Path;
 use std::time::Instant;
 
+/// Remove the `/usr/bin/temper` compatibility link, but only when it is a
+/// symlink pointing at the installed binary. A regular file or an unrelated
+/// link is left untouched.
+pub fn remove_usr_bin_symlink(install_path: &Path, usr_bin_link: &Path, dry_run: bool) {
+    let Ok(meta) = fs::symlink_metadata(usr_bin_link) else {
+        return;
+    };
+    if !meta.file_type().is_symlink() {
+        return;
+    }
+    let Ok(target) = fs::read_link(usr_bin_link) else {
+        return;
+    };
+    let points_here = target == install_path
+        || matches!(
+            (fs::canonicalize(&target), fs::canonicalize(install_path)),
+            (Ok(a), Ok(b)) if a == b
+        );
+    if points_here && !dry_run {
+        let _ = fs::remove_file(usr_bin_link);
+    }
+}
+
 pub fn manifest_handled(ctx: &Ctx, module: &str, path: &str) -> bool {
     ctx.manifest_entry(module)
         .map(|e| e.created.iter().any(|p| p == path) || e.modified.iter().any(|m| m.path == path))
@@ -158,8 +181,9 @@ pub fn run_uninstall(
     }
     if ctx.dry_run {
         if remove_temper {
-            ctx.log
-                .info("[dry-run] would remove /etc/temper/, /usr/local/bin/temper and /var/log/temper.log");
+            ctx.log.info(
+                "[dry-run] would remove /etc/temper/, /usr/local/bin/temper, /usr/bin/temper and /var/log/temper.log",
+            );
         }
         let all_ok = outcomes.iter().all(|o| o.ok);
         return (outcomes, all_ok);
@@ -177,6 +201,11 @@ pub fn run_uninstall(
         } else {
             ctx.log.info("Removed /etc/temper/");
         }
+        remove_usr_bin_symlink(
+            Path::new(crate::selfupdate::INSTALL_PATH),
+            Path::new(crate::selfupdate::USR_BIN_LINK),
+            ctx.dry_run,
+        );
         ctx.purge_file("/usr/local/bin/temper");
         let _ = fs::remove_dir("/var/lib/temper");
         let log_file = ctx.log.file.clone();
@@ -259,4 +288,46 @@ pub fn module_has_state(module: &str) -> bool {
     known
         .iter()
         .any(|path| crate::sys::files::path_exists_or_symlink(Path::new(path)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn usr_bin_symlink_is_only_removed_when_it_points_at_the_install() {
+        let dir =
+            std::env::temp_dir().join(format!("temper-uninstall-link-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let install = dir.join("temper");
+        fs::write(&install, b"binary").unwrap();
+
+        // Symlink to the installed binary: removed.
+        let link = dir.join("temper-link");
+        std::os::unix::fs::symlink(&install, &link).unwrap();
+        remove_usr_bin_symlink(&install, &link, false);
+        assert!(!link.exists() && fs::symlink_metadata(&link).is_err());
+
+        // Unrelated symlink: kept.
+        let other = dir.join("other");
+        fs::write(&other, b"other").unwrap();
+        std::os::unix::fs::symlink(&other, &link).unwrap();
+        remove_usr_bin_symlink(&install, &link, false);
+        assert_eq!(fs::read_link(&link).unwrap(), other);
+
+        // Regular file: kept even at the same path.
+        fs::remove_file(&link).unwrap();
+        fs::write(&link, b"regular").unwrap();
+        remove_usr_bin_symlink(&install, &link, false);
+        assert_eq!(fs::read(&link).unwrap(), b"regular");
+
+        // Dry run: nothing removed.
+        fs::remove_file(&link).unwrap();
+        std::os::unix::fs::symlink(&install, &link).unwrap();
+        remove_usr_bin_symlink(&install, &link, true);
+        assert!(fs::symlink_metadata(&link).is_ok());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

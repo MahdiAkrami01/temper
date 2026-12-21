@@ -2967,4 +2967,129 @@ mod tests {
             crate::tui::theme::WARN
         );
     }
+
+    #[test]
+    fn setup_action_bar_and_preset_flow_open_the_plan() {
+        let mut app = test_app();
+        app.switch_section(app::Section::Setup);
+        let text = frame_text(&mut app, 120, 30);
+        for needle in [
+            "[r] Review & Apply (",
+            "[p] Presets",
+            "[k] Packages",
+            "[/] Filter",
+            "[R] Reset",
+        ] {
+            assert!(text.contains(needle), "{needle}: {text}");
+        }
+        app.handle_key(crossterm::event::KeyEvent::new(
+            crossterm::event::KeyCode::Char('p'),
+            crossterm::event::KeyModifiers::NONE,
+        ));
+        assert!(matches!(app.overlay, Some(app::Overlay::Presets(_))));
+        app.handle_key(crossterm::event::KeyEvent::new(
+            crossterm::event::KeyCode::Char('r'),
+            crossterm::event::KeyModifiers::NONE,
+        ));
+        assert!(
+            matches!(app.overlay, Some(app::Overlay::Plan(_))),
+            "preset r must go straight to the plan: {:?}",
+            app.overlay
+        );
+    }
+
+    #[test]
+    fn plan_modal_pins_its_actions_even_when_the_plan_is_long() {
+        let mut app = test_app();
+        app.switch_section(app::Section::Setup);
+        app.overlay = Some(app::Overlay::Plan(app::PlanModal { scroll: 0 }));
+        let text = frame_text(&mut app, 120, 20);
+        assert!(text.contains("[Enter] Apply Now"), "{text}");
+        assert!(text.contains("[Esc] Back"), "{text}");
+    }
+
+    #[test]
+    fn about_install_banner_and_actions_follow_install_status() {
+        use crate::selfupdate::InstallStatus;
+        let mut app = test_app();
+        app.switch_section(app::Section::About);
+        app.tools.update.install_status = InstallStatus::NotInstalled;
+        app.tools.update.current_exe = "/tmp/temper".into();
+        app.tools.update.latest = None;
+        app.tools.update.message.clear();
+        let (buffer, text) = frame_cells(&mut app, 120, 34);
+        assert!(text.contains("temper is not installed"), "{text}");
+        assert!(text.contains("[I] Install"), "{text}");
+        assert!(!text.contains("[U] Update"), "{text}");
+        let byte = text.find("temper is not installed").unwrap();
+        assert_eq!(
+            buffer.content()[text[..byte].chars().count()].fg,
+            crate::tui::theme::WARN
+        );
+
+        app.handle_key(crossterm::event::KeyEvent::new(
+            crossterm::event::KeyCode::Char('I'),
+            crossterm::event::KeyModifiers::NONE,
+        ));
+        assert_eq!(app.section, app::Section::About, "I must not close About");
+        match &app.overlay {
+            Some(app::Overlay::Confirm(modal)) => {
+                assert_eq!(modal.action, app::ConfirmAction::InstallBinary)
+            }
+            other => panic!("expected install confirmation, got {other:?}"),
+        }
+        app.overlay = None;
+
+        app.tools.update.install_status = InstallStatus::Installed;
+        let text = frame_text(&mut app, 120, 34);
+        assert!(!text.contains("temper is not installed"), "{text}");
+        assert!(!text.contains("[I] Install"), "{text}");
+        assert!(!text.contains("[I] Reinstall"), "{text}");
+    }
+
+    #[test]
+    fn about_update_install_poll_clears_latest_and_turns_green() {
+        let mut app = test_app();
+        app.switch_section(app::Section::About);
+        app.tools.update.latest = Some("0.6.0-pre.8".into());
+        app.tools.update.installing = true;
+        let (tx, rx) = std::sync::mpsc::channel();
+        app.tools.update.install_rx = Some(rx);
+        tx.send(Ok("0.6.0-pre.8".to_string())).unwrap();
+        app.poll_background();
+        assert_eq!(app.tools.update.latest, None);
+        assert!(
+            app.tools.update.message.contains("Updated to v0.6.0-pre.8"),
+            "{}",
+            app.tools.update.message
+        );
+        let (buffer, text) = frame_cells(&mut app, 120, 34);
+        let a = text.find("Updates").expect("Updates row");
+        let b = a + text[a..].find("Updated to v0.6.0-pre.8").unwrap();
+        assert_eq!(
+            buffer.content()[text[..b].chars().count()].fg,
+            crate::tui::theme::OK
+        );
+    }
+
+    #[test]
+    fn diagnostics_audit_trail_and_users_render_action_bars() {
+        let mut app = test_app();
+        app.switch_section(app::Section::Diagnostics);
+        for sub in 0..3 {
+            app.diagnostics_sub = sub;
+            let text = frame_text(&mut app, 120, 30);
+            assert!(text.contains("[r] Refresh"), "sub {sub}: {text}");
+        }
+        app.switch_section(app::Section::State);
+        app.state_sub = 2;
+        let text = frame_text(&mut app, 120, 30);
+        for needle in ["[f] Filter", "[o] Sort", "[O] Dir", "[r] Refresh"] {
+            assert!(text.contains(needle), "{needle}: {text}");
+        }
+        app.switch_section(app::Section::Users);
+        let text = frame_text(&mut app, 120, 30);
+        assert!(text.contains("[s] System"), "{text}");
+        assert!(text.contains("[r] Refresh"), "{text}");
+    }
 }
