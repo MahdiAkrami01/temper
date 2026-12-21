@@ -46,7 +46,9 @@ pub fn render(frame: &mut Frame, area: Rect, app: &mut App) {
             ("Installing temper…".to_string(), theme::accent())
         } else if st.checking {
             ("Checking GitHub releases…".to_string(), theme::accent())
-        } else if st.message.starts_with("Updated to v") {
+        } else if st.message.starts_with("Updated to v")
+            || st.message.starts_with("Installed temper")
+        {
             (st.message.clone(), theme::ok())
         } else if st.message.to_ascii_lowercase().contains("failed") {
             (st.message.clone(), theme::err())

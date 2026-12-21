@@ -38,6 +38,35 @@ pub struct RepoEntry {
     pub name: String,
     pub detail: String,
     pub enabled: bool,
+    /// Exact line/stanza payload this entry came from, used by the togglers
+    /// so they never have to guess which line in the file is meant.
+    pub raw: String,
+}
+
+/// Host part of a repository URL (`https://deb.debian.org/debian` ->
+/// `deb.debian.org`).
+fn url_host(url: &str) -> String {
+    let rest = url.split("://").nth(1).unwrap_or(url);
+    rest.split('/')
+        .next()
+        .unwrap_or("")
+        .rsplit('@')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_string()
+}
+
+/// Concise APT label: `<domain>/<suite>` (falls back to the raw parts).
+fn apt_label(uris: &[String], suites: &[String]) -> String {
+    let host = uris.first().map(|u| url_host(u)).unwrap_or_default();
+    let suite = suites.first().cloned().unwrap_or_default();
+    match (host.is_empty(), suite.is_empty()) {
+        (false, false) => format!("{}/{}", host, suite),
+        (false, true) => host,
+        (true, false) => suite,
+        (true, true) => "(unknown)".to_string(),
+    }
 }
 
 /// Strict Debian package name: no shell metacharacters, flags or whitespace.
@@ -595,27 +624,16 @@ pub fn parse_apt_source_lines(text: &str, source: &str, file_enabled: bool) -> V
         }
         let kind = parts[0].to_string();
         let mut idx = 1usize;
-        let mut options = String::new();
         if let Some(first) = parts.get(idx) {
             if first.starts_with('[') {
-                let mut opt_parts: Vec<String> = Vec::new();
+                // Skip the bracketed options block to reach the real URI.
                 while idx < parts.len() {
                     let token = parts[idx];
                     idx += 1;
-                    if let Some(rest) = token.strip_prefix('[') {
-                        if let Some(stripped) = rest.strip_suffix(']') {
-                            opt_parts.push(stripped.to_string());
-                            break;
-                        }
-                        opt_parts.push(rest.to_string());
-                    } else if let Some(stripped) = token.strip_suffix(']') {
-                        opt_parts.push(stripped.to_string());
+                    if token.ends_with(']') {
                         break;
-                    } else {
-                        opt_parts.push(token.to_string());
                     }
                 }
-                options = opt_parts.join(" ");
             }
         }
         if idx + 1 >= parts.len() {
@@ -623,20 +641,13 @@ pub fn parse_apt_source_lines(text: &str, source: &str, file_enabled: bool) -> V
         }
         let uri = parts[idx].to_string();
         let suite = parts[idx + 1].to_string();
-        let components = parts[idx + 2..].join(" ");
-        let detail = if options.is_empty() {
-            components
-        } else if components.is_empty() {
-            format!("[{}]", options)
-        } else {
-            format!("[{}] {}", options, components)
-        };
         out.push(RepoEntry {
             source: source.to_string(),
-            kind,
-            name: format!("{} {}", uri, suite),
-            detail,
+            kind: kind.clone(),
+            name: apt_label(std::slice::from_ref(&uri), std::slice::from_ref(&suite)),
+            detail: uri,
             enabled: file_enabled && !commented,
+            raw: body.to_string(),
         });
     }
     out
@@ -650,17 +661,13 @@ pub fn parse_deb822_sources(text: &str, source: &str, file_enabled: bool) -> Vec
         if block.is_empty() {
             return;
         }
-        let mut types = String::new();
         let mut uris = Vec::new();
         let mut suites = Vec::new();
-        let mut components = String::new();
         let mut enabled = true;
         for (k, v) in block.iter() {
             match k.to_ascii_lowercase().as_str() {
-                "types" => types = v.clone(),
                 "uris" => uris.extend(v.split_whitespace().map(str::to_string)),
                 "suites" => suites.extend(v.split_whitespace().map(str::to_string)),
-                "components" => components = v.clone(),
                 "enabled" => enabled = !v.eq_ignore_ascii_case("no"),
                 _ => {}
             }
@@ -671,16 +678,13 @@ pub fn parse_deb822_sources(text: &str, source: &str, file_enabled: bool) -> Vec
         }
         out.push(RepoEntry {
             source: source.to_string(),
-            kind: if types.is_empty() {
-                "deb".into()
-            } else {
-                types
-            },
-            name: format!("{} {}", uris.join(" "), suites.join(" "))
+            kind: "deb822".into(),
+            name: apt_label(&uris, &suites),
+            detail: uris.join(" "),
+            enabled: file_enabled && enabled,
+            raw: format!("{} {}", uris.join(" "), suites.join(" "))
                 .trim()
                 .to_string(),
-            detail: components,
-            enabled: file_enabled && enabled,
         });
     };
     for raw in text.lines() {
@@ -730,10 +734,11 @@ pub fn parse_yum_repos(text: &str, source: &str, file_enabled: bool) -> Vec<Repo
             }
             out.push(RepoEntry {
                 source: source.to_string(),
-                kind: "repo".into(),
+                kind: "dnf".into(),
                 name: id.clone(),
                 detail,
                 enabled: file_enabled && *enabled,
+                raw: id.clone(),
             });
         }
         id.clear();
@@ -1023,6 +1028,519 @@ pub fn remove_pkg(ctx: &mut Ctx, name: &str) -> Result<String> {
     })
 }
 
+/// Core OS repositories that must never be deleted from the UI.
+pub fn is_protected_repo(repo: &RepoEntry) -> bool {
+    let source = repo.source.trim();
+    if matches!(
+        source,
+        "/etc/apt/sources.list"
+            | "/etc/apt/sources.list.d/debian.sources"
+            | "/etc/apt/sources.list.d/ubuntu.sources"
+    ) {
+        return true;
+    }
+    if let Some(file) = source.strip_prefix("/etc/yum.repos.d/") {
+        if file == "fedora.repo"
+            || file == "fedora-updates.repo"
+            || file == "redhat.repo"
+            || file.starts_with("almalinux-")
+            || file.starts_with("rocky")
+            || file.starts_with("centos")
+        {
+            return true;
+        }
+    }
+    let id = repo.name.trim().to_ascii_lowercase();
+    matches!(
+        id.as_str(),
+        "fedora"
+            | "fedora-updates"
+            | "fedora-cisco-openh264"
+            | "baseos"
+            | "appstream"
+            | "extras"
+            | "crb"
+            | "powertools"
+    ) || id.starts_with("rhel-")
+}
+
+/// Set `enabled=1/0` for `[section_id]` in a DNF `.repo` file. Missing keys
+/// are inserted directly under the section header; sibling sections are
+/// never touched.
+pub fn toggle_dnf_repo_text(content: &str, section_id: &str, enable: bool) -> Result<String> {
+    let id = section_id.trim();
+    if id.is_empty() {
+        return Err(anyhow!("empty repository id"));
+    }
+    let header = format!("[{}]", id);
+    let value = if enable { "1" } else { "0" };
+    let mut lines: Vec<String> = content.split('\n').map(str::to_string).collect();
+    let mut in_section = false;
+    let mut found = false;
+    let mut updated = false;
+    let mut insert_at = 0usize;
+    let mut changes: Vec<(usize, String)> = Vec::new();
+    for (idx, line) in lines.iter().enumerate() {
+        let trimmed = line.trim();
+        if trimmed.starts_with('[') && trimmed.ends_with(']') {
+            in_section = trimmed == header;
+            if in_section {
+                found = true;
+                insert_at = idx + 1;
+            }
+            continue;
+        }
+        if !in_section {
+            continue;
+        }
+        if let Some((key, _)) = trimmed.split_once('=') {
+            if key.trim().eq_ignore_ascii_case("enabled") {
+                let indent = &line[..line.len() - line.trim_start().len()];
+                changes.push((idx, format!("{}enabled={}", indent, value)));
+            }
+        }
+    }
+    for (idx, text) in changes {
+        lines[idx] = text;
+        updated = true;
+    }
+    if !found {
+        return Err(anyhow!("section [{}] not found", id));
+    }
+    if !updated {
+        lines.insert(insert_at.min(lines.len()), format!("enabled={}", value));
+    }
+    Ok(lines.join("\n"))
+}
+
+/// Comment or uncomment the `deb`/`deb-src` line equal to `target_spec` in an
+/// APT `.list` file.
+pub fn toggle_apt_list_text(content: &str, target_spec: &str, enable: bool) -> Result<String> {
+    let target = target_spec.trim();
+    if target.is_empty() {
+        return Err(anyhow!("empty repository line"));
+    }
+    let mut lines: Vec<String> = content.split('\n').map(str::to_string).collect();
+    let mut found = false;
+    for line in lines.iter_mut() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let (commented, body) = match trimmed.strip_prefix('#') {
+            Some(rest) => (true, rest.trim()),
+            None => (false, trimmed),
+        };
+        if body != target {
+            continue;
+        }
+        found = true;
+        if enable {
+            *line = body.to_string();
+        } else if !commented {
+            *line = format!("# {}", body);
+        }
+    }
+    if !found {
+        return Err(anyhow!("repository line not found"));
+    }
+    Ok(lines.join("\n"))
+}
+
+fn deb822_stanza_spec(lines: &[String]) -> String {
+    let mut uris = Vec::new();
+    let mut suites = Vec::new();
+    for line in lines {
+        if let Some((key, value)) = line.trim().split_once(':') {
+            match key.trim().to_ascii_lowercase().as_str() {
+                "uris" => uris.extend(value.split_whitespace().map(str::to_string)),
+                "suites" => suites.extend(value.split_whitespace().map(str::to_string)),
+                _ => {}
+            }
+        }
+    }
+    format!("{} {}", uris.join(" "), suites.join(" "))
+        .trim()
+        .to_string()
+}
+
+fn stanza_ranges(lines: &[String]) -> Vec<(usize, usize)> {
+    let mut ranges = Vec::new();
+    let mut start = 0usize;
+    for (idx, line) in lines.iter().enumerate() {
+        if line.trim().is_empty() {
+            if start < idx {
+                ranges.push((start, idx));
+            }
+            start = idx + 1;
+        }
+    }
+    if start < lines.len() {
+        ranges.push((start, lines.len()));
+    }
+    ranges
+}
+
+/// Set `Enabled: yes/no` in the matching deb822 `.sources` stanza.
+pub fn toggle_deb822_text(content: &str, target_spec: &str, enable: bool) -> Result<String> {
+    let target = target_spec.trim();
+    let mut lines: Vec<String> = content.split('\n').map(str::to_string).collect();
+    let range = stanza_ranges(&lines)
+        .into_iter()
+        .find(|(start, end)| deb822_stanza_spec(&lines[*start..*end]) == target);
+    let Some((start, end)) = range else {
+        return Err(anyhow!("deb822 stanza not found"));
+    };
+    let value = if enable { "yes" } else { "no" };
+    let mut updated = false;
+    for line in lines.iter_mut().take(end).skip(start) {
+        if let Some((key, _)) = line.trim().split_once(':') {
+            if key.trim().eq_ignore_ascii_case("enabled") {
+                *line = format!("Enabled: {}", value);
+                updated = true;
+            }
+        }
+    }
+    if !updated {
+        lines.insert(end, format!("Enabled: {}", value));
+    }
+    Ok(lines.join("\n"))
+}
+
+/// Remove one `[section_id]` block from a DNF `.repo` file.
+/// `Ok(None)` means no section is left and the caller may delete the file.
+pub fn remove_dnf_repo_section(content: &str, section_id: &str) -> Result<Option<String>> {
+    let id = section_id.trim();
+    if id.is_empty() {
+        return Err(anyhow!("empty repository id"));
+    }
+    let header = format!("[{}]", id);
+    let mut out: Vec<String> = Vec::new();
+    let mut in_section = false;
+    let mut found = false;
+    for line in content.split('\n').map(str::to_string) {
+        let trimmed = line.trim();
+        if trimmed.starts_with('[') && trimmed.ends_with(']') {
+            in_section = trimmed == header;
+            if in_section {
+                found = true;
+                continue;
+            }
+        }
+        if !in_section {
+            out.push(line);
+        }
+    }
+    if !found {
+        return Err(anyhow!("section [{}] not found", id));
+    }
+    let remaining = out.join("\n");
+    let has_section = remaining.lines().any(|line| {
+        let t = line.trim();
+        t.starts_with('[') && t.ends_with(']')
+    });
+    if has_section {
+        Ok(Some(remaining))
+    } else {
+        Ok(None)
+    }
+}
+
+fn remove_apt_list_line(content: &str, target_spec: &str) -> Result<String> {
+    let target = target_spec.trim();
+    let mut found = false;
+    let kept: Vec<&str> = content
+        .split('\n')
+        .filter(|line| {
+            let trimmed = line.trim();
+            let body = trimmed.strip_prefix('#').map(str::trim).unwrap_or(trimmed);
+            if body == target {
+                found = true;
+                false
+            } else {
+                true
+            }
+        })
+        .collect();
+    if !found {
+        return Err(anyhow!("repository line not found"));
+    }
+    Ok(kept.join("\n"))
+}
+
+fn remove_deb822_stanza(content: &str, target_spec: &str) -> Result<String> {
+    let lines: Vec<String> = content.split('\n').map(str::to_string).collect();
+    let mut out: Vec<String> = Vec::new();
+    let mut removed = false;
+    for (start, end) in stanza_ranges(&lines) {
+        if deb822_stanza_spec(&lines[start..end]) == target_spec.trim() {
+            removed = true;
+            continue;
+        }
+        out.extend(lines[start..end].iter().cloned());
+        out.push(String::new());
+    }
+    if !removed {
+        return Err(anyhow!("deb822 stanza not found"));
+    }
+    Ok(out.join("\n"))
+}
+
+/// Resolve a repository source to a path we are willing to edit.
+fn repo_source_path(source: &str) -> Result<PathBuf> {
+    let path = Path::new(source);
+    if path
+        .components()
+        .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        return Err(anyhow!("refusing to edit {}", source));
+    }
+    let canon = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    if !(canon.starts_with("/etc/apt") || canon.starts_with("/etc/yum.repos.d")) {
+        return Err(anyhow!("refusing to edit {}", source));
+    }
+    Ok(path.to_path_buf())
+}
+
+fn write_atomic(path: &Path, content: &str, mode: u32) -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    let parent = path.parent().unwrap_or_else(|| Path::new("/"));
+    fs::create_dir_all(parent)?;
+    let file_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("repository");
+    let tmp = parent.join(format!(".{}.temper-{}.tmp", file_name, std::process::id()));
+    let result = (|| -> Result<()> {
+        fs::write(&tmp, content)?;
+        fs::set_permissions(&tmp, fs::Permissions::from_mode(mode))?;
+        fs::rename(&tmp, path)?;
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    result
+}
+
+/// Read-only snapshot of the file behind a repository entry.
+pub fn read_repo_file(repo: &RepoEntry) -> Result<String> {
+    let path = repo_source_path(&repo.source)?;
+    fs::read_to_string(&path).map_err(|e| anyhow!("cannot read {}: {}", path.display(), e))
+}
+
+/// Enable or disable one repository in place (atomic write, dry-run aware).
+pub fn toggle_repo(ctx: &mut Ctx, repo: &RepoEntry, enable: bool) -> Result<String> {
+    let path = repo_source_path(&repo.source)?;
+    if !path.is_file() {
+        return Err(anyhow!("{} is not a file", path.display()));
+    }
+    let content = fs::read_to_string(&path)?;
+    let updated = match repo.kind.as_str() {
+        "dnf" => toggle_dnf_repo_text(&content, &repo.name, enable)?,
+        "deb822" => toggle_deb822_text(&content, &repo.raw, enable)?,
+        _ => toggle_apt_list_text(&content, &repo.raw, enable)?,
+    };
+    let action = if enable {
+        "enable-repository"
+    } else {
+        "disable-repository"
+    };
+    let target = format!("{} ({})", repo.name, repo.source);
+    if updated == content {
+        return Ok(format!(
+            "Repository {} is already {}",
+            repo.name,
+            if enable { "enabled" } else { "disabled" }
+        ));
+    }
+    if ctx.dry_run {
+        record(action, &target, &Ok(()), true);
+        return Ok(format!(
+            "[dry-run] would {} {}",
+            if enable { "enable" } else { "disable" },
+            target
+        ));
+    }
+    write_atomic(&path, &updated, 0o644)?;
+    record(action, &target, &Ok(()), false);
+    Ok(format!(
+        "{} repository {}",
+        if enable { "Enabled" } else { "Disabled" },
+        repo.name
+    ))
+}
+
+fn validate_repo_id(id: &str) -> Result<()> {
+    if id.is_empty()
+        || id.len() > 64
+        || id.starts_with('.')
+        || id.contains("..")
+        || !id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+    {
+        return Err(anyhow!("invalid repository name '{}'", id));
+    }
+    Ok(())
+}
+
+fn validate_repo_url(url: &str) -> Result<()> {
+    if !(url.starts_with("http://") || url.starts_with("https://"))
+        || url.chars().any(|c| c.is_control() || c.is_whitespace())
+    {
+        return Err(anyhow!("invalid repository URL '{}'", url));
+    }
+    Ok(())
+}
+
+/// Add a repository from a compact spec, validated strictly before writing.
+pub fn add_repo(ctx: &mut Ctx, raw: &str) -> Result<String> {
+    let raw = raw.trim();
+    if raw.is_empty() || raw.chars().any(|c| c.is_control()) {
+        return Err(anyhow!("invalid repository specification"));
+    }
+    if ctx.env.pkg_mgr == "dnf" {
+        if raw.starts_with("http://") || raw.starts_with("https://") {
+            validate_repo_url(raw)?;
+            let text = crate::sys::http::get_text(raw, None)?;
+            if !text.lines().any(|line| {
+                let t = line.trim();
+                t.starts_with('[') && t.ends_with(']')
+            }) {
+                return Err(anyhow!("{} contains no [section]", raw));
+            }
+            let base = raw
+                .trim_end_matches('/')
+                .rsplit('/')
+                .next()
+                .unwrap_or("extra")
+                .trim_end_matches(".repo");
+            let safe: String = base
+                .chars()
+                .map(|c| {
+                    if c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.') {
+                        c
+                    } else {
+                        '-'
+                    }
+                })
+                .collect();
+            validate_repo_id(&safe)?;
+            let dest = Path::new("/etc/yum.repos.d").join(format!("{}.repo", safe));
+            if dest.exists() {
+                return Err(anyhow!("{} already exists", dest.display()));
+            }
+            let target = dest.display().to_string();
+            if ctx.dry_run {
+                record("add-repository", &target, &Ok(()), true);
+                return Ok(format!("[dry-run] would add {} from {}", target, raw));
+            }
+            write_atomic(&dest, &text, 0o644)?;
+            record("add-repository", &target, &Ok(()), false);
+            return Ok(format!("Added repository {} from {}", safe, raw));
+        }
+        let parts: Vec<&str> = raw.split('|').map(str::trim).collect();
+        if parts.len() < 2 {
+            return Err(anyhow!(
+                "expected '<id> | <baseurl> [| <description>]' on dnf"
+            ));
+        }
+        let id = parts[0];
+        let url = parts[1];
+        let desc = parts
+            .get(2)
+            .copied()
+            .filter(|d| !d.is_empty())
+            .unwrap_or(id);
+        validate_repo_id(id)?;
+        validate_repo_url(url)?;
+        if desc.chars().any(|c| c.is_control()) {
+            return Err(anyhow!("invalid repository description"));
+        }
+        let content = format!(
+            "[{}]\nname={}\nbaseurl={}\nenabled=1\ngpgcheck=1\n",
+            id, desc, url
+        );
+        let dest = Path::new("/etc/yum.repos.d").join(format!("{}.repo", id));
+        if dest.exists() {
+            return Err(anyhow!("{} already exists", dest.display()));
+        }
+        let target = dest.display().to_string();
+        if ctx.dry_run {
+            record("add-repository", &target, &Ok(()), true);
+            return Ok(format!("[dry-run] would add {}", target));
+        }
+        write_atomic(&dest, &content, 0o644)?;
+        record("add-repository", &target, &Ok(()), false);
+        return Ok(format!("Added repository {}", id));
+    }
+    if ctx.env.pkg_mgr == "apt" {
+        let Some((name, line)) = raw.split_once('|') else {
+            return Err(anyhow!("expected '<filename> | deb https://...' on apt"));
+        };
+        let name = name.trim();
+        let line = line.trim();
+        validate_repo_id(name)?;
+        let (kind, rest) = line
+            .split_once(' ')
+            .ok_or_else(|| anyhow!("expected a deb line"))?;
+        if !matches!(kind, "deb" | "deb-src") {
+            return Err(anyhow!("expected a deb or deb-src line"));
+        }
+        let url = rest
+            .split_whitespace()
+            .find(|token| token.starts_with("http://") || token.starts_with("https://"))
+            .ok_or_else(|| anyhow!("deb line needs an http(s) URL"))?;
+        validate_repo_url(url)?;
+        let dest = Path::new("/etc/apt/sources.list.d").join(format!("{}.list", name));
+        if dest.exists() {
+            return Err(anyhow!("{} already exists", dest.display()));
+        }
+        let target = dest.display().to_string();
+        if ctx.dry_run {
+            record("add-repository", &target, &Ok(()), true);
+            return Ok(format!("[dry-run] would add {}", target));
+        }
+        write_atomic(&dest, &format!("{}\n", line), 0o644)?;
+        record("add-repository", &target, &Ok(()), false);
+        return Ok(format!("Added repository {}", name));
+    }
+    Err(no_manager())
+}
+
+/// Remove one repository: its stanza, its line, or the whole drop-in file.
+pub fn remove_repo(ctx: &mut Ctx, repo: &RepoEntry) -> Result<String> {
+    if is_protected_repo(repo) {
+        return Err(anyhow!(
+            "'{}' is a protected system repository and cannot be removed here",
+            repo.name
+        ));
+    }
+    let path = repo_source_path(&repo.source)?;
+    if !path.is_file() {
+        return Err(anyhow!("{} is not a file", path.display()));
+    }
+    let content = fs::read_to_string(&path)?;
+    let target = format!("{} ({})", repo.name, repo.source);
+    let updated: Option<String> = match repo.kind.as_str() {
+        "dnf" => remove_dnf_repo_section(&content, &repo.name)?,
+        "deb822" => Some(remove_deb822_stanza(&content, &repo.raw)?),
+        _ => Some(remove_apt_list_line(&content, &repo.raw)?),
+    };
+    if ctx.dry_run {
+        record("remove-repository", &target, &Ok(()), true);
+        return Ok(format!("[dry-run] would remove {}", target));
+    }
+    match updated {
+        Some(text) if text.trim().is_empty() => fs::remove_file(&path)?,
+        Some(text) => write_atomic(&path, &text, 0o644)?,
+        None => fs::remove_file(&path)?,
+    }
+    record("remove-repository", &target, &Ok(()), false);
+    Ok(format!("Removed repository {}", repo.name))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1138,20 +1656,14 @@ oldbash.x86_64   4.4-1.el9   baseos
         let rows = parse_apt_source_lines(text, "/etc/apt/sources.list.d/docker.list", true);
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].kind, "deb");
-        assert_eq!(
-            rows[0].name,
-            "https://download.docker.com/linux/debian bookworm"
-        );
-        assert!(rows[0].detail.contains("arch=amd64"));
-        assert!(rows[0]
-            .detail
-            .contains("signed-by=/usr/share/keyrings/docker.gpg"));
-        assert!(rows[0].detail.ends_with("stable"));
+        assert_eq!(rows[0].name, "download.docker.com/bookworm");
+        assert_eq!(rows[0].detail, "https://download.docker.com/linux/debian");
         assert!(rows[0].enabled);
+        assert!(rows[0].raw.starts_with("deb [arch=amd64"));
         let single = "deb [arch=arm64] https://example.com/debian bookworm main\n";
         let rows = parse_apt_source_lines(single, "/etc/apt/sources.list", true);
-        assert_eq!(rows[0].name, "https://example.com/debian bookworm");
-        assert_eq!(rows[0].detail, "[arch=arm64] main");
+        assert_eq!(rows[0].name, "example.com/bookworm");
+        assert_eq!(rows[0].detail, "https://example.com/debian");
     }
 
     #[test]
@@ -1219,23 +1731,119 @@ oldbash.x86_64   4.4-1.el9   baseos
         assert_eq!(rows.len(), 2);
         assert!(rows[0].enabled);
         assert_eq!(rows[0].kind, "deb");
-        assert_eq!(rows[0].name, "https://deb.debian.org/debian noble");
-        assert_eq!(rows[0].detail, "main contrib");
+        assert_eq!(rows[0].name, "deb.debian.org/noble");
+        assert_eq!(rows[0].detail, "https://deb.debian.org/debian");
         assert!(!rows[1].enabled);
 
         let deb822 = "Types: deb\nURIs: https://example.com/debian\nSuites: bookworm\nComponents: main\nEnabled: no\n";
         let rows = parse_deb822_sources(deb822, "/etc/apt/sources.list.d/x.sources", true);
         assert_eq!(rows.len(), 1);
         assert!(!rows[0].enabled);
-        assert_eq!(rows[0].kind, "deb");
+        assert_eq!(rows[0].kind, "deb822");
+        assert_eq!(rows[0].name, "example.com/bookworm");
 
         let yum = "[baseos]\nname=Rocky Linux $releasever - BaseOS\nbaseurl=https://dl.rockylinux.org/$contentdir/$releasever/BaseOS/$basearch/os/\nenabled=1\n\n[disabled]\nname=Disabled\nmirrorlist=https://example.invalid/\nenabled=0\n";
         let rows = parse_yum_repos(yum, "/etc/yum.repos.d/rocky.repo", true);
         assert_eq!(rows.len(), 2);
         assert!(rows[0].enabled);
+        assert_eq!(rows[0].kind, "dnf");
         assert_eq!(rows[0].name, "baseos");
         assert!(rows[0].detail.contains("Rocky Linux"));
         assert!(!rows[1].enabled);
         assert_eq!(rows[1].name, "disabled");
+    }
+
+    #[test]
+    fn dnf_repo_toggle_updates_only_the_named_section() {
+        let ini = "[baseos]\nname=BaseOS\nenabled=1\nbaseurl=https://a\n\n[extras]\nenabled=1\n";
+        let out = toggle_dnf_repo_text(ini, "baseos", false).unwrap();
+        assert!(out.contains("[baseos]\nname=BaseOS\nenabled=0"), "{out}");
+        assert!(out.contains("[extras]\nenabled=1"), "{out}");
+        // Missing key is inserted right under the header.
+        let inserted = toggle_dnf_repo_text("[baseos]\nname=BaseOS\n", "baseos", false).unwrap();
+        assert_eq!(inserted, "[baseos]\nenabled=0\nname=BaseOS\n");
+        // Sibling sections keep their own key.
+        let only_extras = toggle_dnf_repo_text(ini, "extras", false).unwrap();
+        assert!(only_extras.contains("[baseos]\nname=BaseOS\nenabled=1"));
+        assert!(toggle_dnf_repo_text(ini, "missing", true).is_err());
+    }
+
+    #[test]
+    fn apt_list_toggle_comments_and_restores_the_exact_line() {
+        let list =
+            "deb https://a.example/debian bookworm main\ndeb https://b.example/x stable main\n";
+        let spec = "deb https://a.example/debian bookworm main";
+        let off = toggle_apt_list_text(list, spec, false).unwrap();
+        assert_eq!(
+            off,
+            "# deb https://a.example/debian bookworm main\ndeb https://b.example/x stable main\n"
+        );
+        let on = toggle_apt_list_text(&off, spec, true).unwrap();
+        assert_eq!(on, list);
+        assert!(toggle_apt_list_text(list, "deb https://missing/x stable", false).is_err());
+    }
+
+    #[test]
+    fn deb822_toggle_sets_enabled_in_the_matching_stanza_only() {
+        let src = "Types: deb\nURIs: https://a.example/debian\nSuites: bookworm\nComponents: main\n\nTypes: deb\nURIs: https://b.example/x\nSuites: stable\n";
+        let spec = "https://a.example/debian bookworm";
+        let off = toggle_deb822_text(src, spec, false).unwrap();
+        let first = &off[..off.find("https://b.example").unwrap()];
+        assert!(first.contains("Enabled: no"), "{off}");
+        let second = &off[off.find("https://b.example").unwrap()..];
+        assert!(!second.contains("Enabled:"), "{off}");
+        let on = toggle_deb822_text(&off, spec, true).unwrap();
+        assert!(on[..on.find("https://b.example").unwrap()].contains("Enabled: yes"));
+        assert!(toggle_deb822_text(src, "https://missing/x", true).is_err());
+    }
+
+    #[test]
+    fn dnf_section_removal_reports_whether_sections_remain() {
+        let multi = "[a]\nenabled=1\n\n[b]\nenabled=0\n";
+        let rest = remove_dnf_repo_section(multi, "a").unwrap().unwrap();
+        assert!(!rest.contains("[a]"), "{rest}");
+        assert!(rest.contains("[b]"), "{rest}");
+        assert_eq!(
+            remove_dnf_repo_section("[a]\nenabled=1\n", "a").unwrap(),
+            None
+        );
+        assert!(remove_dnf_repo_section(multi, "missing").is_err());
+    }
+
+    #[test]
+    fn protected_repos_cover_core_os_sources_only() {
+        let repo = |name: &str, source: &str| RepoEntry {
+            name: name.into(),
+            source: source.into(),
+            ..Default::default()
+        };
+        assert!(is_protected_repo(&repo(
+            "fedora",
+            "/etc/yum.repos.d/fedora.repo"
+        )));
+        assert!(is_protected_repo(&repo(
+            "baseos",
+            "/etc/yum.repos.d/rocky.repo"
+        )));
+        assert!(is_protected_repo(&repo(
+            "anything",
+            "/etc/apt/sources.list"
+        )));
+        assert!(is_protected_repo(&repo(
+            "rhel-9-baseos",
+            "/etc/yum.repos.d/redhat.repo"
+        )));
+        assert!(!is_protected_repo(&repo(
+            "brave-browser",
+            "/etc/yum.repos.d/brave-browser.repo"
+        )));
+        assert!(!is_protected_repo(&repo(
+            "copr:copr.fedorainfracloud.org:user:repo",
+            "/etc/yum.repos.d/_copr:copr.fedorainfracloud.org:user:repo.repo"
+        )));
+        assert!(!is_protected_repo(&repo(
+            "docker",
+            "/etc/apt/sources.list.d/docker.list"
+        )));
     }
 }

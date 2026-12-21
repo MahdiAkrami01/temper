@@ -98,6 +98,7 @@ All contributors and coding agents MUST follow this file strictly across every p
 - [x] **W6 view coverage `v0.6.0-pre.6`:** Two-pass scrollbars with reserved tracks in the remaining views (Setup modules/tree, Import/Exp controls/preview, Revert, Config, About and the runner log), loading spinners in every async title and body, and the 5-tier semantic palette applied across Schedules, DNS & Hosts, Proxy, VPN, SSL and Security Audit. Also adds a base-style spacer before the `[DRY-RUN]` header badge and width-aware wrapping so scrollbars never clip columns.
 - [x] **W6 polish fix `v0.6.0-pre.7`:** IFF_UP-aware interface state for loopback/TUN/WireGuard, loopback MAC suppression, full-width styled value rows with padded selection, complete SSH directive colors plus a status-strip divider, and scrollbar count alignment fixes in Modules and the package picker.
 - [x] **W6 UX flow `v0.6.0-pre.8`:** Setup-wide action bar with a one-step Preset → Review & Apply flow, pinned Plan/Help hints, in-TUI install/reinstall with an About banner, the `/usr/bin/temper` sudo `secure_path` bridge, an early clean non-root check, consistent per-view action bars and full-width styled value rows.
+- [x] **W6 repos CRUD `v0.6.0-pre.9`:** DNF/APT repository management with protected OS sources, atomic toggles and removal, a sortable Repos table with a pinned detail strip, and the Setup/Packages/Users action-bar fixes.
 - [ ] **Stable `v1.0.0`:** Strictly gated on explicit maintainer sign-off.
 
 ## 7. A2A_BRIDGE_V1 Protocol

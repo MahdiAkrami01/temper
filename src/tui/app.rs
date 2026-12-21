@@ -929,6 +929,8 @@ pub enum ConfirmAction {
     HostPoweroff,
     BackupEtcConfigs,
     InstallBinary,
+    RepoToggle { idx: usize, enable: bool },
+    RepoRemove { idx: usize },
     IfaceToggle { iface: String, up: bool },
     RouteDelete { raw: String, dest: String },
     ArpFlush,
@@ -977,7 +979,16 @@ enum PackagesAction {
     UpgradeAll,
     Install(String),
     Remove(String),
-    Hold { name: String, hold: bool },
+    Hold {
+        name: String,
+        hold: bool,
+    },
+    ToggleRepo {
+        repo: crate::packages::RepoEntry,
+        enable: bool,
+    },
+    AddRepo(String),
+    RemoveRepo(crate::packages::RepoEntry),
 }
 
 #[derive(Debug, Clone)]
@@ -1612,6 +1623,10 @@ pub struct PackagesState {
     pub repos_rx: Option<Receiver<Vec<crate::packages::RepoEntry>>>,
     pub repos_loaded: bool,
     pub repos_scroll: usize,
+    pub repo_selected: usize,
+    pub repo_last_selected: Option<usize>,
+    pub repo_sort_col: usize,
+    pub repo_sort_dir: crate::tui::hitmap::SortDir,
     pub message: Option<String>,
     pub action_rx: Option<Receiver<Result<String, String>>>,
     pub modal_rx: Option<Receiver<PkgModalResult>>,
@@ -2071,6 +2086,8 @@ impl App {
         app.network.remote_sort_col = 1;
         app.network.remote_sort_dir = crate::tui::hitmap::SortDir::Desc;
         app.tools.audit.sort_dir = crate::tui::hitmap::SortDir::Desc;
+        app.packages.repo_sort_col = 2;
+        app.packages.repo_sort_dir = crate::tui::hitmap::SortDir::Asc;
         app.refresh_install_status();
         if !app.no_state {
             if let Some(saved) = crate::uistate::load() {
@@ -2302,7 +2319,7 @@ impl App {
             }
             Section::Packages => {
                 self.packages_sub = idx;
-                if idx == 1 {
+                if idx == 1 || idx == 2 {
                     self.packages.filter_editing = false;
                 }
                 match idx {
@@ -3632,6 +3649,10 @@ impl App {
                 KeyCode::Left | KeyCode::Tab | KeyCode::Char('h') => {
                     self.users.focus = UsersFocus::Accounts
                 }
+                KeyCode::Char('s') => {
+                    self.users.show_system = !self.users.show_system;
+                    self.refresh_users();
+                }
                 KeyCode::Char('r') => self.refresh_users(),
                 _ => {}
             },
@@ -4786,6 +4807,45 @@ impl App {
             .collect()
     }
 
+    /// Filtered and sorted repository rows used by the Repos sub-tab (no I/O).
+    pub fn repo_rows(&self) -> Vec<crate::packages::RepoEntry> {
+        let q = self.packages.filter.value().trim().to_ascii_lowercase();
+        let mut rows: Vec<crate::packages::RepoEntry> = self
+            .packages
+            .repos
+            .iter()
+            .filter(|r| {
+                q.is_empty()
+                    || r.name.to_ascii_lowercase().contains(&q)
+                    || r.detail.to_ascii_lowercase().contains(&q)
+                    || r.source.to_ascii_lowercase().contains(&q)
+                    || r.kind.to_ascii_lowercase().contains(&q)
+                    || (if r.enabled { "enabled" } else { "disabled" }).contains(&q)
+            })
+            .cloned()
+            .collect();
+        let col = self.packages.repo_sort_col;
+        let dir = self.packages.repo_sort_dir;
+        rows.sort_by(|a, b| {
+            let ord = match col {
+                0 => a.enabled.cmp(&b.enabled),
+                1 => a.kind.to_lowercase().cmp(&b.kind.to_lowercase()),
+                2 => a.name.to_lowercase().cmp(&b.name.to_lowercase()),
+                _ => format!("{} {}", a.detail, a.source)
+                    .to_lowercase()
+                    .cmp(&format!("{} {}", b.detail, b.source).to_lowercase()),
+            };
+            let ord = if dir == crate::tui::hitmap::SortDir::Desc {
+                ord.reverse()
+            } else {
+                ord
+            };
+            ord.then_with(|| a.name.cmp(&b.name))
+                .then_with(|| a.source.cmp(&b.source))
+        });
+        rows
+    }
+
     /// Filtered curated sysctl rows used by the Sysctl sub-tab (no I/O).
     pub fn sysctl_rows(&self) -> Vec<crate::kernel::SysctlRow> {
         let q = self.kernel.filter.value().trim().to_ascii_lowercase();
@@ -4901,6 +4961,11 @@ impl App {
                 PackagesAction::Hold { name, hold } => {
                     crate::packages::toggle_hold_pkg(&mut ctx, &name, hold)
                 }
+                PackagesAction::ToggleRepo { repo, enable } => {
+                    crate::packages::toggle_repo(&mut ctx, &repo, enable)
+                }
+                PackagesAction::AddRepo(raw) => crate::packages::add_repo(&mut ctx, &raw),
+                PackagesAction::RemoveRepo(repo) => crate::packages::remove_repo(&mut ctx, &repo),
             }
             .map_err(|e| e.to_string());
             let _ = tx.send(res);
@@ -4921,6 +4986,43 @@ impl App {
                         format!("Package {}", name),
                         text.lines().map(str::to_string).collect(),
                     )
+                })
+                .map_err(|e| e.to_string());
+            let _ = tx.send(res);
+        });
+    }
+
+    fn spawn_repo_view(&mut self, repo: crate::packages::RepoEntry) {
+        if self.packages.modal_rx.is_some() {
+            self.packages.message = Some("A package dialog is already loading".into());
+            return;
+        }
+        let (tx, rx) = channel::<PkgModalResult>();
+        self.packages.modal_rx = Some(rx);
+        std::thread::spawn(move || {
+            let res = crate::packages::read_repo_file(&repo)
+                .map(|text| {
+                    let mut lines = vec![
+                        format!(
+                            "State: {}",
+                            if repo.enabled { "enabled" } else { "disabled" }
+                        ),
+                        format!("Type: {}", repo.kind),
+                        format!("Name: {}", repo.name),
+                        format!("URL: {}", repo.detail),
+                        format!("Source: {}", repo.source),
+                        format!(
+                            "Protected: {}",
+                            if crate::packages::is_protected_repo(&repo) {
+                                "yes (system repository)"
+                            } else {
+                                "no"
+                            }
+                        ),
+                        String::new(),
+                    ];
+                    lines.extend(text.lines().map(str::to_string));
+                    (format!("Repository {}", repo.name), lines)
                 })
                 .map_err(|e| e.to_string());
             let _ = tx.send(res);
@@ -4987,19 +5089,29 @@ impl App {
     }
 
     fn key_packages(&mut self, key: KeyEvent) {
-        if self.packages_sub == 1 && self.packages.filter_editing {
+        if (self.packages_sub == 1 || self.packages_sub == 2) && self.packages.filter_editing {
             match key.code {
                 KeyCode::Esc => {
                     self.packages.filter.clear();
                     self.packages.filter_editing = false;
-                    self.packages.installed_selected = 0;
-                    self.packages.installed_last_selected = None;
+                    if self.packages_sub == 1 {
+                        self.packages.installed_selected = 0;
+                        self.packages.installed_last_selected = None;
+                    } else {
+                        self.packages.repo_selected = 0;
+                        self.packages.repo_last_selected = None;
+                    }
                 }
                 KeyCode::Enter => self.packages.filter_editing = false,
                 _ => {
                     let _ = self.packages.filter.handle_key(key);
-                    self.packages.installed_selected = 0;
-                    self.packages.installed_last_selected = None;
+                    if self.packages_sub == 1 {
+                        self.packages.installed_selected = 0;
+                        self.packages.installed_last_selected = None;
+                    } else {
+                        self.packages.repo_selected = 0;
+                        self.packages.repo_last_selected = None;
+                    }
                 }
             }
             return;
@@ -5209,38 +5321,153 @@ impl App {
                     _ => {}
                 }
             }
-            _ => match key.code {
-                KeyCode::Up | KeyCode::Char('k') => {
-                    self.packages.repos_scroll =
-                        self.scroll_clamped(self.packages.repos_scroll, -1, ScrollArea::PkgRepos);
+            _ => {
+                let len = self.repo_rows().len();
+                if len > 0 {
+                    self.packages.repo_selected = self.packages.repo_selected.min(len - 1);
+                } else {
+                    self.packages.repo_selected = 0;
                 }
-                KeyCode::Down | KeyCode::Char('j') => {
-                    self.packages.repos_scroll =
-                        self.scroll_clamped(self.packages.repos_scroll, 1, ScrollArea::PkgRepos);
+                match key.code {
+                    KeyCode::Up | KeyCode::Char('k') => {
+                        self.packages.repo_selected = self.packages.repo_selected.saturating_sub(1);
+                        self.packages.repo_last_selected = None;
+                    }
+                    KeyCode::Down | KeyCode::Char('j') => {
+                        if len > 0 {
+                            self.packages.repo_selected =
+                                (self.packages.repo_selected + 1).min(len - 1);
+                            self.packages.repo_last_selected = None;
+                        }
+                    }
+                    KeyCode::PageUp => {
+                        self.packages.repo_selected =
+                            self.packages.repo_selected.saturating_sub(10);
+                        self.packages.repo_last_selected = None;
+                    }
+                    KeyCode::PageDown => {
+                        if len > 0 {
+                            self.packages.repo_selected =
+                                (self.packages.repo_selected + 10).min(len - 1);
+                            self.packages.repo_last_selected = None;
+                        }
+                    }
+                    KeyCode::Home => {
+                        self.packages.repo_selected = 0;
+                        self.packages.repo_last_selected = None;
+                    }
+                    KeyCode::End => {
+                        self.packages.repo_selected = len.saturating_sub(1);
+                        self.packages.repo_last_selected = None;
+                    }
+                    KeyCode::Char('/') => {
+                        self.packages.filter_editing = true;
+                        self.packages.repo_selected = 0;
+                        self.packages.repo_last_selected = None;
+                    }
+                    KeyCode::Char('t') | KeyCode::Char(' ') => {
+                        if let Some(repo) =
+                            self.repo_rows().get(self.packages.repo_selected).cloned()
+                        {
+                            let enable = !repo.enabled;
+                            self.overlay = Some(Overlay::Confirm(ConfirmModal {
+                                title: format!(
+                                    "{} repository {}",
+                                    if enable { "Enable" } else { "Disable" },
+                                    repo.name
+                                ),
+                                lines: vec![
+                                    format!(
+                                        "{} {}?",
+                                        if enable { "Enable" } else { "Disable" },
+                                        repo.name
+                                    ),
+                                    format!("Source: {}", repo.source),
+                                    "Honors --dry-run and is recorded in the audit trail."
+                                        .to_string(),
+                                ],
+                                action: ConfirmAction::RepoToggle {
+                                    idx: self.packages.repo_selected,
+                                    enable,
+                                },
+                                scroll: 0,
+                            }));
+                        }
+                    }
+                    KeyCode::Char('v') | KeyCode::Enter => {
+                        if let Some(repo) =
+                            self.repo_rows().get(self.packages.repo_selected).cloned()
+                        {
+                            self.spawn_repo_view(repo);
+                        }
+                    }
+                    KeyCode::Char('a') => {
+                        let dnf = self.env.pkg_mgr == "dnf";
+                        self.overlay = Some(Overlay::Input(InputModal {
+                            title: "Add repository".into(),
+                            prompt: if dnf {
+                                "<id> | <baseurl> [| <name>] or https://host/file.repo".to_string()
+                            } else {
+                                "<filename> | deb https://host/suite suite main".to_string()
+                            },
+                            input: TextInput::new(""),
+                            masked: false,
+                            multiline: false,
+                            key: "pkg-repo-add".into(),
+                            env: None,
+                            default: None,
+                            hint: Some(if dnf {
+                                "Example: myrepo | https://repo.example.com/rpm | My Repo"
+                                    .to_string()
+                            } else {
+                                "Example: myrepo | deb https://deb.example.com/debian bookworm main"
+                                    .to_string()
+                            }),
+                        }));
+                    }
+                    KeyCode::Char('x') => {
+                        if let Some(repo) =
+                            self.repo_rows().get(self.packages.repo_selected).cloned()
+                        {
+                            if crate::packages::is_protected_repo(&repo) {
+                                let msg =
+                                    format!("'{}' is a protected system repository", repo.name);
+                                self.packages.message = Some(msg.clone());
+                                self.set_status(msg, StatusKind::Warn);
+                            } else {
+                                self.overlay = Some(Overlay::Confirm(ConfirmModal {
+                                    title: format!("Remove repository {}", repo.name),
+                                    lines: vec![
+                                        format!("Remove {}?", repo.name),
+                                        format!("Source: {}", repo.source),
+                                        "The drop-in stanza or file is removed. Honors --dry-run."
+                                            .to_string(),
+                                    ],
+                                    action: ConfirmAction::RepoRemove {
+                                        idx: self.packages.repo_selected,
+                                    },
+                                    scroll: 0,
+                                }));
+                            }
+                        }
+                    }
+                    KeyCode::Char('o') => {
+                        self.packages.repo_sort_col = (self.packages.repo_sort_col + 1) % 4;
+                        self.packages.repo_selected = 0;
+                        self.packages.repo_last_selected = None;
+                    }
+                    KeyCode::Char('O') => {
+                        self.packages.repo_sort_dir = self.packages.repo_sort_dir.toggle();
+                        self.packages.repo_last_selected = None;
+                    }
+                    KeyCode::Char('r') => {
+                        self.packages.repos_rx = None;
+                        self.packages.repos_loaded = false;
+                        self.refresh_packages_repos();
+                    }
+                    _ => {}
                 }
-                KeyCode::PageUp => {
-                    self.packages.repos_scroll =
-                        self.scroll_clamped(self.packages.repos_scroll, -10, ScrollArea::PkgRepos);
-                }
-                KeyCode::PageDown => {
-                    self.packages.repos_scroll =
-                        self.scroll_clamped(self.packages.repos_scroll, 10, ScrollArea::PkgRepos);
-                }
-                KeyCode::Home => self.packages.repos_scroll = 0,
-                KeyCode::End => {
-                    self.packages.repos_scroll = self.scroll_clamped(
-                        self.packages.repos_scroll,
-                        100_000,
-                        ScrollArea::PkgRepos,
-                    );
-                }
-                KeyCode::Char('r') => {
-                    self.packages.repos_rx = None;
-                    self.packages.repos_loaded = false;
-                    self.refresh_packages_repos();
-                }
-                _ => {}
-            },
+            }
         }
     }
 
@@ -8099,12 +8326,17 @@ impl App {
         }
         if self.overlay.is_none()
             && self.section == Section::Packages
-            && self.packages_sub == 1
+            && (self.packages_sub == 1 || self.packages_sub == 2)
             && self.packages.filter_editing
         {
             self.packages.filter.handle_paste(text);
-            self.packages.installed_selected = 0;
-            self.packages.installed_last_selected = None;
+            if self.packages_sub == 1 {
+                self.packages.installed_selected = 0;
+                self.packages.installed_last_selected = None;
+            } else {
+                self.packages.repo_selected = 0;
+                self.packages.repo_last_selected = None;
+            }
             return;
         }
         if self.overlay.is_none()
@@ -8173,7 +8405,7 @@ impl App {
             || (self.active_tab == Tab::Logs && self.logs.search_editing)
             || (self.active_tab == Tab::Services && self.services.filter_editing)
             || (self.section == Section::Packages
-                && self.packages_sub == 1
+                && (self.packages_sub == 1 || self.packages_sub == 2)
                 && self.packages.filter_editing)
             || (self.section == Section::Kernel
                 && (self.kernel_sub == 0 || self.kernel_sub == 1)
@@ -8532,8 +8764,18 @@ impl App {
                 }
             }
             ScrollArea::PkgRepos => {
-                let next = self.scroll_clamped(self.packages.repos_scroll, delta, area);
-                self.packages.repos_scroll = next;
+                let len = self.repo_rows().len();
+                if len > 0 {
+                    self.packages.repo_selected = if delta >= 0 {
+                        (self.packages.repo_selected + delta as usize).min(len - 1)
+                    } else {
+                        self.packages
+                            .repo_selected
+                            .saturating_sub(delta.unsigned_abs())
+                    };
+                    self.packages.repo_last_selected = None;
+                }
+                let _ = area;
             }
             ScrollArea::KernelSysctl => {
                 let len = self.sysctl_rows().len();
@@ -8983,6 +9225,16 @@ impl App {
                     );
                 }
             },
+            Section::Packages if self.packages_sub == 2 => {
+                click_sort(
+                    &mut self.packages.repo_sort_col,
+                    &mut self.packages.repo_sort_dir,
+                    idx.min(3),
+                    |_| SortDir::Asc,
+                );
+                self.packages.repo_selected = 0;
+                self.packages.repo_last_selected = None;
+            }
             Section::State if self.state_sub == 2 => {
                 self.apply_audit_sort_click(idx);
             }
@@ -9254,6 +9506,12 @@ impl App {
                 if idx < self.installed_rows().len() {
                     self.packages.installed_selected = idx;
                     self.packages.installed_last_selected = None;
+                }
+            }
+            HitAction::PkgRepoRow(idx) => {
+                if idx < self.repo_rows().len() {
+                    self.packages.repo_selected = idx;
+                    self.packages.repo_last_selected = None;
                 }
             }
             HitAction::SysctlRow(idx) => {
@@ -9969,6 +10227,12 @@ impl App {
                             self.set_status("Enter a search query", StatusKind::Warn);
                         } else {
                             self.spawn_pkg_search(raw);
+                        }
+                    } else if modal.key == "pkg-repo-add" {
+                        if raw.trim().is_empty() {
+                            self.set_status("Enter a repository specification", StatusKind::Warn);
+                        } else {
+                            self.spawn_packages_action(PackagesAction::AddRepo(raw));
                         }
                     } else if modal.key == "pkg-install" {
                         match crate::packages::validate_pkg_name(&raw) {
@@ -11150,6 +11414,20 @@ impl App {
                 self.spawn_image_action(ImageAction::Prune { runtime });
             }
             ConfirmAction::Noop => {}
+            ConfirmAction::RepoToggle { idx, enable } => {
+                if let Some(repo) = self.repo_rows().get(idx).cloned() {
+                    self.spawn_packages_action(PackagesAction::ToggleRepo { repo, enable });
+                } else {
+                    self.set_status("Repository is no longer listed", StatusKind::Warn);
+                }
+            }
+            ConfirmAction::RepoRemove { idx } => {
+                if let Some(repo) = self.repo_rows().get(idx).cloned() {
+                    self.spawn_packages_action(PackagesAction::RemoveRepo(repo));
+                } else {
+                    self.set_status("Repository is no longer listed", StatusKind::Warn);
+                }
+            }
             ConfirmAction::InstallBinary => {
                 if self.tools.update.binary_install_rx.is_some() {
                     self.set_status("An install is already running", StatusKind::Warn);
@@ -11408,11 +11686,11 @@ impl App {
                 Focus::Tree => self.activate_tree_row(),
             },
             KeyCode::Backspace | KeyCode::Char('d') => self.reset_highlighted(),
-            KeyCode::Char('a') if self.setup.focus == Focus::Modules => {
+            KeyCode::Char('a') => {
                 self.selected = [true; 9];
                 self.set_status("All modules selected", StatusKind::Info);
             }
-            KeyCode::Char('n') if self.setup.focus == Focus::Modules => {
+            KeyCode::Char('n') => {
                 self.selected = [false; 9];
                 self.set_status("No modules selected", StatusKind::Warn);
             }

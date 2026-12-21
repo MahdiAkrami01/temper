@@ -107,6 +107,7 @@ pub enum HitAction {
     SshLoginRow(usize),
     PkgUpdateRow(usize),
     PkgInstalledRow(usize),
+    PkgRepoRow(usize),
     SysctlRow(usize),
     KernelModuleRow(usize),
     MountRow(usize),

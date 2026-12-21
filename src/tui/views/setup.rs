@@ -495,14 +495,17 @@ fn render_setup_actions(frame: &mut Frame, area: Rect, app: &mut App) {
             HitAction::OpenProxyTargets,
         ));
     }
+    let inset = if area.width >= 4 { 1u16 } else { 0 };
+    let bar_x = area.x + inset;
+    let bar_w = area.width.saturating_sub(inset * 2);
     let mut x = 0u16;
     let mut spans: Vec<Span<'static>> = Vec::new();
     for (label, style, action) in entries {
         let w = display_width(&label) as u16;
-        if x + w > area.width {
+        if x + w > bar_w {
             break;
         }
-        app.hitmap.add(Rect::new(area.x + x, area.y, w, 1), action);
+        app.hitmap.add(Rect::new(bar_x + x, area.y, w, 1), action);
         spans.push(Span::styled(label, style));
         spans.push(Span::styled("  ".to_string(), theme::base()));
         x += w + 2;

@@ -1361,13 +1361,14 @@ mod tests {
         app.packages.repos = vec![crate::packages::RepoEntry {
             source: "/etc/apt/sources.list".into(),
             kind: "deb".into(),
-            name: "https://deb.debian.org/debian noble".into(),
-            detail: "main contrib".into(),
+            name: "deb.debian.org/noble".into(),
+            detail: "https://deb.debian.org/debian".into(),
             enabled: true,
+            raw: "deb https://deb.debian.org/debian noble main contrib".into(),
         }];
         let text = frame_text(&mut app, 110, 30);
         assert!(text.contains("Repositories (1)"), "{text}");
-        assert!(text.contains("[enabled]"), "{text}");
+        assert!(text.contains("enabled"), "{text}");
         assert!(!text.contains('…'), "{text}");
 
         app.switch_section(app::Section::Kernel);
@@ -3091,5 +3092,173 @@ mod tests {
         let text = frame_text(&mut app, 120, 30);
         assert!(text.contains("[s] System"), "{text}");
         assert!(text.contains("[r] Refresh"), "{text}");
+    }
+
+    #[test]
+    fn packages_repos_table_controls_and_protection() {
+        let mut app = test_app();
+        app.switch_section(app::Section::Packages);
+        app.set_active_sub(2);
+        app.packages.repos_rx = None;
+        app.packages.repos_loaded = true;
+        app.packages.filter.clear();
+        app.packages.filter_editing = false;
+        app.packages.repos = vec![
+            crate::packages::RepoEntry {
+                source: "/etc/apt/sources.list".into(),
+                kind: "deb".into(),
+                name: "deb.debian.org/noble".into(),
+                detail: "https://deb.debian.org/debian".into(),
+                enabled: true,
+                raw: "deb https://deb.debian.org/debian noble main".into(),
+            },
+            crate::packages::RepoEntry {
+                source: "/etc/apt/sources.list.d/brave.list".into(),
+                kind: "deb".into(),
+                name: "brave-browser".into(),
+                detail: "https://brave-browser-apt-release.example.com".into(),
+                enabled: false,
+                raw: "deb https://brave-browser-apt-release.example.com stable main".into(),
+            },
+        ];
+        app.packages.repo_selected = 0;
+        app.packages.repo_last_selected = None;
+        app.packages.repos_scroll = 0;
+
+        let text = frame_text(&mut app, 140, 30);
+        for needle in [
+            "STATE",
+            "TYPE",
+            "REPO",
+            "SOURCE / URL",
+            "File:",
+            "URL:",
+            "[t] Toggle",
+            "[v] View",
+            "[a] Add",
+            "[x] Remove",
+            "[o] Sort",
+            "[r] Refresh",
+        ] {
+            assert!(text.contains(needle), "{needle}: {text}");
+        }
+        assert!(text.contains("enabled"), "{text}");
+        assert!(text.contains("disabled"), "{text}");
+
+        // Clicking the REPO header flips the sort direction.
+        let before = app.packages.repo_sort_dir;
+        app.handle_hit(crate::tui::hitmap::HitAction::SortColumn(2));
+        assert_ne!(app.packages.repo_sort_dir, before);
+
+        // t opens the toggle confirmation.
+        app.handle_key(crossterm::event::KeyEvent::new(
+            crossterm::event::KeyCode::Char('t'),
+            crossterm::event::KeyModifiers::NONE,
+        ));
+        match &app.overlay {
+            Some(app::Overlay::Confirm(modal)) => {
+                assert!(matches!(
+                    modal.action,
+                    app::ConfirmAction::RepoToggle { .. }
+                ))
+            }
+            other => panic!("expected repo toggle confirmation, got {other:?}"),
+        }
+        app.overlay = None;
+
+        // A protected repo refuses removal with a warning, no confirmation.
+        app.packages.repo_selected = 0;
+        app.handle_key(crossterm::event::KeyEvent::new(
+            crossterm::event::KeyCode::Char('x'),
+            crossterm::event::KeyModifiers::NONE,
+        ));
+        assert!(app.overlay.is_none(), "{:?}", app.overlay);
+        assert!(
+            app.status
+                .as_ref()
+                .map(|s| s.text.contains("protected"))
+                .unwrap_or(false),
+            "{:?}",
+            app.status
+        );
+
+        // A third-party repo opens the remove confirmation.
+        app.packages.repo_selected = 1;
+        app.handle_key(crossterm::event::KeyEvent::new(
+            crossterm::event::KeyCode::Char('x'),
+            crossterm::event::KeyModifiers::NONE,
+        ));
+        match &app.overlay {
+            Some(app::Overlay::Confirm(modal)) => {
+                assert!(matches!(
+                    modal.action,
+                    app::ConfirmAction::RepoRemove { .. }
+                ))
+            }
+            other => panic!("expected repo remove confirmation, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn setup_all_none_keys_work_from_the_tree() {
+        let mut app = test_app();
+        app.switch_section(app::Section::Setup);
+        app.setup.focus = app::Focus::Tree;
+        app.handle_key(crossterm::event::KeyEvent::new(
+            crossterm::event::KeyCode::Char('n'),
+            crossterm::event::KeyModifiers::NONE,
+        ));
+        assert_eq!(app.selection_count(), 0);
+        app.handle_key(crossterm::event::KeyEvent::new(
+            crossterm::event::KeyCode::Char('a'),
+            crossterm::event::KeyModifiers::NONE,
+        ));
+        assert_eq!(app.selection_count(), 9);
+    }
+
+    #[test]
+    fn users_details_system_toggle_key_works() {
+        let mut app = test_app();
+        app.switch_section(app::Section::Users);
+        app.users.accounts = vec![crate::users::UserAccount {
+            name: "root".into(),
+            uid: 0,
+            gid: 0,
+            gecos: "root".into(),
+            home: "/root".into(),
+            shell: "/bin/bash".into(),
+            groups: vec!["root".into()],
+            locked: false,
+            sudo: crate::users::SudoPolicy::None,
+            keys: Vec::new(),
+            is_root: true,
+            is_current: false,
+            linger: false,
+            sessions: Vec::new(),
+        }];
+        app.users.focus = app::UsersFocus::Details;
+        let before = app.users.show_system;
+        app.handle_key(crossterm::event::KeyEvent::new(
+            crossterm::event::KeyCode::Char('s'),
+            crossterm::event::KeyModifiers::NONE,
+        ));
+        assert_ne!(app.users.show_system, before);
+    }
+
+    #[test]
+    fn about_styles_installed_message_green() {
+        let mut app = test_app();
+        app.switch_section(app::Section::About);
+        app.tools.update.message = "Installed temper to /usr/local/bin/temper".into();
+        app.tools.update.checking = false;
+        app.tools.update.installing = false;
+        app.tools.update.installing_binary = false;
+        let (buffer, text) = frame_cells(&mut app, 120, 34);
+        let a = text.find("Updates").expect("Updates row");
+        let b = a + text[a..].find("Installed temper").unwrap();
+        assert_eq!(
+            buffer.content()[text[..b].chars().count()].fg,
+            crate::tui::theme::OK
+        );
     }
 }

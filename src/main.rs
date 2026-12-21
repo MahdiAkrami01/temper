@@ -167,6 +167,26 @@ fn install_binary(dry_run: bool, log: &Logger) -> std::io::Result<()> {
         std::fs::set_permissions(dest, std::fs::Permissions::from_mode(0o755))?;
     }
     let _ = sys::files::selinux_relabel(dest);
+    match crate::selfupdate::ensure_usr_bin_symlink(
+        dest,
+        Path::new(crate::selfupdate::USR_BIN_LINK),
+        dry_run,
+    ) {
+        Ok(true) => log.info(&format!(
+            "Linked {} -> {}",
+            crate::selfupdate::USR_BIN_LINK,
+            dest.display()
+        )),
+        Ok(false) => log.warn(&format!(
+            "{} exists and is not a temper link; `sudo temper` may not resolve",
+            crate::selfupdate::USR_BIN_LINK
+        )),
+        Err(e) => log.warn(&format!(
+            "Could not create {}: {}",
+            crate::selfupdate::USR_BIN_LINK,
+            e
+        )),
+    }
     log.ok(&format!(
         "Installed {} to {}",
         src.display(),

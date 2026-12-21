@@ -1620,7 +1620,7 @@ fn render_help(frame: &mut Frame, area: Rect, app: &mut App, modal: &crate::tui:
         "  TEMPER: Setup, Import/Exp (export/import), Revert, State (Config|Manifest|Activity)",
         "  Table headers: click a column to sort (▲/▼); o/O cycles & flips",
         "  Packages: ←/→ Updates|Installed|Repos; Updates: u upgrade, U all, a install, s search, v info, r refresh",
-        "  Installed: / filter, a install, h hold, v info, s search, x remove, r refresh | Repos: ↑↓/PgUp/PgDn scroll, r refresh",
+        "  Installed: / filter, a install, h hold, v info, s search, x remove, r refresh | Repos: / filter, t toggle, v view, a add, x remove, o sort, O dir, r refresh",
         "  Kernel: ←/→ Sysctl|Modules|Limits; Sysctl: / filter, Enter edit, a add key, r refresh",
         "  Modules: / filter, l load module, r refresh | Limits: ↑↓/PgUp/PgDn scroll, r refresh",
         "  Storage: ←/→ Disks|Mounts|Swap|Cleanup; Mounts: m mount/umount, a add fstab, r refresh",
