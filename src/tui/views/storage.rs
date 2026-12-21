@@ -6,7 +6,7 @@ use crate::tui::hitmap::{HitAction, ScrollArea};
 use crate::tui::theme;
 use crate::tui::widgets::{
     draw_scrollbar, loading_line, padded_inner, render_action_bar, split_scrollbar,
-    title_with_spinner, value_lines, value_lines_selected, wrap_text,
+    styled_value_lines, title_with_spinner, value_lines, wrap_text,
 };
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::text::{Line, Span};
@@ -92,88 +92,122 @@ fn render_disks(frame: &mut Frame, area: Rect, app: &mut App) {
     ])
     .split(inner);
     let body = chunks[0];
-    let mut lines: Vec<Line> = Vec::new();
-    match app.storage.snapshot.as_ref() {
-        None => lines.push(if app.storage.rx.is_some() {
-            loading_line(app, "Collecting storage data")
-        } else {
-            Line::from(Span::styled(
-                "No storage snapshot available.",
-                theme::muted(),
-            ))
-        }),
-        Some(snapshot) => {
-            lines.push(Line::from(Span::styled("Block devices", theme::accent())));
-            if snapshot.disks.devices.is_empty() {
-                lines.push(Line::from(Span::styled(
-                    "No block devices reported.",
+    let view_rows = body.height as usize;
+    let build_lines = |width: usize| -> Vec<Line<'static>> {
+        let mut lines: Vec<Line> = Vec::new();
+        match app.storage.snapshot.as_ref() {
+            None => lines.push(if app.storage.rx.is_some() {
+                loading_line(app, "Collecting storage data")
+            } else {
+                Line::from(Span::styled(
+                    "No storage snapshot available.",
                     theme::muted(),
-                )));
-            }
-            for dev in &snapshot.disks.devices {
-                let label = format!("{} ({})", dev.name, dev.dev_type);
-                let mut value = format!(
-                    "{}  {}  {}",
-                    format_bytes(dev.size),
-                    if dev.fstype.is_empty() {
+                ))
+            }),
+            Some(snapshot) => {
+                lines.push(Line::from(Span::styled("Block devices", theme::accent())));
+                if snapshot.disks.devices.is_empty() {
+                    lines.push(Line::from(Span::styled(
+                        "No block devices reported.",
+                        theme::muted(),
+                    )));
+                }
+                for dev in &snapshot.disks.devices {
+                    let label = format!("{} ({})", dev.name, dev.dev_type);
+                    let fstype = if dev.fstype.is_empty() {
                         "-"
                     } else {
                         &dev.fstype
-                    },
-                    if dev.mountpoint.is_empty() {
+                    };
+                    let mountpoint = if dev.mountpoint.is_empty() {
                         "-"
                     } else {
                         &dev.mountpoint
+                    };
+                    let mut spans = vec![
+                        Span::styled(format_bytes(dev.size), theme::base()),
+                        Span::styled("  ".to_string(), theme::base()),
+                        Span::styled(fstype.to_string(), theme::accent()),
+                        Span::styled("  ".to_string(), theme::base()),
+                        Span::styled(mountpoint.to_string(), theme::base()),
+                    ];
+                    if !dev.model.is_empty() {
+                        spans.push(Span::styled(format!("  {}", dev.model), theme::muted()));
                     }
-                );
-                if !dev.model.is_empty() {
-                    value.push_str("  ");
-                    value.push_str(&dev.model);
+                    if !dev.smart.is_empty() {
+                        let smart_lower = dev.smart.to_ascii_lowercase();
+                        let smart_style = if smart_lower.contains("pass") {
+                            theme::ok()
+                        } else if smart_lower.contains("fail") {
+                            theme::err()
+                        } else {
+                            theme::muted()
+                        };
+                        spans.push(Span::styled("  SMART ".to_string(), theme::muted()));
+                        spans.push(Span::styled(dev.smart.clone(), smart_style));
+                    }
+                    lines.extend(styled_value_lines(&label, spans, width, false));
                 }
-                if !dev.smart.is_empty() {
-                    value.push_str("  SMART ");
-                    value.push_str(&dev.smart);
-                }
-                lines.extend(value_lines(&label, &value, width));
-            }
-            lines.push(Line::from(""));
-            lines.push(Line::from(Span::styled("Directory usage", theme::accent())));
-            if snapshot.disks.usage.is_empty() {
-                lines.push(Line::from(Span::styled(
-                    "No directory usage summary available.",
-                    theme::muted(),
-                )));
-            }
-            for (path, size) in &snapshot.disks.usage {
-                lines.extend(value_lines(path, size, width));
-            }
-            if !snapshot.disks.raid.is_empty() {
                 lines.push(Line::from(""));
-                lines.push(Line::from(Span::styled("Software RAID", theme::accent())));
-                for array in &snapshot.disks.raid {
-                    lines.extend(value_lines(
-                        &format!("{} ({})", array.device, array.level),
-                        &format!("{}  {}", array.state, array.detail),
-                        width,
-                    ));
+                lines.push(Line::from(Span::styled("Directory usage", theme::accent())));
+                if snapshot.disks.usage.is_empty() {
+                    lines.push(Line::from(Span::styled(
+                        "No directory usage summary available.",
+                        theme::muted(),
+                    )));
                 }
-            }
-            if !snapshot.disks.lvm.is_empty() {
-                lines.push(Line::from(""));
-                lines.push(Line::from(Span::styled("LVM", theme::accent())));
-                for volume in &snapshot.disks.lvm {
-                    lines.extend(value_lines(
-                        &format!("{}/{}", volume.vg, volume.lv),
-                        &format!("{}  {}", volume.size, volume.attr),
-                        width,
-                    ));
+                for (path, size) in &snapshot.disks.usage {
+                    lines.extend(value_lines(path, size, width));
+                }
+                if !snapshot.disks.raid.is_empty() {
+                    lines.push(Line::from(""));
+                    lines.push(Line::from(Span::styled("Software RAID", theme::accent())));
+                    for array in &snapshot.disks.raid {
+                        let state_lower = array.state.to_ascii_lowercase();
+                        let state_style = if state_lower.contains("active") {
+                            theme::ok()
+                        } else if state_lower.contains("degraded") || state_lower.contains("fail") {
+                            theme::err()
+                        } else {
+                            theme::warn()
+                        };
+                        let spans = vec![
+                            Span::styled(array.state.clone(), state_style),
+                            Span::styled(format!("  {}", array.detail), theme::muted()),
+                        ];
+                        lines.extend(styled_value_lines(
+                            &format!("{} ({})", array.device, array.level),
+                            spans,
+                            width,
+                            false,
+                        ));
+                    }
+                }
+                if !snapshot.disks.lvm.is_empty() {
+                    lines.push(Line::from(""));
+                    lines.push(Line::from(Span::styled("LVM", theme::accent())));
+                    for volume in &snapshot.disks.lvm {
+                        lines.extend(value_lines(
+                            &format!("{}/{}", volume.vg, volume.lv),
+                            &format!("{}  {}", volume.size, volume.attr),
+                            width,
+                        ));
+                    }
                 }
             }
         }
+        lines
+    };
+    let mut lines = build_lines(width);
+    let mut content_rect = body;
+    let mut track: Option<Rect> = None;
+    if lines.len() > view_rows && body.width > 2 {
+        let (cr, t) = split_scrollbar(body, lines.len(), view_rows);
+        content_rect = cr;
+        track = t;
+        lines = build_lines(content_rect.width as usize);
     }
-    let view_rows = body.height as usize;
     let total = lines.len();
-    let (content_rect, track) = split_scrollbar(body, total, view_rows);
     let max_scroll = total.saturating_sub(view_rows);
     app.storage.disks_scroll = app.storage.disks_scroll.min(max_scroll);
     let offset = app.storage.disks_scroll;
@@ -218,42 +252,55 @@ fn render_mounts(frame: &mut Frame, area: Rect, app: &mut App) {
     ])
     .split(inner);
     let body = chunks[0];
-    let mut visual: Vec<(Option<usize>, Line)> = Vec::new();
-    if rows.is_empty() {
-        let line = if !app.storage.loaded && app.storage.rx.is_some() {
-            loading_line(app, "Collecting storage data")
-        } else {
-            Line::from(Span::styled("No mount points found.", theme::muted()))
-        };
-        visual.push((None, line));
-    } else {
-        let selected = app
-            .storage
-            .mounts_selected
-            .min(rows.len().saturating_sub(1));
-        for (idx, row) in rows.iter().enumerate() {
-            let state = if row.mounted { "mounted" } else { "unmounted" };
-            let mut value = format!("{}  {}  {}  {}", state, row.source, row.fstype, row.options);
-            if row.in_fstab {
-                value.push_str("  [fstab]");
-            }
-            let style_lines = if idx == selected {
-                value_lines_selected(&row.target, &value, width)
-            } else {
-                value_lines(&row.target, &value, width)
-            };
-            visual.extend(style_lines.into_iter().map(|line| (Some(idx), line)));
-        }
-    }
-    let spans = build_spans(&visual);
     let view_rows = body.height as usize;
-    let total = visual.len();
-    let (content_rect, track) = split_scrollbar(body, total, view_rows);
-    let max_scroll = total.saturating_sub(view_rows);
     let selected = app
         .storage
         .mounts_selected
         .min(rows.len().saturating_sub(1));
+    let build_visual = |width: usize| -> Vec<(Option<usize>, Line)> {
+        let mut visual: Vec<(Option<usize>, Line)> = Vec::new();
+        if rows.is_empty() {
+            let line = if !app.storage.loaded && app.storage.rx.is_some() {
+                loading_line(app, "Collecting storage data")
+            } else {
+                Line::from(Span::styled("No mount points found.", theme::muted()))
+            };
+            visual.push((None, line));
+        } else {
+            for (idx, row) in rows.iter().enumerate() {
+                let state = if row.mounted { "mounted" } else { "unmounted" };
+                let state_style = if row.mounted {
+                    theme::ok()
+                } else {
+                    theme::muted()
+                };
+                let mut spans = vec![
+                    Span::styled(state.to_string(), state_style),
+                    Span::styled(format!("  {}", row.source), theme::base()),
+                    Span::styled(format!("  {}", row.fstype), theme::accent()),
+                    Span::styled(format!("  {}", row.options), theme::muted()),
+                ];
+                if row.in_fstab {
+                    spans.push(Span::styled("  [fstab]".to_string(), theme::accent()));
+                }
+                let style_lines = styled_value_lines(&row.target, spans, width, idx == selected);
+                visual.extend(style_lines.into_iter().map(|line| (Some(idx), line)));
+            }
+        }
+        visual
+    };
+    let mut visual = build_visual(width);
+    let mut content_rect = body;
+    let mut track: Option<Rect> = None;
+    if visual.len() > view_rows && body.width > 2 {
+        let (cr, t) = split_scrollbar(body, visual.len(), view_rows);
+        content_rect = cr;
+        track = t;
+        visual = build_visual(content_rect.width as usize);
+    }
+    let spans = build_spans(&visual);
+    let total = visual.len();
+    let max_scroll = total.saturating_sub(view_rows);
     if !rows.is_empty() && app.storage.mounts_last_selected != Some(selected) {
         app.storage.mounts_scroll = selection_offset(
             &spans,
@@ -336,38 +383,59 @@ fn render_swaps(frame: &mut Frame, area: Rect, app: &mut App) {
     ])
     .split(inner);
     let body = chunks[0];
-    let mut visual: Vec<(Option<usize>, Line)> = Vec::new();
-    if rows.is_empty() {
-        let line = if !app.storage.loaded && app.storage.rx.is_some() {
-            loading_line(app, "Collecting storage data")
-        } else {
-            Line::from(Span::styled("No active swap devices.", theme::muted()))
-        };
-        visual.push((None, line));
-    } else {
-        let selected = app.storage.swap_selected.min(rows.len().saturating_sub(1));
-        for (idx, row) in rows.iter().enumerate() {
-            let value = format!(
-                "{}  {}  used {}  priority {}",
-                row.kind,
-                format_bytes(row.size_kb.saturating_mul(1024)),
-                format_bytes(row.used_kb.saturating_mul(1024)),
-                row.priority
-            );
-            let lines = if idx == selected {
-                value_lines_selected(&row.filename, &value, width)
+    let view_rows = body.height as usize;
+    let selected = app.storage.swap_selected.min(rows.len().saturating_sub(1));
+    let build_visual = |width: usize| -> Vec<(Option<usize>, Line)> {
+        let mut visual: Vec<(Option<usize>, Line)> = Vec::new();
+        if rows.is_empty() {
+            let line = if !app.storage.loaded && app.storage.rx.is_some() {
+                loading_line(app, "Collecting storage data")
             } else {
-                value_lines(&row.filename, &value, width)
+                Line::from(Span::styled("No active swap devices.", theme::muted()))
             };
-            visual.extend(lines.into_iter().map(|line| (Some(idx), line)));
+            visual.push((None, line));
+        } else {
+            for (idx, row) in rows.iter().enumerate() {
+                let state = if row.active { "active" } else { "inactive" };
+                let state_style = if row.active {
+                    theme::ok()
+                } else {
+                    theme::muted()
+                };
+                let used_style = if row.used_kb > 0 {
+                    theme::accent()
+                } else {
+                    theme::muted()
+                };
+                let spans = vec![
+                    Span::styled(state.to_string(), state_style),
+                    Span::styled(format!("  {}", row.kind), theme::accent()),
+                    Span::styled(
+                        format!("  {}", format_bytes(row.size_kb.saturating_mul(1024))),
+                        theme::base(),
+                    ),
+                    Span::styled("  used ".to_string(), theme::muted()),
+                    Span::styled(format_bytes(row.used_kb.saturating_mul(1024)), used_style),
+                    Span::styled(format!("  priority {}", row.priority), theme::accent()),
+                ];
+                let lines = styled_value_lines(&row.filename, spans, width, idx == selected);
+                visual.extend(lines.into_iter().map(|line| (Some(idx), line)));
+            }
         }
+        visual
+    };
+    let mut visual = build_visual(width);
+    let mut content_rect = body;
+    let mut track: Option<Rect> = None;
+    if visual.len() > view_rows && body.width > 2 {
+        let (cr, t) = split_scrollbar(body, visual.len(), view_rows);
+        content_rect = cr;
+        track = t;
+        visual = build_visual(content_rect.width as usize);
     }
     let spans = build_spans(&visual);
-    let view_rows = body.height as usize;
     let total = visual.len();
-    let (content_rect, track) = split_scrollbar(body, total, view_rows);
     let max_scroll = total.saturating_sub(view_rows);
-    let selected = app.storage.swap_selected.min(rows.len().saturating_sub(1));
     if !rows.is_empty() && app.storage.swap_last_selected != Some(selected) {
         app.storage.swap_scroll = selection_offset(
             &spans,

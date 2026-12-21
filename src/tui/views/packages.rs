@@ -4,7 +4,7 @@ use crate::tui::app::App;
 use crate::tui::hitmap::{HitAction, ScrollArea};
 use crate::tui::theme;
 use crate::tui::widgets::{
-    padded_inner, render_action_bar, value_lines, value_lines_selected, wrap_text,
+    padded_inner, render_action_bar, split_scrollbar, styled_value_lines, wrap_text,
 };
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::text::{Line, Span};
@@ -287,12 +287,19 @@ fn render_installed(frame: &mut Frame, area: Rect, app: &mut App) {
                 } else {
                     pkg.name.clone()
                 };
-                let value = format!("{}  {}  {}", pkg.version, pkg.arch, pkg.summary);
-                let lines = if idx == selected {
-                    value_lines_selected(&label, &value, w)
-                } else {
-                    value_lines(&label, &value, w)
-                };
+                let spans = vec![
+                    Span::styled(pkg.version.clone(), theme::accent()),
+                    Span::styled("  ".to_string(), theme::base()),
+                    Span::styled(pkg.arch.clone(), theme::muted()),
+                    Span::styled("  ".to_string(), theme::base()),
+                    Span::styled(pkg.summary.clone(), theme::base()),
+                ];
+                let mut lines = styled_value_lines(&label, spans, w, idx == selected);
+                if pkg.held && idx != selected {
+                    if let Some(span) = lines.first_mut().and_then(|line| line.spans.first_mut()) {
+                        span.style = theme::warn();
+                    }
+                }
                 visual.extend(lines.into_iter().map(|line| (Some(idx), line)));
             }
         }
@@ -386,32 +393,52 @@ fn render_repos(frame: &mut Frame, area: Rect, app: &mut App) {
     ])
     .split(inner);
     let body = chunks[0];
-    let mut visual: Vec<Line> = Vec::new();
-    if repos.is_empty() {
-        let line = if !app.packages.repos_loaded && app.packages.repos_rx.is_some() {
-            crate::tui::widgets::loading_line(app, "Reading repository configuration")
-        } else {
-            Line::from(Span::styled(
-                "No package repositories configured.",
-                theme::muted(),
-            ))
-        };
-        visual.push(line);
-    } else {
-        for repo in &repos {
-            let state = if repo.enabled { "enabled" } else { "disabled" };
-            let label = format!("{}  [{}]  {}", repo.kind, state, repo.name);
-            let value = if repo.detail.is_empty() {
-                format!("({})", repo.source)
-            } else {
-                format!("{}  ({})", repo.detail, repo.source)
-            };
-            visual.extend(value_lines(&label, &value, width));
-        }
-    }
     let view_rows = body.height as usize;
+    let build_visual = |w: usize| -> Vec<Line<'static>> {
+        let mut visual: Vec<Line> = Vec::new();
+        if repos.is_empty() {
+            let line = if !app.packages.repos_loaded && app.packages.repos_rx.is_some() {
+                crate::tui::widgets::loading_line(app, "Reading repository configuration")
+            } else {
+                Line::from(Span::styled(
+                    "No package repositories configured.",
+                    theme::muted(),
+                ))
+            };
+            visual.push(line);
+        } else {
+            for repo in &repos {
+                let state = if repo.enabled { "enabled" } else { "disabled" };
+                let state_style = if repo.enabled {
+                    theme::ok()
+                } else {
+                    theme::muted()
+                };
+                let detail = if repo.detail.is_empty() {
+                    format!("({})", repo.source)
+                } else {
+                    format!("{}  ({})", repo.detail, repo.source)
+                };
+                let spans = vec![
+                    Span::styled(format!("[{}]", state), state_style),
+                    Span::styled(format!("  {}", repo.name), theme::base()),
+                    Span::styled(format!("  {}", detail), theme::muted()),
+                ];
+                visual.extend(styled_value_lines(&repo.kind, spans, w, false));
+            }
+        }
+        visual
+    };
+    let mut visual = build_visual(width);
+    let mut content_rect = body;
+    let mut track: Option<Rect> = None;
+    if visual.len() > view_rows && body.width > 2 {
+        let (cr, t) = split_scrollbar(body, visual.len(), view_rows);
+        content_rect = cr;
+        track = t;
+        visual = build_visual(content_rect.width as usize);
+    }
     let total = visual.len();
-    let (content_rect, track) = crate::tui::widgets::split_scrollbar(body, total, view_rows);
     let max_scroll = total.saturating_sub(view_rows);
     app.packages.repos_scroll = app.packages.repos_scroll.min(max_scroll);
     app.scroll_max.insert(ScrollArea::PkgRepos, max_scroll);

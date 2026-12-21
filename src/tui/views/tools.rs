@@ -4,7 +4,9 @@ use crate::tui::app::{App, ToolKind, QUICK_FIELDS};
 use crate::tui::hitmap::{HitAction, ScrollArea};
 use crate::tui::theme;
 use crate::tui::widgets::{
-    pad_to_width, padded_inner, render_action_bar, render_sortable_header, truncate_width,
+    draw_scrollbar, loading_line, pad_to_width, padded_inner, render_action_bar,
+    render_sortable_header, split_scrollbar, styled_value_lines, title_with_spinner,
+    truncate_width,
 };
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::text::{Line, Span};
@@ -31,29 +33,39 @@ fn render_quick(frame: &mut Frame, area: Rect, app: &mut App) {
     }
     let chunks = Layout::vertical([Constraint::Min(0), Constraint::Length(1)]).split(inner);
     let body = chunks[0];
-    app.hitmap.add_scroll(body, ScrollArea::ToolsBody);
-    let width = body.width as usize;
-    let mut content: Vec<(usize, Line)> = Vec::new();
-    for (idx, (_, label, _)) in QUICK_FIELDS.iter().enumerate() {
-        let selected = idx == app.tools.quick.selected;
-        let val = app.tools.quick.values.get(idx).cloned().unwrap_or_default();
-        let row = if selected {
-            crate::tui::widgets::value_lines_selected(label, &val, width)
+    let view = body.height as usize;
+    let selected = app.tools.quick.selected;
+    let build_content = |width: usize| -> Vec<(usize, Line)> {
+        let mut content: Vec<(usize, Line)> = Vec::new();
+        for (idx, (_, label, _)) in QUICK_FIELDS.iter().enumerate() {
+            let row_selected = idx == selected;
+            let val = app.tools.quick.values.get(idx).cloned().unwrap_or_default();
+            let row = if row_selected {
+                crate::tui::widgets::value_lines_selected(label, &val, width)
+            } else {
+                crate::tui::widgets::value_lines(label, &val, width)
+            };
+            content.extend(row.into_iter().map(|line| (idx, line)));
+        }
+        let sync_idx = QUICK_FIELDS.len();
+        let sync_selected = selected == sync_idx;
+        let sync_row = if sync_selected {
+            crate::tui::widgets::value_lines_selected("Sync clock", "run now", width)
         } else {
-            crate::tui::widgets::value_lines(label, &val, width)
+            crate::tui::widgets::value_lines("Sync clock", "run now", width)
         };
-        content.extend(row.into_iter().map(|line| (idx, line)));
-    }
-    let sync_idx = QUICK_FIELDS.len();
-    let sync_selected = app.tools.quick.selected == sync_idx;
-    let sync_row = if sync_selected {
-        crate::tui::widgets::value_lines_selected("Sync clock", "run now", width)
-    } else {
-        crate::tui::widgets::value_lines("Sync clock", "run now", width)
+        content.extend(sync_row.into_iter().map(|line| (sync_idx, line)));
+        content
     };
-    content.extend(sync_row.into_iter().map(|line| (sync_idx, line)));
-    let max_scroll = content.len().saturating_sub(body.height as usize);
+    let mut content = build_content(body.width as usize);
+    let (mut content_rect, mut track) = split_scrollbar(body, content.len(), view);
+    if track.is_some() && content_rect.width > 0 {
+        content = build_content(content_rect.width as usize);
+        (content_rect, track) = split_scrollbar(body, content.len(), view);
+    }
+    let max_scroll = content.len().saturating_sub(view);
     app.scroll_max.insert(ScrollArea::ToolsBody, max_scroll);
+    app.hitmap.add_scroll(content_rect, ScrollArea::ToolsBody);
     let mut spans_by_entry: Vec<(usize, usize, usize)> = Vec::new();
     for (pos, (idx, _)) in content.iter().enumerate() {
         match spans_by_entry.last_mut() {
@@ -61,10 +73,8 @@ fn render_quick(frame: &mut Frame, area: Rect, app: &mut App) {
             _ => spans_by_entry.push((*idx, pos, 1)),
         }
     }
-    let selected = app.tools.quick.selected;
     if app.tools.quick.last_selected != Some(selected) {
         if let Some((_, start, h)) = spans_by_entry.iter().find(|(idx, _, _)| *idx == selected) {
-            let view = body.height as usize;
             if *start < app.tools.quick.scroll {
                 app.tools.quick.scroll = *start;
             } else if start + h > app.tools.quick.scroll + view {
@@ -77,26 +87,30 @@ fn render_quick(frame: &mut Frame, area: Rect, app: &mut App) {
     let start = app.tools.quick.scroll;
     for (idx, entry_start, h) in spans_by_entry {
         let from = entry_start.max(start);
-        let to = (entry_start + h).min(start + body.height as usize);
+        let to = (entry_start + h).min(start + view);
         if from < to {
             app.hitmap.add(
                 Rect::new(
-                    body.x,
-                    body.y + (from - start) as u16,
-                    body.width,
+                    content_rect.x,
+                    content_rect.y + (from - start) as u16,
+                    content_rect.width,
                     (to - from) as u16,
                 ),
                 HitAction::QuickRow(idx),
             );
         }
     }
+    let total = content.len();
     let lines: Vec<Line> = content
         .into_iter()
         .skip(start)
-        .take(body.height as usize)
+        .take(view)
         .map(|(_, line)| line)
         .collect();
-    frame.render_widget(Paragraph::new(lines).style(theme::base()), body);
+    frame.render_widget(Paragraph::new(lines).style(theme::base()), content_rect);
+    if let Some(track) = track {
+        draw_scrollbar(frame, track, app.glyphs, start, total, view);
+    }
     render_action_bar(
         frame,
         chunks[1],
@@ -116,7 +130,8 @@ pub fn render_cleanup(frame: &mut Frame, area: Rect, app: &mut App) {
     } else {
         "Disk Cleanup"
     };
-    let block = frame_block(title, app);
+    let title = title_with_spinner(app, title, app.tools.cleanup.rx.is_some());
+    let block = frame_block(&title, app);
     let outer = padded_inner(&block, area);
     frame.render_widget(block, area);
     if outer.height == 0 || outer.width == 0 {
@@ -124,89 +139,117 @@ pub fn render_cleanup(frame: &mut Frame, area: Rect, app: &mut App) {
     }
     let chunks = Layout::vertical([Constraint::Min(0), Constraint::Length(1)]).split(outer);
     let inner = chunks[0];
-    app.hitmap.add_scroll(inner, ScrollArea::ToolsBody);
-    let width = inner.width as usize;
     let height = inner.height as usize;
     let Some(plan) = &app.tools.cleanup.plan else {
-        frame.render_widget(
-            Paragraph::new(Line::from(Span::styled(
-                "Scanning package caches, old logs, temp files, container garbage and old backups…",
-                theme::muted(),
-            )))
-            .style(theme::base()),
-            inner,
+        app.hitmap.add_scroll(inner, ScrollArea::ToolsBody);
+        app.scroll_max.insert(ScrollArea::ToolsBody, 0);
+        let line = loading_line(
+            app,
+            "Scanning package caches, old logs, temp files, container garbage and old backups",
+        );
+        frame.render_widget(Paragraph::new(line).style(theme::base()), inner);
+        render_action_bar(
+            frame,
+            chunks[1],
+            app,
+            &[
+                ("[a] All", "a"),
+                ("[n] None", "n"),
+                ("[Enter] Clean", "Enter"),
+                ("[r] Rescan", "r"),
+            ],
         );
         return;
     };
-    let mut header: Vec<Line> = Vec::new();
-    header.push(Line::from(vec![
-        Span::styled("Selected: ", theme::muted()),
-        Span::styled(
-            crate::cleanup::format_size(plan.total_bytes()),
-            theme::bold(),
-        ),
-        Span::styled(
-            format!(
-                "  ({} item(s); running containers, named volumes and the earliest backup are never touched)",
-                plan.candidates.iter().filter(|c| c.selected).count()
+    let build_header = |plan: &crate::cleanup::CleanupPlan| -> Vec<Line> {
+        let mut header: Vec<Line> = Vec::new();
+        header.push(Line::from(vec![
+            Span::styled("Selected: ", theme::muted()),
+            Span::styled(
+                crate::cleanup::format_size(plan.total_bytes()),
+                theme::bold(),
             ),
-            theme::muted(),
-        ),
-    ]));
-    if let Some(msg) = &app.tools.cleanup.message {
-        header.push(Line::from(Span::styled(msg.clone(), theme::ok())));
-    }
-    let header_rows = header.len();
-    let mut content: Vec<(Option<usize>, Line)> = Vec::new();
-    if plan.candidates.is_empty() {
-        content.push((
-            None,
-            Line::from(Span::styled(
-                "Nothing to clean — everything already tidy.",
+            Span::styled(
+                format!(
+                    "  ({} item(s); running containers, named volumes and the earliest backup are never touched)",
+                    plan.candidates.iter().filter(|c| c.selected).count()
+                ),
                 theme::muted(),
-            )),
-        ));
-    }
-    for (section, items) in crate::cleanup::grouped(plan) {
-        content.push((
-            None,
-            Line::from(Span::styled(
-                format!("{} {}", app.glyphs.tree_open(), section.label()),
-                theme::accent(),
-            )),
-        ));
-        for idx in items {
-            let cand = &plan.candidates[idx];
-            let mark = if cand.selected {
-                app.glyphs.box_checked()
-            } else {
-                app.glyphs.box_unchecked()
-            };
-            let size = crate::cleanup::format_size(cand.size_bytes);
-            let label = format!("{} {}", mark, cand.category.label());
-            let value = format!(
-                "{}  {}  {}  [{}]",
-                size,
-                cand.target,
-                cand.detail,
-                cand.recommendation.label()
-            );
-            let row = if idx == app.tools.cleanup.cursor {
-                crate::tui::widgets::value_lines_selected(&label, &value, width)
-            } else {
-                crate::tui::widgets::value_lines(&label, &value, width)
-            };
-            content.extend(row.into_iter().map(|line| (Some(idx), line)));
+            ),
+        ]));
+        if let Some(msg) = &app.tools.cleanup.message {
+            header.push(Line::from(Span::styled(msg.clone(), theme::ok())));
         }
-    }
-    for skip in &plan.skipped {
-        for part in crate::tui::widgets::wrap_text(&format!("skipped: {}", skip), width) {
-            content.push((None, Line::from(Span::styled(part, theme::dim()))));
-        }
-    }
+        header
+    };
+    let header = build_header(plan);
+    let header_rows = header.len();
+    let list_area = Rect::new(
+        inner.x,
+        inner.y + header_rows as u16,
+        inner.width,
+        inner.height.saturating_sub(header_rows as u16),
+    );
     let view_rows = height.saturating_sub(header_rows).max(1);
+    let build_content = |width: usize| -> Vec<(Option<usize>, Line)> {
+        let mut content: Vec<(Option<usize>, Line)> = Vec::new();
+        if plan.candidates.is_empty() {
+            content.push((
+                None,
+                Line::from(Span::styled(
+                    "Nothing to clean — everything already tidy.",
+                    theme::muted(),
+                )),
+            ));
+        }
+        for (section, items) in crate::cleanup::grouped(plan) {
+            content.push((
+                None,
+                Line::from(Span::styled(
+                    format!("{} {}", app.glyphs.tree_open(), section.label()),
+                    theme::accent(),
+                )),
+            ));
+            for idx in items {
+                let cand = &plan.candidates[idx];
+                let mark = if cand.selected {
+                    app.glyphs.box_checked()
+                } else {
+                    app.glyphs.box_unchecked()
+                };
+                let size = crate::cleanup::format_size(cand.size_bytes);
+                let label = format!("{} {}", mark, cand.category.label());
+                let value = format!(
+                    "{}  {}  {}  [{}]",
+                    size,
+                    cand.target,
+                    cand.detail,
+                    cand.recommendation.label()
+                );
+                let row = if idx == app.tools.cleanup.cursor {
+                    crate::tui::widgets::value_lines_selected(&label, &value, width)
+                } else {
+                    crate::tui::widgets::value_lines(&label, &value, width)
+                };
+                content.extend(row.into_iter().map(|line| (Some(idx), line)));
+            }
+        }
+        for skip in &plan.skipped {
+            for part in crate::tui::widgets::wrap_text(&format!("skipped: {}", skip), width) {
+                content.push((None, Line::from(Span::styled(part, theme::dim()))));
+            }
+        }
+        content
+    };
+    let mut content = build_content(inner.width as usize);
+    let (mut content_rect, mut track) = split_scrollbar(list_area, content.len(), view_rows);
+    if track.is_some() && content_rect.width > 0 {
+        content = build_content(content_rect.width as usize);
+        (content_rect, track) = split_scrollbar(list_area, content.len(), view_rows);
+    }
     let max_scroll = content.len().saturating_sub(view_rows);
     app.scroll_max.insert(ScrollArea::ToolsBody, max_scroll);
+    app.hitmap.add_scroll(content_rect, ScrollArea::ToolsBody);
     let mut spans_by_entry: Vec<(usize, usize, usize)> = Vec::new();
     for (pos, (idx, _)) in content.iter().enumerate() {
         let Some(idx) = idx else { continue };
@@ -236,26 +279,28 @@ pub fn render_cleanup(frame: &mut Frame, area: Rect, app: &mut App) {
         if from < to {
             app.hitmap.add(
                 Rect::new(
-                    inner.x,
-                    inner.y + header_rows as u16 + (from - start) as u16,
-                    inner.width,
+                    content_rect.x,
+                    content_rect.y + (from - start) as u16,
+                    content_rect.width,
                     (to - from) as u16,
                 ),
                 HitAction::CleanupRow(idx),
             );
         }
     }
-    let lines: Vec<Line> = header
+    let header_rect = Rect::new(inner.x, inner.y, inner.width, header_rows as u16);
+    frame.render_widget(Paragraph::new(header).style(theme::base()), header_rect);
+    let total = content.len();
+    let lines: Vec<Line> = content
         .into_iter()
-        .chain(
-            content
-                .into_iter()
-                .skip(start)
-                .take(view_rows)
-                .map(|(_, line)| line),
-        )
+        .skip(start)
+        .take(view_rows)
+        .map(|(_, line)| line)
         .collect();
-    frame.render_widget(Paragraph::new(lines).style(theme::base()), inner);
+    frame.render_widget(Paragraph::new(lines).style(theme::base()), content_rect);
+    if let Some(track) = track {
+        draw_scrollbar(frame, track, app.glyphs, start, total, view_rows);
+    }
     render_action_bar(
         frame,
         chunks[1],
@@ -270,90 +315,117 @@ pub fn render_cleanup(frame: &mut Frame, area: Rect, app: &mut App) {
 }
 
 pub fn render_vps(frame: &mut Frame, area: Rect, app: &mut App) {
-    let block = frame_block("Hardware & Kernel", app);
+    let title = title_with_spinner(app, "Hardware & Kernel", app.tools.vps.rx.is_some());
+    let block = frame_block(&title, app);
     let inner = padded_inner(&block, area);
     frame.render_widget(block, area);
-    app.hitmap.add_scroll(inner, ScrollArea::ToolsBody);
-    let width = inner.width.saturating_sub(1).max(1) as usize;
+    if inner.width == 0 || inner.height == 0 {
+        return;
+    }
     let height = inner.height as usize;
     let Some(info) = &app.tools.vps.info else {
         app.scroll_max.insert(ScrollArea::ToolsBody, 0);
-        frame.render_widget(
-            Paragraph::new(Line::from(Span::styled(
-                "Collecting hardware, virtualization, disk and kernel diagnostics…",
-                theme::muted(),
-            )))
-            .style(theme::base()),
-            inner,
+        app.hitmap.add_scroll(inner, ScrollArea::ToolsBody);
+        let line = loading_line(
+            app,
+            "Collecting hardware, virtualization, disk and kernel diagnostics",
         );
+        frame.render_widget(Paragraph::new(line).style(theme::base()), inner);
         return;
     };
-    let mut rows: Vec<(String, String)> = vec![
-        (
-            "Virtualization".into(),
-            format!(
-                "{}  (hypervisor flag: {}, AES: {})",
-                info.virt,
-                if info.virt_flags { "yes" } else { "no" },
-                if info.aes { "yes" } else { "no" }
+    let build_lines = |width: usize| -> Vec<Line> {
+        let mut rows: Vec<(String, String)> = vec![
+            (
+                "Virtualization".into(),
+                format!(
+                    "{}  (hypervisor flag: {}, AES: {})",
+                    info.virt,
+                    if info.virt_flags { "yes" } else { "no" },
+                    if info.aes { "yes" } else { "no" }
+                ),
             ),
-        ),
-        (
-            "Hardware".into(),
-            format!("{} / {} / {}", info.vendor, info.product, info.board),
-        ),
-        (
-            "CPU".into(),
-            format!(
-                "{}  ({} cores, {} threads)",
-                info.cpu_model, info.cores, info.threads
+            (
+                "Hardware".into(),
+                format!("{} / {} / {}", info.vendor, info.product, info.board),
             ),
-        ),
-        (
-            "Memory".into(),
-            format!(
-                "RAM {} MB   Swap {} MB",
-                info.mem_total_mb, info.swap_total_mb
+            (
+                "CPU".into(),
+                format!(
+                    "{}  ({} cores, {} threads)",
+                    info.cpu_model, info.cores, info.threads
+                ),
             ),
-        ),
-        ("Init system".into(), info.init.clone()),
-        ("Package manager".into(), info.pkg_mgr.clone()),
-        ("Timezone".into(), info.timezone.clone()),
-        ("Kernel cmdline".into(), info.kernel_cmdline.clone()),
-    ];
-    for disk in &info.disks {
-        rows.push((
-            format!("Disk {}", disk.name),
-            format!(
-                "{:.1} GiB  {}  rotational={}",
-                disk.size_gb, disk.model, disk.rotational
+            (
+                "Memory".into(),
+                format!(
+                    "RAM {} MB   Swap {} MB",
+                    info.mem_total_mb, info.swap_total_mb
+                ),
             ),
-        ));
-    }
-    if !info.flags.is_empty() {
-        rows.push(("CPU flags".into(), info.flags.join(" ")));
-    }
-    if info.temps.is_empty() {
-        rows.push(("Temperatures".into(), "none detected".into()));
-    } else {
-        for (name, temp) in &info.temps {
-            rows.push((format!("Temp {}", name), format!("{:.1} °C", temp)));
+            ("Init system".into(), info.init.clone()),
+            ("Package manager".into(), info.pkg_mgr.clone()),
+            ("Timezone".into(), info.timezone.clone()),
+            ("Kernel cmdline".into(), info.kernel_cmdline.clone()),
+        ];
+        for disk in &info.disks {
+            rows.push((
+                format!("Disk {}", disk.name),
+                format!(
+                    "{:.1} GiB  {}  rotational={}",
+                    disk.size_gb, disk.model, disk.rotational
+                ),
+            ));
         }
-    }
-    let mut lines: Vec<Line> = Vec::new();
-    for (label, value) in rows {
-        lines.extend(crate::tui::widgets::value_lines(&label, &value, width));
+        if !info.flags.is_empty() {
+            rows.push(("CPU flags".into(), info.flags.join(" ")));
+        }
+        let mut lines: Vec<Line> = Vec::new();
+        for (label, value) in rows {
+            lines.extend(crate::tui::widgets::value_lines(&label, &value, width));
+        }
+        if info.temps.is_empty() {
+            lines.extend(crate::tui::widgets::value_lines(
+                "Temperatures",
+                "none detected",
+                width,
+            ));
+        } else {
+            for (name, temp) in &info.temps {
+                let style = if *temp >= 80.0 {
+                    theme::err()
+                } else if *temp >= 65.0 {
+                    theme::warn()
+                } else {
+                    theme::ok()
+                };
+                let spans = vec![Span::styled(format!("{:.1} °C", temp), style)];
+                lines.extend(styled_value_lines(
+                    &format!("Temp {}", name),
+                    spans,
+                    width,
+                    false,
+                ));
+            }
+        }
+        lines
+    };
+    let mut lines = build_lines(inner.width as usize);
+    let (mut content_rect, mut track) = split_scrollbar(inner, lines.len(), height);
+    if track.is_some() && content_rect.width > 0 {
+        lines = build_lines(content_rect.width as usize);
+        (content_rect, track) = split_scrollbar(inner, lines.len(), height);
     }
     let max_scroll = lines.len().saturating_sub(height);
     app.scroll_max.insert(ScrollArea::ToolsBody, max_scroll);
+    app.hitmap.add_scroll(content_rect, ScrollArea::ToolsBody);
     let scroll = app.tools.vps.scroll.min(max_scroll);
     app.tools.vps.scroll = scroll;
-    frame.render_widget(
-        Paragraph::new(lines)
-            .style(theme::base())
-            .scroll((scroll.min(u16::MAX as usize) as u16, 0)),
-        inner,
-    );
+    let total = lines.len();
+    let visible: Vec<Line> = lines.into_iter().skip(scroll).take(height).collect();
+    frame.render_widget(Paragraph::new(visible).style(theme::base()), content_rect);
+    if let Some(track) = track {
+        draw_scrollbar(frame, track, app.glyphs, scroll, total, height);
+    }
 }
 
 pub fn render_audit(frame: &mut Frame, area: Rect, app: &mut App) {
@@ -374,8 +446,6 @@ pub fn render_audit(frame: &mut Frame, area: Rect, app: &mut App) {
     }
     let split = Layout::vertical([Constraint::Length(1), Constraint::Min(0)]).split(inner);
     let list_area = split[1];
-    app.hitmap.add_scroll(list_area, ScrollArea::ToolsBody);
-    let width = list_area.width.saturating_sub(1).max(1) as usize;
     let height = list_area.height as usize;
     let time_w = 19usize;
     let status_w = 8usize;
@@ -383,6 +453,63 @@ pub fn render_audit(frame: &mut Frame, area: Rect, app: &mut App) {
     let action_w = 12usize;
     let target_w = 12usize;
     let fixed = time_w + status_w + category_w + action_w + target_w + 5 * 2;
+    let selected = if records.is_empty() {
+        0
+    } else {
+        app.tools.audit.selected.min(records.len() - 1)
+    };
+    let build_content = |width: usize| -> Vec<(Option<usize>, Line)> {
+        let detail_w = width.saturating_sub(fixed).max(8);
+        let mut content: Vec<(Option<usize>, Line)> = Vec::new();
+        if records.is_empty() {
+            content.push((
+                None,
+                Line::from(Span::styled(
+                    "No audit records yet. Changes made by temper are appended here.",
+                    theme::muted(),
+                )),
+            ));
+        } else {
+            for (idx, rec) in records.iter().enumerate() {
+                let style = if idx == selected {
+                    theme::selected()
+                } else {
+                    theme::state_badge(&rec.status, false)
+                };
+                let time = truncate_width(&rec.timestamp, time_w);
+                let status = truncate_width(&rec.status, status_w);
+                let category = truncate_width(&rec.category, category_w);
+                let action = truncate_width(&rec.action, action_w);
+                let target = truncate_width(&rec.target, target_w);
+                let detail_parts = crate::tui::widgets::wrap_text(&rec.detail, detail_w);
+                let first = detail_parts.first().cloned().unwrap_or_default();
+                let mut first_line = format!(
+                    "{:<time_w$}  {:<status_w$}  {:<category_w$}  {:<action_w$}  {:<target_w$}  {}",
+                    time, status, category, action, target, first
+                );
+                if idx == selected {
+                    first_line = pad_to_width(&first_line, width);
+                }
+                content.push((Some(idx), Line::from(Span::styled(first_line, style))));
+                let indent = " ".repeat(fixed.min(width.saturating_sub(1)));
+                for part in detail_parts.iter().skip(1) {
+                    let mut cont = format!("{}{}", indent, part);
+                    if idx == selected {
+                        cont = pad_to_width(&cont, width);
+                    }
+                    content.push((Some(idx), Line::from(Span::styled(cont, style))));
+                }
+            }
+        }
+        content
+    };
+    let mut content = build_content(list_area.width as usize);
+    let (mut content_rect, mut track) = split_scrollbar(list_area, content.len(), height);
+    if track.is_some() && content_rect.width > 0 {
+        content = build_content(content_rect.width as usize);
+        (content_rect, track) = split_scrollbar(list_area, content.len(), height);
+    }
+    let width = content_rect.width as usize;
     let detail_w = width.saturating_sub(fixed).max(8);
     let columns: Vec<(&str, usize)> = vec![
         ("TIME", time_w),
@@ -392,58 +519,16 @@ pub fn render_audit(frame: &mut Frame, area: Rect, app: &mut App) {
         ("TARGET", target_w),
         ("DETAIL", detail_w),
     ];
+    let header_rect = Rect::new(split[0].x, split[0].y, content_rect.width, split[0].height);
     render_sortable_header(
         frame,
-        split[0],
+        header_rect,
         app,
         &columns,
         app.tools.audit.sort_col,
         app.tools.audit.sort_dir,
     );
-    let mut content: Vec<(Option<usize>, Line)> = Vec::new();
-    if records.is_empty() {
-        content.push((
-            None,
-            Line::from(Span::styled(
-                "No audit records yet. Changes made by temper are appended here.",
-                theme::muted(),
-            )),
-        ));
-    } else {
-        let selected = app.tools.audit.selected.min(records.len() - 1);
-        for (idx, rec) in records.iter().enumerate() {
-            let style = if idx == selected {
-                theme::selected()
-            } else if rec.status.eq_ignore_ascii_case("success") {
-                theme::base()
-            } else {
-                theme::err()
-            };
-            let time = truncate_width(&rec.timestamp, time_w);
-            let status = truncate_width(&rec.status, status_w);
-            let category = truncate_width(&rec.category, category_w);
-            let action = truncate_width(&rec.action, action_w);
-            let target = truncate_width(&rec.target, target_w);
-            let detail_parts = crate::tui::widgets::wrap_text(&rec.detail, detail_w);
-            let first = detail_parts.first().cloned().unwrap_or_default();
-            let mut first_line = format!(
-                "{:<time_w$}  {:<status_w$}  {:<category_w$}  {:<action_w$}  {:<target_w$}  {}",
-                time, status, category, action, target, first
-            );
-            if idx == selected {
-                first_line = pad_to_width(&first_line, width);
-            }
-            content.push((Some(idx), Line::from(Span::styled(first_line, style))));
-            let indent = " ".repeat(fixed.min(width.saturating_sub(1)));
-            for part in detail_parts.iter().skip(1) {
-                let mut cont = format!("{}{}", indent, part);
-                if idx == selected {
-                    cont = pad_to_width(&cont, width);
-                }
-                content.push((Some(idx), Line::from(Span::styled(cont, style))));
-            }
-        }
-    }
+    app.hitmap.add_scroll(content_rect, ScrollArea::ToolsBody);
     let view_rows = height;
     let max_scroll = content.len().saturating_sub(view_rows);
     app.scroll_max.insert(ScrollArea::ToolsBody, max_scroll);
@@ -482,22 +567,26 @@ pub fn render_audit(frame: &mut Frame, area: Rect, app: &mut App) {
         if from < to {
             app.hitmap.add(
                 Rect::new(
-                    list_area.x,
-                    list_area.y + (from - start) as u16,
-                    list_area.width,
+                    content_rect.x,
+                    content_rect.y + (from - start) as u16,
+                    content_rect.width,
                     (to - from) as u16,
                 ),
                 HitAction::AuditRow(idx),
             );
         }
     }
+    let total = content.len();
     let lines: Vec<Line> = content
         .into_iter()
         .skip(start)
         .take(view_rows)
         .map(|(_, l)| l)
         .collect();
-    frame.render_widget(Paragraph::new(lines).style(theme::base()), list_area);
+    frame.render_widget(Paragraph::new(lines).style(theme::base()), content_rect);
+    if let Some(track) = track {
+        draw_scrollbar(frame, track, app.glyphs, start, total, view_rows);
+    }
 }
 
 pub fn render(frame: &mut Frame, area: Rect, app: &mut App) {

@@ -4,7 +4,9 @@ use crate::triage::Level;
 use crate::tui::app::App;
 use crate::tui::hitmap::ScrollArea;
 use crate::tui::theme;
-use crate::tui::widgets::{padded_inner, value_lines};
+use crate::tui::widgets::{
+    draw_scrollbar, loading_line, padded_inner, split_scrollbar, title_with_spinner, value_lines,
+};
 use ratatui::layout::Rect;
 use ratatui::style::Style;
 use ratatui::text::{Line, Span};
@@ -19,28 +21,12 @@ fn level_style(level: Level) -> Style {
     }
 }
 
-pub fn render(frame: &mut Frame, area: Rect, app: &mut App) {
-    let block = Block::default()
-        .borders(Borders::ALL)
-        .border_style(app.content_border())
-        .style(theme::base())
-        .title(Span::styled(" Triage ", theme::accent()));
-    let inner = padded_inner(&block, area);
-    frame.render_widget(block, area);
-    if inner.height == 0 || inner.width == 0 {
-        return;
-    }
-    let width = inner.width as usize;
+fn build_lines(app: &App, width: usize) -> Vec<Line<'static>> {
     let Some(report) = &app.triage.report else {
-        frame.render_widget(
-            Paragraph::new(Line::from(Span::styled(
-                "Sampling CPU, inodes, OOM history and TCP sockets…",
-                theme::muted(),
-            )))
-            .style(theme::base()),
-            inner,
-        );
-        return;
+        return vec![loading_line(
+            app,
+            "Sampling CPU, inodes, OOM history and TCP sockets",
+        )];
     };
     let mut lines: Vec<Line> = Vec::new();
     let level = report.cpu_level.unwrap_or(Level::Ok);
@@ -134,15 +120,37 @@ pub fn render(frame: &mut Frame, area: Rect, app: &mut App) {
         format!("Sampled at {}", report.collected),
         theme::dim(),
     )));
+    lines
+}
 
-    let max_scroll = lines.len().saturating_sub(inner.height as usize);
+pub fn render(frame: &mut Frame, area: Rect, app: &mut App) {
+    let title = title_with_spinner(app, "Triage", app.triage.rx.is_some());
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_style(app.content_border())
+        .style(theme::base())
+        .title(Span::styled(format!(" {} ", title), theme::accent()));
+    let inner = padded_inner(&block, area);
+    frame.render_widget(block, area);
+    if inner.height == 0 || inner.width == 0 {
+        return;
+    }
+    let view = inner.height as usize;
+    let mut lines = build_lines(app, inner.width as usize);
+    let (mut content_rect, mut track) = split_scrollbar(inner, lines.len(), view);
+    if track.is_some() && content_rect.width > 0 {
+        lines = build_lines(app, content_rect.width as usize);
+        (content_rect, track) = split_scrollbar(inner, lines.len(), view);
+    }
+    let max_scroll = lines.len().saturating_sub(view);
     app.scroll_max.insert(ScrollArea::Triage, max_scroll);
-    app.hitmap.add_scroll(inner, ScrollArea::Triage);
+    app.hitmap.add_scroll(content_rect, ScrollArea::Triage);
     app.triage.scroll = app.triage.scroll.min(max_scroll);
-    frame.render_widget(
-        Paragraph::new(lines)
-            .style(theme::base())
-            .scroll((app.triage.scroll.min(u16::MAX as usize) as u16, 0)),
-        inner,
-    );
+    let scroll = app.triage.scroll;
+    let total = lines.len();
+    let visible: Vec<Line> = lines.into_iter().skip(scroll).take(view).collect();
+    frame.render_widget(Paragraph::new(visible).style(theme::base()), content_rect);
+    if let Some(track) = track {
+        draw_scrollbar(frame, track, app.glyphs, scroll, total, view);
+    }
 }

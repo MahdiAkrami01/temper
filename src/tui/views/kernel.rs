@@ -146,34 +146,44 @@ fn render_sysctl(frame: &mut Frame, area: Rect, app: &mut App) {
         frame.render_widget(Paragraph::new(filter_lines).style(theme::base()), chunks[0]);
     }
     let body = chunks[1];
-    let mut visual: Vec<(Option<usize>, Line)> = Vec::new();
-    if rows.is_empty() {
-        let line = if !app.kernel.sysctl_loaded && app.kernel.sysctl_rx.is_some() {
-            loading_line(app, "Reading kernel sysctl values")
-        } else if !app.kernel.filter.value().trim().is_empty() {
-            Line::from(Span::styled("No matching sysctl keys.", theme::muted()))
-        } else {
-            Line::from(Span::styled("No sysctl values loaded.", theme::muted()))
-        };
-        visual.push((None, line));
-    } else {
-        let selected = app.kernel.sysctl_selected.min(rows.len().saturating_sub(1));
-        for (idx, row) in rows.iter().enumerate() {
-            let value = row.display_value();
-            let lines = if idx == selected {
-                value_lines_selected(&row.key, &value, width)
+    let view_rows = body.height as usize;
+    let selected = app.kernel.sysctl_selected.min(rows.len().saturating_sub(1));
+    let build_visual = |width: usize| -> Vec<(Option<usize>, Line)> {
+        let mut visual: Vec<(Option<usize>, Line)> = Vec::new();
+        if rows.is_empty() {
+            let line = if !app.kernel.sysctl_loaded && app.kernel.sysctl_rx.is_some() {
+                loading_line(app, "Reading kernel sysctl values")
+            } else if !app.kernel.filter.value().trim().is_empty() {
+                Line::from(Span::styled("No matching sysctl keys.", theme::muted()))
             } else {
-                value_lines(&row.key, &value, width)
+                Line::from(Span::styled("No sysctl values loaded.", theme::muted()))
             };
-            visual.extend(lines.into_iter().map(|line| (Some(idx), line)));
+            visual.push((None, line));
+        } else {
+            for (idx, row) in rows.iter().enumerate() {
+                let value = row.display_value();
+                let lines = if idx == selected {
+                    value_lines_selected(&row.key, &value, width)
+                } else {
+                    value_lines(&row.key, &value, width)
+                };
+                visual.extend(lines.into_iter().map(|line| (Some(idx), line)));
+            }
         }
+        visual
+    };
+    let mut visual = build_visual(width);
+    let mut content_rect = body;
+    let mut track: Option<Rect> = None;
+    if visual.len() > view_rows && body.width > 2 {
+        let (cr, t) = split_scrollbar(body, visual.len(), view_rows);
+        content_rect = cr;
+        track = t;
+        visual = build_visual(content_rect.width as usize);
     }
     let spans = build_spans(&visual);
-    let view_rows = body.height as usize;
     let total = visual.len();
-    let (content_rect, track) = split_scrollbar(body, total, view_rows);
     let max_scroll = total.saturating_sub(view_rows);
-    let selected = app.kernel.sysctl_selected.min(rows.len().saturating_sub(1));
     if !rows.is_empty() && app.kernel.sysctl_last_selected != Some(selected) {
         app.kernel.sysctl_scroll = selection_offset(
             &spans,
@@ -248,44 +258,51 @@ fn render_modules(frame: &mut Frame, area: Rect, app: &mut App) {
         frame.render_widget(Paragraph::new(filter_lines).style(theme::base()), chunks[0]);
     }
     let body = chunks[1];
-    let mut visual: Vec<(Option<usize>, Line)> = Vec::new();
-    if rows.is_empty() {
-        let line = if !app.kernel.modules_loaded && app.kernel.modules_rx.is_some() {
-            loading_line(app, "Reading loaded kernel modules")
-        } else if !app.kernel.filter.value().trim().is_empty() {
-            Line::from(Span::styled("No matching modules.", theme::muted()))
-        } else {
-            Line::from(Span::styled("No loaded kernel modules.", theme::muted()))
-        };
-        visual.push((None, line));
-    } else {
-        let selected = app
-            .kernel
-            .modules_selected
-            .min(rows.len().saturating_sub(1));
-        for (idx, module) in rows.iter().enumerate() {
-            let value = format!(
-                "size {}  used_by {}",
-                format_size(module.size),
-                module.used_by
-            );
-            let lines = if idx == selected {
-                value_lines_selected(&module.name, &value, width)
-            } else {
-                value_lines(&module.name, &value, width)
-            };
-            visual.extend(lines.into_iter().map(|line| (Some(idx), line)));
-        }
-    }
-    let spans = build_spans(&visual);
     let view_rows = body.height as usize;
-    let total = visual.len();
-    let (content_rect, track) = split_scrollbar(body, total, view_rows);
-    let max_scroll = total.saturating_sub(view_rows);
     let selected = app
         .kernel
         .modules_selected
         .min(rows.len().saturating_sub(1));
+    let build_visual = |width: usize| -> Vec<(Option<usize>, Line)> {
+        let mut visual: Vec<(Option<usize>, Line)> = Vec::new();
+        if rows.is_empty() {
+            let line = if !app.kernel.modules_loaded && app.kernel.modules_rx.is_some() {
+                loading_line(app, "Reading loaded kernel modules")
+            } else if !app.kernel.filter.value().trim().is_empty() {
+                Line::from(Span::styled("No matching modules.", theme::muted()))
+            } else {
+                Line::from(Span::styled("No loaded kernel modules.", theme::muted()))
+            };
+            visual.push((None, line));
+        } else {
+            for (idx, module) in rows.iter().enumerate() {
+                let value = format!(
+                    "size {}  used_by {}",
+                    format_size(module.size),
+                    module.used_by
+                );
+                let lines = if idx == selected {
+                    value_lines_selected(&module.name, &value, width)
+                } else {
+                    value_lines(&module.name, &value, width)
+                };
+                visual.extend(lines.into_iter().map(|line| (Some(idx), line)));
+            }
+        }
+        visual
+    };
+    let mut visual = build_visual(width);
+    let mut content_rect = body;
+    let mut track: Option<Rect> = None;
+    if visual.len() > view_rows && body.width > 2 {
+        let (cr, t) = split_scrollbar(body, visual.len(), view_rows);
+        content_rect = cr;
+        track = t;
+        visual = build_visual(content_rect.width as usize);
+    }
+    let spans = build_spans(&visual);
+    let total = visual.len();
+    let max_scroll = total.saturating_sub(view_rows);
     if !rows.is_empty() && app.kernel.modules_last_selected != Some(selected) {
         app.kernel.modules_scroll = selection_offset(
             &spans,
@@ -393,10 +410,17 @@ fn render_limits(frame: &mut Frame, area: Rect, app: &mut App) {
     ])
     .split(inner);
     let body = chunks[0];
-    let lines = limits_lines(app, width);
     let view_rows = body.height as usize;
+    let mut lines = limits_lines(app, width);
+    let mut content_rect = body;
+    let mut track: Option<Rect> = None;
+    if lines.len() > view_rows && body.width > 2 {
+        let (cr, t) = split_scrollbar(body, lines.len(), view_rows);
+        content_rect = cr;
+        track = t;
+        lines = limits_lines(app, content_rect.width as usize);
+    }
     let total = lines.len();
-    let (content_rect, track) = split_scrollbar(body, total, view_rows);
     let max_scroll = total.saturating_sub(view_rows);
     app.kernel.limits_scroll = app.kernel.limits_scroll.min(max_scroll);
     let offset = app.kernel.limits_scroll;

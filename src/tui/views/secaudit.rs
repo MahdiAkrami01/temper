@@ -4,7 +4,9 @@ use crate::secaudit::AuditStatus;
 use crate::tui::app::App;
 use crate::tui::hitmap::{HitAction, ScrollArea};
 use crate::tui::theme;
-use crate::tui::widgets::{padded_inner, wrap_text};
+use crate::tui::widgets::{
+    draw_scrollbar, loading_line, padded_inner, split_scrollbar, title_with_spinner, wrap_text,
+};
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::Style;
 use ratatui::text::{Line, Span};
@@ -20,32 +22,36 @@ fn status_style(status: AuditStatus) -> Style {
 }
 
 pub fn render(frame: &mut Frame, area: Rect, app: &mut App) {
+    let loading = app.secaudit.rx.is_some();
+    let title = title_with_spinner(app, "Security Audit", loading);
     let block = Block::default()
         .borders(Borders::ALL)
         .border_style(app.content_border())
         .style(theme::base())
-        .title(Span::styled(" Security Audit ", theme::accent()));
+        .title(Span::styled(format!(" {} ", title), theme::accent()));
     let inner = padded_inner(&block, area);
     frame.render_widget(block, area);
     if inner.height == 0 || inner.width == 0 {
         return;
     }
-    let width = inner.width as usize;
     let chunks = Layout::vertical([
         Constraint::Length(2),
         Constraint::Min(0),
         Constraint::Length(1),
     ])
     .split(inner);
-    let Some(report) = &app.secaudit.report else {
-        frame.render_widget(
-            Paragraph::new(Line::from(Span::styled(
-                "Running the security audit…",
+    let Some(report) = app.secaudit.report.clone() else {
+        app.scroll_max.insert(ScrollArea::ToolsBody, 0);
+        app.hitmap.add_scroll(chunks[1], ScrollArea::ToolsBody);
+        let line = if loading {
+            loading_line(app, "Running the security audit")
+        } else {
+            Line::from(Span::styled(
+                "No security audit report yet. Press r to run it.",
                 theme::muted(),
-            )))
-            .style(theme::base()),
-            chunks[1],
-        );
+            ))
+        };
+        frame.render_widget(Paragraph::new(line).style(theme::base()), chunks[1]);
         return;
     };
 
@@ -78,44 +84,56 @@ pub fn render(frame: &mut Frame, area: Rect, app: &mut App) {
         .secaudit
         .selected
         .min(report.checks.len().saturating_sub(1));
-    let mut visual: Vec<(Option<usize>, Line)> = Vec::new();
-    for (idx, check) in report.checks.iter().enumerate() {
-        let title = format!(
-            "[{}] {}  {}  #{}",
-            check.status.label(),
-            check.category,
-            check.title,
-            check.id
-        );
-        let title_style = status_style(check.status);
-        if idx == selected {
-            visual.push((
-                Some(idx),
-                Line::from(Span::styled(title, theme::selected())),
-            ));
-        } else {
-            visual.push((Some(idx), Line::from(Span::styled(title, title_style))));
-        }
-        for part in wrap_text(&check.detail, width.saturating_sub(4)) {
-            visual.push((
-                Some(idx),
-                Line::from(Span::styled(format!("  {}", part), theme::muted())),
-            ));
-        }
-        if let Some(fix) = &check.fix {
-            for part in wrap_text(&format!("fix: {}", fix.label()), width.saturating_sub(4)) {
+    let build = |width: usize| -> Vec<(Option<usize>, Line)> {
+        let mut visual: Vec<(Option<usize>, Line)> = Vec::new();
+        for (idx, check) in report.checks.iter().enumerate() {
+            let title = format!(
+                "[{}] {}  {}  #{}",
+                check.status.label(),
+                check.category,
+                check.title,
+                check.id
+            );
+            let title_style = status_style(check.status);
+            if idx == selected {
                 visual.push((
                     Some(idx),
-                    Line::from(Span::styled(format!("  {}", part), theme::accent())),
+                    Line::from(Span::styled(title, theme::selected())),
+                ));
+            } else {
+                visual.push((Some(idx), Line::from(Span::styled(title, title_style))));
+            }
+            for part in wrap_text(&check.detail, width.saturating_sub(4).max(1)) {
+                visual.push((
+                    Some(idx),
+                    Line::from(Span::styled(format!("  {}", part), theme::muted())),
                 ));
             }
+            if let Some(fix) = &check.fix {
+                for part in wrap_text(
+                    &format!("fix: {}", fix.label()),
+                    width.saturating_sub(4).max(1),
+                ) {
+                    visual.push((
+                        Some(idx),
+                        Line::from(Span::styled(format!("  {}", part), theme::accent())),
+                    ));
+                }
+            }
+            visual.push((None, Line::from("")));
         }
-        visual.push((None, Line::from("")));
-    }
+        visual
+    };
     let view_rows = chunks[1].height as usize;
+    let mut visual = build(chunks[1].width as usize);
+    let (mut content_rect, mut track) = split_scrollbar(chunks[1], visual.len(), view_rows);
+    if track.is_some() && content_rect.width > 0 {
+        visual = build(content_rect.width as usize);
+        (content_rect, track) = split_scrollbar(chunks[1], visual.len(), view_rows);
+    }
     let max_scroll = visual.len().saturating_sub(view_rows);
     app.scroll_max.insert(ScrollArea::ToolsBody, max_scroll);
-    app.hitmap.add_scroll(chunks[1], ScrollArea::ToolsBody);
+    app.hitmap.add_scroll(content_rect, ScrollArea::ToolsBody);
     // Selection-driven viewport: wheel moves the selection via apply_scroll.
     let sel_start = visual
         .iter()
@@ -147,9 +165,9 @@ pub fn render(frame: &mut Frame, area: Rect, app: &mut App) {
             if from < to {
                 app.hitmap.add(
                     Rect::new(
-                        chunks[1].x,
-                        chunks[1].y + (from - start) as u16,
-                        chunks[1].width,
+                        content_rect.x,
+                        content_rect.y + (from - start) as u16,
+                        content_rect.width,
                         (to - from) as u16,
                     ),
                     HitAction::SecAuditRow(*idx),
@@ -157,13 +175,17 @@ pub fn render(frame: &mut Frame, area: Rect, app: &mut App) {
             }
         }
     }
+    let total = visual.len();
     let lines: Vec<Line> = visual
         .into_iter()
         .skip(start)
         .take(view_rows)
         .map(|(_, line)| line)
         .collect();
-    frame.render_widget(Paragraph::new(lines).style(theme::base()), chunks[1]);
+    frame.render_widget(Paragraph::new(lines).style(theme::base()), content_rect);
+    if let Some(track) = track {
+        draw_scrollbar(frame, track, app.glyphs, start, total, view_rows);
+    }
 
     let actions = [("[f] Fix selected", "f"), ("[r] Rescan", "r")];
     let mut spans = Vec::new();

@@ -12,6 +12,9 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Paragraph};
 use ratatui::Frame;
 
+type RenderedServiceRows = Vec<(usize, Vec<Line<'static>>)>;
+type ServiceColumns = Vec<(&'static str, usize)>;
+
 fn selection_offset(heights: &[usize], selected: usize, scroll: usize, view_rows: usize) -> usize {
     let total: usize = heights.iter().sum();
     let max_scroll = total.saturating_sub(view_rows);
@@ -104,53 +107,59 @@ pub fn render(frame: &mut Frame, area: Rect, app: &mut App) {
     let active_w = 11usize;
     let sub_w = 9usize;
     let enabled_w = 9usize;
-    let unit_w = width
-        .saturating_sub(active_w + sub_w + enabled_w + 6)
-        .max(8);
-    let columns: Vec<(&str, usize)> = vec![
-        ("UNIT", unit_w),
-        ("ACTIVE", active_w),
-        ("SUB", sub_w),
-        ("ENABLED", enabled_w),
-    ];
     let selected = app.services.selected.min(rows.len() - 1);
-    let rendered: Vec<(usize, Vec<Line>)> = rows
-        .iter()
-        .enumerate()
-        .map(|(idx, row)| {
-            let style = if idx == selected {
-                theme::selected()
-            } else if row.is_active() {
-                theme::health_state()
-            } else if row.enabled == "enabled" {
-                theme::base()
-            } else {
-                theme::state_badge(&row.active, true)
-            };
-            let lines = wrap_text(&row.unit, unit_w)
-                .into_iter()
-                .enumerate()
-                .map(|(i, part)| {
-                    let text = if i == 0 {
-                        format!(
-                            "{:<unit_w$}  {:<active_w$}  {:<sub_w$}  {:<enabled_w$}",
-                            part, row.active, row.sub, row.enabled
-                        )
-                    } else {
-                        format!("  {}", part)
-                    };
-                    let text = if idx == selected {
-                        pad_to_width(&text, width)
-                    } else {
-                        text
-                    };
-                    Line::from(Span::styled(text, style))
-                })
-                .collect();
-            (idx, lines)
-        })
-        .collect();
-    let heights: Vec<usize> = rendered.iter().map(|(_, ls)| ls.len()).collect();
+    let build = |list_width: usize| -> (RenderedServiceRows, ServiceColumns) {
+        let unit_w = list_width
+            .saturating_sub(active_w + sub_w + enabled_w + 6)
+            .max(8);
+        let columns: Vec<(&'static str, usize)> = vec![
+            ("UNIT", unit_w),
+            ("ACTIVE", active_w),
+            ("SUB", sub_w),
+            ("ENABLED", enabled_w),
+        ];
+        let rendered: Vec<(usize, Vec<Line>)> = rows
+            .iter()
+            .enumerate()
+            .map(|(idx, row)| {
+                let style = if idx == selected {
+                    theme::selected()
+                } else if row.active == "failed" || row.sub == "failed" {
+                    theme::err()
+                } else if row.is_masked() {
+                    theme::warn()
+                } else if row.is_active() {
+                    theme::health_state()
+                } else if row.enabled == "enabled" {
+                    theme::base()
+                } else {
+                    theme::state_badge(&row.active, true)
+                };
+                let lines = wrap_text(&row.unit, unit_w)
+                    .into_iter()
+                    .enumerate()
+                    .map(|(i, part)| {
+                        let text = if i == 0 {
+                            format!(
+                                "{:<unit_w$}  {:<active_w$}  {:<sub_w$}  {:<enabled_w$}",
+                                part, row.active, row.sub, row.enabled
+                            )
+                        } else {
+                            format!("  {}", part)
+                        };
+                        let text = if idx == selected {
+                            pad_to_width(&text, list_width)
+                        } else {
+                            text
+                        };
+                        Line::from(Span::styled(text, style))
+                    })
+                    .collect();
+                (idx, lines)
+            })
+            .collect();
+        (rendered, columns)
+    };
     let top_h = (top.len() as u16).min(body.height);
     let split = Layout::vertical([
         Constraint::Length(top_h),
@@ -160,15 +169,30 @@ pub fn render(frame: &mut Frame, area: Rect, app: &mut App) {
     .split(body);
     let header_area = split[1];
     let list_area = split[2];
+    let view_rows = list_area.height as usize;
+    let (mut rendered, mut columns) = build(list_area.width as usize);
+    let initial_total: usize = rendered.iter().map(|(_, ls)| ls.len()).sum();
+    let (mut content_rect, mut track) = split_scrollbar(list_area, initial_total, view_rows);
+    if track.is_some() && content_rect.width > 0 {
+        (rendered, columns) = build(content_rect.width as usize);
+        let rebuilt_total: usize = rendered.iter().map(|(_, ls)| ls.len()).sum();
+        (content_rect, track) = split_scrollbar(list_area, rebuilt_total, view_rows);
+    }
+    let heights: Vec<usize> = rendered.iter().map(|(_, ls)| ls.len()).collect();
+    let header_rect = Rect::new(
+        header_area.x,
+        header_area.y,
+        content_rect.width,
+        header_area.height,
+    );
     render_sortable_header(
         frame,
-        header_area,
+        header_rect,
         app,
         &columns,
         app.services.sort_col,
         app.services.sort_dir,
     );
-    let view_rows = list_area.height as usize;
     if app.services.last_selected != Some(selected) && view_rows > 0 {
         app.services.scroll = selection_offset(&heights, selected, app.services.scroll, view_rows);
         app.services.last_selected = Some(selected);
@@ -176,7 +200,6 @@ pub fn render(frame: &mut Frame, area: Rect, app: &mut App) {
     let total: usize = heights.iter().sum();
     let max_scroll = total.saturating_sub(view_rows);
     app.services.scroll = app.services.scroll.min(max_scroll);
-    let (content_rect, track) = split_scrollbar(list_area, total, view_rows);
     app.scroll_max.insert(ScrollArea::Services, max_scroll);
     app.hitmap.add_scroll(content_rect, ScrollArea::Services);
     let start = app.services.scroll;

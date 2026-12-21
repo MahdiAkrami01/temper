@@ -4,8 +4,9 @@ use crate::health::Status;
 use crate::tui::app::App;
 use crate::tui::hitmap::ScrollArea;
 use crate::tui::theme;
-use crate::tui::widgets::padded_inner;
-use crate::tui::widgets::wrap_text;
+use crate::tui::widgets::{
+    draw_scrollbar, loading_line, padded_inner, split_scrollbar, title_with_spinner, wrap_text,
+};
 use ratatui::layout::Rect;
 use ratatui::style::Style;
 use ratatui::text::{Line, Span};
@@ -18,15 +19,7 @@ fn push_wrapped(lines: &mut Vec<Line<'static>>, text: &str, style: Style, width:
     }
 }
 
-pub fn render(frame: &mut Frame, area: Rect, app: &mut App) {
-    let block = Block::default()
-        .borders(Borders::ALL)
-        .border_style(app.content_border())
-        .style(theme::base())
-        .title(Span::styled(" Health ", theme::accent()));
-    let inner = padded_inner(&block, area);
-    frame.render_widget(block, area);
-    let width = inner.width.saturating_sub(1).max(1) as usize;
+fn build_lines(app: &App, width: usize) -> Vec<Line<'static>> {
     let mut lines: Vec<Line<'static>> = Vec::new();
 
     if !app.health.reminder.is_empty() {
@@ -52,12 +45,16 @@ pub fn render(frame: &mut Frame, area: Rect, app: &mut App) {
     }
 
     if app.health.report.is_none() {
-        push_wrapped(
-            &mut lines,
-            "Collecting health report in the background…",
-            theme::muted(),
-            width,
-        );
+        if app.health_rx.is_some() {
+            lines.push(loading_line(app, "Collecting health report"));
+        } else {
+            push_wrapped(
+                &mut lines,
+                "No health report available.",
+                theme::muted(),
+                width,
+            );
+        }
     }
     if let Some(report) = &app.health.report {
         push_wrapped(&mut lines, "System information", theme::accent(), width);
@@ -93,16 +90,40 @@ pub fn render(frame: &mut Frame, area: Rect, app: &mut App) {
             push_wrapped(&mut lines, &text, style, width);
         }
     }
+    lines
+}
+
+pub fn render(frame: &mut Frame, area: Rect, app: &mut App) {
+    let title = title_with_spinner(app, "Health", app.health_rx.is_some());
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_style(app.content_border())
+        .style(theme::base())
+        .title(Span::styled(format!(" {} ", title), theme::accent()));
+    let inner = padded_inner(&block, area);
+    frame.render_widget(block, area);
+    if inner.height == 0 || inner.width == 0 {
+        return;
+    }
 
     let inner_h = inner.height as usize;
+    let mut lines = build_lines(app, inner.width as usize);
+    let (mut content_rect, mut track) = split_scrollbar(inner, lines.len(), inner_h);
+    if track.is_some() && content_rect.width > 0 {
+        lines = build_lines(app, content_rect.width as usize);
+        (content_rect, track) = split_scrollbar(inner, lines.len(), inner_h);
+    }
     let max_scroll = lines.len().saturating_sub(inner_h);
     app.scroll_max.insert(ScrollArea::Health, max_scroll);
-    app.hitmap.add_scroll(inner, ScrollArea::Health);
+    app.hitmap.add_scroll(content_rect, ScrollArea::Health);
     if app.health.scroll > max_scroll {
         app.health.scroll = max_scroll;
     }
-    let paragraph = Paragraph::new(lines)
-        .style(theme::base())
-        .scroll((app.health.scroll.min(u16::MAX as usize) as u16, 0));
-    frame.render_widget(paragraph, inner);
+    let scroll = app.health.scroll;
+    let total = lines.len();
+    let visible: Vec<Line> = lines.into_iter().skip(scroll).take(inner_h).collect();
+    frame.render_widget(Paragraph::new(visible).style(theme::base()), content_rect);
+    if let Some(track) = track {
+        draw_scrollbar(frame, track, app.glyphs, scroll, total, inner_h);
+    }
 }

@@ -4,7 +4,9 @@ use crate::sys::LogLevel;
 use crate::tui::app::{App, RunStatus};
 use crate::tui::hitmap::ScrollArea;
 use crate::tui::theme;
-use crate::tui::widgets::padded_inner;
+use crate::tui::widgets::{
+    display_width, draw_scrollbar, padded_inner, split_scrollbar, title_with_spinner,
+};
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Gauge, Paragraph};
@@ -14,15 +16,17 @@ fn truncate(text: &str, max: usize) -> String {
     if max == 0 {
         return String::new();
     }
-    if text.chars().count() <= max {
-        text.to_string()
-    } else if max == 1 {
-        "…".to_string()
-    } else {
-        let mut out: String = text.chars().take(max - 1).collect();
-        out.push('…');
-        out
+    let mut out = String::new();
+    let mut used = 0usize;
+    for ch in text.chars() {
+        let w = display_width(&ch.to_string());
+        if used + w > max {
+            break;
+        }
+        out.push(ch);
+        used += w;
     }
+    out
 }
 
 fn log_style(level: LogLevel) -> ratatui::style::Style {
@@ -37,6 +41,21 @@ fn log_style(level: LogLevel) -> ratatui::style::Style {
 }
 
 pub fn render(frame: &mut Frame, area: Rect, app: &mut App) {
+    let running = app
+        .runner
+        .as_ref()
+        .map(|r| {
+            r.modules
+                .iter()
+                .any(|m| matches!(m.status, RunStatus::Pending | RunStatus::Running))
+        })
+        .unwrap_or(false);
+    let base_title = app
+        .runner
+        .as_ref()
+        .map(|r| r.title.clone())
+        .unwrap_or_default();
+    let gauge_title = title_with_spinner(app, &base_title, running);
     let Some(r) = app.runner.as_mut() else {
         return;
     };
@@ -52,8 +71,8 @@ pub fn render(frame: &mut Frame, area: Rect, app: &mut App) {
         .iter()
         .filter(|m| matches!(m.status, RunStatus::Ok | RunStatus::Fail))
         .count();
-    let total = r.total.max(1);
-    let pct = ((completed * 100) / total).min(100) as u16;
+    let total_modules = r.total.max(1);
+    let pct = ((completed * 100) / total_modules).min(100) as u16;
     let elapsed = r.started.elapsed().as_secs_f32();
     let current = if completed >= r.modules.len() {
         "finished".to_string()
@@ -77,7 +96,7 @@ pub fn render(frame: &mut Frame, area: Rect, app: &mut App) {
         .borders(Borders::ALL)
         .border_style(theme::border_focus())
         .style(theme::base())
-        .title(Span::styled(format!(" {} ", r.title), theme::accent()));
+        .title(Span::styled(format!(" {} ", gauge_title), theme::accent()));
     let gauge_inner = padded_inner(&gauge_block, chunks[0]);
     frame.render_widget(gauge_block, chunks[0]);
     let gauge = Gauge::default()
@@ -143,36 +162,48 @@ pub fn render(frame: &mut Frame, area: Rect, app: &mut App) {
     if view_h == 0 {
         return;
     }
-    let mut visual: Vec<Line> = Vec::new();
-    if r.logs.is_empty() {
-        visual.push(Line::from(Span::styled(
-            "Waiting for module output...",
-            theme::muted(),
-        )));
-    } else {
-        for (level, text) in &r.logs {
-            let prefix = match level {
-                LogLevel::Debug => "  · ",
-                LogLevel::Section => "── ",
-                _ => "  ",
-            };
-            let style = log_style(*level);
-            for part in crate::tui::widgets::wrap_text(
-                &format!("{}{}", prefix, text),
-                log_inner.width as usize,
-            ) {
-                visual.push(Line::from(Span::styled(part, style)));
+    let build = |width: usize| -> Vec<Line<'static>> {
+        let mut visual: Vec<Line> = Vec::new();
+        if r.logs.is_empty() {
+            visual.push(Line::from(Span::styled(
+                "Waiting for module output...",
+                theme::muted(),
+            )));
+        } else {
+            for (level, text) in &r.logs {
+                let prefix = match level {
+                    LogLevel::Debug => "  · ",
+                    LogLevel::Section => "── ",
+                    _ => "  ",
+                };
+                let style = log_style(*level);
+                for part in
+                    crate::tui::widgets::wrap_text(&format!("{}{}", prefix, text), width.max(1))
+                {
+                    visual.push(Line::from(Span::styled(part, style)));
+                }
             }
         }
+        visual
+    };
+    let mut visual = build(log_inner.width as usize);
+    let (mut content_rect, mut track) = split_scrollbar(log_inner, visual.len(), view_h);
+    if track.is_some() && content_rect.width > 0 {
+        visual = build(content_rect.width as usize);
+        (content_rect, track) = split_scrollbar(log_inner, visual.len(), view_h);
     }
     let max_start = visual.len().saturating_sub(view_h);
     app.scroll_max.insert(ScrollArea::Runner, max_start);
-    app.hitmap.add_scroll(log_inner, ScrollArea::Runner);
+    app.hitmap.add_scroll(content_rect, ScrollArea::Runner);
     let start = if r.auto_scroll {
         max_start
     } else {
         r.log_scroll.min(max_start)
     };
+    let total = visual.len();
     let lines: Vec<Line> = visual.into_iter().skip(start).take(view_h).collect();
-    frame.render_widget(Paragraph::new(lines).style(theme::base()), log_inner);
+    frame.render_widget(Paragraph::new(lines).style(theme::base()), content_rect);
+    if let Some(track) = track {
+        draw_scrollbar(frame, track, app.glyphs, start, total, view_h);
+    }
 }

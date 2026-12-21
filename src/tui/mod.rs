@@ -2542,4 +2542,314 @@ mod tests {
         let max_y = cells.iter().map(|(_, y)| *y).max().unwrap();
         assert_eq!(cells.len(), max_y - min_y + 1, "{:?}", cells);
     }
+
+    fn frame_cells(app: &mut App, width: u16, height: u16) -> (ratatui::buffer::Buffer, String) {
+        let backend = ratatui::backend::TestBackend::new(width, height);
+        let mut terminal = ratatui::Terminal::new(backend).unwrap();
+        terminal.draw(|f| draw(f, app)).unwrap();
+        let buffer = terminal.backend().buffer().clone();
+        let text: String = buffer.content().iter().map(|c| c.symbol()).collect();
+        (buffer, text)
+    }
+
+    fn fg_at(buffer: &ratatui::buffer::Buffer, text: &str, needle: &str) -> ratatui::style::Color {
+        let byte = text
+            .find(needle)
+            .unwrap_or_else(|| panic!("{needle} not rendered"));
+        let idx = text[..byte].chars().count();
+        buffer.content()[idx].fg
+    }
+
+    fn fg_after(
+        buffer: &ratatui::buffer::Buffer,
+        text: &str,
+        anchor: &str,
+        needle: &str,
+    ) -> ratatui::style::Color {
+        let anchor_byte = text
+            .find(anchor)
+            .unwrap_or_else(|| panic!("{anchor} not rendered"));
+        let byte = anchor_byte
+            + text[anchor_byte..]
+                .find(needle)
+                .unwrap_or_else(|| panic!("{needle} not rendered after {anchor}"));
+        let idx = text[..byte].chars().count();
+        buffer.content()[idx].fg
+    }
+
+    #[test]
+    fn header_dry_run_badge_is_separated_from_the_version() {
+        let mut app = test_app();
+        let (buffer, text) = frame_cells(&mut app, 120, 30);
+        let badge = text.find("[DRY-RUN]").expect("dry-run badge");
+        let badge_idx = text[..badge].chars().count();
+        let sep = &buffer.content()[badge_idx - 1];
+        assert_eq!(sep.symbol(), " ");
+        assert_eq!(sep.fg, crate::tui::theme::TEXT);
+        assert_ne!(sep.fg, crate::tui::theme::WARN);
+        let before = text[..badge].trim_end();
+        assert!(
+            before.ends_with(&format!("v{}", env!("CARGO_PKG_VERSION"))),
+            "{before}"
+        );
+    }
+
+    #[test]
+    fn services_failed_enabled_row_is_red_and_full_table_keeps_enabled_column() {
+        let mut app = test_app();
+        app.switch_section(app::Section::Services);
+        app.services.rx = None;
+        app.services.action_rx = None;
+        app.services.filter.clear();
+        app.services.filter_editing = false;
+        app.services.state_filter = crate::services::ServiceStateFilter::All;
+        app.services.sort_col = 0;
+        app.services.sort_dir = crate::tui::hitmap::SortDir::Asc;
+        app.services.rows = (0..40)
+            .map(|i| crate::services::ServiceRow {
+                unit: format!("unit{i:02}.service"),
+                load: "loaded".into(),
+                active: if i == 1 { "failed" } else { "active" }.into(),
+                sub: if i == 1 { "failed" } else { "running" }.into(),
+                description: "test unit".into(),
+                enabled: "enabled".into(),
+            })
+            .collect();
+        app.services.selected = 0;
+        app.services.last_selected = None;
+        app.services.scroll = 0;
+
+        let (buffer, text) = frame_cells(&mut app, 110, 30);
+        assert_eq!(
+            fg_at(&buffer, &text, "unit01.service"),
+            crate::tui::theme::ERR,
+            "failed row must be red even when enabled"
+        );
+        let rows = frame_lines(&mut app, 110, 30);
+        let healthy = rows
+            .iter()
+            .find(|r| r.contains("unit00.service"))
+            .unwrap_or_else(|| panic!("no healthy row in {rows:?}"));
+        assert!(
+            healthy.contains("enabled"),
+            "enabled column clipped: {healthy}"
+        );
+
+        let cells = scrollbar_track_cells(
+            &buffer,
+            110,
+            app.glyphs.utf8,
+            crate::tui::theme::ACCENT_DIM,
+            crate::tui::theme::BG,
+        );
+        let track_x = cells
+            .iter()
+            .map(|(x, _)| *x)
+            .max()
+            .expect("scrollbar track");
+        assert!(track_x > 80, "unexpected track column {track_x}");
+        let cells: Vec<(usize, usize)> = cells.into_iter().filter(|(x, _)| *x == track_x).collect();
+        assert!(cells.len() >= 8, "scrollbar missing: {cells:?}");
+        let min_y = cells.iter().map(|(_, y)| *y).min().unwrap();
+        let max_y = cells.iter().map(|(_, y)| *y).max().unwrap();
+        assert_eq!(
+            cells.len(),
+            max_y - min_y + 1,
+            "track overwritten: {cells:?}"
+        );
+    }
+
+    #[test]
+    fn security_views_render_five_tier_colors() {
+        let mut app = test_app();
+
+        // Users: locked warn, NOPASSWD warn, linger enabled green, sessions green.
+        app.switch_section(app::Section::Users);
+        app.users.accounts = vec![crate::users::UserAccount {
+            name: "deploy".into(),
+            uid: 1000,
+            gid: 1000,
+            gecos: "Deploy".into(),
+            home: "/home/deploy".into(),
+            shell: "/bin/bash".into(),
+            groups: vec!["sudo".into()],
+            locked: true,
+            sudo: crate::users::SudoPolicy::Nopasswd,
+            keys: Vec::new(),
+            is_root: false,
+            is_current: false,
+            linger: true,
+            sessions: vec!["pts/0".into()],
+        }];
+        app.users.selected = 0;
+        let (buffer, text) = frame_cells(&mut app, 120, 34);
+        assert_eq!(
+            fg_after(&buffer, &text, "Locked", "yes"),
+            crate::tui::theme::WARN,
+            "{text}"
+        );
+        assert_eq!(
+            fg_at(&buffer, &text, "NOPASSWD sudo"),
+            crate::tui::theme::WARN
+        );
+        assert_eq!(fg_at(&buffer, &text, "enabled"), crate::tui::theme::OK);
+        assert_eq!(fg_at(&buffer, &text, "pts/0"), crate::tui::theme::OK);
+        app.users.accounts[0].sudo = crate::users::SudoPolicy::Password;
+        let (buffer, text) = frame_cells(&mut app, 120, 34);
+        assert_eq!(
+            fg_at(&buffer, &text, "Password sudo"),
+            crate::tui::theme::ACCENT
+        );
+
+        // Fail2ban: active green, banned IPs red.
+        app.switch_section(app::Section::Fail2ban);
+        app.fail2ban.snapshot = Some(crate::fail2ban::Fail2banSnapshot {
+            installed: true,
+            active: true,
+            jails: vec![crate::fail2ban::JailStatus {
+                name: "sshd".into(),
+                currently_failed: 2,
+                total_failed: 5,
+                currently_banned: 2,
+                total_banned: 9,
+                banned_ips: vec!["10.0.0.1".into(), "10.0.0.2".into()],
+            }],
+        });
+        app.fail2ban.selected = 0;
+        app.fail2ban.ip_selected = 0;
+        app.fail2ban.last_ip_selected = None;
+        let (buffer, text) = frame_cells(&mut app, 120, 30);
+        assert_eq!(
+            fg_after(&buffer, &text, "fail2ban: ", "active"),
+            crate::tui::theme::OK
+        );
+        assert_eq!(fg_at(&buffer, &text, "10.0.0.2"), crate::tui::theme::ERR);
+
+        // VPN: online handshake green, IPv4 endpoint magenta.
+        app.switch_section(app::Section::Vpn);
+        app.vpn.snapshot = Some(crate::vpn::VpnSnapshot {
+            wg: vec![crate::vpn::WgInterface {
+                name: "wg0".into(),
+                listen_port: 51820,
+                peers: vec![crate::vpn::WgPeer {
+                    public_key: "peer-public".into(),
+                    endpoint: "1.2.3.4:51820".into(),
+                    allowed_ips: "10.0.0.2/32".into(),
+                    latest_handshake: 1,
+                    rx_bytes: 1024,
+                    tx_bytes: 2048,
+                    persistent_keepalive: "25".into(),
+                    handshake: crate::vpn::Handshake::Online,
+                    age: "12s ago".into(),
+                }],
+            }],
+            tunnels: Vec::new(),
+            services: Vec::new(),
+            collected: "now".into(),
+        });
+        let (buffer, text) = frame_cells(&mut app, 120, 30);
+        assert_eq!(fg_at(&buffer, &text, "ONLINE"), crate::tui::theme::OK);
+        assert_eq!(
+            fg_at(&buffer, &text, "1.2.3.4:51820"),
+            crate::tui::theme::ipv4().fg.unwrap()
+        );
+
+        // Certs: a critical certificate is red (the first entry is the
+        // selected one, so it stays inverted and the critical is second).
+        app.switch_section(app::Section::Certs);
+        let cert = |cn: &str, days: i64, urgency: crate::ssl::Urgency| crate::ssl::CertInfo {
+            subject_cn: cn.into(),
+            issuer_cn: "Demo CA".into(),
+            sans: vec![cn.into()],
+            not_before: None,
+            not_after: None,
+            days_left: days,
+            urgency,
+            source: format!("/etc/ssl/{cn}.pem"),
+            verified: Some(true),
+        };
+        app.ssl_view.certs = vec![
+            cert("ok.example.com", 90, crate::ssl::Urgency::Ok),
+            cert("demo.example.com", 5, crate::ssl::Urgency::Critical),
+        ];
+        let (buffer, text) = frame_cells(&mut app, 120, 30);
+        assert_eq!(fg_at(&buffer, &text, "[CRITICAL]"), crate::tui::theme::ERR);
+
+        // Security Audit: PASS green, WARN amber, FAIL red.
+        app.switch_section(app::Section::Audit);
+        let check = |id: &str, status: crate::secaudit::AuditStatus| crate::secaudit::AuditCheck {
+            id: id.into(),
+            category: "SSH".into(),
+            title: format!("check {id}"),
+            status,
+            weight: 10,
+            detail: "detail".into(),
+            fix: None,
+        };
+        app.secaudit.report = Some(crate::secaudit::SecurityAuditReport {
+            score: 84,
+            max_score: 100,
+            checks: vec![
+                check("pass", crate::secaudit::AuditStatus::Pass),
+                check("warn", crate::secaudit::AuditStatus::Warn),
+                check("fail", crate::secaudit::AuditStatus::Fail),
+            ],
+        });
+        app.secaudit.selected = 1;
+        let (buffer, text) = frame_cells(&mut app, 120, 30);
+        assert_eq!(fg_at(&buffer, &text, "[PASS]"), crate::tui::theme::OK);
+        assert_eq!(fg_at(&buffer, &text, "[FAIL]"), crate::tui::theme::ERR);
+        app.secaudit.selected = 2;
+        let (buffer, text) = frame_cells(&mut app, 120, 30);
+        assert_eq!(fg_at(&buffer, &text, "[WARN]"), crate::tui::theme::WARN);
+
+        // Proxy: a benign OFF is muted, never red.
+        app.switch_section(app::Section::Proxy);
+        app.settings.proxy_enabled = "false".into();
+        let (buffer, text) = frame_cells(&mut app, 120, 30);
+        let off = fg_after(&buffer, &text, "Status", "OFF");
+        assert_eq!(off, crate::tui::theme::MUTED);
+        assert_ne!(off, crate::tui::theme::ERR);
+    }
+
+    #[test]
+    fn async_views_show_spinners_while_their_jobs_run() {
+        let mut app = test_app();
+        app.tick = 0;
+        let spinner = app.glyphs.spinner(app.tick).to_string();
+
+        let has_spinner = |app: &mut App, needle: &str| {
+            let rows = frame_lines(app, 120, 30);
+            assert!(
+                rows.iter()
+                    .any(|r| r.contains(needle) && r.contains(&spinner)),
+                "{needle} title lacks spinner {spinner}: {rows:?}"
+            );
+        };
+
+        app.switch_section(app::Section::Users);
+        let (_tx, rx) = std::sync::mpsc::channel();
+        app.users.rx = Some(rx);
+        has_spinner(&mut app, "Accounts");
+
+        app.switch_section(app::Section::Fail2ban);
+        let (_tx, rx) = std::sync::mpsc::channel();
+        app.fail2ban.rx = Some(rx);
+        has_spinner(&mut app, "Jails");
+
+        app.switch_section(app::Section::Vpn);
+        let (_tx, rx) = std::sync::mpsc::channel();
+        app.vpn.rx = Some(rx);
+        has_spinner(&mut app, "VPN / WireGuard");
+
+        app.switch_section(app::Section::Certs);
+        let (_tx, rx) = std::sync::mpsc::channel();
+        app.ssl_view.rx = Some(rx);
+        has_spinner(&mut app, "SSL / TLS Radar");
+
+        app.switch_section(app::Section::Audit);
+        let (_tx, rx) = std::sync::mpsc::channel();
+        app.secaudit.rx = Some(rx);
+        has_spinner(&mut app, "Security Audit");
+    }
 }

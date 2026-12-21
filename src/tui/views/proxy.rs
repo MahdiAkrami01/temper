@@ -4,7 +4,9 @@ use crate::config::is_truthy;
 use crate::tui::app::{App, PROXY_TARGET_KEYS};
 use crate::tui::hitmap::{HitAction, ScrollArea};
 use crate::tui::theme;
-use crate::tui::widgets::{padded_inner, value_lines};
+use crate::tui::widgets::{
+    draw_scrollbar, padded_inner, split_scrollbar, styled_value_lines, wrap_text,
+};
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Paragraph};
@@ -39,65 +41,116 @@ pub fn render(frame: &mut Frame, area: Rect, app: &mut App) {
         return;
     }
     let chunks = Layout::vertical([Constraint::Min(0), Constraint::Length(1)]).split(inner);
-    let width = inner.width as usize;
-    let on = is_truthy(&app.settings.proxy_enabled);
-    let mut lines: Vec<Line> = Vec::new();
-    let detected = redact(&app.proxy_view.detected);
-    lines.extend(value_lines(
-        "Status",
-        &format!(
-            "{}  (detected: {})",
-            if on { "ON" } else { "OFF" },
-            if app.proxy_view.detected.is_empty() {
-                "none"
-            } else {
-                &detected
-            }
-        ),
-        width,
-    ));
-    lines.extend(value_lines(
-        "Proxy URL",
-        &crate::modules::proxy::proxy_badge_text(&app.settings),
-        width,
-    ));
-    lines.extend(value_lines("Scope", &app.settings.proxy_scope, width));
-    lines.extend(value_lines("no_proxy", &app.settings.no_proxy, width));
-    lines.push(Line::from(""));
-    lines.push(Line::from(Span::styled("Targets", theme::accent())));
-    for (idx, (key, label, _)) in PROXY_TARGET_KEYS.iter().enumerate() {
-        let mark = if is_truthy(app.settings.get(key)) {
-            app.glyphs.box_checked()
+    let body = chunks[0];
+    let view_h = body.height as usize;
+    let build = |width: usize| -> (Vec<Line<'static>>, Vec<(usize, usize)>) {
+        let on = is_truthy(&app.settings.proxy_enabled);
+        let mut lines: Vec<Line> = Vec::new();
+        let detected = redact(&app.proxy_view.detected);
+        let detected_text = if app.proxy_view.detected.is_empty() {
+            "none".to_string()
         } else {
-            app.glyphs.box_unchecked()
+            detected
         };
-        if lines.len() < chunks[0].height as usize {
+        lines.extend(styled_value_lines(
+            "Status",
+            vec![
+                Span::styled(
+                    if on { "ON" } else { "OFF" }.to_string(),
+                    if on { theme::ok() } else { theme::muted() },
+                ),
+                Span::styled(format!("  (detected: {})", detected_text), theme::muted()),
+            ],
+            width,
+            false,
+        ));
+        lines.extend(styled_value_lines(
+            "Proxy URL",
+            vec![Span::styled(
+                crate::modules::proxy::proxy_badge_text(&app.settings),
+                theme::base(),
+            )],
+            width,
+            false,
+        ));
+        lines.extend(styled_value_lines(
+            "Scope",
+            vec![Span::styled(
+                app.settings.proxy_scope.clone(),
+                theme::accent(),
+            )],
+            width,
+            false,
+        ));
+        lines.extend(styled_value_lines(
+            "no_proxy",
+            vec![Span::styled(app.settings.no_proxy.clone(), theme::base())],
+            width,
+            false,
+        ));
+        lines.push(Line::from(""));
+        lines.push(Line::from(Span::styled("Targets", theme::accent())));
+        let mut target_rows: Vec<(usize, usize)> = Vec::new();
+        for (idx, (key, label, _)) in PROXY_TARGET_KEYS.iter().enumerate() {
+            let on_target = is_truthy(app.settings.get(key));
+            let mark = if on_target {
+                app.glyphs.box_checked()
+            } else {
+                app.glyphs.box_unchecked()
+            };
+            target_rows.push((idx, lines.len()));
+            lines.push(Line::from(vec![
+                Span::styled(
+                    mark.to_string(),
+                    if on_target {
+                        theme::ok()
+                    } else {
+                        theme::muted()
+                    },
+                ),
+                Span::styled(format!(" {}  (", label), theme::base()),
+                Span::styled((*key).to_string(), theme::muted()),
+                Span::styled(")", theme::base()),
+            ]));
+        }
+        if let Some(msg) = &app.proxy_view.message {
+            lines.push(Line::from(""));
+            for part in wrap_text(msg, width) {
+                lines.push(Line::from(Span::styled(part, theme::warn())));
+            }
+        }
+        (lines, target_rows)
+    };
+    let (mut lines, mut target_rows) = build(body.width as usize);
+    let (mut content_rect, mut track) = split_scrollbar(body, lines.len(), view_h);
+    if track.is_some() && content_rect.width > 0 {
+        (lines, target_rows) = build(content_rect.width as usize);
+        (content_rect, track) = split_scrollbar(body, lines.len(), view_h);
+    }
+    let max_scroll = lines.len().saturating_sub(view_h);
+    app.scroll_max.insert(ScrollArea::ToolsBody, max_scroll);
+    app.hitmap.add_scroll(content_rect, ScrollArea::ToolsBody);
+    app.proxy_view.scroll = app.proxy_view.scroll.min(max_scroll);
+    let start = app.proxy_view.scroll;
+    for (idx, row) in &target_rows {
+        if *row >= start && *row < start + view_h {
             app.hitmap.add(
-                Rect::new(inner.x, inner.y + lines.len() as u16, inner.width, 1),
-                HitAction::ProxyTarget(idx),
+                Rect::new(
+                    content_rect.x,
+                    content_rect.y + (*row - start) as u16,
+                    content_rect.width,
+                    1,
+                ),
+                HitAction::ProxyTarget(*idx),
             );
         }
-        lines.push(Line::from(Span::styled(
-            format!("{} {}  ({})", mark, label, key),
-            theme::base(),
-        )));
     }
-    if let Some(msg) = &app.proxy_view.message {
-        lines.push(Line::from(""));
-        for part in crate::tui::widgets::wrap_text(msg, width) {
-            lines.push(Line::from(Span::styled(part, theme::warn())));
-        }
+    let total = lines.len();
+    let visible: Vec<Line> = lines.into_iter().skip(start).take(view_h).collect();
+    frame.render_widget(Paragraph::new(visible).style(theme::base()), content_rect);
+    if let Some(track) = track {
+        draw_scrollbar(frame, track, app.glyphs, start, total, view_h);
     }
-    let max_scroll = lines.len().saturating_sub(chunks[0].height as usize);
-    app.scroll_max.insert(ScrollArea::ToolsBody, max_scroll);
-    app.hitmap.add_scroll(inner, ScrollArea::ToolsBody);
-    app.proxy_view.scroll = app.proxy_view.scroll.min(max_scroll);
-    frame.render_widget(
-        Paragraph::new(lines)
-            .style(theme::base())
-            .scroll((app.proxy_view.scroll.min(u16::MAX as usize) as u16, 0)),
-        chunks[0],
-    );
     let bar = "[o] Proxy ON  [f] Proxy OFF  [u] URL  [n] no_proxy  [t] Targets  [s] Scope";
     let mut x = 0u16;
     for (label, key) in [

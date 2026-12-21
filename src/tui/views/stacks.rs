@@ -46,32 +46,38 @@ fn render_list(frame: &mut Frame, area: Rect, app: &mut App) {
         frame.render_widget(Paragraph::new(line).style(theme::base()), inner);
         return;
     }
-    let width = inner.width as usize;
     let selected = app.stacks.selected.min(app.stacks.stacks.len() - 1);
-    let rendered: Vec<(usize, Vec<Line>)> = app
-        .stacks
-        .stacks
-        .iter()
-        .enumerate()
-        .map(|(idx, stack)| {
-            let value = format!("{}  {}", stack.runtime, stack.status);
-            let lines = if idx == selected {
-                value_lines_selected(&stack.name, &value, width)
-            } else {
-                value_lines(&stack.name, &value, width)
-            };
-            (idx, lines)
-        })
-        .collect();
-    let heights: Vec<usize> = rendered.iter().map(|(_, l)| l.len()).collect();
-    let total: usize = heights.iter().sum();
     let view = inner.height as usize;
+    let build_rows = |width: usize| -> Vec<(usize, Vec<Line>)> {
+        app.stacks
+            .stacks
+            .iter()
+            .enumerate()
+            .map(|(idx, stack)| {
+                let value = format!("{}  {}", stack.runtime, stack.status);
+                let lines = if idx == selected {
+                    value_lines_selected(&stack.name, &value, width)
+                } else {
+                    value_lines(&stack.name, &value, width)
+                };
+                (idx, lines)
+            })
+            .collect()
+    };
+    let mut rendered = build_rows(inner.width as usize);
+    let mut total: usize = rendered.iter().map(|(_, l)| l.len()).sum();
+    let (mut content_rect, mut track) = split_scrollbar(inner, total, view);
+    if track.is_some() && content_rect.width > 0 {
+        rendered = build_rows(content_rect.width as usize);
+        total = rendered.iter().map(|(_, l)| l.len()).sum();
+        (content_rect, track) = split_scrollbar(inner, total, view);
+    }
+    let heights: Vec<usize> = rendered.iter().map(|(_, l)| l.len()).collect();
     let sel_start: usize = heights.iter().take(selected).sum();
     let sel_h = heights.get(selected).copied().unwrap_or(1);
     let start = (sel_start + sel_h)
         .saturating_sub(view)
         .min(total.saturating_sub(view));
-    let (content_rect, track) = split_scrollbar(inner, total, view);
     app.scroll_max
         .insert(ScrollArea::StacksList, total.saturating_sub(view));
     app.hitmap.add_scroll(content_rect, ScrollArea::StacksList);
@@ -115,85 +121,91 @@ fn render_details(frame: &mut Frame, area: Rect, app: &mut App) {
         .title(Span::styled(format!(" {} ", title), theme::bold()));
     let inner = padded_inner(&block, area);
     frame.render_widget(block, area);
-    let width = inner.width as usize;
-    let mut lines: Vec<Line> = Vec::new();
-    if let Some(stack) = app.stacks.stacks.get(app.stacks.selected) {
-        for (label, value) in [
-            ("Name", stack.name.clone()),
-            ("Directory", stack.dir.display().to_string()),
-            ("Compose file", stack.compose_file.display().to_string()),
-            ("Runtime", stack.runtime.clone()),
-            ("Status", stack.status.clone()),
-            (
-                "Services",
-                if stack.services.is_empty() {
-                    "(none reported)".to_string()
-                } else {
-                    stack.services.join(", ")
-                },
-            ),
-            (
-                ".env",
-                if stack.env_exists {
-                    "present"
-                } else {
-                    "absent"
-                }
-                .to_string(),
-            ),
-        ] {
-            lines.extend(crate::tui::widgets::value_lines(label, &value, width));
+    let build_lines = |width: usize| -> (Vec<Line<'static>>, Vec<(usize, usize)>) {
+        let mut lines: Vec<Line> = Vec::new();
+        if let Some(stack) = app.stacks.stacks.get(app.stacks.selected) {
+            for (label, value) in [
+                ("Name", stack.name.clone()),
+                ("Directory", stack.dir.display().to_string()),
+                ("Compose file", stack.compose_file.display().to_string()),
+                ("Runtime", stack.runtime.clone()),
+                ("Status", stack.status.clone()),
+                (
+                    "Services",
+                    if stack.services.is_empty() {
+                        "(none reported)".to_string()
+                    } else {
+                        stack.services.join(", ")
+                    },
+                ),
+                (
+                    ".env",
+                    if stack.env_exists {
+                        "present"
+                    } else {
+                        "absent"
+                    }
+                    .to_string(),
+                ),
+            ] {
+                lines.extend(crate::tui::widgets::value_lines(label, &value, width));
+            }
+        } else {
+            lines.push(Line::from(Span::styled(
+                "Select a stack to inspect it.",
+                theme::muted(),
+            )));
         }
-    } else {
-        lines.push(Line::from(Span::styled(
-            "Select a stack to inspect it.",
-            theme::muted(),
-        )));
-    }
-    lines.push(Line::from(""));
-    lines.push(Line::from(Span::styled("Actions", theme::accent())));
-    let mut action_rows: Vec<(usize, usize)> = Vec::new();
-    for (idx, label) in App::stack_actions().iter().enumerate() {
-        let active = idx == app.stacks.action && focused;
-        action_rows.push((idx, lines.len()));
-        lines.push(Line::from(Span::styled(
-            format!("{} {}", if active { "›" } else { " " }, label),
-            if active {
-                theme::selected()
-            } else {
-                theme::base()
-            },
-        )));
-    }
-    if let Some(logs) = &app.stacks.logs {
         lines.push(Line::from(""));
-        lines.push(Line::from(Span::styled("Logs", theme::accent())));
-        for raw in logs.lines() {
-            for part in crate::tui::widgets::wrap_text(raw, width) {
-                lines.push(Line::from(Span::styled(part, theme::muted())));
+        lines.push(Line::from(Span::styled("Actions", theme::accent())));
+        let mut action_rows: Vec<(usize, usize)> = Vec::new();
+        for (idx, label) in App::stack_actions().iter().enumerate() {
+            let active = idx == app.stacks.action && focused;
+            action_rows.push((idx, lines.len()));
+            lines.push(Line::from(Span::styled(
+                format!("{} {}", if active { "›" } else { " " }, label),
+                if active {
+                    theme::selected()
+                } else {
+                    theme::base()
+                },
+            )));
+        }
+        if let Some(logs) = &app.stacks.logs {
+            lines.push(Line::from(""));
+            lines.push(Line::from(Span::styled("Logs", theme::accent())));
+            for raw in logs.lines() {
+                for part in crate::tui::widgets::wrap_text(raw, width) {
+                    lines.push(Line::from(Span::styled(part, theme::muted())));
+                }
             }
         }
-    }
-    if let Some(msg) = &app.stacks.message {
-        lines.push(Line::from(""));
-        for part in crate::tui::widgets::wrap_text(msg, width) {
-            lines.push(Line::from(Span::styled(part, theme::ok())));
+        if let Some(msg) = &app.stacks.message {
+            lines.push(Line::from(""));
+            for part in crate::tui::widgets::wrap_text(msg, width) {
+                lines.push(Line::from(Span::styled(part, theme::ok())));
+            }
         }
-    }
+        (lines, action_rows)
+    };
     let view = inner.height as usize;
+    let (mut lines, mut action_rows) = build_lines(inner.width as usize);
+    let (mut content_rect, mut track) = split_scrollbar(inner, lines.len(), view);
+    if track.is_some() && content_rect.width > 0 {
+        (lines, action_rows) = build_lines(content_rect.width as usize);
+        (content_rect, track) = split_scrollbar(inner, lines.len(), view);
+    }
     let total = lines.len();
-    let (content_rect, track) = split_scrollbar(inner, total, view);
     let max_scroll = total.saturating_sub(view);
     if focused && app.stacks.last_action != app.stacks.action {
         if let Some((_, row)) = action_rows
             .iter()
             .find(|(idx, _)| *idx == app.stacks.action)
         {
-            let height = view;
             if *row < app.stacks.detail_scroll {
                 app.stacks.detail_scroll = *row;
-            } else if row + 1 > app.stacks.detail_scroll + height {
-                app.stacks.detail_scroll = row + 1 - height;
+            } else if row + 1 > app.stacks.detail_scroll + view {
+                app.stacks.detail_scroll = row + 1 - view;
             }
             app.stacks.last_action = app.stacks.action;
         }

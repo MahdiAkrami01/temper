@@ -341,8 +341,13 @@ pub fn render_header(frame: &mut Frame, area: Rect, app: &mut App) {
     let preset_pill = truncate_width(&preset_pill, (width / 3).max(8));
     let about = "[i] About";
     let about_w = display_width(about);
-    let dry = if app.dry_run { " [DRY-RUN]" } else { "" };
-    let left_w = display_width(&left) + display_width(dry) + 2 + display_width(&crumb);
+    let dry = if app.dry_run { "[DRY-RUN]" } else { "" };
+    let dry_w = if app.dry_run {
+        display_width(dry) + 1
+    } else {
+        0
+    };
+    let left_w = display_width(&left) + dry_w + 2 + display_width(&crumb);
     let pill_w = display_width(&preset_pill);
     let right_w = if pill_w == 0 {
         about_w
@@ -356,6 +361,7 @@ pub fn render_header(frame: &mut Frame, area: Rect, app: &mut App) {
         .add_modifier(Modifier::BOLD);
     let mut spans = vec![Span::styled(left, left_style)];
     if app.dry_run {
+        spans.push(Span::styled(" ", theme::base()));
         spans.push(Span::styled(
             dry,
             Style::default()
@@ -1185,57 +1191,70 @@ fn render_select(
         .saturating_sub(8)
         .clamp(area.width.min(52), area.width.min(84));
     let inner_w = width.saturating_sub(4).max(1) as usize;
-    let mut lines: Vec<Line> = Vec::new();
-    for wrapped in wrap_text(modal.meta.desc, inner_w) {
-        lines.push(Line::from(Span::styled(
-            format!(" {}", wrapped),
-            theme::muted(),
-        )));
-    }
-    lines.push(Line::from(""));
-    let mut option_rows: Vec<(usize, usize, usize)> = Vec::new();
-    for (idx, opt) in options.iter().enumerate() {
-        let selected = idx == modal.selected;
-        let radio = if selected {
-            app.glyphs.radio_selected()
-        } else {
-            app.glyphs.radio_unselected()
-        };
-        let default_tag = if opt.value.eq_ignore_ascii_case(&default) {
-            " (default)"
-        } else {
-            ""
-        };
-        let line_idx = lines.len();
-        let text = format!("{} {}{}", radio, opt.label, default_tag);
-        let style = if selected {
-            theme::selected()
-        } else {
-            theme::base()
-        };
-        lines.push(Line::from(Span::styled(text, style)));
-        let desc_lines = wrap_text(opt.desc, inner_w.saturating_sub(4));
-        for wrapped in &desc_lines {
+    let glyphs = app.glyphs;
+    let build_lines = |w: usize| -> (Vec<Line<'static>>, Vec<(usize, usize, usize)>, usize) {
+        let w = w.max(1);
+        let mut lines: Vec<Line> = Vec::new();
+        for wrapped in wrap_text(modal.meta.desc, w) {
             lines.push(Line::from(Span::styled(
-                format!("    {}", wrapped),
+                format!(" {}", wrapped),
                 theme::muted(),
             )));
         }
-        let count = 1 + desc_lines.len();
-        option_rows.push((idx, line_idx, count));
-    }
-    lines.push(Line::from(""));
-    lines.push(Line::from(Span::styled(
-        format!("Env: {}  •  Default: {}", modal.meta.env, default),
-        theme::muted(),
-    )));
+        lines.push(Line::from(""));
+        let mut option_rows: Vec<(usize, usize, usize)> = Vec::new();
+        for (idx, opt) in options.iter().enumerate() {
+            let selected = idx == modal.selected;
+            let radio = if selected {
+                glyphs.radio_selected()
+            } else {
+                glyphs.radio_unselected()
+            };
+            let default_tag = if opt.value.eq_ignore_ascii_case(&default) {
+                " (default)"
+            } else {
+                ""
+            };
+            let line_idx = lines.len();
+            let text = format!("{} {}{}", radio, opt.label, default_tag);
+            let style = if selected {
+                theme::selected()
+            } else {
+                theme::base()
+            };
+            lines.push(Line::from(Span::styled(text, style)));
+            let desc_lines = wrap_text(opt.desc, w.saturating_sub(4).max(1));
+            for wrapped in &desc_lines {
+                lines.push(Line::from(Span::styled(
+                    format!("    {}", wrapped),
+                    theme::muted(),
+                )));
+            }
+            let count = 1 + desc_lines.len();
+            option_rows.push((idx, line_idx, count));
+        }
+        lines.push(Line::from(""));
+        lines.push(Line::from(Span::styled(
+            format!("Env: {}  •  Default: {}", modal.meta.env, default),
+            theme::muted(),
+        )));
+        let hint = "[Enter] Select    [Esc] Cancel";
+        let hint_idx = lines.len();
+        lines.push(Line::from(Span::styled(hint, theme::dim())));
+        (lines, option_rows, hint_idx)
+    };
+    let (mut lines, mut option_rows, mut hint_idx) = build_lines(inner_w);
     let hint = "[Enter] Select    [Esc] Cancel";
-    let hint_idx = lines.len();
-    lines.push(Line::from(Span::styled(hint, theme::dim())));
     let height = ((lines.len() as u16) + 2).max(10).min(area.height.max(1));
     let modal_rect = centered_rect(area, width.min(area.width), height);
     let inner = draw_modal_block(frame, modal_rect, &modal.title, theme::border_focus(), app);
-    let max_scroll = lines.len().saturating_sub(inner.height as usize);
+    let visible = inner.height as usize;
+    let (mut content_rect, mut track) = split_scrollbar(inner, lines.len(), visible);
+    if track.is_some() && content_rect.width > 0 {
+        (lines, option_rows, hint_idx) = build_lines(content_rect.width as usize);
+        (content_rect, track) = split_scrollbar(inner, lines.len(), visible);
+    }
+    let max_scroll = lines.len().saturating_sub(visible);
     app.scroll_max.insert(ScrollArea::Modal, max_scroll);
     app.scroll_max.insert(ScrollArea::SelectList, max_scroll);
     let scroll = modal.scroll.min(max_scroll);
@@ -1247,11 +1266,10 @@ fn render_select(
         &[("[Enter] Select", "Enter"), ("[Esc] Cancel", "Esc")],
     );
     let total = lines.len();
-    let (content_rect, track) = split_scrollbar(inner, total, inner.height as usize);
     let shown: Vec<Line> = lines.into_iter().skip(scroll).collect();
     app.hitmap.add_scroll(content_rect, ScrollArea::SelectList);
     for (idx, line_idx, count) in option_rows {
-        if line_idx + count > scroll && line_idx < scroll + inner.height as usize {
+        if line_idx + count > scroll && line_idx < scroll + visible {
             let rel = line_idx.saturating_sub(scroll);
             app.hitmap.add(
                 Rect::new(
@@ -1432,35 +1450,47 @@ fn render_plan(frame: &mut Frame, area: Rect, app: &mut App, modal: &crate::tui:
         theme::border_focus(),
         app,
     );
-    let inner_w = inner.width.saturating_sub(1).max(1) as usize;
-    let mut lines: Vec<Line> = Vec::new();
-    for raw in app.plan_text().lines() {
-        let style = if raw.starts_with("[x]") {
-            theme::ok()
-        } else if raw.starts_with("[ ]") {
-            theme::dim()
-        } else if raw.starts_with("Nothing has been changed") {
-            theme::warn()
-        } else if raw.starts_with("OS:") || raw.starts_with("Virtualization:") {
-            theme::bold()
-        } else if raw.starts_with("  ") {
-            theme::muted()
-        } else {
-            theme::base()
-        };
-        for wrapped in wrap_text(raw, inner_w) {
-            lines.push(Line::from(Span::styled(wrapped, style)));
+    let plan_text = app.plan_text();
+    let build_lines = |w: usize| -> (Vec<Line<'static>>, usize) {
+        let w = w.max(1);
+        let mut lines: Vec<Line> = Vec::new();
+        for raw in plan_text.lines() {
+            let style = if raw.starts_with("[x]") {
+                theme::ok()
+            } else if raw.starts_with("[ ]") {
+                theme::dim()
+            } else if raw.starts_with("Nothing has been changed") {
+                theme::warn()
+            } else if raw.starts_with("OS:") || raw.starts_with("Virtualization:") {
+                theme::bold()
+            } else if raw.starts_with("  ") {
+                theme::muted()
+            } else {
+                theme::base()
+            };
+            for wrapped in wrap_text(raw, w) {
+                lines.push(Line::from(Span::styled(wrapped, style)));
+            }
         }
-    }
-    lines.push(Line::from(""));
-    let hint = "[Enter] Run    [Esc] Back";
-    let hint_idx = lines.len();
-    lines.push(Line::from(Span::styled(hint, theme::accent())));
-    let total = lines.len();
+        lines.push(Line::from(""));
+        let hint_idx = lines.len();
+        lines.push(Line::from(Span::styled(
+            "[Enter] Run    [Esc] Back",
+            theme::accent(),
+        )));
+        (lines, hint_idx)
+    };
+    let (mut lines, mut hint_idx) = build_lines(inner.width.max(1) as usize);
     let visible = inner.height as usize;
+    let (mut content_rect, mut track) = split_scrollbar(inner, lines.len(), visible);
+    if track.is_some() && content_rect.width > 0 {
+        (lines, hint_idx) = build_lines(content_rect.width as usize);
+        (content_rect, track) = split_scrollbar(inner, lines.len(), visible);
+    }
+    let hint = "[Enter] Run    [Esc] Back";
+    let total = lines.len();
     let max_scroll = total.saturating_sub(visible);
     app.scroll_max.insert(ScrollArea::Modal, max_scroll);
-    let (content_rect, track) = split_scrollbar(inner, total, visible);
     app.hitmap.add_scroll(content_rect, ScrollArea::Modal);
     let scroll = modal.scroll.min(max_scroll) as u16;
     register_hint_buttons(
@@ -1581,31 +1611,42 @@ fn render_help(frame: &mut Frame, area: Rect, app: &mut App, modal: &crate::tui:
         "  r               Roll back SSH configuration immediately",
         "  Second session  Any new successful SSH login auto-disarms the guard",
     ];
-    let mut lines: Vec<Line> = Vec::new();
-    for raw in lines_data {
-        let style = if raw
-            .chars()
-            .next()
-            .map(|c| c.is_uppercase())
-            .unwrap_or(false)
-            && !raw.starts_with(' ')
-        {
-            theme::accent()
-        } else if raw.is_empty() {
-            theme::dim()
-        } else {
-            theme::base()
-        };
-        lines.push(Line::from(Span::styled(raw, style)));
-    }
+    let build_lines = |w: usize| -> (Vec<Line<'static>>, usize) {
+        let w = w.max(1);
+        let mut lines: Vec<Line> = Vec::new();
+        for raw in lines_data.iter().copied() {
+            let style = if raw
+                .chars()
+                .next()
+                .map(|c| c.is_uppercase())
+                .unwrap_or(false)
+                && !raw.starts_with(' ')
+            {
+                theme::accent()
+            } else if raw.is_empty() {
+                theme::dim()
+            } else {
+                theme::base()
+            };
+            for wrapped in wrap_text(raw, w) {
+                lines.push(Line::from(Span::styled(wrapped, style)));
+            }
+        }
+        let hint_idx = lines.len();
+        lines.push(Line::from(Span::styled("[Esc] Close", theme::dim())));
+        (lines, hint_idx)
+    };
+    let (mut lines, mut hint_idx) = build_lines(inner.width.max(1) as usize);
     let hint = "[Esc] Close";
-    let hint_idx = lines.len();
-    lines.push(Line::from(Span::styled(hint, theme::dim())));
-    let total = lines.len();
     let visible = inner.height as usize;
+    let (mut content_rect, mut track) = split_scrollbar(inner, lines.len(), visible);
+    if track.is_some() && content_rect.width > 0 {
+        (lines, hint_idx) = build_lines(content_rect.width as usize);
+        (content_rect, track) = split_scrollbar(inner, lines.len(), visible);
+    }
+    let total = lines.len();
     let max_scroll = total.saturating_sub(visible);
     app.scroll_max.insert(ScrollArea::Modal, max_scroll);
-    let (content_rect, track) = split_scrollbar(inner, total, visible);
     app.hitmap.add_scroll(content_rect, ScrollArea::Modal);
     let scroll = modal.scroll.min(max_scroll) as u16;
     register_hint_buttons(
@@ -1637,27 +1678,36 @@ fn render_confirm(
         .width
         .saturating_sub(8)
         .clamp(area.width.min(50), area.width.min(80));
-    let inner_w = width.saturating_sub(4).max(1) as usize;
-    let mut lines: Vec<Line> = Vec::new();
-    for raw in &modal.lines {
-        for wrapped in wrap_text(raw, inner_w) {
-            lines.push(Line::from(Span::styled(wrapped, theme::base())));
-        }
-    }
-    let mut home_hint: Option<(usize, String)> = None;
-    if matches!(
+    let is_user_delete = matches!(
         modal.action,
         crate::tui::app::ConfirmAction::UserDelete { .. }
-    ) {
-        let mark = if app.delete_home {
-            app.glyphs.box_checked()
-        } else {
-            app.glyphs.box_unchecked()
-        };
-        let text = format!("{} Remove home directory", mark);
-        home_hint = Some((lines.len(), text.clone()));
-        lines.push(Line::from(Span::styled(text, theme::warn())));
-    }
+    );
+    let delete_home = app.delete_home;
+    let box_checked = app.glyphs.box_checked();
+    let box_unchecked = app.glyphs.box_unchecked();
+    let build_lines = |w: usize| -> (Vec<Line<'static>>, Option<(usize, String)>) {
+        let w = w.max(1);
+        let mut lines: Vec<Line> = Vec::new();
+        for raw in &modal.lines {
+            for wrapped in wrap_text(raw, w) {
+                lines.push(Line::from(Span::styled(wrapped, theme::base())));
+            }
+        }
+        let mut home_hint: Option<(usize, String)> = None;
+        if is_user_delete {
+            let mark = if delete_home {
+                box_checked
+            } else {
+                box_unchecked
+            };
+            let text = format!("{} Remove home directory", mark);
+            home_hint = Some((lines.len(), text.clone()));
+            lines.push(Line::from(Span::styled(text, theme::warn())));
+        }
+        (lines, home_hint)
+    };
+    let initial_w = width.saturating_sub(4).max(1) as usize;
+    let (mut lines, mut home_hint) = build_lines(initial_w);
     let height = ((lines.len() as u16) + 3)
         .max(8)
         .min(area.height.saturating_sub(4).max(8));
@@ -1677,11 +1727,14 @@ fn render_confirm(
     } else {
         "[Enter] Confirm    [Esc] Cancel"
     };
-    let total = lines.len();
     let visible = content_area.height as usize;
+    let (body_rect, track) = split_scrollbar(content_area, lines.len(), visible);
+    if track.is_some() && body_rect.width > 0 {
+        (lines, home_hint) = build_lines(body_rect.width as usize);
+    }
+    let total = lines.len();
     let max_scroll = total.saturating_sub(visible);
     app.scroll_max.insert(ScrollArea::Modal, max_scroll);
-    let (body_rect, track) = split_scrollbar(content_area, total, visible);
     app.hitmap.add_scroll(body_rect, ScrollArea::Modal);
     let scroll = modal.scroll.min(max_scroll) as u16;
     let buttons: &[(&str, &str)] = if noop {
@@ -1852,7 +1905,14 @@ fn render_packages(
         theme::border_focus(),
         app,
     );
-    let inner_w = inner.width.saturating_sub(1).max(1) as usize;
+    let body = Rect::new(
+        inner.x,
+        inner.y,
+        inner.width,
+        inner.height.saturating_sub(1),
+    );
+    let (content_rect, track) = split_scrollbar(body, rows.len(), body.height as usize);
+    let inner_w = content_rect.width.max(1) as usize;
     let visible = inner.height.saturating_sub(2) as usize;
     let max_scroll = rows.len().saturating_sub(visible);
     app.scroll_max.insert(ScrollArea::Modal, max_scroll);
@@ -1997,13 +2057,6 @@ fn render_packages(
         lines.push(Line::from(Span::styled(text, style)));
         line_rows.push((idx, is_add_custom));
     }
-    let body = Rect::new(
-        inner.x,
-        inner.y,
-        inner.width,
-        inner.height.saturating_sub(1),
-    );
-    let (content_rect, track) = split_scrollbar(body, rows.len(), body.height as usize);
     app.hitmap.add_scroll(content_rect, ScrollArea::PackageList);
     for (line_y, (row_idx, add_custom)) in line_rows.iter().enumerate() {
         if (line_y as u16) < content_rect.height {
@@ -2091,8 +2144,11 @@ fn render_checklist(
         .max(9);
     let modal_rect = centered_rect(area, width.min(area.width), height.min(area.height));
     let inner = draw_modal_block(frame, modal_rect, modal.title(), theme::border_focus(), app);
-    let inner_w = inner.width.saturating_sub(1).max(1) as usize;
     let visible = inner.height.saturating_sub(4) as usize;
+    let list_h = visible.min(inner.height.saturating_sub(4) as usize) as u16;
+    let list_rect = Rect::new(inner.x, inner.y, inner.width, list_h);
+    let (content_rect, track) = split_scrollbar(list_rect, entries.len(), list_h as usize);
+    let inner_w = content_rect.width.max(1) as usize;
     let max_scroll = entries.len().saturating_sub(visible);
     app.scroll_max.insert(ScrollArea::Modal, max_scroll);
     app.scroll_max.insert(ScrollArea::ChecklistList, max_scroll);
@@ -2129,7 +2185,6 @@ fn render_checklist(
             style,
         )));
     }
-    let list_h = visible.min(inner.height.saturating_sub(4) as usize) as u16;
     for (i, _) in entries
         .iter()
         .enumerate()
@@ -2140,13 +2195,11 @@ fn render_checklist(
         let y = inner.y + i as u16;
         if i < list_h as usize {
             app.hitmap.add(
-                Rect::new(inner.x, y, inner.width, 1),
+                Rect::new(content_rect.x, y, content_rect.width, 1),
                 HitAction::ChecklistRow(offset + i),
             );
         }
     }
-    let list_rect = Rect::new(inner.x, inner.y, inner.width, list_h);
-    let (content_rect, track) = split_scrollbar(list_rect, entries.len(), list_h as usize);
     app.hitmap
         .add_scroll(content_rect, ScrollArea::ChecklistList);
     frame.render_widget(
@@ -2396,70 +2449,79 @@ fn render_picker(frame: &mut Frame, area: Rect, app: &mut App, modal: &PickerMod
     if inner.height == 0 || inner.width == 0 {
         return;
     }
-    let width = inner.width as usize;
     let view = inner.height.saturating_sub(1) as usize;
     let g = app.glyphs;
-    let mut all: Vec<Line> = Vec::new();
-    let mut spans_meta: Vec<(usize, usize, usize)> = Vec::new();
-    for (idx, item) in modal.items.iter().enumerate() {
-        let focused = idx == modal.selected;
-        let mark = match modal.action {
-            PickerAction::Groups => {
-                if modal.checked.get(idx).copied().unwrap_or(false) {
-                    g.box_checked()
-                } else {
-                    g.box_unchecked()
+    let build_all = |width: usize| -> (Vec<Line<'static>>, Vec<(usize, usize, usize)>) {
+        let mut all: Vec<Line> = Vec::new();
+        let mut spans_meta: Vec<(usize, usize, usize)> = Vec::new();
+        for (idx, item) in modal.items.iter().enumerate() {
+            let focused = idx == modal.selected;
+            let mark = match modal.action {
+                PickerAction::Groups => {
+                    if modal.checked.get(idx).copied().unwrap_or(false) {
+                        g.box_checked()
+                    } else {
+                        g.box_unchecked()
+                    }
                 }
-            }
-            PickerAction::Shell | PickerAction::Sudo => {
-                if focused {
-                    g.radio_selected()
-                } else {
-                    g.radio_unselected()
+                PickerAction::Shell | PickerAction::Sudo => {
+                    if focused {
+                        g.radio_selected()
+                    } else {
+                        g.radio_unselected()
+                    }
                 }
-            }
-            PickerAction::Keys => {
-                if focused {
-                    "›"
-                } else {
-                    " "
+                PickerAction::Keys => {
+                    if focused {
+                        "›"
+                    } else {
+                        " "
+                    }
                 }
-            }
-        };
-        let prefix = format!("{} ", mark);
-        let prefix_w = crate::tui::widgets::display_width(&prefix);
-        let style = if focused {
-            theme::selected()
-        } else {
-            theme::base()
-        };
-        let start = all.len();
-        for (i, chunk) in wrap_text(item, width.saturating_sub(prefix_w).max(1))
-            .into_iter()
-            .enumerate()
-        {
-            let text = if i == 0 {
-                format!("{}{}", prefix, chunk)
-            } else {
-                format!("{}{}", " ".repeat(prefix_w), chunk)
             };
-            all.push(Line::from(Span::styled(text, style)));
+            let prefix = format!("{} ", mark);
+            let prefix_w = crate::tui::widgets::display_width(&prefix);
+            let style = if focused {
+                theme::selected()
+            } else {
+                theme::base()
+            };
+            let start = all.len();
+            for (i, chunk) in wrap_text(item, width.saturating_sub(prefix_w).max(1))
+                .into_iter()
+                .enumerate()
+            {
+                let text = if i == 0 {
+                    format!("{}{}", prefix, chunk)
+                } else {
+                    format!("{}{}", " ".repeat(prefix_w), chunk)
+                };
+                all.push(Line::from(Span::styled(text, style)));
+            }
+            spans_meta.push((idx, start, all.len() - start));
         }
-        spans_meta.push((idx, start, all.len() - start));
-    }
-    if modal.items.is_empty() {
-        all.push(Line::from(Span::styled(
-            match modal.action {
-                PickerAction::Keys => "No keys yet.",
-                _ => "No entries available.",
-            },
-            theme::muted(),
-        )));
+        if modal.items.is_empty() {
+            all.push(Line::from(Span::styled(
+                match modal.action {
+                    PickerAction::Keys => "No keys yet.",
+                    _ => "No entries available.",
+                },
+                theme::muted(),
+            )));
+        }
+        (all, spans_meta)
+    };
+    let (mut all, mut spans_meta) = build_all(inner.width as usize);
+    let body = Rect::new(inner.x, inner.y, inner.width, view as u16);
+    let (mut content_rect, mut track) = split_scrollbar(body, all.len(), view);
+    if track.is_some() && content_rect.width > 0 {
+        (all, spans_meta) = build_all(content_rect.width as usize);
+        (content_rect, track) = split_scrollbar(body, all.len(), view);
     }
     let max_scroll = all.len().saturating_sub(view);
     app.scroll_max.insert(ScrollArea::Modal, max_scroll);
     app.scroll_max.insert(ScrollArea::PickerList, max_scroll);
-    app.hitmap.add_scroll(inner, ScrollArea::PickerList);
+    app.hitmap.add_scroll(content_rect, ScrollArea::PickerList);
     let (sel_start, sel_h) = spans_meta
         .iter()
         .find(|(idx, _, _)| *idx == modal.selected)
@@ -2476,9 +2538,9 @@ fn render_picker(frame: &mut Frame, area: Rect, app: &mut App, modal: &PickerMod
         if from < to {
             app.hitmap.add(
                 Rect::new(
-                    inner.x,
-                    inner.y + (from - start) as u16,
-                    inner.width,
+                    content_rect.x,
+                    content_rect.y + (from - start) as u16,
+                    content_rect.width,
                     (to - from) as u16,
                 ),
                 HitAction::PickerRow(idx),
@@ -2486,8 +2548,6 @@ fn render_picker(frame: &mut Frame, area: Rect, app: &mut App, modal: &PickerMod
         }
     }
     let total = all.len();
-    let body = Rect::new(inner.x, inner.y, inner.width, view as u16);
-    let (content_rect, track) = split_scrollbar(body, total, view);
     let visible: Vec<Line> = all.into_iter().skip(start).take(view).collect();
     frame.render_widget(
         Paragraph::new(on_panel_lines(visible)).style(theme::panel()),

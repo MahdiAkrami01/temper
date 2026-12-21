@@ -108,20 +108,27 @@ fn render_list(frame: &mut Frame, area: Rect, app: &mut App) {
         };
         frame.render_widget(Paragraph::new(line).style(theme::base()), list_area);
     } else {
-        let rendered: Vec<(usize, Vec<Line>)> = rows
-            .iter()
-            .enumerate()
-            .map(|(idx, row)| (idx, row_lines(row, idx == selected, width)))
-            .collect();
-        let heights: Vec<usize> = rendered.iter().map(|(_, l)| l.len()).collect();
-        let total: usize = heights.iter().sum();
+        let build_rows = |width: usize| -> Vec<(usize, Vec<Line>)> {
+            rows.iter()
+                .enumerate()
+                .map(|(idx, row)| (idx, row_lines(row, idx == selected, width)))
+                .collect()
+        };
         let view = list_area.height as usize;
+        let mut rendered = build_rows(width);
+        let mut total: usize = rendered.iter().map(|(_, l)| l.len()).sum();
+        let (mut content_rect, mut track) = split_scrollbar(list_area, total, view);
+        if track.is_some() && content_rect.width > 0 {
+            rendered = build_rows(content_rect.width as usize);
+            total = rendered.iter().map(|(_, l)| l.len()).sum();
+            (content_rect, track) = split_scrollbar(list_area, total, view);
+        }
+        let heights: Vec<usize> = rendered.iter().map(|(_, l)| l.len()).collect();
         let sel_start: usize = heights.iter().take(selected).sum();
         let sel_h = heights.get(selected).copied().unwrap_or(1);
         let start = (sel_start + sel_h)
             .saturating_sub(view)
             .min(total.saturating_sub(view));
-        let (content_rect, track) = split_scrollbar(list_area, total, view);
         app.scroll_max
             .insert(ScrollArea::ContainersList, total.saturating_sub(view));
         app.hitmap
@@ -157,17 +164,27 @@ fn render_list(frame: &mut Frame, area: Rect, app: &mut App) {
     if let Some(text) = logs {
         let logs_area = panes[1];
         if logs_area.height > 0 {
-            let mut lines: Vec<Line> = Vec::new();
-            let width = logs_area.width as usize;
-            lines.push(Line::from(Span::styled("Logs (tail 200)", theme::accent())));
-            for raw in text.lines() {
-                for part in wrap_text(raw, width) {
-                    lines.push(Line::from(Span::styled(part, theme::muted())));
+            let build_logs = |width: usize| -> Vec<Line> {
+                let mut lines: Vec<Line> = Vec::new();
+                lines.push(Line::from(Span::styled("Logs (tail 200)", theme::accent())));
+                for raw in text.lines() {
+                    for part in wrap_text(raw, width) {
+                        lines.push(Line::from(Span::styled(part, theme::muted())));
+                    }
                 }
-            }
+                lines
+            };
             let view = logs_area.height as usize;
+            let mut lines = build_logs(logs_area.width as usize);
+            let mut content_rect = logs_area;
+            let mut track: Option<Rect> = None;
+            if lines.len() > view && logs_area.width > 2 {
+                let (cr, t) = split_scrollbar(logs_area, lines.len(), view);
+                content_rect = cr;
+                track = t;
+                lines = build_logs(content_rect.width as usize);
+            }
             let total = lines.len();
-            let (content_rect, track) = split_scrollbar(logs_area, total, view);
             let max_scroll = total.saturating_sub(view);
             app.scroll_max.insert(ScrollArea::ToolsBody, max_scroll);
             app.hitmap.add_scroll(content_rect, ScrollArea::ToolsBody);
@@ -245,27 +262,36 @@ fn render_images(frame: &mut Frame, area: Rect, app: &mut App) {
         };
         frame.render_widget(Paragraph::new(line).style(theme::base()), list_area);
     } else {
-        let rendered: Vec<(usize, Vec<Line>)> = rows
-            .iter()
-            .enumerate()
-            .map(|(idx, row)| {
-                let label = if row.is_dangling() {
-                    format!("{}  (dangling)", row.short_id())
-                } else {
-                    row.reference()
-                };
-                let value = format!("{}  {}  {}  {}", row.runtime, row.size, row.created, row.id);
-                let lines = if idx == selected {
-                    value_lines_selected(&label, &value, width)
-                } else {
-                    value_lines(&label, &value, width)
-                };
-                (idx, lines)
-            })
-            .collect();
-        let heights: Vec<usize> = rendered.iter().map(|(_, l)| l.len()).collect();
-        let total: usize = heights.iter().sum();
+        let build_rows = |width: usize| -> Vec<(usize, Vec<Line>)> {
+            rows.iter()
+                .enumerate()
+                .map(|(idx, row)| {
+                    let label = if row.is_dangling() {
+                        format!("{}  (dangling)", row.short_id())
+                    } else {
+                        row.reference()
+                    };
+                    let value =
+                        format!("{}  {}  {}  {}", row.runtime, row.size, row.created, row.id);
+                    let lines = if idx == selected {
+                        value_lines_selected(&label, &value, width)
+                    } else {
+                        value_lines(&label, &value, width)
+                    };
+                    (idx, lines)
+                })
+                .collect()
+        };
         let view = list_area.height as usize;
+        let mut rendered = build_rows(width);
+        let mut total: usize = rendered.iter().map(|(_, l)| l.len()).sum();
+        let (mut content_rect, mut track) = split_scrollbar(list_area, total, view);
+        if track.is_some() && content_rect.width > 0 {
+            rendered = build_rows(content_rect.width as usize);
+            total = rendered.iter().map(|(_, l)| l.len()).sum();
+            (content_rect, track) = split_scrollbar(list_area, total, view);
+        }
+        let heights: Vec<usize> = rendered.iter().map(|(_, l)| l.len()).collect();
         let sel_start: usize = heights.iter().take(selected).sum();
         let sel_h = heights.get(selected).copied().unwrap_or(1);
         if app.containers.image_last_selected != Some(selected) {
@@ -281,7 +307,6 @@ fn render_images(frame: &mut Frame, area: Rect, app: &mut App) {
         let max_scroll = total.saturating_sub(view);
         app.containers.image_scroll = app.containers.image_scroll.min(max_scroll);
         let start = app.containers.image_scroll;
-        let (content_rect, track) = split_scrollbar(list_area, total, view);
         app.scroll_max
             .insert(ScrollArea::ContainersImages, max_scroll);
         app.hitmap
@@ -431,10 +456,17 @@ fn render_runtime(frame: &mut Frame, area: Rect, app: &mut App) {
         render_action_bar(frame, chunks[1], app, &[("[r] Refresh", "r")]);
         return;
     };
-    let lines = runtime_lines(&snapshot, width);
     let view = body.height as usize;
+    let mut lines = runtime_lines(&snapshot, width);
+    let mut content_rect = body;
+    let mut track: Option<Rect> = None;
+    if lines.len() > view && body.width > 2 {
+        let (cr, t) = split_scrollbar(body, lines.len(), view);
+        content_rect = cr;
+        track = t;
+        lines = runtime_lines(&snapshot, content_rect.width as usize);
+    }
     let total = lines.len();
-    let (content_rect, track) = split_scrollbar(body, total, view);
     let max_scroll = total.saturating_sub(view);
     app.scroll_max
         .insert(ScrollArea::ContainersRuntime, max_scroll);

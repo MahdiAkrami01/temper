@@ -5,8 +5,7 @@ use crate::tui::app::{App, Focus};
 use crate::tui::hitmap::{HitAction, ScrollArea};
 use crate::tui::meta::{self, SettingKind, SettingMeta, TreeRow};
 use crate::tui::theme;
-use crate::tui::widgets::display_width;
-use crate::tui::widgets::padded_inner;
+use crate::tui::widgets::{display_width, draw_scrollbar, padded_inner, split_scrollbar};
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::Style;
 use ratatui::text::{Line, Span};
@@ -17,15 +16,17 @@ fn truncate(text: &str, max: usize) -> String {
     if max == 0 {
         return String::new();
     }
-    if text.chars().count() <= max {
-        text.to_string()
-    } else if max == 1 {
-        "…".to_string()
-    } else {
-        let mut out: String = text.chars().take(max - 1).collect();
-        out.push('…');
-        out
+    let mut out = String::new();
+    let mut used = 0usize;
+    for ch in text.chars() {
+        let w = display_width(&ch.to_string());
+        if used + w > max {
+            break;
+        }
+        out.push(ch);
+        used += w;
     }
+    out
 }
 
 fn fg(color: ratatui::style::Color) -> Style {
@@ -120,55 +121,65 @@ fn render_modules(frame: &mut Frame, area: Rect, app: &mut App) {
             app.setup.last_module_pos = current_pos;
         }
         app.setup.module_scroll = app.setup.module_scroll.min(max_scroll);
-        let main_w = list_area.width.saturating_sub(1).max(1);
-        let main_area = Rect::new(list_area.x, list_area.y, main_w, list_area.height);
-        let scroll_area = Rect::new(
-            list_area.x + main_w,
-            list_area.y,
-            1.min(list_area.width),
-            list_area.height,
-        );
-        let mut lines: Vec<Line> = Vec::new();
+        let build = |_width: u16| -> Vec<Line<'static>> {
+            let mut lines: Vec<Line> = Vec::new();
+            let start = app.setup.module_scroll.min(visible.len());
+            let end = (app.setup.module_scroll + row_h).min(visible.len());
+            for (pos, &idx) in visible.iter().enumerate().take(end).skip(start) {
+                let module = MODULE_ORDER[idx];
+                let focused_row = idx == app.setup.module_idx && focused;
+                let spans = module_row_spans(app, module);
+                let line = Line::from(spans).style(if idx == app.setup.module_idx {
+                    if focused_row {
+                        theme::selected()
+                    } else {
+                        Style::default().fg(theme::TEXT).bg(theme::PANEL_BG)
+                    }
+                } else {
+                    theme::base()
+                });
+                lines.push(line);
+                let _ = pos;
+            }
+            if visible.is_empty() {
+                lines.push(Line::from(Span::styled(
+                    " No modules match the filter",
+                    theme::muted(),
+                )));
+            }
+            lines
+        };
+        let mut lines = build(list_area.width);
+        let (mut content_rect, mut track) = split_scrollbar(list_area, lines.len(), row_h);
+        if track.is_some() && content_rect.width > 0 {
+            lines = build(content_rect.width);
+            (content_rect, track) = split_scrollbar(list_area, lines.len(), row_h);
+        }
+        let main_w = content_rect.width.max(1);
         let start = app.setup.module_scroll.min(visible.len());
         let end = (app.setup.module_scroll + row_h).min(visible.len());
-        for (pos, &idx) in visible.iter().enumerate().take(end).skip(start) {
-            let module = MODULE_ORDER[idx];
-            let focused_row = idx == app.setup.module_idx && focused;
-            let spans = module_row_spans(app, module);
-            let line = Line::from(spans).style(if idx == app.setup.module_idx {
-                if focused_row {
-                    theme::selected()
-                } else {
-                    Style::default().fg(theme::TEXT).bg(theme::PANEL_BG)
-                }
-            } else {
-                theme::base()
-            });
-            lines.push(line);
-            let y = list_area.y + (pos - start) as u16;
+        for (rel, (_, &idx)) in visible.iter().enumerate().take(end).skip(start).enumerate() {
+            let y = content_rect.y + rel as u16;
             app.hitmap.add(
-                Rect::new(list_area.x, y, main_w, 1),
+                Rect::new(content_rect.x, y, main_w, 1),
                 HitAction::SetupModule(idx),
             );
             app.hitmap.add(
-                Rect::new(list_area.x, y, 5.min(main_w), 1),
+                Rect::new(content_rect.x, y, 5.min(main_w), 1),
                 HitAction::SetupModuleToggle(idx),
             );
         }
-        if visible.is_empty() {
-            lines.push(Line::from(Span::styled(
-                " No modules match the filter",
-                theme::muted(),
-            )));
-        }
-        frame.render_widget(Paragraph::new(lines).style(theme::base()), main_area);
-        if visible.len() > row_h {
-            let bar = app.glyphs.scrollbar(
+        let total = lines.len();
+        frame.render_widget(Paragraph::new(lines).style(theme::base()), content_rect);
+        if let Some(track) = track {
+            draw_scrollbar(
+                frame,
+                track,
+                app.glyphs,
                 app.setup.module_scroll,
-                visible.len(),
-                list_area.height as usize,
+                total.max(visible.len()),
+                row_h,
             );
-            frame.render_widget(Paragraph::new(bar).style(theme::border()), scroll_area);
         }
     }
     if filter_extra > 0 {
@@ -354,27 +365,23 @@ fn render_tree(frame: &mut Frame, area: Rect, app: &mut App) {
     let rows_area = inner;
     let rows = app.current_tree_rows();
     let row_h = rows_area.height as usize;
-    let main_w = rows_area.width.saturating_sub(1).max(1);
-    let main_area = Rect::new(rows_area.x, rows_area.y, main_w, rows_area.height);
-    let scroll_area = Rect::new(
-        rows_area.x + main_w,
-        rows_area.y,
-        1.min(rows_area.width),
-        rows_area.height,
-    );
     let selected_row = app.setup.selected_row;
-    let rendered: Vec<(usize, Vec<Line>)> = rows
-        .iter()
-        .enumerate()
-        .map(|(idx, row)| {
-            (
-                idx,
-                tree_row_lines(app, row, main_w as usize, idx == selected_row),
-            )
-        })
-        .collect();
+    let build = |width: usize| -> Vec<(usize, Vec<Line<'static>>)> {
+        rows.iter()
+            .enumerate()
+            .map(|(idx, row)| (idx, tree_row_lines(app, row, width, idx == selected_row)))
+            .collect()
+    };
+    let mut rendered = build(rows_area.width as usize);
+    let mut total: usize = rendered.iter().map(|(_, ls)| ls.len()).sum();
+    let (mut content_rect, mut track) = split_scrollbar(rows_area, total, row_h);
+    if track.is_some() && content_rect.width > 0 {
+        rendered = build(content_rect.width as usize);
+        total = rendered.iter().map(|(_, ls)| ls.len()).sum();
+        (content_rect, track) = split_scrollbar(rows_area, total, row_h);
+    }
+    let main_w = content_rect.width.max(1);
     let heights: Vec<usize> = rendered.iter().map(|(_, ls)| ls.len()).collect();
-    let total: usize = heights.iter().sum();
     let max_scroll = total.saturating_sub(row_h);
     app.scroll_max.insert(ScrollArea::SetupTree, max_scroll);
     if row_h > 0 {
@@ -391,7 +398,7 @@ fn render_tree(frame: &mut Frame, area: Rect, app: &mut App) {
             app.setup.last_tree_row = selected_row;
         }
         app.setup.tree_scroll = app.setup.tree_scroll.min(max_scroll);
-        app.hitmap.add_scroll(rows_area, ScrollArea::SetupTree);
+        app.hitmap.add_scroll(content_rect, ScrollArea::SetupTree);
         let flat: Vec<(usize, Line)> = rendered
             .into_iter()
             .flat_map(|(idx, ls)| ls.into_iter().map(move |l| (idx, l)))
@@ -412,7 +419,7 @@ fn render_tree(frame: &mut Frame, area: Rect, app: &mut App) {
         }
         for (idx, y, h) in runs {
             app.hitmap.add(
-                Rect::new(rows_area.x, rows_area.y + y, main_w, h),
+                Rect::new(content_rect.x, content_rect.y + y, main_w, h),
                 HitAction::SetupRow(idx),
             );
         }
@@ -422,12 +429,16 @@ fn render_tree(frame: &mut Frame, area: Rect, app: &mut App) {
                 theme::muted(),
             )));
         }
-        frame.render_widget(Paragraph::new(lines).style(theme::base()), main_area);
-        if total > row_h {
-            let bar = app
-                .glyphs
-                .scrollbar(app.setup.tree_scroll, total, rows_area.height as usize);
-            frame.render_widget(Paragraph::new(bar).style(theme::border()), scroll_area);
+        frame.render_widget(Paragraph::new(lines).style(theme::base()), content_rect);
+        if let Some(track) = track {
+            draw_scrollbar(
+                frame,
+                track,
+                app.glyphs,
+                app.setup.tree_scroll,
+                total,
+                row_h,
+            );
         }
     }
 }

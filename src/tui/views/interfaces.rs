@@ -123,94 +123,101 @@ fn render_interfaces_tab(frame: &mut Frame, area: Rect, app: &mut App) {
     ])
     .split(inner);
     let body = chunks[0];
-    let mut visual: Vec<(Option<usize>, Line)> = Vec::new();
-    if ifaces.is_empty() {
-        let line = if app.network.rx.is_some() {
-            loading_line(app, "Collecting network interfaces")
-        } else {
-            Line::from(Span::styled("No network interfaces found.", theme::muted()))
-        };
-        visual.push((None, line));
-    } else {
-        let selected = app
-            .network
-            .iface_selected
-            .min(ifaces.len().saturating_sub(1));
-        for (idx, iface) in ifaces.iter().enumerate() {
-            let name_style = if idx == selected {
-                theme::selected()
-            } else {
-                theme::iface()
-            };
-            let mut head = vec![
-                Span::styled(iface.name.clone(), name_style),
-                Span::styled("  ".to_string(), theme::dim()),
-                Span::styled(
-                    if iface.up { "UP" } else { "DOWN" }.to_string(),
-                    if iface.up {
-                        theme::badge_ok()
-                    } else {
-                        theme::badge_err()
-                    },
-                ),
-                Span::styled(format!("  mtu {}", iface.mtu), theme::muted()),
-            ];
-            if !iface.mac.is_empty() {
-                head.push(Span::styled("  mac ".to_string(), theme::dim()));
-                head.push(Span::styled(iface.mac.clone(), theme::mac()));
-            }
-            visual.push((Some(idx), Line::from(head)));
-            if !iface.ipv4.is_empty() {
-                let mut spans = vec![Span::styled("  inet ".to_string(), theme::dim())];
-                for (i, ip) in iface.ipv4.iter().enumerate() {
-                    if i > 0 {
-                        spans.push(Span::styled(" ".to_string(), theme::dim()));
-                    }
-                    spans.push(Span::styled(ip.clone(), theme::ipv4()));
-                }
-                for line in wrap_styled_spans(spans, width) {
-                    visual.push((Some(idx), Line::from(line)));
-                }
-            }
-            if !iface.ipv6.is_empty() {
-                let mut spans = vec![Span::styled("  inet6 ".to_string(), theme::dim())];
-                for (i, ip) in iface.ipv6.iter().enumerate() {
-                    if i > 0 {
-                        spans.push(Span::styled(" ".to_string(), theme::dim()));
-                    }
-                    spans.push(Span::styled(ip.clone(), theme::ipv6()));
-                }
-                for line in wrap_styled_spans(spans, width) {
-                    visual.push((Some(idx), Line::from(line)));
-                }
-            }
-            let traffic = vec![
-                Span::styled("  traffic ".to_string(), theme::dim()),
-                Span::styled(
-                    format!("↓{}", crate::netinfo::format_bytes(iface.rx_bytes)),
-                    theme::ok(),
-                ),
-                Span::styled("  ".to_string(), theme::dim()),
-                Span::styled(
-                    format!("↑{}", crate::netinfo::format_bytes(iface.tx_bytes)),
-                    theme::accent(),
-                ),
-            ];
-            for line in wrap_styled_spans(traffic, width) {
-                visual.push((Some(idx), Line::from(line)));
-            }
-            visual.push((None, Line::from("")));
-        }
-    }
-    let spans = build_spans(&visual);
     let view_rows = body.height as usize;
-    let total = visual.len();
-    let (content_rect, track) = split_scrollbar(body, total, view_rows);
-    let max_scroll = total.saturating_sub(view_rows);
     let selected = app
         .network
         .iface_selected
         .min(ifaces.len().saturating_sub(1));
+    let build_visual = |width: usize| -> Vec<(Option<usize>, Line)> {
+        let mut visual: Vec<(Option<usize>, Line)> = Vec::new();
+        if ifaces.is_empty() {
+            let line = if app.network.rx.is_some() {
+                loading_line(app, "Collecting network interfaces")
+            } else {
+                Line::from(Span::styled("No network interfaces found.", theme::muted()))
+            };
+            visual.push((None, line));
+        } else {
+            for (idx, iface) in ifaces.iter().enumerate() {
+                let name_style = if idx == selected {
+                    theme::selected()
+                } else {
+                    theme::iface()
+                };
+                let mut head = vec![
+                    Span::styled(iface.name.clone(), name_style),
+                    Span::styled("  ".to_string(), theme::dim()),
+                    Span::styled(
+                        if iface.up { "UP" } else { "DOWN" }.to_string(),
+                        if iface.up {
+                            theme::badge_ok()
+                        } else {
+                            theme::badge_err()
+                        },
+                    ),
+                    Span::styled(format!("  mtu {}", iface.mtu), theme::muted()),
+                ];
+                if !iface.mac.is_empty() {
+                    head.push(Span::styled("  mac ".to_string(), theme::dim()));
+                    head.push(Span::styled(iface.mac.clone(), theme::mac()));
+                }
+                visual.push((Some(idx), Line::from(head)));
+                if !iface.ipv4.is_empty() {
+                    let mut spans = vec![Span::styled("  inet ".to_string(), theme::dim())];
+                    for (i, ip) in iface.ipv4.iter().enumerate() {
+                        if i > 0 {
+                            spans.push(Span::styled(" ".to_string(), theme::dim()));
+                        }
+                        spans.push(Span::styled(ip.clone(), theme::ipv4()));
+                    }
+                    for line in wrap_styled_spans(spans, width) {
+                        visual.push((Some(idx), Line::from(line)));
+                    }
+                }
+                if !iface.ipv6.is_empty() {
+                    let mut spans = vec![Span::styled("  inet6 ".to_string(), theme::dim())];
+                    for (i, ip) in iface.ipv6.iter().enumerate() {
+                        if i > 0 {
+                            spans.push(Span::styled(" ".to_string(), theme::dim()));
+                        }
+                        spans.push(Span::styled(ip.clone(), theme::ipv6()));
+                    }
+                    for line in wrap_styled_spans(spans, width) {
+                        visual.push((Some(idx), Line::from(line)));
+                    }
+                }
+                let traffic = vec![
+                    Span::styled("  traffic ".to_string(), theme::dim()),
+                    Span::styled(
+                        format!("↓{}", crate::netinfo::format_bytes(iface.rx_bytes)),
+                        theme::ok(),
+                    ),
+                    Span::styled("  ".to_string(), theme::dim()),
+                    Span::styled(
+                        format!("↑{}", crate::netinfo::format_bytes(iface.tx_bytes)),
+                        theme::accent(),
+                    ),
+                ];
+                for line in wrap_styled_spans(traffic, width) {
+                    visual.push((Some(idx), Line::from(line)));
+                }
+                visual.push((None, Line::from("")));
+            }
+        }
+        visual
+    };
+    let mut visual = build_visual(width);
+    let mut content_rect = body;
+    let mut track: Option<Rect> = None;
+    if visual.len() > view_rows && body.width > 2 {
+        let (cr, t) = split_scrollbar(body, visual.len(), view_rows);
+        content_rect = cr;
+        track = t;
+        visual = build_visual(content_rect.width as usize);
+    }
+    let spans = build_spans(&visual);
+    let total = visual.len();
+    let max_scroll = total.saturating_sub(view_rows);
     if !ifaces.is_empty() && app.network.iface_last_selected != Some(selected) {
         app.network.iface_scroll = selection_offset(
             &spans,
@@ -285,68 +292,75 @@ fn render_routes_tab(frame: &mut Frame, area: Rect, app: &mut App) {
     ])
     .split(inner);
     let body = chunks[0];
-    let mut visual: Vec<(Option<usize>, Line)> = Vec::new();
-    if routes.is_empty() {
-        let line = if app.network.routes_rx.is_some() {
-            loading_line(app, "Reading kernel routing table")
-        } else {
-            Line::from(Span::styled("No routes found.", theme::muted()))
-        };
-        visual.push((None, line));
-    } else {
-        let selected = app
-            .network
-            .route_selected
-            .min(routes.len().saturating_sub(1));
-        for (idx, route) in routes.iter().enumerate() {
-            let mut spans = vec![Span::styled(
-                route.dest.clone(),
-                if route.dest == "default" {
-                    theme::warn()
-                } else {
-                    theme::cidr()
-                },
-            )];
-            if !route.via.is_empty() {
-                spans.push(Span::styled("  via ".to_string(), theme::dim()));
-                spans.push(Span::styled(route.via.clone(), theme::ok()));
-            }
-            if !route.dev.is_empty() {
-                spans.push(Span::styled("  dev ".to_string(), theme::dim()));
-                spans.push(Span::styled(route.dev.clone(), theme::iface()));
-            }
-            if !route.proto.is_empty() {
-                spans.push(Span::styled(
-                    format!("  proto {}", route.proto),
-                    theme::muted(),
-                ));
-            }
-            if !route.metric.is_empty() {
-                spans.push(Span::styled(
-                    format!("  metric {}", route.metric),
-                    theme::muted(),
-                ));
-            }
-            if idx == selected {
-                spans = spans
-                    .into_iter()
-                    .map(|span| Span::styled(span.content.to_string(), theme::selected()))
-                    .collect();
-            }
-            for line in wrap_styled_spans(spans, width) {
-                visual.push((Some(idx), Line::from(line)));
-            }
-        }
-    }
-    let spans = build_spans(&visual);
     let view_rows = body.height as usize;
-    let total = visual.len();
-    let (content_rect, track) = split_scrollbar(body, total, view_rows);
-    let max_scroll = total.saturating_sub(view_rows);
     let selected = app
         .network
         .route_selected
         .min(routes.len().saturating_sub(1));
+    let build_visual = |width: usize| -> Vec<(Option<usize>, Line)> {
+        let mut visual: Vec<(Option<usize>, Line)> = Vec::new();
+        if routes.is_empty() {
+            let line = if app.network.routes_rx.is_some() {
+                loading_line(app, "Reading kernel routing table")
+            } else {
+                Line::from(Span::styled("No routes found.", theme::muted()))
+            };
+            visual.push((None, line));
+        } else {
+            for (idx, route) in routes.iter().enumerate() {
+                let mut spans = vec![Span::styled(
+                    route.dest.clone(),
+                    if route.dest == "default" {
+                        theme::warn()
+                    } else {
+                        theme::cidr()
+                    },
+                )];
+                if !route.via.is_empty() {
+                    spans.push(Span::styled("  via ".to_string(), theme::dim()));
+                    spans.push(Span::styled(route.via.clone(), theme::ok()));
+                }
+                if !route.dev.is_empty() {
+                    spans.push(Span::styled("  dev ".to_string(), theme::dim()));
+                    spans.push(Span::styled(route.dev.clone(), theme::iface()));
+                }
+                if !route.proto.is_empty() {
+                    spans.push(Span::styled(
+                        format!("  proto {}", route.proto),
+                        theme::muted(),
+                    ));
+                }
+                if !route.metric.is_empty() {
+                    spans.push(Span::styled(
+                        format!("  metric {}", route.metric),
+                        theme::muted(),
+                    ));
+                }
+                if idx == selected {
+                    spans = spans
+                        .into_iter()
+                        .map(|span| Span::styled(span.content.to_string(), theme::selected()))
+                        .collect();
+                }
+                for line in wrap_styled_spans(spans, width) {
+                    visual.push((Some(idx), Line::from(line)));
+                }
+            }
+        }
+        visual
+    };
+    let mut visual = build_visual(width);
+    let mut content_rect = body;
+    let mut track: Option<Rect> = None;
+    if visual.len() > view_rows && body.width > 2 {
+        let (cr, t) = split_scrollbar(body, visual.len(), view_rows);
+        content_rect = cr;
+        track = t;
+        visual = build_visual(content_rect.width as usize);
+    }
+    let spans = build_spans(&visual);
+    let total = visual.len();
+    let max_scroll = total.saturating_sub(view_rows);
     if !routes.is_empty() && app.network.route_last_selected != Some(selected) {
         app.network.route_scroll = selection_offset(
             &spans,
@@ -416,54 +430,64 @@ fn render_arp_tab(frame: &mut Frame, area: Rect, app: &mut App) {
     ])
     .split(inner);
     let body = chunks[0];
-    let mut visual: Vec<(Option<usize>, Line)> = Vec::new();
-    if arp.is_empty() {
-        let line = if app.network.arp_rx.is_some() {
-            loading_line(app, "Reading neighbour table")
-        } else {
-            Line::from(Span::styled("No neighbour entries.", theme::muted()))
-        };
-        visual.push((None, line));
-    } else {
-        let selected = app.network.arp_selected.min(arp.len().saturating_sub(1));
-        for (idx, entry) in arp.iter().enumerate() {
-            let state_style = match entry.state.as_str() {
-                "REACHABLE" => theme::badge_ok(),
-                "STALE" | "DELAY" | "PROBE" => theme::badge_warn(),
-                "FAILED" | "INCOMPLETE" => theme::badge_err(),
-                _ => theme::badge_muted(),
+    let view_rows = body.height as usize;
+    let selected = app.network.arp_selected.min(arp.len().saturating_sub(1));
+    let build_visual = |width: usize| -> Vec<(Option<usize>, Line)> {
+        let mut visual: Vec<(Option<usize>, Line)> = Vec::new();
+        if arp.is_empty() {
+            let line = if app.network.arp_rx.is_some() {
+                loading_line(app, "Reading neighbour table")
+            } else {
+                Line::from(Span::styled("No neighbour entries.", theme::muted()))
             };
-            let spans = vec![
-                Span::styled(
-                    if idx == selected {
-                        "› ".to_string()
-                    } else {
-                        "  ".to_string()
-                    },
-                    if idx == selected {
-                        theme::selected()
-                    } else {
-                        theme::dim()
-                    },
-                ),
-                Span::styled(entry.ip.clone(), theme::ipv4()),
-                Span::styled("  dev ".to_string(), theme::dim()),
-                Span::styled(entry.dev.clone(), theme::iface()),
-                Span::styled("  lladdr ".to_string(), theme::dim()),
-                Span::styled(entry.lladdr.clone(), theme::mac()),
-                Span::styled(format!("  {}", entry.state), state_style),
-            ];
-            for line in wrap_styled_spans(spans, width) {
-                visual.push((Some(idx), Line::from(line)));
+            visual.push((None, line));
+        } else {
+            for (idx, entry) in arp.iter().enumerate() {
+                let state_style = match entry.state.as_str() {
+                    "REACHABLE" => theme::badge_ok(),
+                    "STALE" | "DELAY" | "PROBE" => theme::badge_warn(),
+                    "FAILED" | "INCOMPLETE" => theme::badge_err(),
+                    _ => theme::badge_muted(),
+                };
+                let spans = vec![
+                    Span::styled(
+                        if idx == selected {
+                            "› ".to_string()
+                        } else {
+                            "  ".to_string()
+                        },
+                        if idx == selected {
+                            theme::selected()
+                        } else {
+                            theme::dim()
+                        },
+                    ),
+                    Span::styled(entry.ip.clone(), theme::ipv4()),
+                    Span::styled("  dev ".to_string(), theme::dim()),
+                    Span::styled(entry.dev.clone(), theme::iface()),
+                    Span::styled("  lladdr ".to_string(), theme::dim()),
+                    Span::styled(entry.lladdr.clone(), theme::mac()),
+                    Span::styled(format!("  {}", entry.state), state_style),
+                ];
+                for line in wrap_styled_spans(spans, width) {
+                    visual.push((Some(idx), Line::from(line)));
+                }
             }
         }
+        visual
+    };
+    let mut visual = build_visual(width);
+    let mut content_rect = body;
+    let mut track: Option<Rect> = None;
+    if visual.len() > view_rows && body.width > 2 {
+        let (cr, t) = split_scrollbar(body, visual.len(), view_rows);
+        content_rect = cr;
+        track = t;
+        visual = build_visual(content_rect.width as usize);
     }
     let spans = build_spans(&visual);
-    let view_rows = body.height as usize;
     let total = visual.len();
-    let (content_rect, track) = split_scrollbar(body, total, view_rows);
     let max_scroll = total.saturating_sub(view_rows);
-    let selected = app.network.arp_selected.min(arp.len().saturating_sub(1));
     if !arp.is_empty() && app.network.arp_last_selected != Some(selected) {
         app.network.arp_scroll = selection_offset(
             &spans,

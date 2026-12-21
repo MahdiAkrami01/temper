@@ -3,7 +3,10 @@
 use crate::tui::app::{App, Fail2banFocus};
 use crate::tui::hitmap::{HitAction, ScrollArea};
 use crate::tui::theme;
-use crate::tui::widgets::{padded_inner, render_action_bar, value_lines, value_lines_selected};
+use crate::tui::widgets::{
+    draw_scrollbar, loading_line, padded_inner, render_action_bar, split_scrollbar,
+    styled_value_lines, title_with_spinner, value_lines, wrap_text,
+};
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::Style;
 use ratatui::text::{Line, Span};
@@ -18,16 +21,6 @@ fn pane_border(app: &App, focused: bool) -> Style {
     }
 }
 
-fn empty_state(app: &App) -> &'static str {
-    match &app.fail2ban.snapshot {
-        None if app.fail2ban.rx.is_some() => "Checking fail2ban",
-        None => "Press r to inspect fail2ban.",
-        Some(s) if !s.installed => "fail2ban is not installed.",
-        Some(s) if !s.active => "fail2ban is installed but the service is not running.",
-        Some(_) => "No jails configured.",
-    }
-}
-
 fn render_jails(frame: &mut Frame, area: Rect, app: &mut App) {
     let focused = app.fail2ban.focus == Fail2banFocus::Jails;
     let count = app
@@ -36,17 +29,18 @@ fn render_jails(frame: &mut Frame, area: Rect, app: &mut App) {
         .as_ref()
         .map(|s| s.jails.len())
         .unwrap_or(0);
+    let loading = app.fail2ban.rx.is_some() || app.fail2ban.action_rx.is_some();
+    let title = title_with_spinner(app, &format!("Jails ({})", count), loading);
     let block = Block::default()
         .borders(Borders::ALL)
         .border_style(pane_border(app, focused))
         .style(theme::base())
-        .title(Span::styled(format!(" Jails ({}) ", count), theme::bold()));
+        .title(Span::styled(format!(" {} ", title), theme::bold()));
     let inner = padded_inner(&block, area);
     frame.render_widget(block, area);
     if inner.width == 0 || inner.height == 0 {
         return;
     }
-    app.hitmap.add_scroll(inner, ScrollArea::Fail2banJails);
     let jails = app
         .fail2ban
         .snapshot
@@ -55,34 +49,63 @@ fn render_jails(frame: &mut Frame, area: Rect, app: &mut App) {
         .unwrap_or_default();
     if jails.is_empty() {
         app.scroll_max.insert(ScrollArea::Fail2banJails, 0);
-        frame.render_widget(
-            Paragraph::new(Line::from(Span::styled(empty_state(app), theme::muted())))
-                .style(theme::base()),
-            inner,
-        );
+        app.hitmap.add_scroll(inner, ScrollArea::Fail2banJails);
+        let line = if app.fail2ban.snapshot.is_none() && app.fail2ban.rx.is_some() {
+            loading_line(app, "Checking fail2ban")
+        } else {
+            let (text, style) = match &app.fail2ban.snapshot {
+                None => ("Press r to inspect fail2ban.".to_string(), theme::muted()),
+                Some(s) if !s.installed => {
+                    ("fail2ban is not installed.".to_string(), theme::muted())
+                }
+                Some(s) if !s.active => (
+                    "fail2ban is installed but the service is not running.".to_string(),
+                    theme::warn(),
+                ),
+                Some(_) => ("No jails configured.".to_string(), theme::muted()),
+            };
+            Line::from(Span::styled(text, style))
+        };
+        frame.render_widget(Paragraph::new(line).style(theme::base()), inner);
         return;
     }
-    let width = inner.width as usize;
-    let selected = app.fail2ban.selected.min(jails.len() - 1);
-    let rendered: Vec<(usize, Vec<Line>)> = jails
-        .iter()
-        .enumerate()
-        .map(|(idx, jail)| {
-            let value = format!(
-                "{} banned  {} failed",
-                jail.currently_banned, jail.currently_failed
-            );
-            let lines = if idx == selected {
-                value_lines_selected(&jail.name, &value, width)
-            } else {
-                value_lines(&jail.name, &value, width)
-            };
-            (idx, lines)
-        })
-        .collect();
-    let heights: Vec<usize> = rendered.iter().map(|(_, l)| l.len()).collect();
-    let total: usize = heights.iter().sum();
     let view = inner.height as usize;
+    let selected = app.fail2ban.selected.min(jails.len() - 1);
+    let build_rows = |width: usize| -> Vec<(usize, Vec<Line>)> {
+        jails
+            .iter()
+            .enumerate()
+            .map(|(idx, jail)| {
+                let spans = vec![
+                    Span::styled(
+                        jail.currently_banned.to_string(),
+                        theme::state_badge(
+                            if jail.currently_banned > 0 {
+                                "warn"
+                            } else {
+                                "ok"
+                            },
+                            false,
+                        ),
+                    ),
+                    Span::styled(" banned  ".to_string(), theme::muted()),
+                    Span::styled(jail.currently_failed.to_string(), theme::base()),
+                    Span::styled(" failed".to_string(), theme::muted()),
+                ];
+                let lines = styled_value_lines(&jail.name, spans, width, idx == selected);
+                (idx, lines)
+            })
+            .collect()
+    };
+    let mut rendered = build_rows(inner.width as usize);
+    let mut total: usize = rendered.iter().map(|(_, l)| l.len()).sum();
+    let (mut content_rect, mut track) = split_scrollbar(inner, total, view);
+    if track.is_some() && content_rect.width > 0 {
+        rendered = build_rows(content_rect.width as usize);
+        total = rendered.iter().map(|(_, l)| l.len()).sum();
+        (content_rect, track) = split_scrollbar(inner, total, view);
+    }
+    let heights: Vec<usize> = rendered.iter().map(|(_, l)| l.len()).collect();
     let sel_start: usize = heights.iter().take(selected).sum();
     let sel_h = heights.get(selected).copied().unwrap_or(1);
     let start = (sel_start + sel_h)
@@ -90,6 +113,8 @@ fn render_jails(frame: &mut Frame, area: Rect, app: &mut App) {
         .min(total.saturating_sub(view));
     app.scroll_max
         .insert(ScrollArea::Fail2banJails, total.saturating_sub(view));
+    app.hitmap
+        .add_scroll(content_rect, ScrollArea::Fail2banJails);
     let mut entry_start = 0usize;
     for (idx, h) in heights.iter().enumerate() {
         let from = entry_start.max(start);
@@ -97,9 +122,9 @@ fn render_jails(frame: &mut Frame, area: Rect, app: &mut App) {
         if from < to {
             app.hitmap.add(
                 Rect::new(
-                    inner.x,
-                    inner.y + (from - start) as u16,
-                    inner.width,
+                    content_rect.x,
+                    content_rect.y + (from - start) as u16,
+                    content_rect.width,
                     (to - from) as u16,
                 ),
                 HitAction::Fail2banJailRow(idx),
@@ -113,7 +138,10 @@ fn render_jails(frame: &mut Frame, area: Rect, app: &mut App) {
         .skip(start)
         .take(view)
         .collect();
-    frame.render_widget(Paragraph::new(lines).style(theme::base()), inner);
+    frame.render_widget(Paragraph::new(lines).style(theme::base()), content_rect);
+    if let Some(track) = track {
+        draw_scrollbar(frame, track, app.glyphs, start, total, view);
+    }
 }
 
 fn render_details(frame: &mut Frame, area: Rect, app: &mut App) {
@@ -124,15 +152,17 @@ fn render_details(frame: &mut Frame, area: Rect, app: &mut App) {
         .as_ref()
         .and_then(|s| s.jails.get(app.fail2ban.selected))
         .cloned();
+    let loading = app.fail2ban.rx.is_some() || app.fail2ban.action_rx.is_some();
     let title = match &jail {
-        Some(j) => format!(" Jail: {} ", j.name),
-        None => " Jail Details ".to_string(),
+        Some(j) => format!("Jail: {}", j.name),
+        None => "Jail Details".to_string(),
     };
+    let title = title_with_spinner(app, &title, loading);
     let block = Block::default()
         .borders(Borders::ALL)
         .border_style(pane_border(app, focused))
         .style(theme::base())
-        .title(Span::styled(title, theme::bold()));
+        .title(Span::styled(format!(" {} ", title), theme::bold()));
     let inner = padded_inner(&block, area);
     frame.render_widget(block, area);
     if inner.width == 0 || inner.height == 0 {
@@ -140,71 +170,108 @@ fn render_details(frame: &mut Frame, area: Rect, app: &mut App) {
     }
     let chunks = Layout::vertical([Constraint::Min(0), Constraint::Length(1)]).split(inner);
     let body = chunks[0];
-    let width = body.width as usize;
-    let mut lines: Vec<Line> = Vec::new();
-    let mut ip_rows: Vec<(usize, usize)> = Vec::new();
-    let mut selected_ip: Option<usize> = None;
-    match &jail {
-        None => {
-            lines.push(Line::from(Span::styled(
-                "Select a jail on the left to inspect it.",
-                theme::muted(),
-            )));
-        }
-        Some(jail) => {
-            for (label, value) in [
-                ("Currently failed", jail.currently_failed.to_string()),
-                ("Total failed", jail.total_failed.to_string()),
-                ("Currently banned", jail.currently_banned.to_string()),
-                ("Total banned", jail.total_banned.to_string()),
-            ] {
-                lines.extend(value_lines(label, &value, width));
-            }
-            lines.push(Line::from(""));
-            lines.push(Line::from(Span::styled(
-                format!("Banned IPs ({})", jail.banned_ips.len()),
-                theme::accent(),
-            )));
-            if jail.banned_ips.is_empty() {
-                lines.push(Line::from(Span::styled("No banned IPs.", theme::muted())));
-            }
-            let selected = app
-                .fail2ban
-                .ip_selected
-                .min(jail.banned_ips.len().saturating_sub(1));
-            selected_ip = Some(selected);
-            for (idx, ip) in jail.banned_ips.iter().enumerate() {
-                let marker = if idx == selected { "›" } else { " " };
-                let style = if idx == selected {
-                    theme::selected()
-                } else {
-                    theme::base()
-                };
-                ip_rows.push((idx, lines.len()));
+    let view = body.height as usize;
+    let build_lines = |width: usize| -> (Vec<Line<'static>>, Vec<(usize, usize)>, Option<usize>) {
+        let mut lines: Vec<Line> = Vec::new();
+        let mut ip_rows: Vec<(usize, usize)> = Vec::new();
+        let mut selected_ip: Option<usize> = None;
+        if let Some(snap) = &app.fail2ban.snapshot {
+            let (status, style) = if !snap.installed {
+                ("not installed", theme::muted())
+            } else if snap.active {
+                ("active", theme::ok())
+            } else {
+                ("inactive", theme::warn())
+            };
+            lines.push(Line::from(vec![
+                Span::styled("fail2ban: ", theme::muted()),
+                Span::styled(status.to_string(), style),
+            ]));
+            if snap.jails.is_empty() && !snap.installed {
                 lines.push(Line::from(Span::styled(
-                    format!("{} {}", marker, ip),
-                    style,
+                    "fail2ban is not installed.",
+                    theme::muted(),
+                )));
+            } else if snap.jails.is_empty() && !snap.active {
+                lines.push(Line::from(Span::styled(
+                    "fail2ban is installed but the service is not running.",
+                    theme::warn(),
                 )));
             }
         }
-    }
-    if let Some(msg) = &app.fail2ban.message {
-        lines.push(Line::from(""));
-        for part in crate::tui::widgets::wrap_text(msg, width) {
-            lines.push(Line::from(Span::styled(part, theme::ok())));
+        match &jail {
+            None => {
+                let line = if app.fail2ban.rx.is_some() {
+                    loading_line(app, "Checking fail2ban")
+                } else {
+                    Line::from(Span::styled(
+                        "Select a jail on the left to inspect it.",
+                        theme::muted(),
+                    ))
+                };
+                lines.push(line);
+            }
+            Some(jail) => {
+                for (label, value) in [
+                    ("Currently failed", jail.currently_failed.to_string()),
+                    ("Total failed", jail.total_failed.to_string()),
+                    ("Currently banned", jail.currently_banned.to_string()),
+                    ("Total banned", jail.total_banned.to_string()),
+                ] {
+                    lines.extend(value_lines(label, &value, width));
+                }
+                lines.push(Line::from(""));
+                lines.push(Line::from(Span::styled(
+                    format!("Banned IPs ({})", jail.banned_ips.len()),
+                    theme::accent(),
+                )));
+                if jail.banned_ips.is_empty() {
+                    lines.push(Line::from(Span::styled("No banned IPs.", theme::muted())));
+                }
+                let selected = app
+                    .fail2ban
+                    .ip_selected
+                    .min(jail.banned_ips.len().saturating_sub(1));
+                selected_ip = Some(selected);
+                for (idx, ip) in jail.banned_ips.iter().enumerate() {
+                    let marker = if idx == selected { "›" } else { " " };
+                    let style = if idx == selected {
+                        theme::selected()
+                    } else {
+                        theme::err()
+                    };
+                    ip_rows.push((idx, lines.len()));
+                    lines.push(Line::from(Span::styled(
+                        format!("{} {}", marker, ip),
+                        style,
+                    )));
+                }
+            }
         }
+        if let Some(msg) = &app.fail2ban.message {
+            lines.push(Line::from(""));
+            for part in wrap_text(msg, width) {
+                lines.push(Line::from(Span::styled(part, theme::ok())));
+            }
+        }
+        (lines, ip_rows, selected_ip)
+    };
+    let (mut lines, mut ip_rows, mut selected_ip) = build_lines(body.width as usize);
+    let (mut content_rect, mut track) = split_scrollbar(body, lines.len(), view);
+    if track.is_some() && content_rect.width > 0 {
+        (lines, ip_rows, selected_ip) = build_lines(content_rect.width as usize);
+        (content_rect, track) = split_scrollbar(body, lines.len(), view);
     }
-    let max_scroll = lines.len().saturating_sub(body.height as usize);
+    let max_scroll = lines.len().saturating_sub(view);
     app.scroll_max.insert(ScrollArea::ToolsBody, max_scroll);
-    app.hitmap.add_scroll(body, ScrollArea::ToolsBody);
+    app.hitmap.add_scroll(content_rect, ScrollArea::ToolsBody);
     if let Some(sel) = selected_ip {
         if app.fail2ban.last_ip_selected != Some(sel) {
             if let Some((_, row)) = ip_rows.iter().find(|(idx, _)| *idx == sel) {
-                let height = body.height as usize;
                 if *row < app.fail2ban.detail_scroll {
                     app.fail2ban.detail_scroll = *row;
-                } else if *row + 1 > app.fail2ban.detail_scroll + height {
-                    app.fail2ban.detail_scroll = (*row + 1).saturating_sub(height);
+                } else if *row + 1 > app.fail2ban.detail_scroll + view {
+                    app.fail2ban.detail_scroll = (*row + 1).saturating_sub(view);
                 }
             }
             app.fail2ban.last_ip_selected = Some(sel);
@@ -214,25 +281,24 @@ fn render_details(frame: &mut Frame, area: Rect, app: &mut App) {
     }
     app.fail2ban.detail_scroll = app.fail2ban.detail_scroll.min(max_scroll);
     for (idx, row) in &ip_rows {
-        if *row >= app.fail2ban.detail_scroll
-            && *row < app.fail2ban.detail_scroll + body.height as usize
-        {
+        if *row >= app.fail2ban.detail_scroll && *row < app.fail2ban.detail_scroll + view {
             let rect = Rect::new(
-                body.x,
-                body.y + (row - app.fail2ban.detail_scroll) as u16,
-                body.width,
+                content_rect.x,
+                content_rect.y + (row - app.fail2ban.detail_scroll) as u16,
+                content_rect.width,
                 1,
             );
             app.hitmap.add(rect, HitAction::Fail2banIpRow(*idx));
             app.hitmap.add_scroll(rect, ScrollArea::Fail2banIps);
         }
     }
-    frame.render_widget(
-        Paragraph::new(lines)
-            .style(theme::base())
-            .scroll((app.fail2ban.detail_scroll.min(u16::MAX as usize) as u16, 0)),
-        body,
-    );
+    let start = app.fail2ban.detail_scroll;
+    let total = lines.len();
+    let visible: Vec<Line> = lines.into_iter().skip(start).take(view).collect();
+    frame.render_widget(Paragraph::new(visible).style(theme::base()), content_rect);
+    if let Some(track) = track {
+        draw_scrollbar(frame, track, app.glyphs, start, total, view);
+    }
     render_action_bar(
         frame,
         chunks[1],

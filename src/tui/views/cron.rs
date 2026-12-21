@@ -4,7 +4,8 @@ use crate::tui::app::App;
 use crate::tui::hitmap::{HitAction, ScrollArea};
 use crate::tui::theme;
 use crate::tui::widgets::{
-    padded_inner, render_action_bar, value_lines, value_lines_selected, wrap_text,
+    draw_scrollbar, loading_line, padded_inner, render_action_bar, split_scrollbar,
+    styled_value_lines, title_with_spinner, wrap_styled_spans, wrap_text,
 };
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::text::{Line, Span};
@@ -95,24 +96,38 @@ fn build_spans(visual: &[(Option<usize>, Line)]) -> Vec<(usize, usize, usize)> {
     spans
 }
 
+fn timer_state_style(active: bool, failed: bool) -> ratatui::style::Style {
+    if failed {
+        theme::err()
+    } else if active {
+        theme::ok()
+    } else {
+        theme::muted()
+    }
+}
+
 fn render_cron_tab(frame: &mut Frame, area: Rect, app: &mut App) {
     let jobs = app.tools.cron.managed.clone();
     let entries = app.tools.cron.entries.clone();
-    let block = frame_block(
+    let loading = app.tools.cron.rx.is_some()
+        || app.tools.cron.managed_rx.is_some()
+        || app.tools.cron.action_rx.is_some();
+    let title = title_with_spinner(
+        app,
         &format!(
             "Cron Jobs — {} managed, {} discovered",
             jobs.len(),
             entries.len()
         ),
-        app,
+        loading,
     );
+    let block = frame_block(&title, app);
     let inner = padded_inner(&block, area);
     frame.render_widget(block, area);
     if inner.width == 0 || inner.height == 0 {
         return;
     }
-    let width = inner.width as usize;
-    let (msg_lines, msg_h) = message_row(app, width);
+    let (msg_lines, msg_h) = message_row(app, inner.width.saturating_sub(2).max(1) as usize);
     let chunks = Layout::vertical([
         Constraint::Min(0),
         Constraint::Length(msg_h),
@@ -120,54 +135,81 @@ fn render_cron_tab(frame: &mut Frame, area: Rect, app: &mut App) {
     ])
     .split(inner);
     let body = chunks[0];
-    let mut visual: Vec<(Option<usize>, Line)> = Vec::new();
-    visual.push((
-        None,
-        Line::from(Span::styled("Managed jobs", theme::accent())),
-    ));
-    if jobs.is_empty() {
+    let selected = app.tools.cron.selected.min(jobs.len().saturating_sub(1));
+    let build_visual = |width: usize| -> Vec<(Option<usize>, Line)> {
+        let mut visual: Vec<(Option<usize>, Line)> = Vec::new();
         visual.push((
             None,
-            Line::from(Span::styled("No managed cron jobs.", theme::muted())),
+            Line::from(Span::styled("Managed jobs", theme::accent())),
         ));
-    } else {
-        let selected = app.tools.cron.selected.min(jobs.len() - 1);
-        for (idx, job) in jobs.iter().enumerate() {
-            let status = if job.enabled { "enabled" } else { "disabled" };
-            let summary = crate::cronjobs::humanize(&job.schedule);
-            let value = format!(
-                "{}  [{}]  {}  {}: {}",
-                summary, status, job.schedule, job.user, job.command
-            );
-            let lines = if idx == selected {
-                value_lines_selected(&job.slug, &value, width)
+        if jobs.is_empty() {
+            let line = if !app.tools.cron.loaded && loading {
+                loading_line(app, "Loading cron jobs")
             } else {
-                value_lines(&job.slug, &value, width)
+                Line::from(Span::styled("No managed cron jobs.", theme::muted()))
             };
-            visual.extend(lines.into_iter().map(|line| (Some(idx), line)));
-        }
-    }
-    if !entries.is_empty() {
-        visual.push((None, Line::from("")));
-        visual.push((
-            None,
-            Line::from(Span::styled("Discovered schedules", theme::accent())),
-        ));
-        for entry in &entries {
-            let status = if entry.enabled { "enabled" } else { "disabled" };
-            let text = format!(
-                "{}  {}  {}  [{}]",
-                entry.source, entry.schedule, entry.command, status
-            );
-            for part in wrap_text(&text, width) {
-                visual.push((None, Line::from(Span::styled(part, theme::muted()))));
+            visual.push((None, line));
+        } else {
+            for (idx, job) in jobs.iter().enumerate() {
+                let status = if job.enabled { "enabled" } else { "disabled" };
+                let status_style = if job.enabled {
+                    theme::ok()
+                } else {
+                    theme::muted()
+                };
+                let summary = crate::cronjobs::humanize(&job.schedule);
+                let spans = vec![
+                    Span::styled(summary, theme::base()),
+                    Span::styled("  ", theme::base()),
+                    Span::styled(format!("[{}]", status), status_style),
+                    Span::styled(
+                        format!("  {}  {}: ", job.schedule, job.user),
+                        theme::muted(),
+                    ),
+                    Span::styled(job.command.clone(), theme::base()),
+                ];
+                let lines = styled_value_lines(&job.slug, spans, width, idx == selected);
+                visual.extend(lines.into_iter().map(|line| (Some(idx), line)));
             }
         }
+        if !entries.is_empty() {
+            visual.push((None, Line::from("")));
+            visual.push((
+                None,
+                Line::from(Span::styled("Discovered schedules", theme::accent())),
+            ));
+            for entry in &entries {
+                let status = if entry.enabled { "enabled" } else { "disabled" };
+                let status_style = if entry.enabled {
+                    theme::ok()
+                } else {
+                    theme::muted()
+                };
+                let spans = vec![
+                    Span::styled(entry.source.clone(), theme::accent()),
+                    Span::styled("  ", theme::base()),
+                    Span::styled(entry.schedule.clone(), theme::base()),
+                    Span::styled("  ", theme::base()),
+                    Span::styled(entry.command.clone(), theme::base()),
+                    Span::styled("  ", theme::base()),
+                    Span::styled(format!("[{}]", status), status_style),
+                ];
+                for part in wrap_styled_spans(spans, width) {
+                    visual.push((None, Line::from(part)));
+                }
+            }
+        }
+        visual
+    };
+    let view_rows = body.height as usize;
+    let mut visual = build_visual(body.width as usize);
+    let (mut content_rect, mut track) = split_scrollbar(body, visual.len(), view_rows);
+    if track.is_some() && content_rect.width > 0 {
+        visual = build_visual(content_rect.width as usize);
+        (content_rect, track) = split_scrollbar(body, visual.len(), view_rows);
     }
     let spans = build_spans(&visual);
-    let view_rows = body.height as usize;
     let max_scroll = visual.len().saturating_sub(view_rows);
-    let selected = app.tools.cron.selected.min(jobs.len().saturating_sub(1));
     if !jobs.is_empty() && app.tools.cron.cron_last_selected != Some(selected) {
         app.tools.cron.scroll = selection_offset(
             &spans,
@@ -181,15 +223,26 @@ fn render_cron_tab(frame: &mut Frame, area: Rect, app: &mut App) {
     app.tools.cron.scroll = app.tools.cron.scroll.min(max_scroll);
     let offset = app.tools.cron.scroll;
     app.scroll_max.insert(ScrollArea::CronList, max_scroll);
-    app.hitmap.add_scroll(body, ScrollArea::CronList);
-    register_rows(app, body, &spans, offset, view_rows, HitAction::CronRow);
+    app.hitmap.add_scroll(content_rect, ScrollArea::CronList);
+    register_rows(
+        app,
+        content_rect,
+        &spans,
+        offset,
+        view_rows,
+        HitAction::CronRow,
+    );
+    let total = visual.len();
     let lines: Vec<Line> = visual
         .into_iter()
         .skip(offset)
         .take(view_rows)
         .map(|(_, line)| line)
         .collect();
-    frame.render_widget(Paragraph::new(lines).style(theme::base()), body);
+    frame.render_widget(Paragraph::new(lines).style(theme::base()), content_rect);
+    if let Some(track) = track {
+        draw_scrollbar(frame, track, app.glyphs, offset, total, view_rows);
+    }
     if msg_h > 0 {
         frame.render_widget(Paragraph::new(msg_lines).style(theme::base()), chunks[1]);
     }
@@ -210,14 +263,15 @@ fn render_cron_tab(frame: &mut Frame, area: Rect, app: &mut App) {
 
 fn render_timers_tab(frame: &mut Frame, area: Rect, app: &mut App) {
     let rows = app.tools.cron.timers.clone();
-    let block = frame_block(&format!("Systemd Timers ({})", rows.len()), app);
+    let loading = app.tools.cron.timers_rx.is_some() || app.tools.cron.action_rx.is_some();
+    let title = title_with_spinner(app, &format!("Systemd Timers ({})", rows.len()), loading);
+    let block = frame_block(&title, app);
     let inner = padded_inner(&block, area);
     frame.render_widget(block, area);
     if inner.width == 0 || inner.height == 0 {
         return;
     }
-    let width = inner.width as usize;
-    let (msg_lines, msg_h) = message_row(app, width);
+    let (msg_lines, msg_h) = message_row(app, inner.width.saturating_sub(2).max(1) as usize);
     let chunks = Layout::vertical([
         Constraint::Min(0),
         Constraint::Length(msg_h),
@@ -225,52 +279,57 @@ fn render_timers_tab(frame: &mut Frame, area: Rect, app: &mut App) {
     ])
     .split(inner);
     let body = chunks[0];
-    let mut visual: Vec<(Option<usize>, Line)> = Vec::new();
-    if rows.is_empty() {
-        visual.push((
-            None,
-            Line::from(Span::styled(
-                if !app.tools.cron.timers_loaded && app.tools.cron.timers_rx.is_some() {
-                    "Querying systemd timers"
-                } else {
-                    "No systemd timers found."
-                },
-                theme::muted(),
-            )),
-        ));
-    } else {
-        let selected = app
-            .tools
-            .cron
-            .timer_selected
-            .min(rows.len().saturating_sub(1));
-        for (idx, row) in rows.iter().enumerate() {
-            let state = match (row.active, row.enabled) {
-                (true, true) => "active, enabled",
-                (true, false) => "active, disabled",
-                (false, true) => "inactive, enabled",
-                (false, false) => "inactive, disabled",
-            };
-            let value = format!(
-                "{}  next {}  left {}  last {}  passed {}  -> {}",
-                state, row.next, row.left, row.last, row.passed, row.activates
-            );
-            let lines = if idx == selected {
-                value_lines_selected(&row.unit, &value, width)
-            } else {
-                value_lines(&row.unit, &value, width)
-            };
-            visual.extend(lines.into_iter().map(|line| (Some(idx), line)));
-        }
-    }
-    let spans = build_spans(&visual);
-    let view_rows = body.height as usize;
-    let max_scroll = visual.len().saturating_sub(view_rows);
     let selected = app
         .tools
         .cron
         .timer_selected
         .min(rows.len().saturating_sub(1));
+    let build_visual = |width: usize| -> Vec<(Option<usize>, Line)> {
+        let mut visual: Vec<(Option<usize>, Line)> = Vec::new();
+        if rows.is_empty() {
+            let line = if !app.tools.cron.timers_loaded && app.tools.cron.timers_rx.is_some() {
+                loading_line(app, "Querying systemd timers")
+            } else {
+                Line::from(Span::styled("No systemd timers found.", theme::muted()))
+            };
+            visual.push((None, line));
+        } else {
+            for (idx, row) in rows.iter().enumerate() {
+                let state = match (row.active, row.enabled) {
+                    (true, true) => "active, enabled",
+                    (true, false) => "active, disabled",
+                    (false, true) => "inactive, enabled",
+                    (false, false) => "inactive, disabled",
+                };
+                let failed = row.last.eq_ignore_ascii_case("failed")
+                    || row.unit.to_ascii_lowercase().contains("failed")
+                    || row.activates.to_ascii_lowercase().contains("failed");
+                let style = timer_state_style(row.active, failed);
+                let spans = vec![
+                    Span::styled(state.to_string(), style),
+                    Span::styled(
+                        format!(
+                            "  next {}  left {}  last {}  passed {}  -> {}",
+                            row.next, row.left, row.last, row.passed, row.activates
+                        ),
+                        theme::muted(),
+                    ),
+                ];
+                let lines = styled_value_lines(&row.unit, spans, width, idx == selected);
+                visual.extend(lines.into_iter().map(|line| (Some(idx), line)));
+            }
+        }
+        visual
+    };
+    let view_rows = body.height as usize;
+    let mut visual = build_visual(body.width as usize);
+    let (mut content_rect, mut track) = split_scrollbar(body, visual.len(), view_rows);
+    if track.is_some() && content_rect.width > 0 {
+        visual = build_visual(content_rect.width as usize);
+        (content_rect, track) = split_scrollbar(body, visual.len(), view_rows);
+    }
+    let spans = build_spans(&visual);
+    let max_scroll = visual.len().saturating_sub(view_rows);
     if !rows.is_empty() && app.tools.cron.timer_last_selected != Some(selected) {
         app.tools.cron.timer_scroll = selection_offset(
             &spans,
@@ -284,15 +343,26 @@ fn render_timers_tab(frame: &mut Frame, area: Rect, app: &mut App) {
     app.tools.cron.timer_scroll = app.tools.cron.timer_scroll.min(max_scroll);
     let offset = app.tools.cron.timer_scroll;
     app.scroll_max.insert(ScrollArea::TimersList, max_scroll);
-    app.hitmap.add_scroll(body, ScrollArea::TimersList);
-    register_rows(app, body, &spans, offset, view_rows, HitAction::TimerRow);
+    app.hitmap.add_scroll(content_rect, ScrollArea::TimersList);
+    register_rows(
+        app,
+        content_rect,
+        &spans,
+        offset,
+        view_rows,
+        HitAction::TimerRow,
+    );
+    let total = visual.len();
     let lines: Vec<Line> = visual
         .into_iter()
         .skip(offset)
         .take(view_rows)
         .map(|(_, line)| line)
         .collect();
-    frame.render_widget(Paragraph::new(lines).style(theme::base()), body);
+    frame.render_widget(Paragraph::new(lines).style(theme::base()), content_rect);
+    if let Some(track) = track {
+        draw_scrollbar(frame, track, app.glyphs, offset, total, view_rows);
+    }
     if msg_h > 0 {
         frame.render_widget(Paragraph::new(msg_lines).style(theme::base()), chunks[1]);
     }

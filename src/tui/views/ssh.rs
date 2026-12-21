@@ -5,7 +5,7 @@ use crate::tui::hitmap::{HitAction, ScrollArea};
 use crate::tui::theme;
 use crate::tui::widgets::{
     draw_scrollbar, loading_line, padded_inner, render_action_bar, split_scrollbar,
-    title_with_spinner, value_lines, value_lines_selected, wrap_text,
+    styled_value_lines, title_with_spinner, wrap_styled_spans, wrap_text,
 };
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::text::{Line, Span};
@@ -80,19 +80,45 @@ fn render_config_tab(frame: &mut Frame, area: Rect, app: &mut App) {
     let dirty = app.ssh_view.draft != app.ssh_view.loaded;
     let mut strip: Vec<Line> = Vec::new();
     if let Some(load) = app.ssh_view.load.as_ref() {
-        let summary = format!(
-            "sshd: {}  •  $SSH_CLIENT: {}  •  Rollback guard: {}  •  source: {}",
-            if load.active { "active" } else { "inactive" },
-            load.ssh_client.as_deref().unwrap_or("not an SSH session"),
-            if load.guard_active { "armed" } else { "none" },
-            if load.effective {
-                "sshd -T"
-            } else {
-                "config files"
-            }
-        );
-        for part in wrap_text(&summary, width) {
-            strip.push(Line::from(Span::styled(part, theme::muted())));
+        let spans = vec![
+            Span::styled("sshd: ".to_string(), theme::muted()),
+            Span::styled(
+                if load.active { "active" } else { "inactive" }.to_string(),
+                if load.active {
+                    theme::ok()
+                } else {
+                    theme::err()
+                },
+            ),
+            Span::styled(
+                format!(
+                    "  •  $SSH_CLIENT: {}  •  Rollback guard: ",
+                    load.ssh_client.as_deref().unwrap_or("not an SSH session")
+                ),
+                theme::muted(),
+            ),
+            Span::styled(
+                if load.guard_active { "armed" } else { "none" }.to_string(),
+                if load.guard_active {
+                    theme::warn()
+                } else {
+                    theme::muted()
+                },
+            ),
+            Span::styled(
+                format!(
+                    "  •  source: {}",
+                    if load.effective {
+                        "sshd -T"
+                    } else {
+                        "config files"
+                    }
+                ),
+                theme::muted(),
+            ),
+        ];
+        for line in wrap_styled_spans(spans, width) {
+            strip.push(Line::from(line));
         }
     } else if app.ssh_view.rx.is_some() {
         strip.push(loading_line(app, "Reading effective SSH configuration"));
@@ -132,38 +158,61 @@ fn render_config_tab(frame: &mut Frame, area: Rect, app: &mut App) {
     let fields_area = chunks[1];
     let visible = crate::sshcfg::visible_field_count(app.ssh_view.penalty_supported());
     if fields_area.width > 0 && fields_area.height > 0 {
-        let mut visual: Vec<(Option<usize>, Line)> = Vec::new();
-        if app.ssh_view.load.is_none() {
-            let line = if app.ssh_view.rx.is_some() {
-                loading_line(app, "Waiting for sshd configuration")
+        let view_rows = fields_area.height as usize;
+        let build_visual = |width: usize| -> Vec<(Option<usize>, Line)> {
+            let mut visual: Vec<(Option<usize>, Line)> = Vec::new();
+            if app.ssh_view.load.is_none() {
+                let line = if app.ssh_view.rx.is_some() {
+                    loading_line(app, "Waiting for sshd configuration")
+                } else {
+                    Line::from(Span::styled(
+                        "No sshd configuration available.",
+                        theme::muted(),
+                    ))
+                };
+                visual.push((None, line));
             } else {
-                Line::from(Span::styled(
-                    "No sshd configuration available.",
-                    theme::muted(),
-                ))
-            };
-            visual.push((None, line));
-        } else {
-            for idx in 0..visible {
-                let label = crate::sshcfg::FIELDS[idx].label;
-                let raw = app.ssh_view.draft.get(idx);
-                let value = if raw.trim().is_empty() {
-                    "(unset)".to_string()
-                } else {
-                    raw
-                };
-                let lines = if idx == app.ssh_view.selected {
-                    value_lines_selected(label, &value, width)
-                } else {
-                    value_lines(label, &value, width)
-                };
-                visual.extend(lines.into_iter().map(|line| (Some(idx), line)));
+                for idx in 0..visible {
+                    let label = crate::sshcfg::FIELDS[idx].label;
+                    let raw = app.ssh_view.draft.get(idx);
+                    let value = if raw.trim().is_empty() {
+                        "(unset)".to_string()
+                    } else {
+                        raw
+                    };
+                    let value_style = match idx {
+                        0 => theme::accent(),
+                        1 => match value.as_str() {
+                            "no" | "prohibit-password" => theme::ok(),
+                            "yes" => theme::warn(),
+                            _ => theme::accent(),
+                        },
+                        2 => match value.as_str() {
+                            "no" => theme::ok(),
+                            "yes" => theme::warn(),
+                            _ => theme::muted(),
+                        },
+                        _ => theme::base(),
+                    };
+                    let spans = vec![Span::styled(value, value_style)];
+                    let lines =
+                        styled_value_lines(label, spans, width, idx == app.ssh_view.selected);
+                    visual.extend(lines.into_iter().map(|line| (Some(idx), line)));
+                }
             }
+            visual
+        };
+        let mut visual = build_visual(width);
+        let mut content_rect = fields_area;
+        let mut track: Option<Rect> = None;
+        if visual.len() > view_rows && fields_area.width > 2 {
+            let (cr, t) = split_scrollbar(fields_area, visual.len(), view_rows);
+            content_rect = cr;
+            track = t;
+            visual = build_visual(content_rect.width as usize);
         }
         let spans = build_spans(&visual);
-        let view_rows = fields_area.height as usize;
         let total = visual.len();
-        let (content_rect, track) = split_scrollbar(fields_area, total, view_rows);
         let max_scroll = total.saturating_sub(view_rows);
         if visible > 0 && app.ssh_view.last_selected != Some(app.ssh_view.selected) {
             app.ssh_view.scroll = selection_offset(
@@ -252,63 +301,70 @@ fn render_logins_tab(frame: &mut Frame, area: Rect, app: &mut App) {
         render_action_bar(frame, chunks[1], app, &[("[r] Refresh", "r")]);
         return;
     };
-    let mut visual: Vec<(Option<usize>, Line)> = Vec::new();
-    let mut summary = String::new();
-    for (label, value) in &snap.ssh_summary {
-        if !summary.is_empty() {
-            summary.push_str("  •  ");
-        }
-        summary.push_str(&format!("{}: {}", label, value));
-    }
-    if !summary.is_empty() {
-        for part in wrap_text(&summary, width) {
-            visual.push((None, Line::from(Span::styled(part, theme::bold()))));
-        }
-    }
-    visual.push((
-        None,
-        Line::from(Span::styled(
-            "RES  TIME  USER  SOURCE IP  METHOD",
-            theme::bold(),
-        )),
-    ));
-    if snap.logins.is_empty() {
-        visual.push((
-            None,
-            Line::from(Span::styled("No SSH login events found.", theme::muted())),
-        ));
-    } else {
-        let selected = app
-            .ssh_view
-            .login_selected
-            .min(snap.logins.len().saturating_sub(1));
-        for (idx, login) in snap.logins.iter().enumerate() {
-            let result = if login.accepted { "OK" } else { "FAIL" };
-            let text = format!(
-                "{}  {}  {}  {}  {}",
-                result, login.time, login.user, login.source_ip, login.method
-            );
-            let style = if idx == selected {
-                theme::selected()
-            } else if login.accepted {
-                theme::base()
-            } else {
-                theme::err()
-            };
-            for part in wrap_text(&text, width.saturating_sub(2).max(1)) {
-                visual.push((Some(idx), Line::from(Span::styled(part, style))));
-            }
-        }
-    }
-    let spans = build_spans(&visual);
     let view_rows = body.height as usize;
-    let total = visual.len();
-    let (content_rect, track) = split_scrollbar(body, total, view_rows);
-    let max_scroll = total.saturating_sub(view_rows);
     let selected = app
         .ssh_view
         .login_selected
         .min(snap.logins.len().saturating_sub(1));
+    let build_visual = |width: usize| -> Vec<(Option<usize>, Line)> {
+        let mut visual: Vec<(Option<usize>, Line)> = Vec::new();
+        let mut summary = String::new();
+        for (label, value) in &snap.ssh_summary {
+            if !summary.is_empty() {
+                summary.push_str("  •  ");
+            }
+            summary.push_str(&format!("{}: {}", label, value));
+        }
+        if !summary.is_empty() {
+            for part in wrap_text(&summary, width) {
+                visual.push((None, Line::from(Span::styled(part, theme::bold()))));
+            }
+        }
+        visual.push((
+            None,
+            Line::from(Span::styled(
+                "RES  TIME  USER  SOURCE IP  METHOD",
+                theme::bold(),
+            )),
+        ));
+        if snap.logins.is_empty() {
+            visual.push((
+                None,
+                Line::from(Span::styled("No SSH login events found.", theme::muted())),
+            ));
+        } else {
+            for (idx, login) in snap.logins.iter().enumerate() {
+                let result = if login.accepted { "OK" } else { "FAIL" };
+                let text = format!(
+                    "{}  {}  {}  {}  {}",
+                    result, login.time, login.user, login.source_ip, login.method
+                );
+                let style = if idx == selected {
+                    theme::selected()
+                } else if login.accepted {
+                    theme::base()
+                } else {
+                    theme::err()
+                };
+                for part in wrap_text(&text, width.saturating_sub(2).max(1)) {
+                    visual.push((Some(idx), Line::from(Span::styled(part, style))));
+                }
+            }
+        }
+        visual
+    };
+    let mut visual = build_visual(width);
+    let mut content_rect = body;
+    let mut track: Option<Rect> = None;
+    if visual.len() > view_rows && body.width > 2 {
+        let (cr, t) = split_scrollbar(body, visual.len(), view_rows);
+        content_rect = cr;
+        track = t;
+        visual = build_visual(content_rect.width as usize);
+    }
+    let spans = build_spans(&visual);
+    let total = visual.len();
+    let max_scroll = total.saturating_sub(view_rows);
     if !snap.logins.is_empty() && app.ssh_view.login_last_selected != Some(selected) {
         app.ssh_view.login_scroll = selection_offset(
             &spans,

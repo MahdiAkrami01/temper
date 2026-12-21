@@ -67,67 +67,75 @@ fn render_sources(frame: &mut Frame, area: Rect, app: &mut App) {
     let rows = source_rows(app);
     let height = inner.height as usize;
     let g = app.glyphs;
-    let mut visual: Vec<(Option<usize>, Line)> = Vec::new();
-    for (pos, row) in rows.iter().enumerate() {
-        match row {
-            Row::Group(label) => visual.push((
-                None,
-                Line::from(Span::styled(
-                    format!("{} {}", g.tree_open(), label),
-                    theme::accent(),
+    let build_visual = |width: usize| -> Vec<(Option<usize>, Line)> {
+        let mut visual: Vec<(Option<usize>, Line)> = Vec::new();
+        for (pos, row) in rows.iter().enumerate() {
+            match row {
+                Row::Group(label) => visual.push((
+                    None,
+                    Line::from(Span::styled(
+                        format!("{} {}", g.tree_open(), label),
+                        theme::accent(),
+                    )),
                 )),
-            )),
-            Row::Source(idx) => {
-                let source = &app.logs.sources[*idx];
-                let last = rows
-                    .get(pos + 1)
-                    .map(|r| !matches!(r, Row::Source(_)))
-                    .unwrap_or(true);
-                let connector = if last {
-                    g.branch_last()
-                } else {
-                    g.branch_mid()
-                };
-                let active = *idx == app.logs.source_idx;
-                let style = if active && focused {
-                    theme::selected()
-                } else if active {
-                    theme::accent()
-                } else {
-                    theme::base()
-                };
-                let title = source
-                    .title
-                    .strip_suffix(".service")
-                    .unwrap_or(&source.title);
-                let prefix = format!("  {} ", connector);
-                let prefix_w = crate::tui::widgets::display_width(&prefix);
-                for (line_no, part) in wrap_text(
-                    title,
-                    (inner.width as usize).saturating_sub(prefix_w).max(1),
-                )
-                .into_iter()
-                .enumerate()
-                {
-                    let mut spans = Vec::new();
-                    if line_no == 0 {
-                        spans.push(Span::styled(
-                            prefix.clone(),
-                            Style::default().fg(theme::ACCENT_DIM).bg(theme::BG),
-                        ));
+                Row::Source(idx) => {
+                    let source = &app.logs.sources[*idx];
+                    let last = rows
+                        .get(pos + 1)
+                        .map(|r| !matches!(r, Row::Source(_)))
+                        .unwrap_or(true);
+                    let connector = if last {
+                        g.branch_last()
                     } else {
-                        spans.push(Span::styled(" ".repeat(prefix_w), theme::base()));
+                        g.branch_mid()
+                    };
+                    let active = *idx == app.logs.source_idx;
+                    let style = if active && focused {
+                        theme::selected()
+                    } else if active {
+                        theme::accent()
+                    } else {
+                        theme::base()
+                    };
+                    let title = source
+                        .title
+                        .strip_suffix(".service")
+                        .unwrap_or(&source.title);
+                    let prefix = format!("  {} ", connector);
+                    let prefix_w = crate::tui::widgets::display_width(&prefix);
+                    for (line_no, part) in wrap_text(title, width.saturating_sub(prefix_w).max(1))
+                        .into_iter()
+                        .enumerate()
+                    {
+                        let mut spans = Vec::new();
+                        if line_no == 0 {
+                            spans.push(Span::styled(
+                                prefix.clone(),
+                                Style::default().fg(theme::ACCENT_DIM).bg(theme::BG),
+                            ));
+                        } else {
+                            spans.push(Span::styled(" ".repeat(prefix_w), theme::base()));
+                        }
+                        spans.push(Span::styled(part, style));
+                        if line_no == 0 && source.failed {
+                            spans.push(Span::styled(" [failed]", theme::err()));
+                        }
+                        visual.push((Some(*idx), Line::from(spans)));
                     }
-                    spans.push(Span::styled(part, style));
-                    if line_no == 0 && source.failed {
-                        spans.push(Span::styled(" [failed]", theme::err()));
-                    }
-                    visual.push((Some(*idx), Line::from(spans)));
                 }
             }
         }
+        visual
+    };
+    let mut visual = build_visual(inner.width as usize);
+    let mut content_rect = inner;
+    let mut track: Option<Rect> = None;
+    if visual.len() > height && inner.width > 2 {
+        let (cr, t) = split_scrollbar(inner, visual.len(), height);
+        content_rect = cr;
+        track = t;
+        visual = build_visual(content_rect.width as usize);
     }
-    let (content_rect, track) = split_scrollbar(inner, visual.len(), height);
     let max_scroll = visual.len().saturating_sub(height);
     app.scroll_max.insert(ScrollArea::LogSources, max_scroll);
     app.hitmap.add_scroll(content_rect, ScrollArea::LogSources);
@@ -306,105 +314,128 @@ fn render_viewer(frame: &mut Frame, area: Rect, app: &mut App) {
         .map(|e| crate::tui::widgets::display_width(&service_name(&e.service)))
         .max()
         .unwrap_or(0);
-    let time_w = if width >= 70 { 19 } else { 8 };
-    let service_w = longest_service
-        .clamp(8, 20)
-        .min(width.saturating_sub(time_w + 31).max(8));
-    let header = if plain_mode {
-        format!("{:<8} {}", "PRIO", "MESSAGE")
-    } else {
-        format!(
-            "{:<time_w$} {:<8} {:<service_w$} {}",
-            if time_w == 19 { "DATE" } else { "TIME" },
-            "PRIO",
-            "SERVICE",
-            "MESSAGE"
-        )
+    let header_for = |width: usize| -> String {
+        let time_w = if width >= 70 { 19 } else { 8 };
+        let service_w = longest_service
+            .clamp(8, 20)
+            .min(width.saturating_sub(time_w + 31).max(8));
+        if plain_mode {
+            format!("{:<8} {}", "PRIO", "MESSAGE")
+        } else {
+            format!(
+                "{:<time_w$} {:<8} {:<service_w$} {}",
+                if time_w == 19 { "DATE" } else { "TIME" },
+                "PRIO",
+                "SERVICE",
+                "MESSAGE"
+            )
+        }
     };
+    let build_visual = |width: usize| -> Vec<Line> {
+        let time_w = if width >= 70 { 19 } else { 8 };
+        let service_w = longest_service
+            .clamp(8, 20)
+            .min(width.saturating_sub(time_w + 31).max(8));
+        let mut visual: Vec<Line> = Vec::new();
+        if app.logs.lines.is_empty() && app.logs.rx.is_some() {
+            visual.push(loading_line(app, "Loading logs"));
+        }
+        for entry in entries.iter() {
+            if !query.is_empty()
+                && !entry.message.to_ascii_lowercase().contains(&query)
+                && !entry.service.to_ascii_lowercase().contains(&query)
+            {
+                continue;
+            }
+            let prio_style = priority_style(entry.priority);
+            let msg_style = message_style(entry.priority);
+            let prio = format!("[{:<6}]", entry.priority.label());
+            if entry.timestamp.is_empty() && entry.service.is_empty() {
+                // Plain file/container output: no empty DATE/SERVICE gap.
+                let prefix = format!("{} ", prio);
+                let prefix_w = crate::tui::widgets::display_width(&prefix);
+                for (i, chunk) in wrap_text(&entry.message, width.saturating_sub(prefix_w))
+                    .into_iter()
+                    .enumerate()
+                {
+                    if i == 0 {
+                        visual.push(Line::from(vec![
+                            Span::styled(prio.clone(), prio_style),
+                            Span::styled(format!(" {}", chunk), msg_style),
+                        ]));
+                    } else {
+                        visual.push(Line::from(Span::styled(
+                            format!("{}{}", " ".repeat(prefix_w), chunk),
+                            msg_style,
+                        )));
+                    }
+                }
+                continue;
+            }
+            let service = service_name(&entry.service);
+            let stamp = if time_w == 8 {
+                entry
+                    .timestamp
+                    .rsplit(' ')
+                    .next()
+                    .unwrap_or(&entry.timestamp)
+                    .to_string()
+            } else {
+                entry.timestamp.clone()
+            };
+            let prefix = format!("{:<time_w$} {} {:<service_w$} ", stamp, prio, service);
+            let prefix_w = crate::tui::widgets::display_width(&prefix);
+            if prefix_w + 12 <= width {
+                for (i, chunk) in wrap_text(&entry.message, width - prefix_w)
+                    .into_iter()
+                    .enumerate()
+                {
+                    if i == 0 {
+                        visual.push(Line::from(vec![
+                            Span::styled(format!("{:<time_w$} ", stamp), theme::muted()),
+                            Span::styled(format!("{} ", prio), prio_style),
+                            Span::styled(format!("{:<service_w$} ", service), theme::accent()),
+                            Span::styled(chunk, msg_style),
+                        ]));
+                    } else {
+                        visual.push(Line::from(Span::styled(
+                            format!("{}{}", " ".repeat(prefix_w), chunk),
+                            msg_style,
+                        )));
+                    }
+                }
+            } else {
+                for part in wrap_text(&format!("{} {} {}", entry.timestamp, prio, service), width) {
+                    visual.push(Line::from(Span::styled(part, theme::muted())));
+                }
+                for part in wrap_text(&entry.message, width.saturating_sub(2)) {
+                    visual.push(Line::from(Span::styled(format!("  {}", part), msg_style)));
+                }
+            }
+        }
+        visual
+    };
+    let view_rows = body[1].height as usize;
+    let mut visual = build_visual(width);
+    let mut content_rect = body[1];
+    let mut track: Option<Rect> = None;
+    if visual.len() > view_rows && body[1].width > 2 {
+        let (cr, t) = split_scrollbar(body[1], visual.len(), view_rows);
+        content_rect = cr;
+        track = t;
+        visual = build_visual(content_rect.width as usize);
+    }
+    let header = header_for(content_rect.width as usize);
+    let header_rect = Rect::new(
+        content_rect.x,
+        body[0].y,
+        content_rect.width,
+        body[0].height,
+    );
     frame.render_widget(
         Paragraph::new(Line::from(Span::styled(header, theme::bold()))).style(theme::base()),
-        body[0],
+        header_rect,
     );
-
-    let mut visual: Vec<Line> = Vec::new();
-    if app.logs.lines.is_empty() && app.logs.rx.is_some() {
-        visual.push(loading_line(app, "Loading logs"));
-    }
-    for entry in entries {
-        if !query.is_empty()
-            && !entry.message.to_ascii_lowercase().contains(&query)
-            && !entry.service.to_ascii_lowercase().contains(&query)
-        {
-            continue;
-        }
-        let prio_style = priority_style(entry.priority);
-        let msg_style = message_style(entry.priority);
-        let prio = format!("[{:<6}]", entry.priority.label());
-        if entry.timestamp.is_empty() && entry.service.is_empty() {
-            // Plain file/container output: no empty DATE/SERVICE gap.
-            let prefix = format!("{} ", prio);
-            let prefix_w = crate::tui::widgets::display_width(&prefix);
-            for (i, chunk) in wrap_text(&entry.message, width.saturating_sub(prefix_w))
-                .into_iter()
-                .enumerate()
-            {
-                if i == 0 {
-                    visual.push(Line::from(vec![
-                        Span::styled(prio.clone(), prio_style),
-                        Span::styled(format!(" {}", chunk), msg_style),
-                    ]));
-                } else {
-                    visual.push(Line::from(Span::styled(
-                        format!("{}{}", " ".repeat(prefix_w), chunk),
-                        msg_style,
-                    )));
-                }
-            }
-            continue;
-        }
-        let service = service_name(&entry.service);
-        let stamp = if time_w == 8 {
-            entry
-                .timestamp
-                .rsplit(' ')
-                .next()
-                .unwrap_or(&entry.timestamp)
-                .to_string()
-        } else {
-            entry.timestamp.clone()
-        };
-        let prefix = format!("{:<time_w$} {} {:<service_w$} ", stamp, prio, service);
-        let prefix_w = crate::tui::widgets::display_width(&prefix);
-        if prefix_w + 12 <= width {
-            for (i, chunk) in wrap_text(&entry.message, width - prefix_w)
-                .into_iter()
-                .enumerate()
-            {
-                if i == 0 {
-                    visual.push(Line::from(vec![
-                        Span::styled(format!("{:<time_w$} ", stamp), theme::muted()),
-                        Span::styled(format!("{} ", prio), prio_style),
-                        Span::styled(format!("{:<service_w$} ", service), theme::accent()),
-                        Span::styled(chunk, msg_style),
-                    ]));
-                } else {
-                    visual.push(Line::from(Span::styled(
-                        format!("{}{}", " ".repeat(prefix_w), chunk),
-                        msg_style,
-                    )));
-                }
-            }
-        } else {
-            for part in wrap_text(&format!("{} {} {}", entry.timestamp, prio, service), width) {
-                visual.push(Line::from(Span::styled(part, theme::muted())));
-            }
-            for part in wrap_text(&entry.message, width.saturating_sub(2)) {
-                visual.push(Line::from(Span::styled(format!("  {}", part), msg_style)));
-            }
-        }
-    }
-    let view_rows = body[1].height as usize;
-    let (content_rect, track) = split_scrollbar(body[1], visual.len(), view_rows);
     let max_scroll = visual.len().saturating_sub(view_rows);
     app.scroll_max.insert(ScrollArea::Logs, max_scroll);
     app.hitmap.add_scroll(content_rect, ScrollArea::Logs);
