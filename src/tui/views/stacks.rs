@@ -3,7 +3,10 @@
 use crate::tui::app::{App, StacksFocus};
 use crate::tui::hitmap::{HitAction, ScrollArea};
 use crate::tui::theme;
-use crate::tui::widgets::{padded_inner, value_lines, value_lines_selected};
+use crate::tui::widgets::{
+    draw_scrollbar, loading_line, padded_inner, split_scrollbar, title_with_spinner, value_lines,
+    value_lines_selected,
+};
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::Style;
 use ratatui::text::{Line, Span};
@@ -20,30 +23,27 @@ fn pane_border(app: &App, focused: bool) -> Style {
 
 fn render_list(frame: &mut Frame, area: Rect, app: &mut App) {
     let focused = app.stacks.focus == StacksFocus::List;
+    let loading = app.stacks.rx.is_some() || app.stacks.action_rx.is_some();
+    let title = title_with_spinner(
+        app,
+        &format!("Stacks ({})", app.stacks.stacks.len()),
+        loading,
+    );
     let block = Block::default()
         .borders(Borders::ALL)
         .border_style(pane_border(app, focused))
         .style(theme::base())
-        .title(Span::styled(
-            format!(" Stacks ({}) ", app.stacks.stacks.len()),
-            theme::bold(),
-        ));
+        .title(Span::styled(format!(" {} ", title), theme::bold()));
     let inner = padded_inner(&block, area);
     frame.render_widget(block, area);
-    app.hitmap.add_scroll(inner, ScrollArea::StacksList);
     if app.stacks.stacks.is_empty() {
-        frame.render_widget(
-            Paragraph::new(Line::from(Span::styled(
-                if app.stacks.rx.is_some() {
-                    "Discovering compose stacks…"
-                } else {
-                    "No compose stacks found."
-                },
-                theme::muted(),
-            )))
-            .style(theme::base()),
-            inner,
-        );
+        app.hitmap.add_scroll(inner, ScrollArea::StacksList);
+        let line = if app.stacks.rx.is_some() {
+            loading_line(app, "Discovering compose stacks")
+        } else {
+            Line::from(Span::styled("No compose stacks found.", theme::muted()))
+        };
+        frame.render_widget(Paragraph::new(line).style(theme::base()), inner);
         return;
     }
     let width = inner.width as usize;
@@ -71,6 +71,10 @@ fn render_list(frame: &mut Frame, area: Rect, app: &mut App) {
     let start = (sel_start + sel_h)
         .saturating_sub(view)
         .min(total.saturating_sub(view));
+    let (content_rect, track) = split_scrollbar(inner, total, view);
+    app.scroll_max
+        .insert(ScrollArea::StacksList, total.saturating_sub(view));
+    app.hitmap.add_scroll(content_rect, ScrollArea::StacksList);
     let mut entry_start = 0usize;
     for (idx, h) in heights.iter().enumerate() {
         let from = entry_start.max(start);
@@ -78,9 +82,9 @@ fn render_list(frame: &mut Frame, area: Rect, app: &mut App) {
         if from < to {
             app.hitmap.add(
                 Rect::new(
-                    inner.x,
-                    inner.y + (from - start) as u16,
-                    inner.width,
+                    content_rect.x,
+                    content_rect.y + (from - start) as u16,
+                    content_rect.width,
                     (to - from) as u16,
                 ),
                 HitAction::StackRow(idx),
@@ -94,19 +98,21 @@ fn render_list(frame: &mut Frame, area: Rect, app: &mut App) {
         .skip(start)
         .take(view)
         .collect();
-    frame.render_widget(Paragraph::new(lines).style(theme::base()), inner);
+    frame.render_widget(Paragraph::new(lines).style(theme::base()), content_rect);
+    if let Some(track) = track {
+        draw_scrollbar(frame, track, app.glyphs, start, total, view);
+    }
 }
 
 fn render_details(frame: &mut Frame, area: Rect, app: &mut App) {
     let focused = app.stacks.focus == StacksFocus::Details;
+    let loading = app.stacks.action_rx.is_some() || app.stacks.pending_logs;
+    let title = title_with_spinner(app, "Stack Details, Services & Actions", loading);
     let block = Block::default()
         .borders(Borders::ALL)
         .border_style(pane_border(app, focused))
         .style(theme::base())
-        .title(Span::styled(
-            " Stack Details, Services & Actions ",
-            theme::bold(),
-        ));
+        .title(Span::styled(format!(" {} ", title), theme::bold()));
     let inner = padded_inner(&block, area);
     frame.render_widget(block, area);
     let width = inner.width as usize;
@@ -174,13 +180,16 @@ fn render_details(frame: &mut Frame, area: Rect, app: &mut App) {
             lines.push(Line::from(Span::styled(part, theme::ok())));
         }
     }
-    let max_scroll = lines.len().saturating_sub(inner.height as usize);
+    let view = inner.height as usize;
+    let total = lines.len();
+    let (content_rect, track) = split_scrollbar(inner, total, view);
+    let max_scroll = total.saturating_sub(view);
     if focused && app.stacks.last_action != app.stacks.action {
         if let Some((_, row)) = action_rows
             .iter()
             .find(|(idx, _)| *idx == app.stacks.action)
         {
-            let height = inner.height as usize;
+            let height = view;
             if *row < app.stacks.detail_scroll {
                 app.stacks.detail_scroll = *row;
             } else if row + 1 > app.stacks.detail_scroll + height {
@@ -190,16 +199,16 @@ fn render_details(frame: &mut Frame, area: Rect, app: &mut App) {
         }
     }
     app.scroll_max.insert(ScrollArea::ToolsBody, max_scroll);
-    app.hitmap.add_scroll(inner, ScrollArea::ToolsBody);
+    app.hitmap.add_scroll(content_rect, ScrollArea::ToolsBody);
     app.stacks.detail_scroll = app.stacks.detail_scroll.min(max_scroll);
+    let offset = app.stacks.detail_scroll;
     for (idx, row) in action_rows {
-        if row >= app.stacks.detail_scroll && row < app.stacks.detail_scroll + inner.height as usize
-        {
+        if row >= offset && row < offset + view {
             app.hitmap.add(
                 Rect::new(
-                    inner.x,
-                    inner.y + (row - app.stacks.detail_scroll) as u16,
-                    inner.width,
+                    content_rect.x,
+                    content_rect.y + (row - offset) as u16,
+                    content_rect.width,
                     1,
                 ),
                 HitAction::StackActionRow(idx),
@@ -209,9 +218,12 @@ fn render_details(frame: &mut Frame, area: Rect, app: &mut App) {
     frame.render_widget(
         Paragraph::new(lines)
             .style(theme::base())
-            .scroll((app.stacks.detail_scroll.min(u16::MAX as usize) as u16, 0)),
-        inner,
+            .scroll((offset.min(u16::MAX as usize) as u16, 0)),
+        content_rect,
     );
+    if let Some(track) = track {
+        draw_scrollbar(frame, track, app.glyphs, offset, total, view);
+    }
 }
 
 pub fn render(frame: &mut Frame, area: Rect, app: &mut App) {

@@ -1,17 +1,19 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
 use crate::sys::metrics;
-use crate::sys::{cmd::have, current_ssh_client_ip, format_mb};
+use crate::sys::{cmd::have, format_mb};
 use crate::tui::app::App;
 use crate::tui::hitmap::ScrollArea;
 use crate::tui::theme;
-use crate::tui::widgets::padded_inner;
+use crate::tui::widgets::{
+    draw_scrollbar, loading_line, padded_inner, split_scrollbar, styled_value_lines,
+    title_with_spinner,
+};
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::Style;
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Gauge, Paragraph};
 use ratatui::Frame;
-use std::collections::BTreeMap;
 use std::fs;
 use std::process::Command;
 
@@ -31,10 +33,16 @@ pub struct SystemDashboard {
     pub timezone: String,
     pub ntp: String,
     pub swap_detail: String,
-    pub interfaces: Vec<String>,
-    pub ssh_client_ip: String,
+    pub primary_ip: String,
+    pub firewall_active: bool,
+    pub firewall_backend: String,
+    pub firewall_rules_count: usize,
     pub ssh_port: String,
-    pub firewall: String,
+    pub ssh_password_auth: String,
+    pub ssh_root_login: String,
+    pub fail2ban_state: String,
+    pub failed_units: usize,
+    pub reboot_required: bool,
 }
 
 fn capture(program: &str, args: &[&str]) -> Option<String> {
@@ -60,8 +68,18 @@ fn format_uptime(seconds: f64) -> String {
     }
 }
 
-fn collect_interfaces() -> Vec<String> {
-    let mut addrs: BTreeMap<String, (Vec<String>, Vec<String>)> = BTreeMap::new();
+fn capture_status(program: &str, args: &[&str]) -> Option<(bool, String)> {
+    Command::new(program).args(args).output().ok().map(|o| {
+        (
+            o.status.success(),
+            String::from_utf8_lossy(&o.stdout).trim().to_string(),
+        )
+    })
+}
+
+fn collect_primary_ip() -> String {
+    let mut ipv4: Option<String> = None;
+    let mut ipv6: Option<String> = None;
     if have("ip") {
         if let Some(out) = capture("ip", &["-o", "addr", "show"]) {
             for line in out.lines() {
@@ -69,40 +87,37 @@ fn collect_interfaces() -> Vec<String> {
                 if cols.len() < 4 {
                     continue;
                 }
-                let name = cols[1].trim_end_matches(':').to_string();
-                let family = cols[2];
-                let address = cols[3].split('/').next().unwrap_or(cols[3]).to_string();
-                let entry = addrs.entry(name).or_default();
-                if family == "inet" {
-                    entry.0.push(address);
-                } else if family == "inet6" {
-                    entry.1.push(address);
+                let name = cols[1].trim_end_matches(':');
+                if name == "lo"
+                    || name.starts_with("docker")
+                    || name.starts_with("veth")
+                    || name.starts_with("br-")
+                {
+                    continue;
+                }
+                let full = cols[3];
+                let addr = full.split('/').next().unwrap_or(full);
+                if cols[2] == "inet" && !addr.starts_with("127.") {
+                    if ipv4.is_none() {
+                        ipv4 = Some(addr.to_string());
+                    }
+                } else if cols[2] == "inet6"
+                    && addr != "::1"
+                    && !addr.starts_with("fe80")
+                    && ipv6.is_none()
+                {
+                    ipv6 = Some(addr.to_string());
                 }
             }
         }
     }
-    if addrs.is_empty() {
-        if let Ok(rd) = fs::read_dir("/sys/class/net") {
-            for entry in rd.flatten() {
-                let name = entry.file_name().to_string_lossy().to_string();
-                if name != "lo" {
-                    addrs.insert(name, (Vec::new(), Vec::new()));
-                }
-            }
-        }
+    if let Some(v4) = ipv4 {
+        return v4;
     }
-    addrs
-        .into_iter()
-        .map(|(name, (v4, v6))| {
-            let mut parts = v4;
-            parts.extend(v6);
-            if parts.is_empty() {
-                name
-            } else {
-                format!("{}: {}", name, parts.join(", "))
-            }
-        })
-        .collect()
+    if let Some(v6) = ipv6 {
+        return v6;
+    }
+    "none".to_string()
 }
 
 fn collect_swap() -> String {
@@ -131,7 +146,10 @@ fn collect_swap() -> String {
     detail
 }
 
-fn ssh_port() -> String {
+fn ssh_info() -> (String, String, String) {
+    let mut port = "22".to_string();
+    let mut password_auth = "yes".to_string();
+    let mut root_login = "prohibit-password".to_string();
     let bin = if have("sshd") {
         "sshd".to_string()
     } else if std::path::Path::new("/usr/sbin/sshd").exists() {
@@ -143,50 +161,103 @@ fn ssh_port() -> String {
         if let Some(out) = capture(&bin, &["-T"]) {
             for line in out.lines() {
                 let mut parts = line.split_whitespace();
-                if parts.next() == Some("port") {
-                    if let Some(p) = parts.next() {
-                        return p.to_string();
+                match parts.next() {
+                    Some("port") => {
+                        if let Some(p) = parts.next() {
+                            port = p.to_string();
+                        }
                     }
+                    Some("passwordauthentication") => {
+                        if let Some(v) = parts.next() {
+                            password_auth = v.to_ascii_lowercase();
+                        }
+                    }
+                    Some("permitrootlogin") => {
+                        if let Some(v) = parts.next() {
+                            root_login = v.to_ascii_lowercase();
+                        }
+                    }
+                    _ => {}
                 }
             }
         }
     }
-    "22".to_string()
+    (port, password_auth, root_login)
 }
 
-fn firewall_status() -> String {
+fn firewall_info() -> (bool, String, usize) {
     if have("ufw") {
         if let Some(out) = capture("ufw", &["status"]) {
             let first = out.lines().next().unwrap_or("").trim();
-            if first == "Status: active" {
-                let allowed: Vec<String> = out
-                    .lines()
-                    .skip(1)
-                    .map(str::trim)
-                    .filter(|l| l.contains("ALLOW"))
-                    .map(|l| l.split_whitespace().collect::<Vec<_>>().join(" "))
-                    .collect();
-                return if allowed.is_empty() {
-                    "ufw active".into()
-                } else {
-                    format!("ufw active ({})", allowed.join("; "))
-                };
-            }
-            return "ufw inactive".into();
+            let active = first.eq_ignore_ascii_case("Status: active");
+            let rules = out
+                .lines()
+                .skip(1)
+                .map(str::trim)
+                .filter(|l| {
+                    let u = l.to_ascii_uppercase();
+                    u.contains("ALLOW")
+                        || u.contains("DENY")
+                        || u.contains("REJECT")
+                        || u.contains("LIMIT")
+                })
+                .count();
+            return (active, "ufw".into(), rules);
         }
     }
     if have("firewall-cmd") {
-        if capture("firewall-cmd", &["--state"]).as_deref() == Some("running") {
-            let ports = capture("firewall-cmd", &["--list-ports"]).unwrap_or_default();
-            return if ports.trim().is_empty() {
-                "firewalld running".into()
-            } else {
-                format!("firewalld running ({})", ports.replace('\n', " "))
-            };
-        }
-        return "firewalld inactive".into();
+        let active = capture("firewall-cmd", &["--state"]).as_deref() == Some("running");
+        let rules = if active {
+            let mut count = 0usize;
+            for arg in ["--list-ports", "--list-services"] {
+                if let Some(out) = capture("firewall-cmd", &[arg]) {
+                    count += out.split_whitespace().count();
+                }
+            }
+            count
+        } else {
+            0
+        };
+        return (active, "firewalld".into(), rules);
     }
-    "not installed".into()
+    (false, "not installed".into(), 0)
+}
+
+fn fail2ban_state() -> String {
+    if !have("fail2ban-client")
+        && !have("fail2ban-server")
+        && !std::path::Path::new("/etc/fail2ban").exists()
+    {
+        return "not installed".into();
+    }
+    if let Some((_, out)) = capture_status("systemctl", &["is-active", "fail2ban"]) {
+        let s = out.lines().next().unwrap_or("").trim();
+        if s == "active" {
+            return "active".into();
+        }
+        if matches!(s, "inactive" | "failed" | "deactivating" | "unknown") {
+            return "inactive".into();
+        }
+    }
+    if capture("fail2ban-client", &["status"]).is_some() {
+        "active".into()
+    } else {
+        "inactive".into()
+    }
+}
+
+fn failed_systemd_units() -> usize {
+    capture(
+        "systemctl",
+        &["list-units", "--state=failed", "--no-legend", "--plain"],
+    )
+    .map(|out| out.lines().filter(|l| !l.trim().is_empty()).count())
+    .unwrap_or(0)
+}
+
+fn reboot_required() -> bool {
+    std::path::Path::new("/var/run/reboot-required").exists()
+        || std::path::Path::new("/run/reboot-required").exists()
 }
 
 impl SystemDashboard {
@@ -234,8 +305,12 @@ impl SystemDashboard {
             (tz, "unavailable".into())
         };
         let swap_detail = collect_swap();
-        let interfaces = collect_interfaces();
-        let ssh_client_ip = current_ssh_client_ip().unwrap_or_else(|| "not an SSH session".into());
+        let primary_ip = collect_primary_ip();
+        let (firewall_active, firewall_backend, firewall_rules_count) = firewall_info();
+        let (ssh_port, ssh_password_auth, ssh_root_login) = ssh_info();
+        let fail2ban_state = fail2ban_state();
+        let failed_units = failed_systemd_units();
+        let reboot_required = reboot_required();
         Self {
             os,
             family: env.os_family.clone(),
@@ -251,10 +326,16 @@ impl SystemDashboard {
             timezone,
             ntp,
             swap_detail,
-            interfaces,
-            ssh_client_ip,
-            ssh_port: ssh_port(),
-            firewall: firewall_status(),
+            primary_ip,
+            firewall_active,
+            firewall_backend,
+            firewall_rules_count,
+            ssh_port,
+            ssh_password_auth,
+            ssh_root_login,
+            fail2ban_state,
+            failed_units,
+            reboot_required,
         }
     }
 }
@@ -271,93 +352,244 @@ fn status_style(color: ratatui::style::Color) -> Style {
     Style::default().fg(color).bg(theme::BG)
 }
 
+fn server_status_rows(data: &SystemDashboard, width: usize) -> Vec<Line<'static>> {
+    let mut lines: Vec<Line<'static>> = Vec::new();
+
+    // Firewall
+    let fw_spans: Vec<Span<'static>> = if data.firewall_backend == "not installed" {
+        vec![Span::styled("not installed", theme::muted())]
+    } else if data.firewall_active {
+        vec![
+            Span::styled("ACTIVE", theme::ok()),
+            Span::styled(
+                format!(
+                    " ({}, {} rules)",
+                    data.firewall_backend, data.firewall_rules_count
+                ),
+                theme::muted(),
+            ),
+        ]
+    } else {
+        vec![
+            Span::styled("INACTIVE", theme::err()),
+            Span::styled(format!(" ({})", data.firewall_backend), theme::muted()),
+        ]
+    };
+    lines.extend(styled_value_lines("Firewall", fw_spans, width, false));
+
+    // SSH
+    let auth_span = if data.ssh_password_auth == "no" {
+        Span::styled("key-only", theme::ok())
+    } else {
+        Span::styled("password auth", theme::warn())
+    };
+    let root_style = if matches!(data.ssh_root_login.as_str(), "no" | "prohibit-password") {
+        theme::ok()
+    } else {
+        theme::warn()
+    };
+    let ssh_spans = vec![
+        Span::styled(format!("port {}", data.ssh_port), theme::accent()),
+        Span::styled(" │ ", theme::muted()),
+        auth_span,
+        Span::styled(" │ ", theme::muted()),
+        Span::styled(format!("root: {}", data.ssh_root_login), root_style),
+    ];
+    lines.extend(styled_value_lines("SSH", ssh_spans, width, false));
+
+    // Fail2ban
+    let f2b_style = match data.fail2ban_state.as_str() {
+        "active" => theme::ok(),
+        "inactive" => theme::warn(),
+        _ => theme::muted(),
+    };
+    lines.extend(styled_value_lines(
+        "Fail2ban",
+        vec![Span::styled(data.fail2ban_state.clone(), f2b_style)],
+        width,
+        false,
+    ));
+
+    // Services
+    let svc_spans = if data.failed_units == 0 {
+        vec![Span::styled("all healthy", theme::ok())]
+    } else {
+        vec![Span::styled(
+            format!("{} failed", data.failed_units),
+            theme::err(),
+        )]
+    };
+    lines.extend(styled_value_lines("Services", svc_spans, width, false));
+
+    // Reboot
+    let reboot_spans = if data.reboot_required {
+        vec![Span::styled("reboot required", theme::warn())]
+    } else {
+        vec![Span::styled("up to date", theme::ok())]
+    };
+    lines.extend(styled_value_lines("Reboot", reboot_spans, width, false));
+
+    // Primary IP
+    let ip_spans = if data.primary_ip.is_empty() || data.primary_ip == "none" {
+        vec![Span::styled("none", theme::muted())]
+    } else {
+        vec![Span::styled(data.primary_ip.clone(), theme::ipv4())]
+    };
+    lines.extend(styled_value_lines("Primary IP", ip_spans, width, false));
+    lines
+}
+
+fn render_scroll_card(
+    frame: &mut Frame,
+    app: &mut App,
+    area: Rect,
+    block: Block<'static>,
+    scroll_area: ScrollArea,
+    scroll: &mut usize,
+    mut build: impl FnMut(usize) -> Vec<Line<'static>>,
+) {
+    let inner = padded_inner(&block, area);
+    frame.render_widget(block, area);
+    let mut lines = build(inner.width as usize);
+    let visible = inner.height as usize;
+    let (content_rect, track) = split_scrollbar(inner, lines.len(), visible);
+    if track.is_some() {
+        lines = build(content_rect.width as usize);
+    }
+    let total = lines.len();
+    let max_scroll = total.saturating_sub(visible);
+    app.scroll_max.insert(scroll_area, max_scroll);
+    app.hitmap.add_scroll(content_rect, scroll_area);
+    *scroll = (*scroll).min(max_scroll);
+    frame.render_widget(
+        Paragraph::new(lines)
+            .style(theme::base())
+            .scroll(((*scroll).min(u16::MAX as usize) as u16, 0)),
+        content_rect,
+    );
+    if let Some(track) = track {
+        draw_scrollbar(frame, track, app.glyphs, *scroll, total, visible);
+    }
+}
+
 fn render_overview(frame: &mut Frame, area: Rect, app: &mut App) {
     let Some(data) = app.system_state.dashboard.clone() else {
-        let block = card_block("System Overview", theme::accent(), app.content_border());
+        let title = title_with_spinner(
+            app,
+            "System Overview",
+            app.system_state.dashboard_rx.is_some(),
+        );
+        let block = card_block(&title, theme::accent(), app.content_border());
         let inner = padded_inner(&block, area);
         frame.render_widget(block, area);
         app.scroll_max.insert(ScrollArea::System, 0);
         app.hitmap.add_scroll(inner, ScrollArea::System);
         frame.render_widget(
-            Paragraph::new(Line::from(Span::styled(
-                " Collecting system information…",
-                theme::muted(),
-            )))
-            .style(theme::base())
-            .scroll((app.system_state.scroll.min(u16::MAX as usize) as u16, 0)),
+            Paragraph::new(loading_line(app, "Collecting system information"))
+                .style(theme::base())
+                .scroll((app.system_state.scroll.min(u16::MAX as usize) as u16, 0)),
             inner,
         );
         return;
     };
     let width = area.width as usize;
     let live = metrics::snapshot();
+    let loading = app.system_state.dashboard_rx.is_some();
     if width < 80 || area.height < 12 {
-        let block = card_block("System Info", theme::accent(), app.content_border());
-        let inner = padded_inner(&block, area);
-        frame.render_widget(block, area);
-        let mut lines: Vec<Line> = Vec::new();
-        let rows = [
-            ("OS", data.os.clone()),
-            ("Kernel", data.kernel.clone()),
-            ("Arch", data.arch.clone()),
-            ("CPU", format!("{} ({} cores)", data.cpu, data.cores)),
-            ("Virtualization", data.virt.clone()),
-            ("Hostname", data.hostname.clone()),
-            ("Uptime", format!("{} | load {}", data.uptime, data.load)),
-            ("Timezone", format!("{} | NTP {}", data.timezone, data.ntp)),
-            (
-                "RAM",
-                format!(
-                    "{} / {} ({:.0}%)",
-                    format_mb(live.ram_used_mb),
-                    format_mb(live.ram_total_mb),
-                    live.ram_pct
-                ),
-            ),
-            (
-                "Swap",
-                if live.swap_configured() {
-                    format!(
-                        "{} / {} ({:.0}%) {}",
-                        format_mb(live.swap_used_mb),
-                        format_mb(live.swap_total_mb),
-                        live.swap_pct,
-                        data.swap_detail
-                    )
-                } else {
-                    "Not configured".to_string()
-                },
-            ),
-            (
-                "Disk /",
-                format!(
-                    "{:.1} GiB / {:.1} GiB ({:.0}%)",
-                    live.disk_used_gb, live.disk_total_gb, live.disk_pct
-                ),
-            ),
-            (
-                "SSH",
-                format!("client {} | port {}", data.ssh_client_ip, data.ssh_port),
-            ),
-            ("Firewall", data.firewall.clone()),
-        ];
-        for (label, value) in rows {
-            lines.extend(crate::tui::widgets::value_lines(
-                &format!("{:<14}", label),
-                &value,
-                inner.width as usize,
-            ));
-        }
-        let max_scroll = lines.len().saturating_sub(inner.height as usize);
-        app.scroll_max.insert(ScrollArea::System, max_scroll);
-        app.hitmap.add_scroll(inner, ScrollArea::System);
-        let scroll = app.system_state.scroll.min(max_scroll) as u16;
-        frame.render_widget(
-            Paragraph::new(lines)
-                .style(theme::base())
-                .scroll((scroll, 0)),
-            inner,
+        let title = title_with_spinner(app, "System Info", loading);
+        let block = card_block(&title, theme::accent(), app.content_border());
+        let mut scroll = app.system_state.scroll;
+        let data = data.clone();
+        render_scroll_card(
+            frame,
+            app,
+            area,
+            block,
+            ScrollArea::System,
+            &mut scroll,
+            |w| {
+                let mut lines: Vec<Line> = Vec::new();
+                let rows = [
+                    ("OS", data.os.clone()),
+                    ("Kernel", data.kernel.clone()),
+                    ("Arch", data.arch.clone()),
+                    ("CPU", format!("{} ({} cores)", data.cpu, data.cores)),
+                    ("Virtualization", data.virt.clone()),
+                    ("Hostname", data.hostname.clone()),
+                    ("Uptime", format!("{} | load {}", data.uptime, data.load)),
+                    ("Timezone", format!("{} | NTP {}", data.timezone, data.ntp)),
+                    (
+                        "RAM",
+                        format!(
+                            "{} / {} ({:.0}%)",
+                            format_mb(live.ram_used_mb),
+                            format_mb(live.ram_total_mb),
+                            live.ram_pct
+                        ),
+                    ),
+                    (
+                        "Swap",
+                        if live.swap_configured() {
+                            format!(
+                                "{} / {} ({:.0}%) {}",
+                                format_mb(live.swap_used_mb),
+                                format_mb(live.swap_total_mb),
+                                live.swap_pct,
+                                data.swap_detail
+                            )
+                        } else {
+                            "Not configured".to_string()
+                        },
+                    ),
+                    (
+                        "Disk /",
+                        format!(
+                            "{:.1} GiB / {:.1} GiB ({:.0}%)",
+                            live.disk_used_gb, live.disk_total_gb, live.disk_pct
+                        ),
+                    ),
+                    (
+                        "SSH",
+                        format!(
+                            "port {} | password auth {} | root {}",
+                            data.ssh_port, data.ssh_password_auth, data.ssh_root_login
+                        ),
+                    ),
+                    (
+                        "Firewall",
+                        if data.firewall_backend == "not installed" {
+                            "not installed".to_string()
+                        } else if data.firewall_active {
+                            format!(
+                                "ACTIVE ({}, {} rules)",
+                                data.firewall_backend, data.firewall_rules_count
+                            )
+                        } else {
+                            format!("INACTIVE ({})", data.firewall_backend)
+                        },
+                    ),
+                    ("Services", format!("{} failed", data.failed_units)),
+                    (
+                        "Reboot",
+                        if data.reboot_required {
+                            "reboot required".to_string()
+                        } else {
+                            "up to date".to_string()
+                        },
+                    ),
+                    ("Primary IP", data.primary_ip.clone()),
+                ];
+                for (label, value) in rows {
+                    lines.extend(crate::tui::widgets::value_lines(
+                        &format!("{:<14}", label),
+                        &value,
+                        w,
+                    ));
+                }
+                lines
+            },
         );
+        app.system_state.scroll = scroll;
         return;
     }
     app.scroll_max.insert(ScrollArea::System, 0);
@@ -368,58 +600,43 @@ fn render_overview(frame: &mut Frame, area: Rect, app: &mut App) {
         .split(outer[0]);
 
     // OS & Hardware card
-    let hw_block = card_block("OS & Hardware", theme::accent(), app.content_border());
-    let hw_inner = padded_inner(&hw_block, top[0]);
-    frame.render_widget(hw_block, top[0]);
-    let hw_width = hw_inner.width as usize;
-    let hw_rows = [
-        (
-            "Distro",
-            format!("{}  ({}, {})", data.os, data.family, data.pkg_mgr),
-        ),
-        ("Kernel", data.kernel.clone()),
-        ("Architecture", data.arch.clone()),
-        ("CPU", format!("{}  ({} cores)", data.cpu, data.cores)),
-        ("Virtualization", data.virt.clone()),
-        ("Hostname", data.hostname.clone()),
-        ("Uptime", data.uptime.clone()),
-        ("Load average", data.load.clone()),
-        (
-            "Timezone",
-            format!("{}  |  NTP: {}", data.timezone, data.ntp),
-        ),
-    ];
-    let mut hw_lines: Vec<Line> = Vec::new();
-    for (label, value) in hw_rows {
-        hw_lines.extend(crate::tui::widgets::value_lines(label, &value, hw_width));
-    }
-    let hw_total = hw_lines.len();
-    let hw_max = hw_total.saturating_sub(hw_inner.height as usize);
-    app.scroll_max.insert(ScrollArea::DashboardHw, hw_max);
-    app.hitmap.add_scroll(hw_inner, ScrollArea::DashboardHw);
-    app.system_state.hw_scroll = app.system_state.hw_scroll.min(hw_max);
-    frame.render_widget(
-        Paragraph::new(hw_lines)
-            .style(theme::base())
-            .scroll((app.system_state.hw_scroll.min(u16::MAX as usize) as u16, 0)),
-        hw_inner,
+    let hw_title = title_with_spinner(app, "OS & Hardware", loading);
+    let hw_block = card_block(&hw_title, theme::accent(), app.content_border());
+    let mut hw_scroll = app.system_state.hw_scroll;
+    let data_hw = data.clone();
+    render_scroll_card(
+        frame,
+        app,
+        top[0],
+        hw_block,
+        ScrollArea::DashboardHw,
+        &mut hw_scroll,
+        |w| {
+            let hw_rows = [
+                (
+                    "Distro",
+                    format!("{}  ({}, {})", data_hw.os, data_hw.family, data_hw.pkg_mgr),
+                ),
+                ("Kernel", data_hw.kernel.clone()),
+                ("Architecture", data_hw.arch.clone()),
+                ("CPU", format!("{}  ({} cores)", data_hw.cpu, data_hw.cores)),
+                ("Virtualization", data_hw.virt.clone()),
+                ("Hostname", data_hw.hostname.clone()),
+                ("Uptime", data_hw.uptime.clone()),
+                ("Load average", data_hw.load.clone()),
+                (
+                    "Timezone",
+                    format!("{}  |  NTP: {}", data_hw.timezone, data_hw.ntp),
+                ),
+            ];
+            let mut hw_lines: Vec<Line> = Vec::new();
+            for (label, value) in hw_rows {
+                hw_lines.extend(crate::tui::widgets::value_lines(label, &value, w));
+            }
+            hw_lines
+        },
     );
-    if hw_max > 0 {
-        let bar = app.glyphs.scrollbar(
-            app.system_state.hw_scroll,
-            hw_total,
-            hw_inner.height as usize,
-        );
-        frame.render_widget(
-            Paragraph::new(bar).style(theme::border()),
-            Rect::new(
-                top[0].x + top[0].width.saturating_sub(2),
-                hw_inner.y,
-                1,
-                hw_inner.height,
-            ),
-        );
-    }
+    app.system_state.hw_scroll = hw_scroll;
 
     // Resources card with gauges — the same snapshot that feeds the telemetry
     // bar so both always show identical numbers.
@@ -500,61 +717,20 @@ fn render_overview(frame: &mut Frame, area: Rect, app: &mut App) {
         rows[7],
     );
 
-    // Network & Access card
-    let net_block = card_block("Network & Access", theme::accent(), app.content_border());
-    let net_inner = padded_inner(&net_block, outer[1]);
-    frame.render_widget(net_block, outer[1]);
-    let nw = net_inner.width as usize;
-    let mut lines: Vec<Line> = Vec::new();
-    let iface_text = if data.interfaces.is_empty() {
-        "none detected".to_string()
-    } else {
-        data.interfaces.join("  |  ")
-    };
-    for (label, value) in [
-        ("Interfaces", iface_text),
-        (
-            "SSH",
-            format!(
-                "client {}   listening port {}",
-                data.ssh_client_ip, data.ssh_port
-            ),
-        ),
-        ("Firewall", data.firewall.clone()),
-    ] {
-        lines.extend(crate::tui::widgets::value_lines(
-            &format!("{:<11}", label),
-            &value,
-            nw,
-        ));
-    }
-    let net_total = lines.len();
-    let net_max = net_total.saturating_sub(net_inner.height as usize);
-    app.scroll_max.insert(ScrollArea::DashboardNet, net_max);
-    app.hitmap.add_scroll(net_inner, ScrollArea::DashboardNet);
-    app.system_state.net_scroll = app.system_state.net_scroll.min(net_max);
-    frame.render_widget(
-        Paragraph::new(lines)
-            .style(theme::base())
-            .scroll((app.system_state.net_scroll.min(u16::MAX as usize) as u16, 0)),
-        net_inner,
+    // Server Status card — focused operational summary (no interface dump).
+    let status_title = title_with_spinner(app, "Server Status", loading);
+    let status_block = card_block(&status_title, theme::accent(), app.content_border());
+    let mut net_scroll = app.system_state.net_scroll;
+    render_scroll_card(
+        frame,
+        app,
+        outer[1],
+        status_block,
+        ScrollArea::DashboardNet,
+        &mut net_scroll,
+        |w| server_status_rows(&data, w),
     );
-    if net_max > 0 {
-        let bar = app.glyphs.scrollbar(
-            app.system_state.net_scroll,
-            net_total,
-            net_inner.height as usize,
-        );
-        frame.render_widget(
-            Paragraph::new(bar).style(theme::border()),
-            Rect::new(
-                outer[1].x + outer[1].width.saturating_sub(2),
-                net_inner.y,
-                1,
-                net_inner.height,
-            ),
-        );
-    }
+    app.system_state.net_scroll = net_scroll;
 }
 
 pub fn render(frame: &mut Frame, area: Rect, app: &mut App) {

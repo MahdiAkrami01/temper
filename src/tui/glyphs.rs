@@ -64,6 +64,17 @@ impl Glyphs {
         }
     }
 
+    pub fn spinner(self, tick: u64) -> &'static str {
+        let frame = (tick / 2) as usize;
+        if self.utf8 {
+            const FRAMES: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
+            FRAMES[frame % FRAMES.len()]
+        } else {
+            const FRAMES: [&str; 4] = ["|", "/", "-", "\\"];
+            FRAMES[frame % FRAMES.len()]
+        }
+    }
+
     pub fn brand(self) -> &'static str {
         if self.utf8 {
             "◆"
@@ -218,6 +229,22 @@ mod tests {
         assert_eq!(ascii.tree_open(), "v");
         assert_eq!(ascii.branch_mid(), "|-");
         assert_eq!(ascii.radio_selected(), "(*)");
+    }
+
+    #[test]
+    fn spinner_cycles_utf8_and_ascii_frames() {
+        let g = Glyphs { utf8: true };
+        assert_eq!(g.spinner(0), "⠋");
+        assert_eq!(g.spinner(1), "⠋");
+        assert_eq!(g.spinner(2), "⠙");
+        assert_eq!(g.spinner(18), "⠏");
+        assert_eq!(g.spinner(20), "⠋");
+        let a = Glyphs { utf8: false };
+        assert_eq!(a.spinner(0), "|");
+        assert_eq!(a.spinner(2), "/");
+        assert_eq!(a.spinner(4), "-");
+        assert_eq!(a.spinner(6), "\\");
+        assert_eq!(a.spinner(8), "|");
     }
 
     #[test]

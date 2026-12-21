@@ -4,7 +4,8 @@ use crate::tui::app::App;
 use crate::tui::hitmap::{HitAction, ScrollArea};
 use crate::tui::theme;
 use crate::tui::widgets::{
-    pad_to_width, padded_inner, render_action_bar, render_sortable_header, wrap_text,
+    draw_scrollbar, loading_line, pad_to_width, padded_inner, render_action_bar,
+    render_sortable_header, split_scrollbar, title_with_spinner, wrap_text,
 };
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::text::{Line, Span};
@@ -27,18 +28,21 @@ fn selection_offset(heights: &[usize], selected: usize, scroll: usize, view_rows
 
 pub fn render(frame: &mut Frame, area: Rect, app: &mut App) {
     let rows = app.visible_services();
+    let loading = app.services.rx.is_some() || app.services.action_rx.is_some();
+    let title = title_with_spinner(
+        app,
+        &format!(
+            "Services ({}) — state: {}",
+            rows.len(),
+            app.services.state_filter.label()
+        ),
+        loading,
+    );
     let block = Block::default()
         .borders(Borders::ALL)
         .border_style(app.content_border())
         .style(theme::base())
-        .title(Span::styled(
-            format!(
-                " Services ({}) — state: {} ",
-                rows.len(),
-                app.services.state_filter.label()
-            ),
-            theme::accent(),
-        ));
+        .title(Span::styled(format!(" {} ", title), theme::accent()));
     let inner = padded_inner(&block, area);
     frame.render_widget(block, area);
     if inner.width == 0 || inner.height == 0 {
@@ -65,12 +69,17 @@ pub fn render(frame: &mut Frame, area: Rect, app: &mut App) {
         }
     }
     if rows.is_empty() {
-        let text = if app.services.rows.is_empty() {
-            "Collecting service units from systemd"
+        let line = if app.services.rows.is_empty() && app.services.rx.is_some() {
+            loading_line(app, "Collecting service units from systemd")
         } else {
-            "No matching services."
+            let text = if app.services.rows.is_empty() {
+                "No service units loaded."
+            } else {
+                "No matching services."
+            };
+            Line::from(Span::styled(text, theme::muted()))
         };
-        top.push(Line::from(Span::styled(text, theme::muted())));
+        top.push(line);
         frame.render_widget(Paragraph::new(top).style(theme::base()), body);
         render_action_bar(
             frame,
@@ -112,11 +121,11 @@ pub fn render(frame: &mut Frame, area: Rect, app: &mut App) {
             let style = if idx == selected {
                 theme::selected()
             } else if row.is_active() {
-                theme::ok()
+                theme::health_state()
             } else if row.enabled == "enabled" {
                 theme::base()
             } else {
-                theme::muted()
+                theme::state_badge(&row.active, true)
             };
             let lines = wrap_text(&row.unit, unit_w)
                 .into_iter()
@@ -167,8 +176,9 @@ pub fn render(frame: &mut Frame, area: Rect, app: &mut App) {
     let total: usize = heights.iter().sum();
     let max_scroll = total.saturating_sub(view_rows);
     app.services.scroll = app.services.scroll.min(max_scroll);
+    let (content_rect, track) = split_scrollbar(list_area, total, view_rows);
     app.scroll_max.insert(ScrollArea::Services, max_scroll);
-    app.hitmap.add_scroll(list_area, ScrollArea::Services);
+    app.hitmap.add_scroll(content_rect, ScrollArea::Services);
     let start = app.services.scroll;
     let mut entry_start = 0usize;
     for (idx, h) in heights.iter().enumerate() {
@@ -178,9 +188,9 @@ pub fn render(frame: &mut Frame, area: Rect, app: &mut App) {
         if from < to {
             app.hitmap.add(
                 Rect::new(
-                    list_area.x,
-                    list_area.y + (from - start) as u16,
-                    list_area.width,
+                    content_rect.x,
+                    content_rect.y + (from - start) as u16,
+                    content_rect.width,
                     (to - from) as u16,
                 ),
                 HitAction::ServiceRow(idx),
@@ -192,14 +202,17 @@ pub fn render(frame: &mut Frame, area: Rect, app: &mut App) {
         let shown: Vec<Line> = top.into_iter().take(top_h as usize).collect();
         frame.render_widget(Paragraph::new(shown).style(theme::base()), split[0]);
     }
-    if view_rows > 0 && list_area.width > 0 {
+    if view_rows > 0 && content_rect.width > 0 {
         let lines: Vec<Line> = rendered
             .into_iter()
             .flat_map(|(_, ls)| ls)
             .skip(start)
             .take(view_rows)
             .collect();
-        frame.render_widget(Paragraph::new(lines).style(theme::base()), list_area);
+        frame.render_widget(Paragraph::new(lines).style(theme::base()), content_rect);
+    }
+    if let Some(track) = track {
+        draw_scrollbar(frame, track, app.glyphs, start, total, view_rows);
     }
     render_action_bar(
         frame,

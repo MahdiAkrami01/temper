@@ -4,7 +4,9 @@ use crate::logs::{LogCategory, LogPriority, SeverityFilter};
 use crate::tui::app::{App, LogsFocus};
 use crate::tui::hitmap::{HitAction, ScrollArea};
 use crate::tui::theme;
-use crate::tui::widgets::{padded_inner, wrap_text};
+use crate::tui::widgets::{
+    draw_scrollbar, loading_line, padded_inner, split_scrollbar, title_with_spinner, wrap_text,
+};
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
@@ -39,26 +41,27 @@ fn source_rows(app: &App) -> Vec<Row> {
 
 fn render_sources(frame: &mut Frame, area: Rect, app: &mut App) {
     let focused = app.logs.focus == LogsFocus::Sources;
+    let loadsrc = app.logs.sources_rx.is_some();
+    let title = title_with_spinner(
+        app,
+        &format!("Sources ({})", app.logs.sources.len()),
+        loadsrc,
+    );
     let block = Block::default()
         .borders(Borders::ALL)
         .border_style(pane_border(app, focused))
         .style(theme::base())
-        .title(Span::styled(
-            format!(" Sources ({}) ", app.logs.sources.len()),
-            theme::bold(),
-        ));
+        .title(Span::styled(format!(" {} ", title), theme::bold()));
     let inner = padded_inner(&block, area);
     frame.render_widget(block, area);
-    app.hitmap.add_scroll(inner, ScrollArea::LogSources);
     if app.logs.sources.is_empty() {
-        frame.render_widget(
-            Paragraph::new(Line::from(Span::styled(
-                "Discovering log sources…",
-                theme::muted(),
-            )))
-            .style(theme::base()),
-            inner,
-        );
+        app.hitmap.add_scroll(inner, ScrollArea::LogSources);
+        let line = if loadsrc {
+            loading_line(app, "Discovering log sources")
+        } else {
+            Line::from(Span::styled("No log sources found.", theme::muted()))
+        };
+        frame.render_widget(Paragraph::new(line).style(theme::base()), inner);
         return;
     }
     let rows = source_rows(app);
@@ -124,8 +127,10 @@ fn render_sources(frame: &mut Frame, area: Rect, app: &mut App) {
             }
         }
     }
+    let (content_rect, track) = split_scrollbar(inner, visual.len(), height);
     let max_scroll = visual.len().saturating_sub(height);
     app.scroll_max.insert(ScrollArea::LogSources, max_scroll);
+    app.hitmap.add_scroll(content_rect, ScrollArea::LogSources);
     let selected = visual
         .iter()
         .position(|(idx, _)| *idx == Some(app.logs.source_idx))
@@ -157,9 +162,9 @@ fn render_sources(frame: &mut Frame, area: Rect, app: &mut App) {
             if from < to {
                 app.hitmap.add(
                     Rect::new(
-                        inner.x,
-                        inner.y + (from - start) as u16,
-                        inner.width,
+                        content_rect.x,
+                        content_rect.y + (from - start) as u16,
+                        content_rect.width,
                         (to - from) as u16,
                     ),
                     HitAction::LogSourceRow(*idx),
@@ -167,13 +172,17 @@ fn render_sources(frame: &mut Frame, area: Rect, app: &mut App) {
             }
         }
     }
+    let total = visual.len();
     let lines: Vec<Line> = visual
         .into_iter()
         .skip(start)
         .take(height)
         .map(|(_, line)| line)
         .collect();
-    frame.render_widget(Paragraph::new(lines).style(theme::base()), inner);
+    frame.render_widget(Paragraph::new(lines).style(theme::base()), content_rect);
+    if let Some(track) = track {
+        draw_scrollbar(frame, track, app.glyphs, start, total, height);
+    }
 }
 
 fn priority_style(priority: LogPriority) -> Style {
@@ -202,6 +211,8 @@ fn render_viewer(frame: &mut Frame, area: Rect, app: &mut App) {
         .get(app.logs.source_idx)
         .map(|s| s.title.clone())
         .unwrap_or_else(|| "Logs".to_string());
+    let loading = app.logs.rx.is_some() || app.logs.live_rx.is_some();
+    let title = title_with_spinner(app, &title, loading);
     let block = Block::default()
         .borders(Borders::ALL)
         .border_style(pane_border(app, focused))
@@ -317,7 +328,7 @@ fn render_viewer(frame: &mut Frame, area: Rect, app: &mut App) {
 
     let mut visual: Vec<Line> = Vec::new();
     if app.logs.lines.is_empty() && app.logs.rx.is_some() {
-        visual.push(Line::from(Span::styled("Loading logs…", theme::muted())));
+        visual.push(loading_line(app, "Loading logs"));
     }
     for entry in entries {
         if !query.is_empty()
@@ -392,17 +403,23 @@ fn render_viewer(frame: &mut Frame, area: Rect, app: &mut App) {
             }
         }
     }
-    let max_scroll = visual.len().saturating_sub(body[1].height as usize);
+    let view_rows = body[1].height as usize;
+    let (content_rect, track) = split_scrollbar(body[1], visual.len(), view_rows);
+    let max_scroll = visual.len().saturating_sub(view_rows);
     app.scroll_max.insert(ScrollArea::Logs, max_scroll);
-    app.hitmap.add_scroll(body[1], ScrollArea::Logs);
+    app.hitmap.add_scroll(content_rect, ScrollArea::Logs);
     if app.logs.auto_scroll {
         app.logs.scroll = max_scroll;
     } else {
         app.logs.scroll = app.logs.scroll.min(max_scroll);
     }
     let scroll = app.logs.scroll;
+    let total = visual.len();
     let lines: Vec<Line> = visual.into_iter().skip(scroll).collect();
-    frame.render_widget(Paragraph::new(lines).style(theme::base()), body[1]);
+    frame.render_widget(Paragraph::new(lines).style(theme::base()), content_rect);
+    if let Some(track) = track {
+        draw_scrollbar(frame, track, app.glyphs, scroll, total, view_rows);
+    }
 }
 
 pub fn render(frame: &mut Frame, area: Rect, app: &mut App) {

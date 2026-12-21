@@ -101,6 +101,8 @@ fn render_updates(frame: &mut Frame, area: Rect, app: &mut App) {
     } else {
         "Updates".to_string()
     };
+    let updating = app.packages.updates_rx.is_some() || app.packages.action_rx.is_some();
+    let title = crate::tui::widgets::title_with_spinner(app, &title, updating);
     let block = frame_block(&title, app);
     let inner = padded_inner(&block, area);
     frame.render_widget(block, area);
@@ -116,45 +118,56 @@ fn render_updates(frame: &mut Frame, area: Rect, app: &mut App) {
     ])
     .split(inner);
     let body = chunks[0];
-    let mut visual: Vec<(Option<usize>, Line)> = Vec::new();
-    if updates.is_empty() {
-        let text = if !app.packages.updates_loaded && app.packages.updates_rx.is_some() {
-            "Querying package updates"
-        } else {
-            "No package updates available."
-        };
-        visual.push((None, Line::from(Span::styled(text, theme::muted()))));
-    } else {
-        let selected = app
-            .packages
-            .update_selected
-            .min(updates.len().saturating_sub(1));
-        for (idx, pkg) in updates.iter().enumerate() {
-            let mut spans: Vec<Span> = Vec::new();
-            if pkg.security {
-                spans.push(Span::styled("[SECURITY] ".to_string(), theme::badge_err()));
-            }
-            if !pkg.current.is_empty() {
-                spans.push(Span::styled(pkg.current.clone(), theme::muted()));
-                spans.push(Span::styled(" -> ".to_string(), theme::dim()));
-            }
-            spans.push(Span::styled(pkg.candidate.clone(), theme::ok()));
-            spans.push(Span::styled(
-                format!("  [{}]", pkg.repo),
-                theme::badge_info(),
-            ));
-            let lines =
-                crate::tui::widgets::styled_value_lines(&pkg.name, spans, width, idx == selected);
-            visual.extend(lines.into_iter().map(|line| (Some(idx), line)));
-        }
-    }
-    let spans = build_spans(&visual);
-    let view_rows = body.height as usize;
-    let max_scroll = visual.len().saturating_sub(view_rows);
     let selected = app
         .packages
         .update_selected
         .min(updates.len().saturating_sub(1));
+    let view_rows = body.height as usize;
+    let build_visual = |w: usize| -> Vec<(Option<usize>, Line)> {
+        let mut visual: Vec<(Option<usize>, Line)> = Vec::new();
+        if updates.is_empty() {
+            let line = if updating {
+                crate::tui::widgets::loading_line(app, "Querying package updates")
+            } else {
+                Line::from(Span::styled(
+                    "No package updates available.",
+                    theme::muted(),
+                ))
+            };
+            visual.push((None, line));
+        } else {
+            for (idx, pkg) in updates.iter().enumerate() {
+                let mut spans: Vec<Span> = Vec::new();
+                if pkg.security {
+                    spans.push(Span::styled("[SECURITY] ".to_string(), theme::badge_err()));
+                }
+                if !pkg.current.is_empty() {
+                    spans.push(Span::styled(pkg.current.clone(), theme::muted()));
+                    spans.push(Span::styled(" -> ".to_string(), theme::dim()));
+                }
+                spans.push(Span::styled(pkg.candidate.clone(), theme::ok()));
+                spans.push(Span::styled(
+                    format!("  [{}]", pkg.repo),
+                    theme::badge_info(),
+                ));
+                let lines =
+                    crate::tui::widgets::styled_value_lines(&pkg.name, spans, w, idx == selected);
+                visual.extend(lines.into_iter().map(|line| (Some(idx), line)));
+            }
+        }
+        visual
+    };
+    let mut visual = build_visual(width);
+    let mut content_rect = body;
+    let mut track: Option<Rect> = None;
+    if visual.len() > view_rows && body.width > 2 {
+        let (cr, t) = crate::tui::widgets::split_scrollbar(body, visual.len(), view_rows);
+        content_rect = cr;
+        track = t;
+        visual = build_visual(content_rect.width as usize);
+    }
+    let spans = build_spans(&visual);
+    let max_scroll = visual.len().saturating_sub(view_rows);
     if !updates.is_empty() && app.packages.update_last_selected != Some(selected) {
         app.packages.update_scroll = selection_offset(
             &spans,
@@ -168,22 +181,26 @@ fn render_updates(frame: &mut Frame, area: Rect, app: &mut App) {
     app.packages.update_scroll = app.packages.update_scroll.min(max_scroll);
     let offset = app.packages.update_scroll;
     app.scroll_max.insert(ScrollArea::PkgUpdates, max_scroll);
-    app.hitmap.add_scroll(body, ScrollArea::PkgUpdates);
+    app.hitmap.add_scroll(content_rect, ScrollArea::PkgUpdates);
     register_rows(
         app,
-        body,
+        content_rect,
         &spans,
         offset,
         view_rows,
         HitAction::PkgUpdateRow,
     );
+    let total = visual.len();
     let lines: Vec<Line> = visual
         .into_iter()
         .skip(offset)
         .take(view_rows)
         .map(|(_, line)| line)
         .collect();
-    frame.render_widget(Paragraph::new(lines).style(theme::base()), body);
+    frame.render_widget(Paragraph::new(lines).style(theme::base()), content_rect);
+    if let Some(track) = track {
+        crate::tui::widgets::draw_scrollbar(frame, track, app.glyphs, offset, total, view_rows);
+    }
     if msg_h > 0 {
         frame.render_widget(Paragraph::new(msg_lines).style(theme::base()), chunks[1]);
     }
@@ -204,7 +221,13 @@ fn render_updates(frame: &mut Frame, area: Rect, app: &mut App) {
 
 fn render_installed(frame: &mut Frame, area: Rect, app: &mut App) {
     let rows = app.installed_rows();
-    let block = frame_block(&format!("Installed ({})", rows.len()), app);
+    let loading = app.packages.installed_rx.is_some() || app.packages.action_rx.is_some();
+    let title = crate::tui::widgets::title_with_spinner(
+        app,
+        &format!("Installed ({})", rows.len()),
+        loading,
+    );
+    let block = frame_block(&title, app);
     let inner = padded_inner(&block, area);
     frame.render_widget(block, area);
     if inner.width == 0 || inner.height == 0 {
@@ -238,43 +261,54 @@ fn render_installed(frame: &mut Frame, area: Rect, app: &mut App) {
         frame.render_widget(Paragraph::new(filter_lines).style(theme::base()), chunks[0]);
     }
     let body = chunks[1];
-    let mut visual: Vec<(Option<usize>, Line)> = Vec::new();
-    if rows.is_empty() {
-        let text = if !app.packages.installed_loaded && app.packages.installed_rx.is_some() {
-            "Querying installed packages"
-        } else if !app.packages.filter.value().trim().is_empty() {
-            "No matching packages."
-        } else {
-            "No installed packages loaded."
-        };
-        visual.push((None, Line::from(Span::styled(text, theme::muted()))));
-    } else {
-        let selected = app
-            .packages
-            .installed_selected
-            .min(rows.len().saturating_sub(1));
-        for (idx, pkg) in rows.iter().enumerate() {
-            let label = if pkg.held {
-                format!("[HELD] {}", pkg.name)
-            } else {
-                pkg.name.clone()
-            };
-            let value = format!("{}  {}  {}", pkg.version, pkg.arch, pkg.summary);
-            let lines = if idx == selected {
-                value_lines_selected(&label, &value, width)
-            } else {
-                value_lines(&label, &value, width)
-            };
-            visual.extend(lines.into_iter().map(|line| (Some(idx), line)));
-        }
-    }
-    let spans = build_spans(&visual);
-    let view_rows = body.height as usize;
-    let max_scroll = visual.len().saturating_sub(view_rows);
     let selected = app
         .packages
         .installed_selected
         .min(rows.len().saturating_sub(1));
+    let view_rows = body.height as usize;
+    let build_visual = |w: usize| -> Vec<(Option<usize>, Line)> {
+        let mut visual: Vec<(Option<usize>, Line)> = Vec::new();
+        if rows.is_empty() {
+            let line = if !app.packages.installed_loaded && app.packages.installed_rx.is_some() {
+                crate::tui::widgets::loading_line(app, "Querying installed packages")
+            } else if !app.packages.filter.value().trim().is_empty() {
+                Line::from(Span::styled("No matching packages.", theme::muted()))
+            } else {
+                Line::from(Span::styled(
+                    "No installed packages loaded.",
+                    theme::muted(),
+                ))
+            };
+            visual.push((None, line));
+        } else {
+            for (idx, pkg) in rows.iter().enumerate() {
+                let label = if pkg.held {
+                    format!("[HELD] {}", pkg.name)
+                } else {
+                    pkg.name.clone()
+                };
+                let value = format!("{}  {}  {}", pkg.version, pkg.arch, pkg.summary);
+                let lines = if idx == selected {
+                    value_lines_selected(&label, &value, w)
+                } else {
+                    value_lines(&label, &value, w)
+                };
+                visual.extend(lines.into_iter().map(|line| (Some(idx), line)));
+            }
+        }
+        visual
+    };
+    let mut visual = build_visual(width);
+    let mut content_rect = body;
+    let mut track: Option<Rect> = None;
+    if visual.len() > view_rows && body.width > 2 {
+        let (cr, t) = crate::tui::widgets::split_scrollbar(body, visual.len(), view_rows);
+        content_rect = cr;
+        track = t;
+        visual = build_visual(content_rect.width as usize);
+    }
+    let spans = build_spans(&visual);
+    let max_scroll = visual.len().saturating_sub(view_rows);
     if !rows.is_empty() && app.packages.installed_last_selected != Some(selected) {
         app.packages.installed_scroll = selection_offset(
             &spans,
@@ -288,22 +322,27 @@ fn render_installed(frame: &mut Frame, area: Rect, app: &mut App) {
     app.packages.installed_scroll = app.packages.installed_scroll.min(max_scroll);
     let offset = app.packages.installed_scroll;
     app.scroll_max.insert(ScrollArea::PkgInstalled, max_scroll);
-    app.hitmap.add_scroll(body, ScrollArea::PkgInstalled);
+    app.hitmap
+        .add_scroll(content_rect, ScrollArea::PkgInstalled);
     register_rows(
         app,
-        body,
+        content_rect,
         &spans,
         offset,
         view_rows,
         HitAction::PkgInstalledRow,
     );
+    let total = visual.len();
     let lines: Vec<Line> = visual
         .into_iter()
         .skip(offset)
         .take(view_rows)
         .map(|(_, line)| line)
         .collect();
-    frame.render_widget(Paragraph::new(lines).style(theme::base()), body);
+    frame.render_widget(Paragraph::new(lines).style(theme::base()), content_rect);
+    if let Some(track) = track {
+        crate::tui::widgets::draw_scrollbar(frame, track, app.glyphs, offset, total, view_rows);
+    }
     if msg_h > 0 {
         frame.render_widget(Paragraph::new(msg_lines).style(theme::base()), chunks[2]);
     }
@@ -326,7 +365,13 @@ fn render_installed(frame: &mut Frame, area: Rect, app: &mut App) {
 
 fn render_repos(frame: &mut Frame, area: Rect, app: &mut App) {
     let repos = app.packages.repos.clone();
-    let block = frame_block(&format!("Repositories ({})", repos.len()), app);
+    let loading = app.packages.repos_rx.is_some() || app.packages.action_rx.is_some();
+    let title = crate::tui::widgets::title_with_spinner(
+        app,
+        &format!("Repositories ({})", repos.len()),
+        loading,
+    );
+    let block = frame_block(&title, app);
     let inner = padded_inner(&block, area);
     frame.render_widget(block, area);
     if inner.width == 0 || inner.height == 0 {
@@ -343,12 +388,15 @@ fn render_repos(frame: &mut Frame, area: Rect, app: &mut App) {
     let body = chunks[0];
     let mut visual: Vec<Line> = Vec::new();
     if repos.is_empty() {
-        let text = if !app.packages.repos_loaded && app.packages.repos_rx.is_some() {
-            "Reading repository configuration"
+        let line = if !app.packages.repos_loaded && app.packages.repos_rx.is_some() {
+            crate::tui::widgets::loading_line(app, "Reading repository configuration")
         } else {
-            "No package repositories configured."
+            Line::from(Span::styled(
+                "No package repositories configured.",
+                theme::muted(),
+            ))
         };
-        visual.push(Line::from(Span::styled(text, theme::muted())));
+        visual.push(line);
     } else {
         for repo in &repos {
             let state = if repo.enabled { "enabled" } else { "disabled" };
@@ -362,13 +410,18 @@ fn render_repos(frame: &mut Frame, area: Rect, app: &mut App) {
         }
     }
     let view_rows = body.height as usize;
-    let max_scroll = visual.len().saturating_sub(view_rows);
+    let total = visual.len();
+    let (content_rect, track) = crate::tui::widgets::split_scrollbar(body, total, view_rows);
+    let max_scroll = total.saturating_sub(view_rows);
     app.packages.repos_scroll = app.packages.repos_scroll.min(max_scroll);
     app.scroll_max.insert(ScrollArea::PkgRepos, max_scroll);
-    app.hitmap.add_scroll(body, ScrollArea::PkgRepos);
+    app.hitmap.add_scroll(content_rect, ScrollArea::PkgRepos);
     let offset = app.packages.repos_scroll;
     let lines: Vec<Line> = visual.into_iter().skip(offset).take(view_rows).collect();
-    frame.render_widget(Paragraph::new(lines).style(theme::base()), body);
+    frame.render_widget(Paragraph::new(lines).style(theme::base()), content_rect);
+    if let Some(track) = track {
+        crate::tui::widgets::draw_scrollbar(frame, track, app.glyphs, offset, total, view_rows);
+    }
     if msg_h > 0 {
         frame.render_widget(Paragraph::new(msg_lines).style(theme::base()), chunks[1]);
     }

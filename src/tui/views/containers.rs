@@ -5,7 +5,8 @@ use crate::tui::app::App;
 use crate::tui::hitmap::{HitAction, ScrollArea};
 use crate::tui::theme;
 use crate::tui::widgets::{
-    padded_inner, render_action_bar, value_lines, value_lines_selected, wrap_text,
+    draw_scrollbar, loading_line, padded_inner, render_action_bar, split_scrollbar,
+    title_with_spinner, value_lines, value_lines_selected, wrap_text,
 };
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::Style;
@@ -25,19 +26,11 @@ fn frame_block(title: &str, app: &App) -> Block<'static> {
 }
 
 fn state_style(state: &str) -> Style {
-    let lower = state.to_ascii_lowercase();
-    if lower.starts_with("running") || lower.starts_with("up") {
-        theme::ok()
-    } else if lower.starts_with("restarting") || lower.starts_with("dead") {
-        theme::err()
-    } else if lower.starts_with("exited")
-        || lower.starts_with("created")
-        || lower.starts_with("paused")
-        || lower.starts_with("stopped")
-    {
-        theme::muted()
-    } else {
+    let lower = state.trim().to_ascii_lowercase();
+    if lower.starts_with("restarting") {
         theme::warn()
+    } else {
+        theme::state_badge(state, true)
     }
 }
 
@@ -73,7 +66,9 @@ fn render_list(frame: &mut Frame, area: Rect, app: &mut App) {
     let selected = app.containers.selected.min(rows.len().saturating_sub(1));
     let logs = app.containers.logs.clone();
     let message = app.containers.message.clone();
-    let block = frame_block(&format!("Containers ({})", rows.len()), app);
+    let loading = app.containers.rx.is_some() || app.containers.action_rx.is_some();
+    let title = title_with_spinner(app, &format!("Containers ({})", rows.len()), loading);
+    let block = frame_block(&title, app);
     let inner = padded_inner(&block, area);
     frame.render_widget(block, area);
     if inner.width == 0 || inner.height == 0 {
@@ -104,20 +99,14 @@ fn render_list(frame: &mut Frame, area: Rect, app: &mut App) {
     let panes = Layout::vertical([Constraint::Min(0), Constraint::Length(logs_h)]).split(body);
     let list_area = panes[0];
     let width = list_area.width as usize;
-    app.hitmap.add_scroll(list_area, ScrollArea::ContainersList);
     if rows.is_empty() {
-        frame.render_widget(
-            Paragraph::new(Line::from(Span::styled(
-                if app.containers.rx.is_some() {
-                    "Querying Docker and Podman"
-                } else {
-                    "No containers found."
-                },
-                theme::muted(),
-            )))
-            .style(theme::base()),
-            list_area,
-        );
+        app.hitmap.add_scroll(list_area, ScrollArea::ContainersList);
+        let line = if app.containers.rx.is_some() {
+            loading_line(app, "Querying Docker and Podman")
+        } else {
+            Line::from(Span::styled("No containers found.", theme::muted()))
+        };
+        frame.render_widget(Paragraph::new(line).style(theme::base()), list_area);
     } else {
         let rendered: Vec<(usize, Vec<Line>)> = rows
             .iter()
@@ -132,6 +121,11 @@ fn render_list(frame: &mut Frame, area: Rect, app: &mut App) {
         let start = (sel_start + sel_h)
             .saturating_sub(view)
             .min(total.saturating_sub(view));
+        let (content_rect, track) = split_scrollbar(list_area, total, view);
+        app.scroll_max
+            .insert(ScrollArea::ContainersList, total.saturating_sub(view));
+        app.hitmap
+            .add_scroll(content_rect, ScrollArea::ContainersList);
         let mut entry_start = 0usize;
         for (idx, h) in heights.iter().enumerate() {
             let from = entry_start.max(start);
@@ -139,9 +133,9 @@ fn render_list(frame: &mut Frame, area: Rect, app: &mut App) {
             if from < to {
                 app.hitmap.add(
                     Rect::new(
-                        list_area.x,
-                        list_area.y + (from - start) as u16,
-                        list_area.width,
+                        content_rect.x,
+                        content_rect.y + (from - start) as u16,
+                        content_rect.width,
                         (to - from) as u16,
                     ),
                     HitAction::ContainerRow(idx),
@@ -155,7 +149,10 @@ fn render_list(frame: &mut Frame, area: Rect, app: &mut App) {
             .skip(start)
             .take(view)
             .collect();
-        frame.render_widget(Paragraph::new(lines).style(theme::base()), list_area);
+        frame.render_widget(Paragraph::new(lines).style(theme::base()), content_rect);
+        if let Some(track) = track {
+            draw_scrollbar(frame, track, app.glyphs, start, total, view);
+        }
     }
     if let Some(text) = logs {
         let logs_area = panes[1];
@@ -168,16 +165,23 @@ fn render_list(frame: &mut Frame, area: Rect, app: &mut App) {
                     lines.push(Line::from(Span::styled(part, theme::muted())));
                 }
             }
-            let max_scroll = lines.len().saturating_sub(logs_area.height as usize);
+            let view = logs_area.height as usize;
+            let total = lines.len();
+            let (content_rect, track) = split_scrollbar(logs_area, total, view);
+            let max_scroll = total.saturating_sub(view);
             app.scroll_max.insert(ScrollArea::ToolsBody, max_scroll);
-            app.hitmap.add_scroll(logs_area, ScrollArea::ToolsBody);
+            app.hitmap.add_scroll(content_rect, ScrollArea::ToolsBody);
             app.containers.logs_scroll = app.containers.logs_scroll.min(max_scroll);
+            let offset = app.containers.logs_scroll;
             frame.render_widget(
                 Paragraph::new(lines)
                     .style(theme::base())
-                    .scroll((app.containers.logs_scroll.min(u16::MAX as usize) as u16, 0)),
-                logs_area,
+                    .scroll((offset.min(u16::MAX as usize) as u16, 0)),
+                content_rect,
             );
+            if let Some(track) = track {
+                draw_scrollbar(frame, track, app.glyphs, offset, total, view);
+            }
         }
     }
     if msg_h > 0 {
@@ -205,7 +209,9 @@ fn render_images(frame: &mut Frame, area: Rect, app: &mut App) {
         .image_selected
         .min(rows.len().saturating_sub(1));
     let message = app.containers.message.clone();
-    let block = frame_block(&format!("Images ({})", rows.len()), app);
+    let loading = app.containers.images_rx.is_some() || app.containers.image_action_rx.is_some();
+    let title = title_with_spinner(app, &format!("Images ({})", rows.len()), loading);
+    let block = frame_block(&title, app);
     let inner = padded_inner(&block, area);
     frame.render_widget(block, area);
     if inner.width == 0 || inner.height == 0 {
@@ -229,21 +235,15 @@ fn render_images(frame: &mut Frame, area: Rect, app: &mut App) {
     .split(inner);
     let list_area = chunks[0];
     let width = list_area.width as usize;
-    app.hitmap
-        .add_scroll(list_area, ScrollArea::ContainersImages);
     if rows.is_empty() {
-        frame.render_widget(
-            Paragraph::new(Line::from(Span::styled(
-                if !app.containers.images_loaded && app.containers.images_rx.is_some() {
-                    "Querying Docker and Podman images"
-                } else {
-                    "No container images found."
-                },
-                theme::muted(),
-            )))
-            .style(theme::base()),
-            list_area,
-        );
+        app.hitmap
+            .add_scroll(list_area, ScrollArea::ContainersImages);
+        let line = if !app.containers.images_loaded && app.containers.images_rx.is_some() {
+            loading_line(app, "Querying Docker and Podman images")
+        } else {
+            Line::from(Span::styled("No container images found.", theme::muted()))
+        };
+        frame.render_widget(Paragraph::new(line).style(theme::base()), list_area);
     } else {
         let rendered: Vec<(usize, Vec<Line>)> = rows
             .iter()
@@ -281,6 +281,11 @@ fn render_images(frame: &mut Frame, area: Rect, app: &mut App) {
         let max_scroll = total.saturating_sub(view);
         app.containers.image_scroll = app.containers.image_scroll.min(max_scroll);
         let start = app.containers.image_scroll;
+        let (content_rect, track) = split_scrollbar(list_area, total, view);
+        app.scroll_max
+            .insert(ScrollArea::ContainersImages, max_scroll);
+        app.hitmap
+            .add_scroll(content_rect, ScrollArea::ContainersImages);
         let mut entry_start = 0usize;
         for (idx, h) in heights.iter().enumerate() {
             let from = entry_start.max(start);
@@ -288,9 +293,9 @@ fn render_images(frame: &mut Frame, area: Rect, app: &mut App) {
             if from < to {
                 app.hitmap.add(
                     Rect::new(
-                        list_area.x,
-                        list_area.y + (from - start) as u16,
-                        list_area.width,
+                        content_rect.x,
+                        content_rect.y + (from - start) as u16,
+                        content_rect.width,
                         (to - from) as u16,
                     ),
                     HitAction::ImageRow(idx),
@@ -304,7 +309,10 @@ fn render_images(frame: &mut Frame, area: Rect, app: &mut App) {
             .skip(start)
             .take(view)
             .collect();
-        frame.render_widget(Paragraph::new(lines).style(theme::base()), list_area);
+        frame.render_widget(Paragraph::new(lines).style(theme::base()), content_rect);
+        if let Some(track) = track {
+            draw_scrollbar(frame, track, app.glyphs, start, total, view);
+        }
     }
     if msg_h > 0 {
         let msg_lines: Vec<Line> = message_lines
@@ -393,7 +401,9 @@ fn runtime_lines(snapshot: &RuntimeSnapshot, width: usize) -> Vec<Line<'static>>
 }
 
 fn render_runtime(frame: &mut Frame, area: Rect, app: &mut App) {
-    let block = frame_block("Runtime", app);
+    let loading = app.containers.runtime_rx.is_some() || app.containers.action_rx.is_some();
+    let title = title_with_spinner(app, "Runtime", loading);
+    let block = frame_block(&title, app);
     let inner = padded_inner(&block, area);
     frame.render_widget(block, area);
     if inner.width == 0 || inner.height == 0 {
@@ -405,29 +415,42 @@ fn render_runtime(frame: &mut Frame, area: Rect, app: &mut App) {
     app.hitmap.add_scroll(body, ScrollArea::ContainersRuntime);
     let Some(snapshot) = app.containers.runtime.clone() else {
         app.scroll_max.insert(ScrollArea::ContainersRuntime, 0);
-        frame.render_widget(
-            Paragraph::new(Line::from(Span::styled(
+        app.hitmap.add_scroll(body, ScrollArea::ContainersRuntime);
+        let line = if loading {
+            loading_line(
+                app,
                 "Reading Docker, Podman, Compose and registry configuration",
+            )
+        } else {
+            Line::from(Span::styled(
+                "No container runtime snapshot available.",
                 theme::muted(),
-            )))
-            .style(theme::base()),
-            body,
-        );
+            ))
+        };
+        frame.render_widget(Paragraph::new(line).style(theme::base()), body);
         render_action_bar(frame, chunks[1], app, &[("[r] Refresh", "r")]);
         return;
     };
     let lines = runtime_lines(&snapshot, width);
-    let max_scroll = lines.len().saturating_sub(body.height as usize);
+    let view = body.height as usize;
+    let total = lines.len();
+    let (content_rect, track) = split_scrollbar(body, total, view);
+    let max_scroll = total.saturating_sub(view);
     app.scroll_max
         .insert(ScrollArea::ContainersRuntime, max_scroll);
+    app.hitmap
+        .add_scroll(content_rect, ScrollArea::ContainersRuntime);
     app.containers.runtime_scroll = app.containers.runtime_scroll.min(max_scroll);
+    let offset = app.containers.runtime_scroll;
     frame.render_widget(
-        Paragraph::new(lines).style(theme::base()).scroll((
-            app.containers.runtime_scroll.min(u16::MAX as usize) as u16,
-            0,
-        )),
-        body,
+        Paragraph::new(lines)
+            .style(theme::base())
+            .scroll((offset.min(u16::MAX as usize) as u16, 0)),
+        content_rect,
     );
+    if let Some(track) = track {
+        draw_scrollbar(frame, track, app.glyphs, offset, total, view);
+    }
     render_action_bar(frame, chunks[1], app, &[("[r] Refresh", "r")]);
 }
 

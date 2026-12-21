@@ -3,7 +3,10 @@
 use crate::tui::app::App;
 use crate::tui::hitmap::{HitAction, ScrollArea};
 use crate::tui::theme;
-use crate::tui::widgets::{display_width, pad_to_width, padded_inner, render_action_bar};
+use crate::tui::widgets::{
+    display_width, draw_scrollbar, loading_line, pad_to_width, padded_inner, render_action_bar,
+    split_scrollbar, title_with_spinner, wrap_styled_spans, wrap_text,
+};
 use ratatui::layout::Rect;
 use ratatui::style::Style;
 use ratatui::text::{Line, Span};
@@ -26,9 +29,30 @@ type TableRow = (String, Style, Vec<ColumnStyle>);
 
 struct TableShell {
     header: String,
+    status_spans: Option<Vec<Span<'static>>>,
     columns: Option<Vec<(&'static str, usize)>>,
     sort: Option<(usize, crate::tui::hitmap::SortDir)>,
     lines: Vec<TableRow>,
+}
+
+fn build_header(table: &TableShell, width: usize) -> Vec<Line<'static>> {
+    let mut header: Vec<Line> = Vec::new();
+    if let Some(spans) = &table.status_spans {
+        for parts in wrap_styled_spans(spans.clone(), width.max(1)) {
+            header.push(Line::from(parts));
+        }
+        header.push(Line::from(Span::styled(
+            "─".repeat(width.max(1)),
+            theme::border(),
+        )));
+    } else {
+        for h in table.header.lines() {
+            for part in wrap_text(h, width) {
+                header.push(Line::from(Span::styled(part, theme::bold())));
+            }
+        }
+    }
+    header
 }
 
 /// Split a plain row into styled column segments (start/end in chars).
@@ -113,23 +137,17 @@ pub fn render(frame: &mut Frame, area: Rect, app: &mut App) {
         return crate::tui::views::interfaces::render(frame, area, app);
     }
     let subview = app.network.subview;
+    let title = title_with_spinner(app, subview_label(subview), app.network.rx.is_some());
     let block = Block::default()
         .borders(Borders::ALL)
         .border_style(app.content_border())
         .style(theme::base())
-        .title(Span::styled(
-            format!(" {} ", subview_label(subview)),
-            theme::accent(),
-        ));
+        .title(Span::styled(format!(" {} ", title), theme::accent()));
     let inner = padded_inner(&block, area);
     frame.render_widget(block, area);
     let Some(snap) = app.network.snapshot.clone() else {
         frame.render_widget(
-            Paragraph::new(Line::from(Span::styled(
-                " Collecting network data (interfaces, ports, connections, firewall, SSH)…",
-                theme::muted(),
-            )))
-            .style(theme::base()),
+            Paragraph::new(loading_line(app, "Collecting network data")).style(theme::base()),
             inner,
         );
         return;
@@ -173,6 +191,7 @@ pub fn render(frame: &mut Frame, area: Rect, app: &mut App) {
             }
             TableShell {
                 header: "IFACE  STATE  MTU  MAC  ADDRESSES  RX/TX".to_string(),
+                status_spans: None,
                 columns: None,
                 sort: None,
                 lines: rows,
@@ -229,16 +248,14 @@ pub fn render(frame: &mut Frame, area: Rect, app: &mut App) {
                     .map(|v| v.to_ascii_uppercase())
                     .unwrap_or_default();
                 let verdict_style = if verdict.contains("ALLOW") {
-                    theme::ok()
+                    theme::health_state()
                 } else if verdict.contains("DENY")
                     || verdict.contains("BLOCK")
                     || verdict.contains("REJECT")
                 {
                     theme::err()
-                } else if verdict.contains("LIMIT") {
-                    theme::warn()
                 } else {
-                    theme::muted()
+                    theme::state_badge(&verdict, true)
                 };
                 let cols = vec![
                     (starts[0], starts[0] + widths[0], theme::iface()),
@@ -249,7 +266,7 @@ pub fn render(frame: &mut Frame, area: Rect, app: &mut App) {
                         starts[4],
                         starts[4] + widths[4],
                         if row.get(4).map(|v| v == "-").unwrap_or(true) {
-                            theme::muted()
+                            theme::optional_toggle()
                         } else {
                             theme::tag_podman()
                         },
@@ -260,6 +277,7 @@ pub fn render(frame: &mut Frame, area: Rect, app: &mut App) {
             }
             TableShell {
                 header: String::new(),
+                status_spans: None,
                 columns: Some(
                     headers
                         .iter()
@@ -324,6 +342,7 @@ pub fn render(frame: &mut Frame, area: Rect, app: &mut App) {
             }
             TableShell {
                 header: String::new(),
+                status_spans: None,
                 columns: Some(
                     headers
                         .iter()
@@ -370,10 +389,8 @@ pub fn render(frame: &mut Frame, area: Rect, app: &mut App) {
                 );
                 let style = if idx == selected {
                     theme::selected()
-                } else if rule.allows() {
-                    theme::ok()
                 } else {
-                    theme::warn()
+                    theme::base()
                 };
                 let used_start = num_w + action_w + to_w + from_w + 4 * 2;
                 let action_style = if rule.allows() {
@@ -412,21 +429,58 @@ pub fn render(frame: &mut Frame, area: Rect, app: &mut App) {
                 ];
                 rows.push((text, style, cols));
             }
-            let header = format!(
-                "Firewall: {}  [{}]  IPv6: {}  Ping: {}  {}  ({} rule(s))",
-                snap.firewall_status,
-                snap.firewall_backend,
-                if snap.ipv6_enabled { "on" } else { "off" },
-                if snap.ping_disabled {
-                    "blocked"
-                } else {
-                    "allowed"
-                },
-                snap.docker_guard,
-                rules.len(),
-            );
+            let backend = if snap.firewall_backend.trim().is_empty() {
+                "none"
+            } else {
+                snap.firewall_backend.trim()
+            };
+            let not_installed = backend.contains("not installed") || backend == "none";
+            let active = snap.firewall_active
+                || snap.firewall_status.to_ascii_lowercase().contains("active");
+            let sep = || Span::styled(" │ ", theme::muted());
+            let state_span = if not_installed {
+                Span::styled("not installed", theme::muted())
+            } else if active {
+                Span::styled("ACTIVE", theme::ok())
+            } else {
+                Span::styled("INACTIVE", theme::err())
+            };
+            let ipv6_span = if snap.ipv6_enabled {
+                Span::styled("on", theme::ok())
+            } else {
+                Span::styled("off", theme::muted())
+            };
+            let ping_span = if snap.ping_disabled {
+                Span::styled("blocked", theme::ok())
+            } else {
+                Span::styled("allowed", theme::muted())
+            };
+            let guard_span = if snap.docker_guard.contains("active") {
+                Span::styled("active", theme::ok())
+            } else {
+                Span::styled("off", theme::muted())
+            };
+            let status_spans: Vec<Span<'static>> = vec![
+                Span::styled("Backend: ", theme::muted()),
+                Span::styled(backend.to_string(), theme::accent()),
+                sep(),
+                Span::styled("State: ", theme::muted()),
+                state_span,
+                sep(),
+                Span::styled("IPv6: ", theme::muted()),
+                ipv6_span,
+                sep(),
+                Span::styled("Ping: ", theme::muted()),
+                ping_span,
+                sep(),
+                Span::styled("Docker guard: ", theme::muted()),
+                guard_span,
+                sep(),
+                Span::styled(format!("{} rules", rules.len()), theme::muted()),
+            ];
             TableShell {
-                header,
+                header: String::new(),
+                status_spans: Some(status_spans),
                 columns: Some(vec![
                     ("#", num_w),
                     ("ACTION", action_w),
@@ -463,6 +517,7 @@ pub fn render(frame: &mut Frame, area: Rect, app: &mut App) {
             summary.push_str("RES  TIME  USER  SOURCE IP  METHOD");
             TableShell {
                 header: summary,
+                status_spans: None,
                 columns: None,
                 sort: None,
                 lines: rows,
@@ -471,41 +526,58 @@ pub fn render(frame: &mut Frame, area: Rect, app: &mut App) {
     };
 
     let inner_h = inner.height as usize;
-    let mut header: Vec<Line> = Vec::new();
-    for h in table.header.lines() {
-        for part in crate::tui::widgets::wrap_text(h, width) {
-            header.push(Line::from(Span::styled(part, theme::bold())));
-        }
-    }
-    let sortable_row = table.columns.is_some().then_some(header.len());
+    let mut header = build_header(&table, width);
+    let mut sortable_row = table.columns.is_some().then_some(header.len());
     if sortable_row.is_some() {
         header.push(Line::from(""));
     }
     let bar_row = matches!(subview, 1..=3) && inner_h > header.len() + 2;
     let reserved = header.len() + usize::from(bar_row);
-    let view_rows = inner_h.saturating_sub(reserved).max(1);
+    let mut view_rows = inner_h.saturating_sub(reserved).max(1);
+    let content_height = inner.height.saturating_sub(u16::from(bar_row));
+    let build_visual = |render_width: usize| -> Vec<(usize, Line)> {
+        let mut visual: Vec<(usize, Line)> = Vec::new();
+        for (idx, (text, style, cols)) in table.lines.iter().enumerate() {
+            if *style != theme::selected()
+                && !cols.is_empty()
+                && display_width(text) <= render_width.saturating_sub(2).max(1)
+            {
+                visual.push((idx, Line::from(colorize(text, cols))));
+                continue;
+            }
+            for (i, part) in wrap_text(text, render_width.saturating_sub(2).max(1))
+                .into_iter()
+                .enumerate()
+            {
+                let text = if i == 0 { part } else { format!("  {}", part) };
+                let text = if *style == theme::selected() {
+                    pad_to_width(&text, render_width)
+                } else {
+                    text
+                };
+                visual.push((idx, Line::from(Span::styled(text, *style))));
+            }
+        }
+        visual
+    };
     // Every entry becomes one or more visual lines; hit rects span them all.
-    let mut visual: Vec<(usize, Line)> = Vec::new();
-    for (idx, (text, style, cols)) in table.lines.iter().enumerate() {
-        if *style != theme::selected()
-            && !cols.is_empty()
-            && display_width(text) <= width.saturating_sub(2).max(1)
-        {
-            visual.push((idx, Line::from(colorize(text, cols))));
-            continue;
+    let mut visual = build_visual(width);
+    let mut content_rect = Rect::new(inner.x, inner.y, inner.width, content_height);
+    let mut track: Option<Rect> = None;
+    if visual.len() > view_rows && inner.width > 2 {
+        let (cr, t) = split_scrollbar(content_rect, visual.len(), view_rows);
+        content_rect = cr;
+        track = t;
+        let render_width = content_rect.width as usize;
+        header = build_header(&table, render_width);
+        sortable_row = table.columns.is_some().then_some(header.len());
+        if sortable_row.is_some() {
+            header.push(Line::from(""));
         }
-        for (i, part) in crate::tui::widgets::wrap_text(text, width.saturating_sub(2).max(1))
-            .into_iter()
-            .enumerate()
-        {
-            let text = if i == 0 { part } else { format!("  {}", part) };
-            let text = if *style == theme::selected() {
-                pad_to_width(&text, width)
-            } else {
-                text
-            };
-            visual.push((idx, Line::from(Span::styled(text, *style))));
-        }
+        view_rows = inner_h
+            .saturating_sub(header.len() + usize::from(bar_row))
+            .max(1);
+        visual = build_visual(render_width);
     }
     let max_scroll = visual.len().saturating_sub(view_rows);
     let mut spans_by_entry: Vec<(usize, usize, usize)> = Vec::new();
@@ -534,16 +606,17 @@ pub fn render(frame: &mut Frame, area: Rect, app: &mut App) {
     app.network.scroll = app.network.scroll.min(max_scroll);
     let offset = app.network.scroll;
     app.scroll_max.insert(ScrollArea::Network, max_scroll);
-    app.hitmap.add_scroll(inner, ScrollArea::Network);
+    app.hitmap.add_scroll(content_rect, ScrollArea::Network);
+    let total_visual = visual.len();
     for (idx, entry_start, h) in spans_by_entry {
         let from = entry_start.max(offset);
         let to = (entry_start + h).min(offset + view_rows);
         if from < to {
             app.hitmap.add(
                 Rect::new(
-                    inner.x,
-                    inner.y + header.len() as u16 + (from - offset) as u16,
-                    inner.width,
+                    content_rect.x,
+                    content_rect.y + header.len() as u16 + (from - offset) as u16,
+                    content_rect.width,
                     (to - from) as u16,
                 ),
                 HitAction::NetworkRow(idx),
@@ -562,24 +635,28 @@ pub fn render(frame: &mut Frame, area: Rect, app: &mut App) {
                 .map(|(_, l)| l),
         );
     }
-    let content_height = inner.height.saturating_sub(u16::from(bar_row));
-    frame.render_widget(
-        Paragraph::new(lines).style(theme::base()),
-        Rect::new(inner.x, inner.y, inner.width, content_height),
-    );
+    frame.render_widget(Paragraph::new(lines).style(theme::base()), content_rect);
     if let (Some(columns), Some(row), Some((col, dir))) =
         (table.columns.as_ref(), sortable_row, table.sort)
     {
-        if (row as u16) < content_height {
+        if (row as u16) < content_rect.height {
             crate::tui::widgets::render_sortable_header(
                 frame,
-                Rect::new(inner.x, inner.y + row as u16, inner.width, 1),
+                Rect::new(
+                    content_rect.x,
+                    content_rect.y + row as u16,
+                    content_rect.width,
+                    1,
+                ),
                 app,
                 columns,
                 col,
                 dir,
             );
         }
+    }
+    if let Some(track) = track {
+        draw_scrollbar(frame, track, app.glyphs, offset, total_visual, view_rows);
     }
     if bar_row {
         let bar_area = Rect::new(

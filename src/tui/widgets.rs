@@ -979,6 +979,74 @@ pub fn render_sortable_header(
     );
 }
 
+/// Reserve a scrollbar column when the content overflows: returns the content
+/// rect (2 cols narrower) and the 1-col track rect on the rightmost column.
+pub fn split_scrollbar(area: Rect, total: usize, visible: usize) -> (Rect, Option<Rect>) {
+    if total > visible && area.width > 2 && area.height > 0 {
+        let content = Rect::new(area.x, area.y, area.width - 2, area.height);
+        let track = Rect::new(area.x + area.width - 1, area.y, 1, area.height);
+        (content, Some(track))
+    } else {
+        (area, None)
+    }
+}
+
+/// Draw the shared scrollbar track into an already-reserved rect, AFTER the
+/// content paragraph has been rendered so it can never be overwritten.
+pub fn draw_scrollbar(
+    frame: &mut Frame,
+    track_rect: Rect,
+    glyphs: crate::tui::glyphs::Glyphs,
+    pos: usize,
+    total: usize,
+    visible: usize,
+) {
+    if track_rect.width == 0 || track_rect.height == 0 || total <= visible {
+        return;
+    }
+    let bar = glyphs.scrollbar(pos, total, visible);
+    frame.render_widget(Paragraph::new(bar).style(theme::border()), track_rect);
+}
+
+/// Panel-surface variant for modals (`PANEL_BG` track).
+pub fn draw_panel_scrollbar(
+    frame: &mut Frame,
+    track_rect: Rect,
+    glyphs: crate::tui::glyphs::Glyphs,
+    pos: usize,
+    total: usize,
+    visible: usize,
+) {
+    if track_rect.width == 0 || track_rect.height == 0 || total <= visible {
+        return;
+    }
+    let bar = glyphs.scrollbar(pos, total, visible);
+    frame.render_widget(
+        Paragraph::new(bar).style(theme::on_panel(theme::border())),
+        track_rect,
+    );
+}
+
+/// Animated loading line for async panes.
+pub fn loading_line(app: &App, label: &str) -> Line<'static> {
+    Line::from(vec![
+        Span::styled(
+            format!("{} ", app.glyphs.spinner(app.tick)),
+            theme::accent(),
+        ),
+        Span::styled(label.to_string(), theme::muted()),
+    ])
+}
+
+/// Add the animated spinner to a pane title while a background job runs.
+pub fn title_with_spinner(app: &App, title: &str, loading: bool) -> String {
+    if loading {
+        format!("{} {}", app.glyphs.spinner(app.tick), title)
+    } else {
+        title.to_string()
+    }
+}
+
 pub fn render_action_bar(frame: &mut Frame, area: Rect, app: &mut App, entries: &[(&str, &str)]) {
     if area.width == 0 || area.height == 0 {
         return;
@@ -1178,17 +1246,19 @@ fn render_select(
         hint,
         &[("[Enter] Select", "Enter"), ("[Esc] Cancel", "Esc")],
     );
+    let total = lines.len();
+    let (content_rect, track) = split_scrollbar(inner, total, inner.height as usize);
     let shown: Vec<Line> = lines.into_iter().skip(scroll).collect();
-    app.hitmap.add_scroll(inner, ScrollArea::SelectList);
+    app.hitmap.add_scroll(content_rect, ScrollArea::SelectList);
     for (idx, line_idx, count) in option_rows {
         if line_idx + count > scroll && line_idx < scroll + inner.height as usize {
             let rel = line_idx.saturating_sub(scroll);
             app.hitmap.add(
                 Rect::new(
-                    inner.x,
-                    inner.y + rel as u16,
-                    inner.width,
-                    (count as u16).min(inner.height.saturating_sub(rel as u16)),
+                    content_rect.x,
+                    content_rect.y + rel as u16,
+                    content_rect.width,
+                    (count as u16).min(content_rect.height.saturating_sub(rel as u16)),
                 ),
                 HitAction::SelectOption(idx),
             );
@@ -1198,8 +1268,18 @@ fn render_select(
         Paragraph::new(on_panel_lines(shown))
             .style(theme::panel())
             .wrap(Wrap { trim: false }),
-        inner,
+        content_rect,
     );
+    if let Some(track) = track {
+        draw_panel_scrollbar(
+            frame,
+            track,
+            app.glyphs,
+            scroll,
+            total,
+            content_rect.height as usize,
+        );
+    }
 }
 
 fn render_presets(
@@ -1376,9 +1456,12 @@ fn render_plan(frame: &mut Frame, area: Rect, app: &mut App, modal: &crate::tui:
     let hint = "[Enter] Run    [Esc] Back";
     let hint_idx = lines.len();
     lines.push(Line::from(Span::styled(hint, theme::accent())));
-    let max_scroll = lines.len().saturating_sub(inner.height as usize);
+    let total = lines.len();
+    let visible = inner.height as usize;
+    let max_scroll = total.saturating_sub(visible);
     app.scroll_max.insert(ScrollArea::Modal, max_scroll);
-    app.hitmap.add_scroll(inner, ScrollArea::Modal);
+    let (content_rect, track) = split_scrollbar(inner, total, visible);
+    app.hitmap.add_scroll(content_rect, ScrollArea::Modal);
     let scroll = modal.scroll.min(max_scroll) as u16;
     register_hint_buttons(
         app,
@@ -1391,8 +1474,11 @@ fn render_plan(frame: &mut Frame, area: Rect, app: &mut App, modal: &crate::tui:
         Paragraph::new(on_panel_lines(lines))
             .style(theme::panel())
             .scroll((scroll, 0)),
-        inner,
+        content_rect,
     );
+    if let Some(track) = track {
+        draw_panel_scrollbar(frame, track, app.glyphs, scroll as usize, total, visible);
+    }
 }
 
 fn render_help(frame: &mut Frame, area: Rect, app: &mut App, modal: &crate::tui::app::HelpModal) {
@@ -1515,9 +1601,12 @@ fn render_help(frame: &mut Frame, area: Rect, app: &mut App, modal: &crate::tui:
     let hint = "[Esc] Close";
     let hint_idx = lines.len();
     lines.push(Line::from(Span::styled(hint, theme::dim())));
-    let max_scroll = lines.len().saturating_sub(inner.height as usize);
+    let total = lines.len();
+    let visible = inner.height as usize;
+    let max_scroll = total.saturating_sub(visible);
     app.scroll_max.insert(ScrollArea::Modal, max_scroll);
-    app.hitmap.add_scroll(inner, ScrollArea::Modal);
+    let (content_rect, track) = split_scrollbar(inner, total, visible);
+    app.hitmap.add_scroll(content_rect, ScrollArea::Modal);
     let scroll = modal.scroll.min(max_scroll) as u16;
     register_hint_buttons(
         app,
@@ -1531,8 +1620,11 @@ fn render_help(frame: &mut Frame, area: Rect, app: &mut App, modal: &crate::tui:
             .style(theme::panel())
             .scroll((scroll, 0))
             .wrap(Wrap { trim: false }),
-        inner,
+        content_rect,
     );
+    if let Some(track) = track {
+        draw_panel_scrollbar(frame, track, app.glyphs, scroll as usize, total, visible);
+    }
 }
 
 fn render_confirm(
@@ -1566,7 +1658,7 @@ fn render_confirm(
         home_hint = Some((lines.len(), text.clone()));
         lines.push(Line::from(Span::styled(text, theme::warn())));
     }
-    let height = ((lines.len() as u16) + 2)
+    let height = ((lines.len() as u16) + 3)
         .max(8)
         .min(area.height.saturating_sub(4).max(8));
     let modal_rect = centered_rect(area, width.min(area.width), height);
@@ -1585,9 +1677,12 @@ fn render_confirm(
     } else {
         "[Enter] Confirm    [Esc] Cancel"
     };
-    let max_scroll = lines.len().saturating_sub(content_area.height as usize);
+    let total = lines.len();
+    let visible = content_area.height as usize;
+    let max_scroll = total.saturating_sub(visible);
     app.scroll_max.insert(ScrollArea::Modal, max_scroll);
-    app.hitmap.add_scroll(content_area, ScrollArea::Modal);
+    let (body_rect, track) = split_scrollbar(content_area, total, visible);
+    app.hitmap.add_scroll(body_rect, ScrollArea::Modal);
     let scroll = modal.scroll.min(max_scroll) as u16;
     let buttons: &[(&str, &str)] = if noop {
         &[("[Esc] Close", "Esc")]
@@ -1598,7 +1693,7 @@ fn render_confirm(
     if let Some((idx, text)) = home_hint {
         register_hint_buttons(
             app,
-            content_area,
+            body_rect,
             idx.saturating_sub(scroll as usize),
             &text,
             &[("Remove home directory", "Space")],
@@ -1608,8 +1703,11 @@ fn render_confirm(
         Paragraph::new(on_panel_lines(lines))
             .style(theme::panel())
             .scroll((scroll, 0)),
-        content_area,
+        body_rect,
     );
+    if let Some(track) = track {
+        draw_panel_scrollbar(frame, track, app.glyphs, scroll as usize, total, visible);
+    }
     frame.render_widget(
         Paragraph::new(Line::from(Span::styled(hint, theme::accent()))).style(theme::panel()),
         hint_area,
@@ -1905,11 +2003,17 @@ fn render_packages(
         inner.width,
         inner.height.saturating_sub(1),
     );
-    app.hitmap.add_scroll(body, ScrollArea::PackageList);
+    let (content_rect, track) = split_scrollbar(body, rows.len(), body.height as usize);
+    app.hitmap.add_scroll(content_rect, ScrollArea::PackageList);
     for (line_y, (row_idx, add_custom)) in line_rows.iter().enumerate() {
-        if (line_y as u16) < body.height {
+        if (line_y as u16) < content_rect.height {
             app.hitmap.add(
-                Rect::new(inner.x, inner.y + line_y as u16, inner.width, 1),
+                Rect::new(
+                    content_rect.x,
+                    content_rect.y + line_y as u16,
+                    content_rect.width,
+                    1,
+                ),
                 if *add_custom {
                     HitAction::PackageAddCustom
                 } else {
@@ -1920,8 +2024,18 @@ fn render_packages(
     }
     frame.render_widget(
         Paragraph::new(on_panel_lines(lines)).style(theme::panel()),
-        body,
+        content_rect,
     );
+    if let Some(track) = track {
+        draw_panel_scrollbar(
+            frame,
+            track,
+            app.glyphs,
+            offset,
+            rows.len(),
+            content_rect.height as usize,
+        );
+    }
     let hint = Rect::new(
         inner.x,
         inner.y + inner.height.saturating_sub(1),
@@ -2032,11 +2146,23 @@ fn render_checklist(
         }
     }
     let list_rect = Rect::new(inner.x, inner.y, inner.width, list_h);
-    app.hitmap.add_scroll(list_rect, ScrollArea::ChecklistList);
+    let (content_rect, track) = split_scrollbar(list_rect, entries.len(), list_h as usize);
+    app.hitmap
+        .add_scroll(content_rect, ScrollArea::ChecklistList);
     frame.render_widget(
         Paragraph::new(on_panel_lines(lines)).style(theme::panel()),
-        list_rect,
+        content_rect,
     );
+    if let Some(track) = track {
+        draw_panel_scrollbar(
+            frame,
+            track,
+            app.glyphs,
+            offset,
+            entries.len(),
+            content_rect.height as usize,
+        );
+    }
     if let Some(entry) = entries.get(modal.cursor) {
         let desc_y = inner.y + inner.height.saturating_sub(3);
         let desc = format!("{} — {}", entry.label, entry.desc);
@@ -2359,11 +2485,24 @@ fn render_picker(frame: &mut Frame, area: Rect, app: &mut App, modal: &PickerMod
             );
         }
     }
+    let total = all.len();
+    let body = Rect::new(inner.x, inner.y, inner.width, view as u16);
+    let (content_rect, track) = split_scrollbar(body, total, view);
     let visible: Vec<Line> = all.into_iter().skip(start).take(view).collect();
     frame.render_widget(
         Paragraph::new(on_panel_lines(visible)).style(theme::panel()),
-        Rect::new(inner.x, inner.y, inner.width, view as u16),
+        content_rect,
     );
+    if let Some(track) = track {
+        draw_panel_scrollbar(
+            frame,
+            track,
+            app.glyphs,
+            start,
+            total,
+            content_rect.height as usize,
+        );
+    }
     let hint = match modal.action {
         PickerAction::Groups => "[a] All  [n] None  [Enter] Apply  [Esc] Cancel",
         PickerAction::Keys => "[a] Add  [d] Remove  [Esc] Close",
@@ -2421,9 +2560,11 @@ fn render_commands(
         theme::border_focus(),
         app,
     );
-    app.hitmap.add_scroll(inner, ScrollArea::CommandList);
     let inner_w = inner.width.saturating_sub(2).max(1) as usize;
-    let mut lines: Vec<Line> = Vec::new();
+    if inner.height == 0 {
+        return;
+    }
+    // Query header row + divider.
     let query_w = inner_w.saturating_sub(2).max(4);
     let vis = modal.query.visible_lines(query_w, false);
     if let Some(line) = vis.first() {
@@ -2437,22 +2578,38 @@ fn render_commands(
                 .add_modifier(Modifier::BOLD),
         ));
         spans.push(Span::styled(line.after.clone(), theme::bold()));
-        lines.push(Line::from(spans));
+        frame.render_widget(
+            Paragraph::new(on_panel_line(Line::from(spans))).style(theme::panel()),
+            Rect::new(inner.x, inner.y, inner.width, 1),
+        );
     }
-    lines.push(Line::from(Span::styled(
-        "─".repeat(inner_w),
-        theme::border(),
-    )));
-    let visible = inner.height.saturating_sub(4) as usize;
+    if inner.height >= 2 {
+        frame.render_widget(
+            Paragraph::new(Line::from(Span::styled(
+                "─".repeat(inner.width as usize),
+                theme::on_panel(theme::border()),
+            )))
+            .style(theme::panel()),
+            Rect::new(inner.x, inner.y + 1, inner.width, 1),
+        );
+    }
+    let list_top = inner.y.saturating_add(2);
+    let hint_y = inner.y + inner.height - 1;
+    let list_h = hint_y.saturating_sub(list_top);
+    let list_area = Rect::new(inner.x, list_top, inner.width, list_h);
+    let visible = list_h as usize;
     let max_scroll = filtered.len().saturating_sub(visible);
     app.scroll_max.insert(ScrollArea::Modal, max_scroll);
     app.scroll_max.insert(ScrollArea::CommandList, max_scroll);
-    let offset = if modal.selected >= visible {
+    let offset = if modal.selected >= visible && visible > 0 {
         modal.selected + 1 - visible
     } else {
         0
     }
     .min(max_scroll);
+    let (content_rect, track) = split_scrollbar(list_area, filtered.len(), visible);
+    app.hitmap.add_scroll(content_rect, ScrollArea::CommandList);
+    let mut lines: Vec<Line> = Vec::new();
     let mut hit_rows = Vec::new();
     for (idx, cmd) in filtered.iter().enumerate().skip(offset).take(visible) {
         let selected = idx == modal.selected;
@@ -2468,7 +2625,7 @@ fn render_commands(
             truncate_width(cmd.desc(), inner_w.saturating_sub(52))
         );
         lines.push(Line::from(Span::styled(
-            truncate_width(&text, inner_w),
+            truncate_width(&text, content_rect.width.saturating_sub(1) as usize),
             style,
         )));
         hit_rows.push((idx, lines.len() - 1));
@@ -2479,27 +2636,41 @@ fn render_commands(
             theme::muted(),
         )));
     }
+    frame.render_widget(
+        Paragraph::new(on_panel_lines(lines)).style(theme::panel()),
+        content_rect,
+    );
+    if let Some(track) = track {
+        draw_panel_scrollbar(frame, track, app.glyphs, offset, filtered.len(), visible);
+    }
     let hint = "[Enter] Run    [Esc] Close";
-    let hint_idx = lines.len();
-    lines.push(Line::from(Span::styled(hint, theme::dim())));
     register_hint_buttons(
         app,
         inner,
-        hint_idx,
+        inner.height.saturating_sub(1) as usize,
         hint,
         &[("[Enter] Run", "Enter"), ("[Esc] Close", "Esc")],
     );
     for (idx, line_y) in hit_rows {
-        if (line_y as u16) < inner.height {
+        if (line_y as u16) < content_rect.height {
             app.hitmap.add(
-                Rect::new(inner.x, inner.y + line_y as u16, inner.width, 1),
+                Rect::new(
+                    content_rect.x,
+                    content_rect.y + line_y as u16,
+                    content_rect.width,
+                    1,
+                ),
                 HitAction::CommandRow(idx),
             );
         }
     }
     frame.render_widget(
-        Paragraph::new(on_panel_lines(lines)).style(theme::panel()),
-        inner,
+        Paragraph::new(Line::from(Span::styled(
+            hint,
+            theme::on_panel(theme::dim()),
+        )))
+        .style(theme::panel()),
+        Rect::new(inner.x, hint_y, inner.width, 1),
     );
 }
 

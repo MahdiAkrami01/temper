@@ -4,7 +4,8 @@ use crate::tui::app::App;
 use crate::tui::hitmap::{HitAction, ScrollArea};
 use crate::tui::theme;
 use crate::tui::widgets::{
-    padded_inner, render_action_bar, value_lines, value_lines_selected, wrap_text,
+    draw_scrollbar, loading_line, padded_inner, render_action_bar, split_scrollbar,
+    title_with_spinner, value_lines, value_lines_selected, wrap_text,
 };
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::text::{Line, Span};
@@ -122,7 +123,9 @@ fn filter_bar(app: &App) -> Vec<Line<'static>> {
 
 fn render_sysctl(frame: &mut Frame, area: Rect, app: &mut App) {
     let rows = app.sysctl_rows();
-    let block = frame_block(&format!("Sysctl ({})", rows.len()), app);
+    let loading = app.kernel.sysctl_rx.is_some() || app.kernel.action_rx.is_some();
+    let title = title_with_spinner(app, &format!("Sysctl ({})", rows.len()), loading);
+    let block = frame_block(&title, app);
     let inner = padded_inner(&block, area);
     frame.render_widget(block, area);
     if inner.width == 0 || inner.height == 0 {
@@ -145,14 +148,14 @@ fn render_sysctl(frame: &mut Frame, area: Rect, app: &mut App) {
     let body = chunks[1];
     let mut visual: Vec<(Option<usize>, Line)> = Vec::new();
     if rows.is_empty() {
-        let text = if !app.kernel.sysctl_loaded && app.kernel.sysctl_rx.is_some() {
-            "Reading kernel sysctl values"
+        let line = if !app.kernel.sysctl_loaded && app.kernel.sysctl_rx.is_some() {
+            loading_line(app, "Reading kernel sysctl values")
         } else if !app.kernel.filter.value().trim().is_empty() {
-            "No matching sysctl keys."
+            Line::from(Span::styled("No matching sysctl keys.", theme::muted()))
         } else {
-            "No sysctl values loaded."
+            Line::from(Span::styled("No sysctl values loaded.", theme::muted()))
         };
-        visual.push((None, Line::from(Span::styled(text, theme::muted()))));
+        visual.push((None, line));
     } else {
         let selected = app.kernel.sysctl_selected.min(rows.len().saturating_sub(1));
         for (idx, row) in rows.iter().enumerate() {
@@ -167,7 +170,9 @@ fn render_sysctl(frame: &mut Frame, area: Rect, app: &mut App) {
     }
     let spans = build_spans(&visual);
     let view_rows = body.height as usize;
-    let max_scroll = visual.len().saturating_sub(view_rows);
+    let total = visual.len();
+    let (content_rect, track) = split_scrollbar(body, total, view_rows);
+    let max_scroll = total.saturating_sub(view_rows);
     let selected = app.kernel.sysctl_selected.min(rows.len().saturating_sub(1));
     if !rows.is_empty() && app.kernel.sysctl_last_selected != Some(selected) {
         app.kernel.sysctl_scroll = selection_offset(
@@ -182,15 +187,26 @@ fn render_sysctl(frame: &mut Frame, area: Rect, app: &mut App) {
     app.kernel.sysctl_scroll = app.kernel.sysctl_scroll.min(max_scroll);
     let offset = app.kernel.sysctl_scroll;
     app.scroll_max.insert(ScrollArea::KernelSysctl, max_scroll);
-    app.hitmap.add_scroll(body, ScrollArea::KernelSysctl);
-    register_rows(app, body, &spans, offset, view_rows, HitAction::SysctlRow);
+    app.hitmap
+        .add_scroll(content_rect, ScrollArea::KernelSysctl);
+    register_rows(
+        app,
+        content_rect,
+        &spans,
+        offset,
+        view_rows,
+        HitAction::SysctlRow,
+    );
     let lines: Vec<Line> = visual
         .into_iter()
         .skip(offset)
         .take(view_rows)
         .map(|(_, line)| line)
         .collect();
-    frame.render_widget(Paragraph::new(lines).style(theme::base()), body);
+    frame.render_widget(Paragraph::new(lines).style(theme::base()), content_rect);
+    if let Some(track) = track {
+        draw_scrollbar(frame, track, app.glyphs, offset, total, view_rows);
+    }
     if msg_h > 0 {
         frame.render_widget(Paragraph::new(msg_lines).style(theme::base()), chunks[2]);
     }
@@ -209,7 +225,9 @@ fn render_sysctl(frame: &mut Frame, area: Rect, app: &mut App) {
 
 fn render_modules(frame: &mut Frame, area: Rect, app: &mut App) {
     let rows = app.module_rows();
-    let block = frame_block(&format!("Modules ({})", rows.len()), app);
+    let loading = app.kernel.modules_rx.is_some() || app.kernel.action_rx.is_some();
+    let title = title_with_spinner(app, &format!("Modules ({})", rows.len()), loading);
+    let block = frame_block(&title, app);
     let inner = padded_inner(&block, area);
     frame.render_widget(block, area);
     if inner.width == 0 || inner.height == 0 {
@@ -232,14 +250,14 @@ fn render_modules(frame: &mut Frame, area: Rect, app: &mut App) {
     let body = chunks[1];
     let mut visual: Vec<(Option<usize>, Line)> = Vec::new();
     if rows.is_empty() {
-        let text = if !app.kernel.modules_loaded && app.kernel.modules_rx.is_some() {
-            "Reading loaded kernel modules"
+        let line = if !app.kernel.modules_loaded && app.kernel.modules_rx.is_some() {
+            loading_line(app, "Reading loaded kernel modules")
         } else if !app.kernel.filter.value().trim().is_empty() {
-            "No matching modules."
+            Line::from(Span::styled("No matching modules.", theme::muted()))
         } else {
-            "No loaded kernel modules."
+            Line::from(Span::styled("No loaded kernel modules.", theme::muted()))
         };
-        visual.push((None, Line::from(Span::styled(text, theme::muted()))));
+        visual.push((None, line));
     } else {
         let selected = app
             .kernel
@@ -261,7 +279,9 @@ fn render_modules(frame: &mut Frame, area: Rect, app: &mut App) {
     }
     let spans = build_spans(&visual);
     let view_rows = body.height as usize;
-    let max_scroll = visual.len().saturating_sub(view_rows);
+    let total = visual.len();
+    let (content_rect, track) = split_scrollbar(body, total, view_rows);
+    let max_scroll = total.saturating_sub(view_rows);
     let selected = app
         .kernel
         .modules_selected
@@ -279,10 +299,11 @@ fn render_modules(frame: &mut Frame, area: Rect, app: &mut App) {
     app.kernel.modules_scroll = app.kernel.modules_scroll.min(max_scroll);
     let offset = app.kernel.modules_scroll;
     app.scroll_max.insert(ScrollArea::KernelModules, max_scroll);
-    app.hitmap.add_scroll(body, ScrollArea::KernelModules);
+    app.hitmap
+        .add_scroll(content_rect, ScrollArea::KernelModules);
     register_rows(
         app,
-        body,
+        content_rect,
         &spans,
         offset,
         view_rows,
@@ -294,7 +315,10 @@ fn render_modules(frame: &mut Frame, area: Rect, app: &mut App) {
         .take(view_rows)
         .map(|(_, line)| line)
         .collect();
-    frame.render_widget(Paragraph::new(lines).style(theme::base()), body);
+    frame.render_widget(Paragraph::new(lines).style(theme::base()), content_rect);
+    if let Some(track) = track {
+        draw_scrollbar(frame, track, app.glyphs, offset, total, view_rows);
+    }
     if msg_h > 0 {
         frame.render_widget(Paragraph::new(msg_lines).style(theme::base()), chunks[2]);
     }
@@ -313,14 +337,11 @@ fn render_modules(frame: &mut Frame, area: Rect, app: &mut App) {
 fn limits_lines(app: &App, width: usize) -> Vec<Line<'static>> {
     let mut lines: Vec<Line> = Vec::new();
     let Some(snapshot) = app.kernel.limits.as_ref() else {
-        lines.push(Line::from(Span::styled(
-            if app.kernel.limits_rx.is_some() {
-                "Reading limits and tuned profile"
-            } else {
-                "No limits loaded."
-            },
-            theme::muted(),
-        )));
+        lines.push(if app.kernel.limits_rx.is_some() {
+            loading_line(app, "Reading limits and tuned profile")
+        } else {
+            Line::from(Span::styled("No limits loaded.", theme::muted()))
+        });
         return lines;
     };
     lines.push(Line::from(Span::styled("Kernel", theme::accent())));
@@ -355,7 +376,9 @@ fn limits_lines(app: &App, width: usize) -> Vec<Line<'static>> {
 }
 
 fn render_limits(frame: &mut Frame, area: Rect, app: &mut App) {
-    let block = frame_block("Limits", app);
+    let loading = app.kernel.limits_rx.is_some() || app.kernel.action_rx.is_some();
+    let title = title_with_spinner(app, "Limits", loading);
+    let block = frame_block(&title, app);
     let inner = padded_inner(&block, area);
     frame.render_widget(block, area);
     if inner.width == 0 || inner.height == 0 {
@@ -372,13 +395,19 @@ fn render_limits(frame: &mut Frame, area: Rect, app: &mut App) {
     let body = chunks[0];
     let lines = limits_lines(app, width);
     let view_rows = body.height as usize;
-    let max_scroll = lines.len().saturating_sub(view_rows);
+    let total = lines.len();
+    let (content_rect, track) = split_scrollbar(body, total, view_rows);
+    let max_scroll = total.saturating_sub(view_rows);
     app.kernel.limits_scroll = app.kernel.limits_scroll.min(max_scroll);
     let offset = app.kernel.limits_scroll;
     app.scroll_max.insert(ScrollArea::KernelLimits, max_scroll);
-    app.hitmap.add_scroll(body, ScrollArea::KernelLimits);
+    app.hitmap
+        .add_scroll(content_rect, ScrollArea::KernelLimits);
     let shown: Vec<Line> = lines.into_iter().skip(offset).take(view_rows).collect();
-    frame.render_widget(Paragraph::new(shown).style(theme::base()), body);
+    frame.render_widget(Paragraph::new(shown).style(theme::base()), content_rect);
+    if let Some(track) = track {
+        draw_scrollbar(frame, track, app.glyphs, offset, total, view_rows);
+    }
     if msg_h > 0 {
         frame.render_widget(Paragraph::new(msg_lines).style(theme::base()), chunks[1]);
     }

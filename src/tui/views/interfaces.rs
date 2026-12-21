@@ -4,7 +4,10 @@ use crate::netcfg::{ArpRow, RouteRow};
 use crate::tui::app::App;
 use crate::tui::hitmap::{HitAction, ScrollArea};
 use crate::tui::theme;
-use crate::tui::widgets::{padded_inner, render_action_bar, wrap_styled_spans};
+use crate::tui::widgets::{
+    draw_scrollbar, loading_line, padded_inner, render_action_bar, split_scrollbar,
+    title_with_spinner, wrap_styled_spans,
+};
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Paragraph};
@@ -100,7 +103,12 @@ fn render_interfaces_tab(frame: &mut Frame, area: Rect, app: &mut App) {
         .as_ref()
         .map(|s| s.interfaces.clone())
         .unwrap_or_default();
-    let block = frame_block(&format!("Interfaces ({})", ifaces.len()), app);
+    let title = title_with_spinner(
+        app,
+        &format!("Interfaces ({})", ifaces.len()),
+        app.network.rx.is_some() || app.network.net_action_rx.is_some(),
+    );
+    let block = frame_block(&title, app);
     let inner = padded_inner(&block, area);
     frame.render_widget(block, area);
     if inner.width == 0 || inner.height == 0 {
@@ -117,17 +125,12 @@ fn render_interfaces_tab(frame: &mut Frame, area: Rect, app: &mut App) {
     let body = chunks[0];
     let mut visual: Vec<(Option<usize>, Line)> = Vec::new();
     if ifaces.is_empty() {
-        visual.push((
-            None,
-            Line::from(Span::styled(
-                if app.network.rx.is_some() {
-                    "Collecting network interfaces"
-                } else {
-                    "No network interfaces found."
-                },
-                theme::muted(),
-            )),
-        ));
+        let line = if app.network.rx.is_some() {
+            loading_line(app, "Collecting network interfaces")
+        } else {
+            Line::from(Span::styled("No network interfaces found.", theme::muted()))
+        };
+        visual.push((None, line));
     } else {
         let selected = app
             .network
@@ -201,7 +204,9 @@ fn render_interfaces_tab(frame: &mut Frame, area: Rect, app: &mut App) {
     }
     let spans = build_spans(&visual);
     let view_rows = body.height as usize;
-    let max_scroll = visual.len().saturating_sub(view_rows);
+    let total = visual.len();
+    let (content_rect, track) = split_scrollbar(body, total, view_rows);
+    let max_scroll = total.saturating_sub(view_rows);
     let selected = app
         .network
         .iface_selected
@@ -219,15 +224,26 @@ fn render_interfaces_tab(frame: &mut Frame, area: Rect, app: &mut App) {
     app.network.iface_scroll = app.network.iface_scroll.min(max_scroll);
     let offset = app.network.iface_scroll;
     app.scroll_max.insert(ScrollArea::NetInterfaces, max_scroll);
-    app.hitmap.add_scroll(body, ScrollArea::NetInterfaces);
-    register_rows(app, body, &spans, offset, view_rows, HitAction::IfaceRow);
+    app.hitmap
+        .add_scroll(content_rect, ScrollArea::NetInterfaces);
+    register_rows(
+        app,
+        content_rect,
+        &spans,
+        offset,
+        view_rows,
+        HitAction::IfaceRow,
+    );
     let lines: Vec<Line> = visual
         .into_iter()
         .skip(offset)
         .take(view_rows)
         .map(|(_, line)| line)
         .collect();
-    frame.render_widget(Paragraph::new(lines).style(theme::base()), body);
+    frame.render_widget(Paragraph::new(lines).style(theme::base()), content_rect);
+    if let Some(track) = track {
+        draw_scrollbar(frame, track, app.glyphs, offset, total, view_rows);
+    }
     if msg_h > 0 {
         frame.render_widget(
             Paragraph::new(msg_lines.clone()).style(theme::base()),
@@ -249,7 +265,12 @@ fn render_interfaces_tab(frame: &mut Frame, area: Rect, app: &mut App) {
 
 fn render_routes_tab(frame: &mut Frame, area: Rect, app: &mut App) {
     let routes: Vec<RouteRow> = app.network.routes.clone();
-    let block = frame_block(&format!("Routes ({})", routes.len()), app);
+    let title = title_with_spinner(
+        app,
+        &format!("Routes ({})", routes.len()),
+        app.network.routes_rx.is_some() || app.network.net_action_rx.is_some(),
+    );
+    let block = frame_block(&title, app);
     let inner = padded_inner(&block, area);
     frame.render_widget(block, area);
     if inner.width == 0 || inner.height == 0 {
@@ -266,17 +287,12 @@ fn render_routes_tab(frame: &mut Frame, area: Rect, app: &mut App) {
     let body = chunks[0];
     let mut visual: Vec<(Option<usize>, Line)> = Vec::new();
     if routes.is_empty() {
-        visual.push((
-            None,
-            Line::from(Span::styled(
-                if app.network.routes_rx.is_some() {
-                    "Reading kernel routing table"
-                } else {
-                    "No routes found."
-                },
-                theme::muted(),
-            )),
-        ));
+        let line = if app.network.routes_rx.is_some() {
+            loading_line(app, "Reading kernel routing table")
+        } else {
+            Line::from(Span::styled("No routes found.", theme::muted()))
+        };
+        visual.push((None, line));
     } else {
         let selected = app
             .network
@@ -324,7 +340,9 @@ fn render_routes_tab(frame: &mut Frame, area: Rect, app: &mut App) {
     }
     let spans = build_spans(&visual);
     let view_rows = body.height as usize;
-    let max_scroll = visual.len().saturating_sub(view_rows);
+    let total = visual.len();
+    let (content_rect, track) = split_scrollbar(body, total, view_rows);
+    let max_scroll = total.saturating_sub(view_rows);
     let selected = app
         .network
         .route_selected
@@ -342,15 +360,25 @@ fn render_routes_tab(frame: &mut Frame, area: Rect, app: &mut App) {
     app.network.route_scroll = app.network.route_scroll.min(max_scroll);
     let offset = app.network.route_scroll;
     app.scroll_max.insert(ScrollArea::NetRoutes, max_scroll);
-    app.hitmap.add_scroll(body, ScrollArea::NetRoutes);
-    register_rows(app, body, &spans, offset, view_rows, HitAction::RouteRow);
+    app.hitmap.add_scroll(content_rect, ScrollArea::NetRoutes);
+    register_rows(
+        app,
+        content_rect,
+        &spans,
+        offset,
+        view_rows,
+        HitAction::RouteRow,
+    );
     let lines: Vec<Line> = visual
         .into_iter()
         .skip(offset)
         .take(view_rows)
         .map(|(_, line)| line)
         .collect();
-    frame.render_widget(Paragraph::new(lines).style(theme::base()), body);
+    frame.render_widget(Paragraph::new(lines).style(theme::base()), content_rect);
+    if let Some(track) = track {
+        draw_scrollbar(frame, track, app.glyphs, offset, total, view_rows);
+    }
     if msg_h > 0 {
         frame.render_widget(Paragraph::new(msg_lines).style(theme::base()), chunks[1]);
     }
@@ -368,7 +396,12 @@ fn render_routes_tab(frame: &mut Frame, area: Rect, app: &mut App) {
 
 fn render_arp_tab(frame: &mut Frame, area: Rect, app: &mut App) {
     let arp: Vec<ArpRow> = app.network.arp.clone();
-    let block = frame_block(&format!("ARP / Neighbours ({})", arp.len()), app);
+    let title = title_with_spinner(
+        app,
+        &format!("ARP / Neighbours ({})", arp.len()),
+        app.network.arp_rx.is_some() || app.network.net_action_rx.is_some(),
+    );
+    let block = frame_block(&title, app);
     let inner = padded_inner(&block, area);
     frame.render_widget(block, area);
     if inner.width == 0 || inner.height == 0 {
@@ -385,17 +418,12 @@ fn render_arp_tab(frame: &mut Frame, area: Rect, app: &mut App) {
     let body = chunks[0];
     let mut visual: Vec<(Option<usize>, Line)> = Vec::new();
     if arp.is_empty() {
-        visual.push((
-            None,
-            Line::from(Span::styled(
-                if app.network.arp_rx.is_some() {
-                    "Reading neighbour table"
-                } else {
-                    "No neighbour entries."
-                },
-                theme::muted(),
-            )),
-        ));
+        let line = if app.network.arp_rx.is_some() {
+            loading_line(app, "Reading neighbour table")
+        } else {
+            Line::from(Span::styled("No neighbour entries.", theme::muted()))
+        };
+        visual.push((None, line));
     } else {
         let selected = app.network.arp_selected.min(arp.len().saturating_sub(1));
         for (idx, entry) in arp.iter().enumerate() {
@@ -432,7 +460,9 @@ fn render_arp_tab(frame: &mut Frame, area: Rect, app: &mut App) {
     }
     let spans = build_spans(&visual);
     let view_rows = body.height as usize;
-    let max_scroll = visual.len().saturating_sub(view_rows);
+    let total = visual.len();
+    let (content_rect, track) = split_scrollbar(body, total, view_rows);
+    let max_scroll = total.saturating_sub(view_rows);
     let selected = app.network.arp_selected.min(arp.len().saturating_sub(1));
     if !arp.is_empty() && app.network.arp_last_selected != Some(selected) {
         app.network.arp_scroll = selection_offset(
@@ -447,15 +477,25 @@ fn render_arp_tab(frame: &mut Frame, area: Rect, app: &mut App) {
     app.network.arp_scroll = app.network.arp_scroll.min(max_scroll);
     let offset = app.network.arp_scroll;
     app.scroll_max.insert(ScrollArea::NetArp, max_scroll);
-    app.hitmap.add_scroll(body, ScrollArea::NetArp);
-    register_rows(app, body, &spans, offset, view_rows, HitAction::ArpRow);
+    app.hitmap.add_scroll(content_rect, ScrollArea::NetArp);
+    register_rows(
+        app,
+        content_rect,
+        &spans,
+        offset,
+        view_rows,
+        HitAction::ArpRow,
+    );
     let lines: Vec<Line> = visual
         .into_iter()
         .skip(offset)
         .take(view_rows)
         .map(|(_, line)| line)
         .collect();
-    frame.render_widget(Paragraph::new(lines).style(theme::base()), body);
+    frame.render_widget(Paragraph::new(lines).style(theme::base()), content_rect);
+    if let Some(track) = track {
+        draw_scrollbar(frame, track, app.glyphs, offset, total, view_rows);
+    }
     if msg_h > 0 {
         frame.render_widget(Paragraph::new(msg_lines).style(theme::base()), chunks[1]);
     }

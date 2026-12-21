@@ -131,8 +131,147 @@ pub fn tag_podman() -> Style {
     Style::default().fg(Color::Rgb(244, 114, 182)).bg(BG)
 }
 
+pub fn health_state() -> Style {
+    ok()
+}
+
+pub fn optional_toggle() -> Style {
+    muted()
+}
+
+/// 5-tier semantic state badge: healthy green, failure red, caution amber,
+/// benign/optional off muted (never red), everything else neutral.
+///
+/// Matching is token-based (not blind substring) so `shutdown` / `download`
+/// never match `down`, and `blocked` is only a hard block in strict mode.
+pub fn state_badge(state: &str, optional_off_is_muted: bool) -> Style {
+    let s = state.trim().to_ascii_lowercase();
+    if s.is_empty() {
+        return muted();
+    }
+    let tokens: Vec<&str> = s
+        .split(|c: char| {
+            c.is_whitespace()
+                || matches!(
+                    c,
+                    ',' | ';' | '(' | ')' | '[' | ']' | ':' | '/' | '|' | '!' | '?'
+                )
+        })
+        .filter(|t| !t.is_empty())
+        .collect();
+    let exact = |set: &[&str]| tokens.iter().any(|t| set.contains(t));
+    let off_phrases = ["not installed", "not configured", "n/a"];
+    let is_off = exact(&[
+        "off", "disabled", "inactive", "stopped", "exited", "unused", "none",
+    ]) || off_phrases.iter().any(|p| s == *p || s.contains(p));
+    if optional_off_is_muted && is_off {
+        return muted();
+    }
+    let danger = [
+        "failed", "dead", "crit", "critical", "expired", "security", "deny", "reject", "down",
+        "inactive",
+    ];
+    if exact(&danger) || s.contains("[security]") || s == "deny in" || s == "reject in" {
+        return err();
+    }
+    if s == "blocked" {
+        return if optional_off_is_muted { warn() } else { err() };
+    }
+    let warn_words = [
+        "warn", "warning", "stale", "masked", "held", "limit", "unsaved", "expiring", "anywhere",
+        "exposure", "reboot",
+    ];
+    if exact(&warn_words)
+        || s.contains("[held]")
+        || s.contains("reboot required")
+        || s.contains("unsaved")
+        || s.contains("limit in")
+    {
+        return warn();
+    }
+    let positive = [
+        "active",
+        "running",
+        "up",
+        "passed",
+        "ok",
+        "allow",
+        "reachable",
+        "synchronized",
+        "on",
+        "enabled",
+        "mounted",
+        "online",
+        "valid",
+        "success",
+        "healthy",
+    ];
+    if exact(&positive) || s == "allow in" {
+        return ok();
+    }
+    let muted_words = [
+        "off", "disabled", "unused", "-", "stopped", "exited", "none", "unknown", "n/a", "inactive",
+    ];
+    if exact(&muted_words) || off_phrases.iter().any(|p| s == *p || s.contains(p)) {
+        return muted();
+    }
+    base()
+}
+
 /// Force a style onto the modal panel surface. The highlighted row and the
 /// text cursor keep their own background.
 pub fn on_panel(style: Style) -> Style {
     style.bg(PANEL_BG)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn state_badge_follows_the_five_tier_policy() {
+        assert_eq!(state_badge("active", false), ok());
+        assert_eq!(state_badge("running", false), ok());
+        assert_eq!(state_badge("UP", false), ok());
+        assert_eq!(state_badge("PASSED", false), ok());
+        assert_eq!(state_badge("failed", false), err());
+        assert_eq!(state_badge("DOWN", false), err());
+        assert_eq!(state_badge("expired", false), err());
+        assert_eq!(state_badge("STALE", false), warn());
+        assert_eq!(state_badge("[HELD]", false), warn());
+        assert_eq!(state_badge("masked", false), warn());
+        // Benign/optional off states are muted, never red.
+        assert_eq!(state_badge("inactive", true), muted());
+        assert_eq!(state_badge("disabled", true), muted());
+        assert_eq!(state_badge("off", true), muted());
+        assert_eq!(state_badge("exited", true), muted());
+        assert_eq!(state_badge("Unused", true), muted());
+        assert_eq!(state_badge("not installed", true), muted());
+        assert_eq!(state_badge("stopped", true), muted());
+        assert_eq!(state_badge("none", true), muted());
+        // The same word is red when it is a hard failure (e.g. firewall).
+        assert_eq!(state_badge("inactive", false), err());
+        // Review phrase guards.
+        assert_eq!(state_badge("allow in", false), ok());
+        assert_eq!(state_badge("deny in", false), err());
+        assert_eq!(state_badge("reject in", false), err());
+        assert_eq!(state_badge("limit in", false), warn());
+        assert_eq!(state_badge("[security]", false), err());
+        assert_eq!(state_badge("reboot required", false), warn());
+    }
+
+    #[test]
+    fn state_badge_avoids_substring_false_positives() {
+        // `shutdown` / `download` must not match the token `down`.
+        assert_ne!(state_badge("shutdown", false), err());
+        assert_ne!(state_badge("download", false), err());
+        assert_eq!(state_badge("shutdown", false), base());
+        assert_eq!(state_badge("download", false), base());
+        // `blocked` is only a hard block in strict mode; optional context is not red.
+        assert_ne!(state_badge("blocked", true), err());
+        assert_eq!(state_badge("blocked", true), warn());
+        assert_eq!(state_badge("blocked", false), err());
+        // `output` must not match `up`.
+        assert_eq!(state_badge("output", false), base());
+    }
 }

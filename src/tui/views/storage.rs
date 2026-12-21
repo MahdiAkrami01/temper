@@ -5,7 +5,8 @@ use crate::tui::app::App;
 use crate::tui::hitmap::{HitAction, ScrollArea};
 use crate::tui::theme;
 use crate::tui::widgets::{
-    padded_inner, render_action_bar, value_lines, value_lines_selected, wrap_text,
+    draw_scrollbar, loading_line, padded_inner, render_action_bar, split_scrollbar,
+    title_with_spinner, value_lines, value_lines_selected, wrap_text,
 };
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::text::{Line, Span};
@@ -71,7 +72,12 @@ fn selection_offset(
 }
 
 fn render_disks(frame: &mut Frame, area: Rect, app: &mut App) {
-    let block = frame_block("Storage — Disks", app);
+    let title = title_with_spinner(
+        app,
+        "Storage — Disks",
+        app.storage.rx.is_some() || app.storage.action_rx.is_some(),
+    );
+    let block = frame_block(&title, app);
     let inner = padded_inner(&block, area);
     frame.render_widget(block, area);
     if inner.width == 0 || inner.height == 0 {
@@ -88,10 +94,14 @@ fn render_disks(frame: &mut Frame, area: Rect, app: &mut App) {
     let body = chunks[0];
     let mut lines: Vec<Line> = Vec::new();
     match app.storage.snapshot.as_ref() {
-        None => lines.push(Line::from(Span::styled(
-            "Collecting storage data",
-            theme::muted(),
-        ))),
+        None => lines.push(if app.storage.rx.is_some() {
+            loading_line(app, "Collecting storage data")
+        } else {
+            Line::from(Span::styled(
+                "No storage snapshot available.",
+                theme::muted(),
+            ))
+        }),
         Some(snapshot) => {
             lines.push(Line::from(Span::styled("Block devices", theme::accent())));
             if snapshot.disks.devices.is_empty() {
@@ -162,13 +172,19 @@ fn render_disks(frame: &mut Frame, area: Rect, app: &mut App) {
         }
     }
     let view_rows = body.height as usize;
-    let max_scroll = lines.len().saturating_sub(view_rows);
+    let total = lines.len();
+    let (content_rect, track) = split_scrollbar(body, total, view_rows);
+    let max_scroll = total.saturating_sub(view_rows);
     app.storage.disks_scroll = app.storage.disks_scroll.min(max_scroll);
     let offset = app.storage.disks_scroll;
     app.scroll_max.insert(ScrollArea::StorageDisks, max_scroll);
-    app.hitmap.add_scroll(body, ScrollArea::StorageDisks);
+    app.hitmap
+        .add_scroll(content_rect, ScrollArea::StorageDisks);
     let shown: Vec<Line> = lines.into_iter().skip(offset).take(view_rows).collect();
-    frame.render_widget(Paragraph::new(shown).style(theme::base()), body);
+    frame.render_widget(Paragraph::new(shown).style(theme::base()), content_rect);
+    if let Some(track) = track {
+        draw_scrollbar(frame, track, app.glyphs, offset, total, view_rows);
+    }
     if msg_h > 0 {
         frame.render_widget(Paragraph::new(msg_lines).style(theme::base()), chunks[1]);
     }
@@ -185,7 +201,9 @@ fn mount_rows(app: &App) -> Vec<MountRow> {
 
 fn render_mounts(frame: &mut Frame, area: Rect, app: &mut App) {
     let rows = mount_rows(app);
-    let block = frame_block(&format!("Storage — Mounts ({})", rows.len()), app);
+    let loading = app.storage.rx.is_some() || app.storage.action_rx.is_some();
+    let title = title_with_spinner(app, &format!("Storage — Mounts ({})", rows.len()), loading);
+    let block = frame_block(&title, app);
     let inner = padded_inner(&block, area);
     frame.render_widget(block, area);
     if inner.width == 0 || inner.height == 0 {
@@ -202,17 +220,12 @@ fn render_mounts(frame: &mut Frame, area: Rect, app: &mut App) {
     let body = chunks[0];
     let mut visual: Vec<(Option<usize>, Line)> = Vec::new();
     if rows.is_empty() {
-        visual.push((
-            None,
-            Line::from(Span::styled(
-                if !app.storage.loaded && app.storage.rx.is_some() {
-                    "Collecting storage data"
-                } else {
-                    "No mount points found."
-                },
-                theme::muted(),
-            )),
-        ));
+        let line = if !app.storage.loaded && app.storage.rx.is_some() {
+            loading_line(app, "Collecting storage data")
+        } else {
+            Line::from(Span::styled("No mount points found.", theme::muted()))
+        };
+        visual.push((None, line));
     } else {
         let selected = app
             .storage
@@ -234,7 +247,9 @@ fn render_mounts(frame: &mut Frame, area: Rect, app: &mut App) {
     }
     let spans = build_spans(&visual);
     let view_rows = body.height as usize;
-    let max_scroll = visual.len().saturating_sub(view_rows);
+    let total = visual.len();
+    let (content_rect, track) = split_scrollbar(body, total, view_rows);
+    let max_scroll = total.saturating_sub(view_rows);
     let selected = app
         .storage
         .mounts_selected
@@ -252,16 +267,17 @@ fn render_mounts(frame: &mut Frame, area: Rect, app: &mut App) {
     app.storage.mounts_scroll = app.storage.mounts_scroll.min(max_scroll);
     let offset = app.storage.mounts_scroll;
     app.scroll_max.insert(ScrollArea::StorageMounts, max_scroll);
-    app.hitmap.add_scroll(body, ScrollArea::StorageMounts);
+    app.hitmap
+        .add_scroll(content_rect, ScrollArea::StorageMounts);
     for (idx, entry_start, h) in &spans {
         let from = (*entry_start).max(offset);
         let to = (*entry_start + *h).min(offset + view_rows);
         if from < to {
             app.hitmap.add(
                 Rect::new(
-                    body.x,
-                    body.y + (from - offset) as u16,
-                    body.width,
+                    content_rect.x,
+                    content_rect.y + (from - offset) as u16,
+                    content_rect.width,
                     (to - from) as u16,
                 ),
                 HitAction::MountRow(*idx),
@@ -274,7 +290,10 @@ fn render_mounts(frame: &mut Frame, area: Rect, app: &mut App) {
         .take(view_rows)
         .map(|(_, line)| line)
         .collect();
-    frame.render_widget(Paragraph::new(lines).style(theme::base()), body);
+    frame.render_widget(Paragraph::new(lines).style(theme::base()), content_rect);
+    if let Some(track) = track {
+        draw_scrollbar(frame, track, app.glyphs, offset, total, view_rows);
+    }
     if msg_h > 0 {
         frame.render_widget(Paragraph::new(msg_lines).style(theme::base()), chunks[1]);
     }
@@ -300,7 +319,9 @@ fn swap_rows(app: &App) -> Vec<SwapRow> {
 
 fn render_swaps(frame: &mut Frame, area: Rect, app: &mut App) {
     let rows = swap_rows(app);
-    let block = frame_block(&format!("Storage — Swap ({})", rows.len()), app);
+    let loading = app.storage.rx.is_some() || app.storage.action_rx.is_some();
+    let title = title_with_spinner(app, &format!("Storage — Swap ({})", rows.len()), loading);
+    let block = frame_block(&title, app);
     let inner = padded_inner(&block, area);
     frame.render_widget(block, area);
     if inner.width == 0 || inner.height == 0 {
@@ -317,17 +338,12 @@ fn render_swaps(frame: &mut Frame, area: Rect, app: &mut App) {
     let body = chunks[0];
     let mut visual: Vec<(Option<usize>, Line)> = Vec::new();
     if rows.is_empty() {
-        visual.push((
-            None,
-            Line::from(Span::styled(
-                if !app.storage.loaded && app.storage.rx.is_some() {
-                    "Collecting storage data"
-                } else {
-                    "No active swap devices."
-                },
-                theme::muted(),
-            )),
-        ));
+        let line = if !app.storage.loaded && app.storage.rx.is_some() {
+            loading_line(app, "Collecting storage data")
+        } else {
+            Line::from(Span::styled("No active swap devices.", theme::muted()))
+        };
+        visual.push((None, line));
     } else {
         let selected = app.storage.swap_selected.min(rows.len().saturating_sub(1));
         for (idx, row) in rows.iter().enumerate() {
@@ -348,7 +364,9 @@ fn render_swaps(frame: &mut Frame, area: Rect, app: &mut App) {
     }
     let spans = build_spans(&visual);
     let view_rows = body.height as usize;
-    let max_scroll = visual.len().saturating_sub(view_rows);
+    let total = visual.len();
+    let (content_rect, track) = split_scrollbar(body, total, view_rows);
+    let max_scroll = total.saturating_sub(view_rows);
     let selected = app.storage.swap_selected.min(rows.len().saturating_sub(1));
     if !rows.is_empty() && app.storage.swap_last_selected != Some(selected) {
         app.storage.swap_scroll = selection_offset(
@@ -363,16 +381,17 @@ fn render_swaps(frame: &mut Frame, area: Rect, app: &mut App) {
     app.storage.swap_scroll = app.storage.swap_scroll.min(max_scroll);
     let offset = app.storage.swap_scroll;
     app.scroll_max.insert(ScrollArea::StorageSwaps, max_scroll);
-    app.hitmap.add_scroll(body, ScrollArea::StorageSwaps);
+    app.hitmap
+        .add_scroll(content_rect, ScrollArea::StorageSwaps);
     for (idx, entry_start, h) in &spans {
         let from = (*entry_start).max(offset);
         let to = (*entry_start + *h).min(offset + view_rows);
         if from < to {
             app.hitmap.add(
                 Rect::new(
-                    body.x,
-                    body.y + (from - offset) as u16,
-                    body.width,
+                    content_rect.x,
+                    content_rect.y + (from - offset) as u16,
+                    content_rect.width,
                     (to - from) as u16,
                 ),
                 HitAction::SwapRow(*idx),
@@ -385,7 +404,10 @@ fn render_swaps(frame: &mut Frame, area: Rect, app: &mut App) {
         .take(view_rows)
         .map(|(_, line)| line)
         .collect();
-    frame.render_widget(Paragraph::new(lines).style(theme::base()), body);
+    frame.render_widget(Paragraph::new(lines).style(theme::base()), content_rect);
+    if let Some(track) = track {
+        draw_scrollbar(frame, track, app.glyphs, offset, total, view_rows);
+    }
     if msg_h > 0 {
         frame.render_widget(Paragraph::new(msg_lines).style(theme::base()), chunks[1]);
     }

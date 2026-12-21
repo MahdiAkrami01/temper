@@ -1836,6 +1836,8 @@ pub struct App {
     pub settings: Settings,
     pub env: EnvInfo,
     pub glyphs: Glyphs,
+    /// 50ms poll counter driving animated spinners.
+    pub tick: u64,
     pub dry_run: bool,
     pub verbose: bool,
     pub no_state: bool,
@@ -1987,6 +1989,7 @@ impl App {
             settings,
             env,
             glyphs: Glyphs::detect(),
+            tick: 0,
             dry_run: opts.dry_run,
             verbose: opts.verbose,
             no_state: opts.no_state,

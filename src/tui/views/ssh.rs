@@ -4,7 +4,8 @@ use crate::tui::app::App;
 use crate::tui::hitmap::{HitAction, ScrollArea};
 use crate::tui::theme;
 use crate::tui::widgets::{
-    padded_inner, render_action_bar, value_lines, value_lines_selected, wrap_text,
+    draw_scrollbar, loading_line, padded_inner, render_action_bar, split_scrollbar,
+    title_with_spinner, value_lines, value_lines_selected, wrap_text,
 };
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::text::{Line, Span};
@@ -61,7 +62,14 @@ fn selection_offset(
 }
 
 fn render_config_tab(frame: &mut Frame, area: Rect, app: &mut App) {
-    let title = format!(" SSH Config — {} ", crate::sshcfg::DROPIN_PATH);
+    let loading = app.ssh_view.rx.is_some()
+        || app.ssh_view.apply_rx.is_some()
+        || app.ssh_view.test_rx.is_some();
+    let title = title_with_spinner(
+        app,
+        &format!("SSH Config — {}", crate::sshcfg::DROPIN_PATH),
+        loading,
+    );
     let block = frame_block(&title, app).border_style(status_style(app));
     let inner = padded_inner(&block, area);
     frame.render_widget(block, area);
@@ -86,9 +94,11 @@ fn render_config_tab(frame: &mut Frame, area: Rect, app: &mut App) {
         for part in wrap_text(&summary, width) {
             strip.push(Line::from(Span::styled(part, theme::muted())));
         }
+    } else if app.ssh_view.rx.is_some() {
+        strip.push(loading_line(app, "Reading effective SSH configuration"));
     } else {
         strip.push(Line::from(Span::styled(
-            "Reading effective SSH configuration",
+            "No SSH configuration loaded.",
             theme::muted(),
         )));
     }
@@ -124,13 +134,15 @@ fn render_config_tab(frame: &mut Frame, area: Rect, app: &mut App) {
     if fields_area.width > 0 && fields_area.height > 0 {
         let mut visual: Vec<(Option<usize>, Line)> = Vec::new();
         if app.ssh_view.load.is_none() {
-            visual.push((
-                None,
+            let line = if app.ssh_view.rx.is_some() {
+                loading_line(app, "Waiting for sshd configuration")
+            } else {
                 Line::from(Span::styled(
-                    "Waiting for sshd configuration",
+                    "No sshd configuration available.",
                     theme::muted(),
-                )),
-            ));
+                ))
+            };
+            visual.push((None, line));
         } else {
             for idx in 0..visible {
                 let label = crate::sshcfg::FIELDS[idx].label;
@@ -150,7 +162,9 @@ fn render_config_tab(frame: &mut Frame, area: Rect, app: &mut App) {
         }
         let spans = build_spans(&visual);
         let view_rows = fields_area.height as usize;
-        let max_scroll = visual.len().saturating_sub(view_rows);
+        let total = visual.len();
+        let (content_rect, track) = split_scrollbar(fields_area, total, view_rows);
+        let max_scroll = total.saturating_sub(view_rows);
         if visible > 0 && app.ssh_view.last_selected != Some(app.ssh_view.selected) {
             app.ssh_view.scroll = selection_offset(
                 &spans,
@@ -164,16 +178,16 @@ fn render_config_tab(frame: &mut Frame, area: Rect, app: &mut App) {
         app.ssh_view.scroll = app.ssh_view.scroll.min(max_scroll);
         let offset = app.ssh_view.scroll;
         app.scroll_max.insert(ScrollArea::SshConfig, max_scroll);
-        app.hitmap.add_scroll(fields_area, ScrollArea::SshConfig);
+        app.hitmap.add_scroll(content_rect, ScrollArea::SshConfig);
         for (idx, entry_start, h) in &spans {
             let from = (*entry_start).max(offset);
             let to = (*entry_start + *h).min(offset + view_rows);
             if from < to {
                 app.hitmap.add(
                     Rect::new(
-                        fields_area.x,
-                        fields_area.y + (from - offset) as u16,
-                        fields_area.width,
+                        content_rect.x,
+                        content_rect.y + (from - offset) as u16,
+                        content_rect.width,
                         (to - from) as u16,
                     ),
                     HitAction::SshFieldRow(*idx),
@@ -186,7 +200,10 @@ fn render_config_tab(frame: &mut Frame, area: Rect, app: &mut App) {
             .take(view_rows)
             .map(|(_, line)| line)
             .collect();
-        frame.render_widget(Paragraph::new(lines).style(theme::base()), fields_area);
+        frame.render_widget(Paragraph::new(lines).style(theme::base()), content_rect);
+        if let Some(track) = track {
+            draw_scrollbar(frame, track, app.glyphs, offset, total, view_rows);
+        }
     }
     if msg_h > 0 {
         frame.render_widget(Paragraph::new(msg_lines).style(theme::base()), chunks[2]);
@@ -210,7 +227,12 @@ fn render_logins_tab(frame: &mut Frame, area: Rect, app: &mut App) {
         .as_ref()
         .map(|s| s.logins.len())
         .unwrap_or(0);
-    let block = frame_block(&format!("SSH Logins ({})", count), app);
+    let title = title_with_spinner(
+        app,
+        &format!("SSH Logins ({})", count),
+        app.network.rx.is_some() || app.network.net_action_rx.is_some(),
+    );
+    let block = frame_block(&title, app);
     let inner = padded_inner(&block, area);
     frame.render_widget(block, area);
     if inner.width == 0 || inner.height == 0 {
@@ -220,14 +242,13 @@ fn render_logins_tab(frame: &mut Frame, area: Rect, app: &mut App) {
     let chunks = Layout::vertical([Constraint::Min(0), Constraint::Length(1)]).split(inner);
     let body = chunks[0];
     let Some(snap) = app.network.snapshot.clone() else {
-        frame.render_widget(
-            Paragraph::new(Line::from(Span::styled(
-                "Collecting SSH logins",
-                theme::muted(),
-            )))
-            .style(theme::base()),
-            body,
-        );
+        let line = if app.network.rx.is_some() {
+            loading_line(app, "Collecting SSH logins")
+        } else {
+            Line::from(Span::styled("No SSH login data available.", theme::muted()))
+        };
+        app.hitmap.add_scroll(body, ScrollArea::SshLogins);
+        frame.render_widget(Paragraph::new(line).style(theme::base()), body);
         render_action_bar(frame, chunks[1], app, &[("[r] Refresh", "r")]);
         return;
     };
@@ -281,7 +302,9 @@ fn render_logins_tab(frame: &mut Frame, area: Rect, app: &mut App) {
     }
     let spans = build_spans(&visual);
     let view_rows = body.height as usize;
-    let max_scroll = visual.len().saturating_sub(view_rows);
+    let total = visual.len();
+    let (content_rect, track) = split_scrollbar(body, total, view_rows);
+    let max_scroll = total.saturating_sub(view_rows);
     let selected = app
         .ssh_view
         .login_selected
@@ -299,16 +322,16 @@ fn render_logins_tab(frame: &mut Frame, area: Rect, app: &mut App) {
     app.ssh_view.login_scroll = app.ssh_view.login_scroll.min(max_scroll);
     let offset = app.ssh_view.login_scroll;
     app.scroll_max.insert(ScrollArea::SshLogins, max_scroll);
-    app.hitmap.add_scroll(body, ScrollArea::SshLogins);
+    app.hitmap.add_scroll(content_rect, ScrollArea::SshLogins);
     for (idx, entry_start, h) in &spans {
         let from = (*entry_start).max(offset);
         let to = (*entry_start + *h).min(offset + view_rows);
         if from < to {
             app.hitmap.add(
                 Rect::new(
-                    body.x,
-                    body.y + (from - offset) as u16,
-                    body.width,
+                    content_rect.x,
+                    content_rect.y + (from - offset) as u16,
+                    content_rect.width,
                     (to - from) as u16,
                 ),
                 HitAction::SshLoginRow(*idx),
@@ -321,7 +344,10 @@ fn render_logins_tab(frame: &mut Frame, area: Rect, app: &mut App) {
         .take(view_rows)
         .map(|(_, line)| line)
         .collect();
-    frame.render_widget(Paragraph::new(lines).style(theme::base()), body);
+    frame.render_widget(Paragraph::new(lines).style(theme::base()), content_rect);
+    if let Some(track) = track {
+        draw_scrollbar(frame, track, app.glyphs, offset, total, view_rows);
+    }
     render_action_bar(frame, chunks[1], app, &[("[r] Refresh", "r")]);
 }
 

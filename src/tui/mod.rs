@@ -150,6 +150,7 @@ pub fn run_tui(ctx: crate::sys::Ctx, opts: TuiOptions) -> Result<TuiOutcome> {
     let mut terminal = Terminal::new(backend).context("failed to create terminal")?;
     let mut app = App::new(ctx, opts);
     loop {
+        app.tick = app.tick.wrapping_add(1);
         app.poll_runner();
         app.poll_overlays();
         app.poll_background();
@@ -2287,5 +2288,258 @@ mod tests {
         assert!(!bar.contains("[Space] Toggle"), "{bar}");
         assert!(bar.starts_with('│'), "action bar outside the frame: {bar}");
         assert!(bar.ends_with('│'), "action bar outside the frame: {bar}");
+    }
+
+    #[test]
+    fn dashboard_shows_server_status_card_and_loading_line() {
+        use ratatui::backend::TestBackend;
+        use ratatui::Terminal;
+
+        let mut app = test_app();
+        app.switch_section(app::Section::Dashboard);
+        app.system_state.dashboard = None;
+        let (_tx, rx) = std::sync::mpsc::channel();
+        app.system_state.dashboard_rx = Some(rx);
+        app.tick = 20;
+        let loading = frame_text(&mut app, 120, 30);
+        assert!(
+            loading.contains("Collecting system information"),
+            "{loading}"
+        );
+        assert!(loading.contains(app.glyphs.spinner(app.tick)), "{loading}");
+
+        app.system_state.dashboard_rx = None;
+        app.system_state.dashboard = Some(crate::tui::views::system::SystemDashboard {
+            os: "Ubuntu 24.04".into(),
+            family: "debian".into(),
+            pkg_mgr: "apt".into(),
+            kernel: "6.8.0".into(),
+            arch: "x86_64".into(),
+            cpu: "Test CPU".into(),
+            cores: 4,
+            virt: "kvm".into(),
+            hostname: "srv".into(),
+            uptime: "1h 0m".into(),
+            load: "0.1 / 0.1 / 0.1".into(),
+            timezone: "UTC".into(),
+            ntp: "synchronized".into(),
+            swap_detail: "none".into(),
+            primary_ip: "192.0.2.10".into(),
+            firewall_active: true,
+            firewall_backend: "ufw".into(),
+            firewall_rules_count: 3,
+            ssh_port: "22".into(),
+            ssh_password_auth: "no".into(),
+            ssh_root_login: "no".into(),
+            fail2ban_state: "active".into(),
+            failed_units: 0,
+            reboot_required: false,
+        });
+        app.system_state.dashboard_rx = None;
+        let backend = TestBackend::new(140, 40);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal.draw(|f| draw(f, &mut app)).unwrap();
+        let buffer = terminal.backend().buffer();
+        let text: String = buffer.content().iter().map(|c| c.symbol()).collect();
+        assert!(text.contains("Server Status"), "{text}");
+        assert!(!text.contains("Network & Access"), "{text}");
+        assert!(text.contains("Primary IP"), "{text}");
+        assert!(text.contains("Fail2ban"), "{text}");
+    }
+
+    #[test]
+    fn firewall_status_strip_is_deduped_semantic_and_above_header() {
+        use ratatui::backend::TestBackend;
+        use ratatui::Terminal;
+
+        let mut app = test_app();
+        app.switch_section(app::Section::Firewall);
+        app.network.rx = None;
+        app.network.snapshot = Some(crate::netinfo::NetworkSnapshot {
+            firewall: vec![crate::firewall::Rule {
+                num: 1,
+                to: "80/tcp".into(),
+                action: "ALLOW IN".into(),
+                from: "Anywhere".into(),
+                kind: crate::firewall::RuleKind::Ufw,
+            }],
+            firewall_status: "Status: active".into(),
+            firewall_active: true,
+            firewall_backend: "ufw".into(),
+            ipv6_enabled: false,
+            ping_disabled: true,
+            docker_guard: "active".into(),
+            ..Default::default()
+        });
+        app.network.last_selected = usize::MAX;
+        app.tick = 0;
+        let backend = TestBackend::new(150, 30);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal.draw(|f| draw(f, &mut app)).unwrap();
+        let buffer = terminal.backend().buffer();
+        let text: String = buffer.content().iter().map(|c| c.symbol()).collect();
+        assert_eq!(text.matches("Backend:").count(), 1, "{text}");
+        assert_eq!(text.matches("State:").count(), 1, "{text}");
+        assert_eq!(text.matches("IPv6:").count(), 1, "{text}");
+        assert_eq!(text.matches("Docker guard:").count(), 1, "{text}");
+        assert!(text.contains("IPv6: off"), "{text}");
+        let ipv6 = text.find("IPv6: off").unwrap();
+        let off_byte = ipv6 + text[ipv6..].find("off").unwrap();
+        let off_idx = text[..off_byte].chars().count();
+        assert_eq!(buffer.content()[off_idx].fg, crate::tui::theme::MUTED);
+        let active_byte = text.find("State: ACTIVE").unwrap() + "State: ".len();
+        let active_idx = text[..active_byte].chars().count();
+        assert_eq!(buffer.content()[active_idx].fg, crate::tui::theme::OK);
+
+        let rows = frame_lines(&mut app, 150, 30);
+        let divider = rows
+            .iter()
+            .position(|r| {
+                r.contains('─')
+                    && !r.contains('┌')
+                    && !r.contains('┐')
+                    && !r.contains('└')
+                    && !r.contains('┘')
+            })
+            .unwrap_or_else(|| panic!("no divider line in {:?}", rows));
+        let header = rows
+            .iter()
+            .position(|r| r.contains("ACTION") && r.contains("USED"))
+            .unwrap_or_else(|| panic!("no firewall header in {:?}", rows));
+        assert!(divider < header, "{:?}", rows);
+        assert!(!rows[divider].contains("ACTION"), "{:?}", rows[divider]);
+    }
+
+    fn scrollbar_track_cells(
+        buffer: &ratatui::buffer::Buffer,
+        width: u16,
+        utf8: bool,
+        fg: ratatui::style::Color,
+        bg: ratatui::style::Color,
+    ) -> Vec<(usize, usize)> {
+        let chars: &[&str] = if utf8 { &["█", "░"] } else { &["#", "."] };
+        buffer
+            .content()
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, cell)| {
+                if chars.contains(&cell.symbol()) && cell.fg == fg && cell.bg == bg {
+                    Some((idx % width as usize, idx / width as usize))
+                } else {
+                    None
+                }
+            })
+            .collect()
+    }
+
+    #[test]
+    fn packages_installed_40_items_show_unobscured_scrollbar() {
+        use ratatui::backend::TestBackend;
+        use ratatui::Terminal;
+
+        let mut app = test_app();
+        app.switch_section(app::Section::Packages);
+        app.set_active_sub(1);
+        app.packages.installed_rx = None;
+        app.packages.action_rx = None;
+        app.packages.installed_loaded = true;
+        app.packages.filter.clear();
+        app.packages.filter_editing = false;
+        app.packages.installed = (0..40)
+            .map(|i| crate::packages::InstalledPkg {
+                name: format!("pkg{i:02}"),
+                version: "1.0-1".into(),
+                arch: "amd64".into(),
+                summary: "test package description".into(),
+                held: false,
+            })
+            .collect();
+        app.packages.installed_last_selected = None;
+        app.packages.installed_scroll = 0;
+        let backend = TestBackend::new(110, 30);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal.draw(|f| draw(f, &mut app)).unwrap();
+        let buffer = terminal.backend().buffer();
+        let text: String = buffer.content().iter().map(|c| c.symbol()).collect();
+        assert!(text.contains("Installed (40)"), "{text}");
+        assert!(text.contains("pkg00"), "{text}");
+        let cells = scrollbar_track_cells(
+            buffer,
+            110,
+            app.glyphs.utf8,
+            crate::tui::theme::ACCENT_DIM,
+            crate::tui::theme::BG,
+        );
+        let track_x = cells.iter().map(|(x, _)| *x).max().unwrap();
+        let cells: Vec<(usize, usize)> = cells.into_iter().filter(|(x, _)| *x == track_x).collect();
+        assert!(cells.len() >= 8, "scrollbar missing: {:?}", cells);
+        let min_y = cells.iter().map(|(_, y)| *y).min().unwrap();
+        let max_y = cells.iter().map(|(_, y)| *y).max().unwrap();
+        assert_eq!(
+            cells.len(),
+            max_y - min_y + 1,
+            "scrollbar track was overwritten: {:?}",
+            cells
+        );
+    }
+
+    #[test]
+    fn packages_updates_loading_shows_spinner_in_title_and_body() {
+        let mut app = test_app();
+        app.switch_section(app::Section::Packages);
+        app.set_active_sub(0);
+        let (_tx, rx) = std::sync::mpsc::channel();
+        app.packages.updates_rx = Some(rx);
+        app.packages.updates_loaded = false;
+        app.packages.updates.clear();
+        app.tick = 0;
+        let spinner = app.glyphs.spinner(app.tick);
+        let rows = frame_lines(&mut app, 110, 30);
+        let title = rows
+            .iter()
+            .find(|r| r.contains("Updates") && !r.contains("Installed"))
+            .unwrap_or_else(|| panic!("no Updates title in {:?}", rows));
+        assert!(title.contains(spinner), "title lacks spinner: {title}");
+        let body = rows
+            .iter()
+            .find(|r| r.contains("Querying package updates"))
+            .unwrap_or_else(|| panic!("no loading body in {:?}", rows));
+        assert!(body.contains(spinner), "body lacks spinner: {body}");
+    }
+
+    #[test]
+    fn confirm_noop_60_lines_shows_scrollbar() {
+        use ratatui::backend::TestBackend;
+        use ratatui::Terminal;
+
+        let mut app = test_app();
+        app.overlay = Some(app::Overlay::Confirm(app::ConfirmModal {
+            title: "Long output".into(),
+            lines: (0..60)
+                .map(|i| format!("line {} of a long read-only output", i))
+                .collect(),
+            action: app::ConfirmAction::Noop,
+            scroll: 0,
+        }));
+        let backend = TestBackend::new(100, 20);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal.draw(|f| draw(f, &mut app)).unwrap();
+        let buffer = terminal.backend().buffer();
+        let text: String = buffer.content().iter().map(|c| c.symbol()).collect();
+        assert!(text.contains("[Esc] Close"), "{text}");
+        assert!(text.contains("line 0 of a long read-only output"), "{text}");
+        let cells = scrollbar_track_cells(
+            buffer,
+            100,
+            app.glyphs.utf8,
+            crate::tui::theme::ACCENT_DIM,
+            crate::tui::theme::PANEL_BG,
+        );
+        let track_x = cells.iter().map(|(x, _)| *x).max().unwrap();
+        let cells: Vec<(usize, usize)> = cells.into_iter().filter(|(x, _)| *x == track_x).collect();
+        assert!(cells.len() >= 8, "modal scrollbar missing: {:?}", cells);
+        let min_y = cells.iter().map(|(_, y)| *y).min().unwrap();
+        let max_y = cells.iter().map(|(_, y)| *y).max().unwrap();
+        assert_eq!(cells.len(), max_y - min_y + 1, "{:?}", cells);
     }
 }
