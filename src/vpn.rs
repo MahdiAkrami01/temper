@@ -71,6 +71,7 @@ pub struct WgPeer {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WgInterface {
     pub name: String,
+    pub public_key: String,
     pub listen_port: u16,
     pub peers: Vec<WgPeer>,
 }
@@ -85,6 +86,7 @@ pub fn parse_wg_dump(text: &str, now: u64) -> Vec<WgInterface> {
                 // iface, private_key, public_key, listen_port, fwmark
                 out.push(WgInterface {
                     name: fields[0].to_string(),
+                    public_key: fields[2].to_string(),
                     listen_port: fields[3].parse().unwrap_or(0),
                     peers: Vec::new(),
                 });
@@ -213,6 +215,39 @@ fn run(program: &str, args: &[&str]) -> String {
         .unwrap_or_default()
 }
 
+fn run_capture(program: &str, args: &[&str], stdin_data: Option<&str>) -> Result<Vec<u8>> {
+    use std::io::Write;
+    use std::process::Stdio;
+    let mut cmd = Command::new(program);
+    cmd.args(args).stdout(Stdio::piped()).stderr(Stdio::piped());
+    if stdin_data.is_some() {
+        cmd.stdin(Stdio::piped());
+    } else {
+        cmd.stdin(Stdio::null());
+    }
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| anyhow!("could not run {}: {}", program, e))?;
+    if let Some(data) = stdin_data {
+        if let Some(mut stdin) = child.stdin.take() {
+            let mut payload = data.to_string();
+            if !payload.ends_with('\n') {
+                payload.push('\n');
+            }
+            stdin
+                .write_all(payload.as_bytes())
+                .map_err(|e| anyhow!("could not write to {}: {}", program, e))?;
+        }
+    }
+    let out = child
+        .wait_with_output()
+        .map_err(|e| anyhow!("could not wait for {}: {}", program, e))?;
+    if !out.status.success() {
+        return Err(anyhow!("{} failed", program));
+    }
+    Ok(out.stdout)
+}
+
 fn collect_tunnels() -> Vec<TunnelIface> {
     let names = detect_tunnel_names(Path::new("/sys/class/net"));
     let addrs = parse_ip_addr(&run("ip", &["-o", "addr", "show"]));
@@ -281,13 +316,25 @@ pub struct VpnSnapshot {
     pub collected: String,
 }
 
+/// Derive a WireGuard public key from a private key without logging either.
+fn wg_derive_pubkey(private_key: &str) -> Option<String> {
+    let output = run_capture("wg", &["pubkey"], Some(private_key)).ok()?;
+    let key = String::from_utf8_lossy(&output).trim().to_string();
+    if key.is_empty() {
+        None
+    } else {
+        Some(key)
+    }
+}
+
 /// Runs subprocesses and sysfs reads; the TUI calls it on a worker thread.
 pub fn collect_snapshot() -> VpnSnapshot {
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0);
-    let wg = if crate::sys::cmd::have("wg") {
+    let wg_installed = crate::sys::cmd::have("wg");
+    let wg = if wg_installed {
         parse_wg_dump(&run("wg", &["show", "all", "dump"]), now)
     } else {
         Vec::new()
@@ -319,8 +366,23 @@ pub fn collect_snapshot() -> VpnSnapshot {
             boot_enabled.insert(name.to_string(), enabled);
         }
     }
+    for cfg in &mut configs {
+        if !cfg.public_key.is_empty() {
+            continue;
+        }
+        if let Some(live) = wg.iter().find(|i| i.name == cfg.name) {
+            if !live.public_key.is_empty() {
+                cfg.public_key = live.public_key.clone();
+            }
+        }
+        if cfg.public_key.is_empty() && !cfg.private_key.is_empty() && wg_installed {
+            if let Some(public) = wg_derive_pubkey(&cfg.private_key) {
+                cfg.public_key = public;
+            }
+        }
+    }
     VpnSnapshot {
-        wg_installed: crate::sys::cmd::have("wg"),
+        wg_installed,
         wg,
         configs,
         boot_enabled,
@@ -488,27 +550,6 @@ pub fn wg_add_peer(
         wg_save(ctx, iface);
     }
     Ok(format!("Added peer to {}", iface))
-}
-
-pub fn wg_remove_peer(ctx: &mut Ctx, iface: &str, pubkey: &str) -> Result<String> {
-    if !valid_wg_iface(iface) {
-        return Err(anyhow!("invalid WireGuard interface '{}'", iface));
-    }
-    if !valid_wg_pubkey(pubkey) {
-        return Err(anyhow!("invalid WireGuard public key"));
-    }
-    let result = ctx
-        .run_cmd(
-            &format!("Remove WireGuard peer from {}", iface),
-            &["wg", "set", iface, "peer", pubkey, "remove"],
-        )
-        .map_err(|e| anyhow!(e.to_string()));
-    audit_vpn("remove-peer", iface, &result, ctx.dry_run);
-    result?;
-    if !ctx.dry_run {
-        wg_save(ctx, iface);
-    }
-    Ok(format!("Removed peer from {}", iface))
 }
 
 /// Guard bringing a WireGuard interface down when it carries the SSH session.
@@ -825,7 +866,13 @@ pub fn parse_wg_config(name: &str, text: &str) -> WgInterfaceConfig {
         }
         if let Some(comment) = line.strip_prefix('#') {
             let comment = comment.trim();
-            if let Some(rest) = comment.strip_prefix("Name") {
+            let name_directive = comment.strip_prefix("Name").filter(|rest| {
+                rest.is_empty()
+                    || rest.starts_with(char::is_whitespace)
+                    || rest.starts_with(':')
+                    || rest.starts_with('=')
+            });
+            if let Some(rest) = name_directive {
                 let name = rest
                     .trim()
                     .trim_start_matches([':', '='])
@@ -833,7 +880,13 @@ pub fn parse_wg_config(name: &str, text: &str) -> WgInterfaceConfig {
                     .to_string();
                 if in_peer {
                     if let Some(peer) = cfg.peers.last_mut() {
-                        peer.name = name;
+                        if peer.public_key.is_empty() {
+                            peer.name = name;
+                        } else {
+                            pending_name = name;
+                        }
+                    } else {
+                        pending_name = name;
                     }
                 } else {
                     pending_name = name;
@@ -935,6 +988,498 @@ pub fn render_wg_config(cfg: &WgInterfaceConfig) -> String {
     out
 }
 
+/// Same as [`render_wg_config`] but never prints private or preshared keys.
+pub fn render_wg_config_redacted(cfg: &WgInterfaceConfig) -> String {
+    let mut copy = cfg.clone();
+    if !copy.private_key.is_empty() {
+        copy.private_key = "<redacted>".into();
+    }
+    for peer in &mut copy.peers {
+        if !peer.preshared_key.is_empty() {
+            peer.preshared_key = "<redacted>".into();
+        }
+    }
+    render_wg_config(&copy)
+}
+
+fn wg_conf_path(iface: &str) -> std::path::PathBuf {
+    std::path::PathBuf::from("/etc/wireguard").join(format!("{}.conf", iface))
+}
+
+fn ensure_wg_dir() -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = Path::new("/etc/wireguard");
+    fs::create_dir_all(dir)?;
+    fs::set_permissions(dir, fs::Permissions::from_mode(0o700))?;
+    Ok(())
+}
+
+fn write_wg_conf(iface: &str, content: &str) -> Result<()> {
+    ensure_wg_dir()?;
+    let path = wg_conf_path(iface);
+    crate::sys::files::write_atomic(&path, 0o600, content.as_bytes())?;
+    Ok(())
+}
+
+fn is_wg_live(iface: &str) -> bool {
+    Command::new("wg")
+        .args(["show", iface])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false)
+}
+
+/// Replace the live interface config from `/etc/wireguard/<iface>.conf` via
+/// `wg-quick strip` and a 0600 temp file (never shell process substitution).
+fn wg_sync_live(ctx: &mut Ctx, iface: &str) -> Result<()> {
+    if ctx.dry_run {
+        return ctx
+            .run_cmd(
+                &format!("Sync WireGuard configuration for {}", iface),
+                &["wg", "syncconf", iface, "<staged-conf>"],
+            )
+            .map_err(|e| anyhow!(e.to_string()));
+    }
+    let out = Command::new("wg-quick")
+        .args(["strip", iface])
+        .output()
+        .map_err(|e| anyhow!("could not run wg-quick strip {}: {}", iface, e))?;
+    if !out.status.success() {
+        return Err(anyhow!("wg-quick strip {} failed", iface));
+    }
+    fs::create_dir_all(&ctx.tmpdir)?;
+    let tmp = ctx.tmpdir.join(format!("wg-sync-{}.conf", iface));
+    crate::sys::files::write_atomic(&tmp, 0o600, &out.stdout)?;
+    let tmp_s = tmp.to_string_lossy().to_string();
+    let res = ctx.run_cmd(
+        &format!("Sync WireGuard configuration for {}", iface),
+        &["wg", "syncconf", iface, &tmp_s],
+    );
+    let _ = fs::remove_file(&tmp);
+    res.map_err(|e| anyhow!(e.to_string()))
+}
+
+fn audit_result<T>(action: &str, target: &str, result: &Result<T>, dry_run: bool) {
+    let normalized = match result {
+        Ok(_) => Ok(()),
+        Err(e) => Err(anyhow!(e.to_string())),
+    };
+    audit_vpn(action, target, &normalized, dry_run);
+}
+
+fn valid_dns_list(text: &str) -> bool {
+    let text = text.trim();
+    if text.is_empty() {
+        return true;
+    }
+    text.split(|c: char| c == ',' || c.is_whitespace())
+        .filter(|token| !token.is_empty())
+        .all(|token| token.parse::<std::net::IpAddr>().is_ok())
+}
+
+fn valid_optional_port(text: &str) -> bool {
+    let text = text.trim();
+    text.is_empty()
+        || text
+            .parse::<u32>()
+            .map(|port| (1..=65535).contains(&port))
+            .unwrap_or(false)
+}
+
+fn valid_optional_mtu(text: &str) -> bool {
+    let text = text.trim();
+    text.is_empty()
+        || text
+            .parse::<u32>()
+            .map(|mtu| (576..=65535).contains(&mtu))
+            .unwrap_or(false)
+}
+
+fn valid_keepalive(text: &str) -> bool {
+    let text = text.trim();
+    text.is_empty() || text.eq_ignore_ascii_case("off") || text.parse::<u16>().is_ok()
+}
+
+pub(crate) fn validate_wg_peer(peer: &WgPeerConfig) -> Result<()> {
+    if !valid_wg_pubkey(peer.public_key.trim()) {
+        return Err(anyhow!("invalid WireGuard peer public key"));
+    }
+    if !peer.preshared_key.trim().is_empty() && !valid_wg_pubkey(peer.preshared_key.trim()) {
+        return Err(anyhow!("invalid WireGuard preshared key"));
+    }
+    if !valid_allowed_ips(&peer.allowed_ips) {
+        return Err(anyhow!("invalid AllowedIPs"));
+    }
+    if !valid_endpoint(&peer.endpoint) {
+        return Err(anyhow!("invalid endpoint '{}'", peer.endpoint.trim()));
+    }
+    if !valid_keepalive(&peer.persistent_keepalive) {
+        return Err(anyhow!(
+            "invalid PersistentKeepalive (expected 'off' or 0..65535)"
+        ));
+    }
+    Ok(())
+}
+
+pub(crate) fn validate_wg_iface_config(cfg: &WgInterfaceConfig) -> Result<()> {
+    if !valid_wg_iface(&cfg.name) {
+        return Err(anyhow!("invalid WireGuard interface '{}'", cfg.name));
+    }
+    let address = cfg.address.trim();
+    if address.is_empty() || !valid_allowed_ips(address) {
+        return Err(anyhow!("invalid WireGuard Address"));
+    }
+    if !valid_optional_port(&cfg.listen_port) {
+        return Err(anyhow!("invalid ListenPort (expected 1..65535)"));
+    }
+    if !valid_optional_mtu(&cfg.mtu) {
+        return Err(anyhow!("invalid MTU (expected 576..65535)"));
+    }
+    if !valid_dns_list(&cfg.dns) {
+        return Err(anyhow!("invalid DNS (expected IP addresses)"));
+    }
+    let private_key = cfg.private_key.trim();
+    if !private_key.is_empty() && !valid_wg_pubkey(private_key) {
+        return Err(anyhow!("invalid WireGuard PrivateKey"));
+    }
+    Ok(())
+}
+
+/// Generate a WireGuard preshared key. The value is never logged.
+pub fn wg_gen_psk() -> Result<String> {
+    let out = run_capture("wg", &["genpsk"], None)?;
+    let key = String::from_utf8_lossy(&out).trim().to_string();
+    if key.is_empty() {
+        return Err(anyhow!("wg genpsk returned no key"));
+    }
+    audit::append("vpn", "genpsk", "-", true, "generated (secret omitted)");
+    Ok(key)
+}
+
+/// Write `/etc/wireguard/<name>.conf` atomically (0600) and optionally bring
+/// it up or live-sync a running interface, plus enable boot startup.
+pub fn wg_save_interface_config(
+    ctx: &mut Ctx,
+    cfg: &WgInterfaceConfig,
+    start_now: bool,
+    enable_boot: bool,
+) -> Result<String> {
+    let result = (|| -> Result<String> {
+        validate_wg_iface_config(cfg)?;
+        let mut effective = cfg.clone();
+        if effective.private_key.trim().is_empty() && !ctx.dry_run {
+            let (_public, private) = wg_generate_keypair()?;
+            effective.private_key = private;
+        }
+        let relative = wg_conf_path(&effective.name);
+        if !ctx.dry_run {
+            write_wg_conf(&effective.name, &render_wg_config(&effective))?;
+        }
+        if start_now {
+            if is_wg_live(&effective.name) {
+                wg_sync_live(ctx, &effective.name)?;
+            } else {
+                ctx.run_cmd(
+                    &format!("Bring up WireGuard interface {}", effective.name),
+                    &["wg-quick", "up", &effective.name],
+                )
+                .map_err(|e| anyhow!(e.to_string()))?;
+            }
+        }
+        if enable_boot {
+            ctx.run_cmd(
+                &format!("Enable wg-quick@{} at boot", effective.name),
+                &[
+                    "systemctl",
+                    "enable",
+                    &format!("wg-quick@{}", effective.name),
+                ],
+            )
+            .map_err(|e| anyhow!(e.to_string()))?;
+        }
+        Ok(format!(
+            "Saved WireGuard configuration {}",
+            relative.display()
+        ))
+    })();
+    audit_result("save-iface", &cfg.name, &result, ctx.dry_run);
+    result
+}
+
+/// Delete a WireGuard interface: guard SSH/loopback first, bring down if up,
+/// disable boot startup, and remove the config file.
+pub fn wg_delete_interface(ctx: &mut Ctx, iface: &str) -> Result<String> {
+    let result = (|| -> Result<String> {
+        if !valid_wg_iface(iface) {
+            return Err(anyhow!("invalid WireGuard interface '{}'", iface));
+        }
+        let ssh_iface =
+            crate::sys::current_ssh_client_ip().and_then(|ip| crate::netcfg::ssh_interface(&ip));
+        guard_wg_down(iface, ssh_iface.as_deref())?;
+        if is_wg_live(iface) {
+            ctx.run_cmd(
+                &format!("Bring down WireGuard interface {}", iface),
+                &["wg-quick", "down", iface],
+            )
+            .map_err(|e| anyhow!(e.to_string()))?;
+        }
+        let _ = ctx.run_cmd(
+            &format!("Disable wg-quick@{} at boot", iface),
+            &["systemctl", "disable", &format!("wg-quick@{}", iface)],
+        );
+        if !ctx.dry_run {
+            let path = wg_conf_path(iface);
+            match fs::remove_file(&path) {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(anyhow!("could not remove {}: {}", path.display(), e)),
+            }
+        }
+        Ok(format!("Deleted WireGuard interface {}", iface))
+    })();
+    audit_result("delete-iface", iface, &result, ctx.dry_run);
+    result
+}
+
+/// Enable or disable boot startup for a WireGuard interface.
+pub fn wg_toggle_boot(ctx: &mut Ctx, iface: &str, enable: bool) -> Result<String> {
+    let result = (|| -> Result<String> {
+        if !valid_wg_iface(iface) {
+            return Err(anyhow!("invalid WireGuard interface '{}'", iface));
+        }
+        ctx.run_cmd(
+            &format!(
+                "{} wg-quick@{} at boot",
+                if enable { "Enable" } else { "Disable" },
+                iface
+            ),
+            &[
+                "systemctl",
+                if enable { "enable" } else { "disable" },
+                &format!("wg-quick@{}", iface),
+            ],
+        )
+        .map_err(|e| anyhow!(e.to_string()))?;
+        Ok(format!(
+            "{} wg-quick@{} at boot",
+            if enable { "Enabled" } else { "Disabled" },
+            iface
+        ))
+    })();
+    audit_result(
+        if enable {
+            "enable-boot"
+        } else {
+            "disable-boot"
+        },
+        iface,
+        &result,
+        ctx.dry_run,
+    );
+    result
+}
+
+/// Update or append a `[Peer]` in `/etc/wireguard/<iface>.conf`, or live-set
+/// it through `wg set` when no `.conf` exists. Preshared keys only ever travel
+/// through a 0600 temp file (never argv or logs).
+pub fn wg_upsert_peer(
+    ctx: &mut Ctx,
+    iface: &str,
+    original_pubkey: Option<&str>,
+    peer: &WgPeerConfig,
+) -> Result<String> {
+    let result = (|| -> Result<String> {
+        if !valid_wg_iface(iface) {
+            return Err(anyhow!("invalid WireGuard interface '{}'", iface));
+        }
+        if let Some(original) = original_pubkey {
+            if !original.trim().is_empty() && !valid_wg_pubkey(original.trim()) {
+                return Err(anyhow!("invalid original WireGuard peer public key"));
+            }
+        }
+        let mut incoming = peer.clone();
+        incoming.name = incoming.name.trim().to_string();
+        incoming.public_key = incoming.public_key.trim().to_string();
+        incoming.preshared_key = incoming.preshared_key.trim().to_string();
+        incoming.allowed_ips = incoming
+            .allowed_ips
+            .split(|c: char| c == ',' || c.is_whitespace())
+            .filter(|token| !token.is_empty())
+            .collect::<Vec<_>>()
+            .join(",");
+        incoming.endpoint = incoming.endpoint.trim().to_string();
+        incoming.persistent_keepalive = incoming.persistent_keepalive.trim().to_string();
+        validate_wg_peer(&incoming)?;
+
+        let path = wg_conf_path(iface);
+        if path.exists() {
+            let text = fs::read_to_string(&path)?;
+            let mut cfg = parse_wg_config(iface, &text);
+            let original = original_pubkey.map(str::trim).filter(|key| !key.is_empty());
+            let target = original.unwrap_or(&incoming.public_key);
+            let mut idx = cfg.peers.iter().position(|p| p.public_key == target);
+            if idx.is_none() && original.is_some() {
+                idx = cfg
+                    .peers
+                    .iter()
+                    .position(|p| p.public_key == incoming.public_key);
+            }
+            if let Some(i) = idx {
+                cfg.peers[i] = incoming.clone();
+            } else {
+                cfg.peers.push(incoming.clone());
+            }
+            if !ctx.dry_run {
+                write_wg_conf(iface, &render_wg_config(&cfg))?;
+            }
+            if is_wg_live(iface) {
+                wg_sync_live(ctx, iface)?;
+            }
+        } else {
+            let live = is_wg_live(iface);
+            if let Some(old) = original_pubkey.map(str::trim).filter(|old| !old.is_empty()) {
+                if old != incoming.public_key && (live || ctx.dry_run) {
+                    ctx.run_cmd(
+                        &format!("Remove old WireGuard peer from {}", iface),
+                        &["wg", "set", iface, "peer", old, "remove"],
+                    )
+                    .map_err(|e| anyhow!(e.to_string()))?;
+                }
+            }
+            let mut argv: Vec<String> = vec![
+                "wg".into(),
+                "set".into(),
+                iface.into(),
+                "peer".into(),
+                incoming.public_key.clone(),
+                "allowed-ips".into(),
+                incoming.allowed_ips.clone(),
+            ];
+            if !incoming.endpoint.is_empty() {
+                argv.push("endpoint".into());
+                argv.push(incoming.endpoint.clone());
+            }
+            if !incoming.persistent_keepalive.is_empty() {
+                argv.push("persistent-keepalive".into());
+                argv.push(incoming.persistent_keepalive.clone());
+            }
+            let psk_tmp = if !incoming.preshared_key.is_empty() {
+                fs::create_dir_all(&ctx.tmpdir)?;
+                let tmp = ctx.tmpdir.join(format!("wg-psk-{}.key", iface));
+                if !ctx.dry_run {
+                    crate::sys::files::write_atomic(
+                        &tmp,
+                        0o600,
+                        format!("{}\n", incoming.preshared_key).as_bytes(),
+                    )?;
+                }
+                argv.push("preshared-key".into());
+                argv.push(tmp.to_string_lossy().to_string());
+                Some(tmp)
+            } else {
+                None
+            };
+            let res = ctx.run_cmd(&format!("Configure WireGuard peer on {}", iface), &argv);
+            if let Some(tmp) = psk_tmp {
+                if !ctx.dry_run {
+                    let _ = fs::remove_file(tmp);
+                }
+            }
+            res.map_err(|e| anyhow!(e.to_string()))?;
+        }
+        Ok(format!("Saved WireGuard peer for {}", iface))
+    })();
+    audit_result("upsert-peer", iface, &result, ctx.dry_run);
+    result
+}
+
+/// Remove a `[Peer]` from the config file if present and from the live
+/// interface if it is running. Stopped interfaces succeed cleanly.
+pub fn wg_remove_peer(ctx: &mut Ctx, iface: &str, pubkey: &str) -> Result<String> {
+    let result = (|| -> Result<String> {
+        if !valid_wg_iface(iface) {
+            return Err(anyhow!("invalid WireGuard interface '{}'", iface));
+        }
+        if !valid_wg_pubkey(pubkey.trim()) {
+            return Err(anyhow!("invalid WireGuard public key"));
+        }
+        let key = pubkey.trim();
+        let path = wg_conf_path(iface);
+        if path.exists() {
+            let text = fs::read_to_string(&path)?;
+            let mut cfg = parse_wg_config(iface, &text);
+            let before = cfg.peers.len();
+            cfg.peers.retain(|p| p.public_key != key);
+            if cfg.peers.len() != before {
+                if !ctx.dry_run {
+                    write_wg_conf(iface, &render_wg_config(&cfg))?;
+                }
+                if is_wg_live(iface) {
+                    wg_sync_live(ctx, iface)?;
+                }
+            }
+        }
+        if is_wg_live(iface) {
+            ctx.run_cmd(
+                &format!("Remove WireGuard peer from {}", iface),
+                &["wg", "set", iface, "peer", key, "remove"],
+            )
+            .map_err(|e| anyhow!(e.to_string()))?;
+        }
+        Ok(format!("Removed peer from {}", iface))
+    })();
+    audit_result("remove-peer", iface, &result, ctx.dry_run);
+    result
+}
+
+/// Render a portable client config for one peer of a server interface.
+pub fn wg_render_client_config(
+    iface: &WgInterfaceConfig,
+    peer: &WgPeerConfig,
+    client_privkey: &str,
+    server_endpoint: &str,
+) -> String {
+    let mut out = String::from("[Interface]\n");
+    let private = if client_privkey.trim().is_empty() {
+        "<INSERT_CLIENT_PRIVATE_KEY>"
+    } else {
+        client_privkey.trim()
+    };
+    out.push_str(&format!("PrivateKey = {}\n", private));
+    let address = if peer.allowed_ips.trim().is_empty() {
+        iface.address.trim()
+    } else {
+        peer.allowed_ips.trim()
+    };
+    if !address.is_empty() {
+        out.push_str(&format!("Address = {}\n", address));
+    }
+    if !iface.dns.trim().is_empty() {
+        out.push_str(&format!("DNS = {}\n", iface.dns.trim()));
+    }
+    if !iface.mtu.trim().is_empty() {
+        out.push_str(&format!("MTU = {}\n", iface.mtu.trim()));
+    }
+    out.push_str("\n[Peer]\n");
+    if !iface.public_key.trim().is_empty() {
+        out.push_str(&format!("PublicKey = {}\n", iface.public_key.trim()));
+    }
+    if !peer.preshared_key.trim().is_empty() {
+        out.push_str(&format!("PresharedKey = {}\n", peer.preshared_key.trim()));
+    }
+    out.push_str(&format!("Endpoint = {}\n", server_endpoint.trim()));
+    out.push_str("AllowedIPs = 0.0.0.0/0, ::/0\n");
+    if !peer.persistent_keepalive.trim().is_empty() {
+        out.push_str(&format!(
+            "PersistentKeepalive = {}\n",
+            peer.persistent_keepalive.trim()
+        ));
+    }
+    out
+}
+
 #[cfg(test)]
 mod wg_config_tests {
     use super::*;
@@ -975,6 +1520,161 @@ PersistentKeepalive = 25
         assert!(rendered.contains("PostDown = iptables"), "{rendered}");
         let reparsed = parse_wg_config("wg0", &rendered);
         assert_eq!(reparsed, cfg);
+    }
+
+    #[test]
+    fn wg_config_peer_names_parse_per_peer() {
+        let text = "\
+[Interface]
+Address = 10.8.0.1/24
+PrivateKey = server-key
+
+[Peer]
+# Name = first
+PublicKey = xTIBA5rboUvnH4htodjb6e697QjLERt1NAB4mZqp8Dg=
+AllowedIPs = 10.8.0.2/32
+
+[Peer]
+# Name = second
+PublicKey = yTIBA5rboUvnH4htodjb6e697QjLERt1NAB4mZqp8Dg=
+AllowedIPs = 10.8.0.3/32
+";
+        let cfg = parse_wg_config("wg0", text);
+        assert_eq!(cfg.peers.len(), 2);
+        assert_eq!(cfg.peers[0].name, "first");
+        assert_eq!(cfg.peers[1].name, "second");
+    }
+
+    #[test]
+    fn wg_config_redacted_render_hides_secrets() {
+        let cfg = parse_wg_config(
+            "wg0",
+            "[Interface]\nPrivateKey = super-secret-private\nAddress = 10.8.0.1/24\n[Peer]\nPublicKey = peer-public\nPresharedKey = super-secret-psk\nAllowedIPs = 10.8.0.2/32\n",
+        );
+        let rendered = render_wg_config_redacted(&cfg);
+        assert!(!rendered.contains("super-secret-private"), "{rendered}");
+        assert!(!rendered.contains("super-secret-psk"), "{rendered}");
+        assert!(rendered.contains("PrivateKey = <redacted>"), "{rendered}");
+        assert!(rendered.contains("PresharedKey = <redacted>"), "{rendered}");
+        assert!(rendered.contains("AllowedIPs = 10.8.0.2/32"), "{rendered}");
+    }
+
+    #[test]
+    fn wg_client_config_renders_expected_fields() {
+        let iface = parse_wg_config(
+            "wg0",
+            "[Interface]\nAddress = 10.8.0.1/24\nPrivateKey = server-key\nPublicKey = server-public\nDNS = 1.1.1.1\nMTU = 1420\n[Peer]\nPublicKey = peer-public\nPresharedKey = shared-psk\nAllowedIPs = 10.8.0.2/32\nPersistentKeepalive = 25\n",
+        );
+        let peer = iface.peers[0].clone();
+        let out = wg_render_client_config(&iface, &peer, "client-private", "vpn.example.com:51820");
+        assert!(out.contains("[Interface]"), "{out}");
+        assert!(out.contains("PrivateKey = client-private"), "{out}");
+        assert!(out.contains("Address = 10.8.0.2/32"), "{out}");
+        assert!(out.contains("DNS = 1.1.1.1"), "{out}");
+        assert!(out.contains("MTU = 1420"), "{out}");
+        assert!(out.contains("[Peer]"), "{out}");
+        assert!(out.contains("PublicKey = server-public"), "{out}");
+        assert!(out.contains("PresharedKey = shared-psk"), "{out}");
+        assert!(out.contains("Endpoint = vpn.example.com:51820"), "{out}");
+        assert!(out.contains("AllowedIPs = 0.0.0.0/0, ::/0"), "{out}");
+        assert!(out.contains("PersistentKeepalive = 25"), "{out}");
+        assert!(!out.contains("server-key"), "{out}");
+        let placeholder = wg_render_client_config(&iface, &peer, "", "1.2.3.4:51820");
+        assert!(
+            placeholder.contains("PrivateKey = <INSERT_CLIENT_PRIVATE_KEY>"),
+            "{placeholder}"
+        );
+    }
+
+    #[test]
+    fn wg_ops_dry_run_and_validation() {
+        let mut ctx = Ctx::new(crate::config::Settings::default(), false, true, false);
+        let peer = WgPeerConfig {
+            name: "laptop".into(),
+            public_key: "xTIBA5rboUvnH4htodjb6e697QjLERt1NAB4mZqp8Dg=".into(),
+            preshared_key: "".into(),
+            allowed_ips: "10.8.0.2/32".into(),
+            endpoint: "vpn.example.com:51820".into(),
+            persistent_keepalive: "25".into(),
+        };
+        let cfg = WgInterfaceConfig {
+            name: "wg-test0".into(),
+            address: "10.8.0.1/24".into(),
+            listen_port: "51820".into(),
+            private_key: "".into(),
+            public_key: "".into(),
+            dns: "1.1.1.1".into(),
+            mtu: "1420".into(),
+            table: "auto".into(),
+            ..Default::default()
+        };
+        assert!(wg_save_interface_config(&mut ctx, &cfg, true, true).is_ok());
+        assert!(!std::path::Path::new("/etc/wireguard/wg-test0.conf").exists());
+        let mut bad_cfg = cfg.clone();
+        bad_cfg.address = "not-an-address".into();
+        assert!(wg_save_interface_config(&mut ctx, &bad_cfg, false, false).is_err());
+        let mut bad_name = cfg.clone();
+        bad_name.name = "bad;name".into();
+        assert!(wg_save_interface_config(&mut ctx, &bad_name, false, false).is_err());
+        assert!(wg_delete_interface(&mut ctx, "wg-test0").is_ok());
+        assert!(wg_delete_interface(&mut ctx, "bad iface").is_err());
+        assert!(wg_toggle_boot(&mut ctx, "wg-test0", true).is_ok());
+        assert!(wg_toggle_boot(&mut ctx, "wg-test0", false).is_ok());
+        assert!(wg_toggle_boot(&mut ctx, "bad iface", true).is_err());
+        assert!(wg_upsert_peer(&mut ctx, "wg-test0", None, &peer).is_ok());
+        assert!(wg_upsert_peer(&mut ctx, "wg-test0", None, &WgPeerConfig::default()).is_err());
+        assert!(wg_upsert_peer(&mut ctx, "bad iface", None, &peer).is_err());
+        assert!(wg_remove_peer(
+            &mut ctx,
+            "wg-test0",
+            "xTIBA5rboUvnH4htodjb6e697QjLERt1NAB4mZqp8Dg="
+        )
+        .is_ok());
+        assert!(wg_remove_peer(&mut ctx, "wg-test0", "short").is_err());
+        assert!(wg_remove_peer(
+            &mut ctx,
+            "bad iface",
+            "xTIBA5rboUvnH4htodjb6e697QjLERt1NAB4mZqp8Dg="
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn wg_delete_refuses_loopback_and_dry_run_logs_no_secrets() {
+        let mut ctx = Ctx::new(crate::config::Settings::default(), false, true, false);
+        let err = wg_delete_interface(&mut ctx, "lo")
+            .expect_err("loopback must never be deleted")
+            .to_string();
+        assert!(err.contains("loopback"), "{err}");
+        let private_key = format!("{}=", "P".repeat(43));
+        let psk = format!("{}=", "S".repeat(43));
+        let cfg = WgInterfaceConfig {
+            name: "wg-secret0".into(),
+            address: "10.8.0.1/24".into(),
+            listen_port: "51820".into(),
+            private_key: private_key.clone(),
+            ..Default::default()
+        };
+        assert!(wg_save_interface_config(&mut ctx, &cfg, true, true).is_ok());
+        let peer = WgPeerConfig {
+            name: "laptop".into(),
+            public_key: format!("{}=", "K".repeat(43)),
+            preshared_key: psk.clone(),
+            allowed_ips: "10.8.0.2/32".into(),
+            endpoint: "vpn.example.com:51820".into(),
+            persistent_keepalive: "25".into(),
+        };
+        assert!(wg_upsert_peer(&mut ctx, &cfg.name, None, &peer).is_ok());
+        assert!(wg_remove_peer(&mut ctx, &cfg.name, &peer.public_key).is_ok());
+        let log_path = ctx
+            .log_file_path()
+            .expect("dry-run logger should write a log file");
+        let logged = std::fs::read_to_string(&log_path).unwrap_or_default();
+        assert!(logged.contains("[dry-run]"), "{logged}");
+        assert!(!logged.contains(&private_key), "{logged}");
+        assert!(!logged.contains(&psk), "{logged}");
+        assert!(!logged.contains("PrivateKey"), "{logged}");
+        assert!(!logged.contains("PresharedKey"), "{logged}");
     }
 
     #[test]

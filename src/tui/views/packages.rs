@@ -143,14 +143,14 @@ fn render_updates(frame: &mut Frame, area: Rect, app: &mut App) {
         chunks[3],
     );
     let mut actions: Vec<(&str, &str)> = vec![
-        ("[u] Upgrade", "u"),
+        ("[u] Upd", "u"),
         ("[U] All", "U"),
-        ("[a] Install", "a"),
+        ("[a] Add", "a"),
         ("[s] Search", "s"),
         ("[v] Info", "v"),
-        ("[r] Refresh", "r"),
+        ("[r] Ref", "r"),
         ("[k] Curated", "k"),
-        ("[A] Auto-updates", "A"),
+        ("[A] Auto", "A"),
     ];
     if app.env.os_family == "rhel" {
         actions.push(("[E] EPEL", "E"));
@@ -291,7 +291,7 @@ fn render_installed(frame: &mut Frame, area: Rect, app: &mut App) {
     let held_selected = current.map(|pkg| pkg.held).unwrap_or(false);
     let mut actions: Vec<(&str, &str)> = vec![
         ("[/] Filter", "/"),
-        ("[a] Install", "a"),
+        ("[a] Add", "a"),
         (
             if held_selected {
                 "[h] Unhold"
@@ -303,9 +303,9 @@ fn render_installed(frame: &mut Frame, area: Rect, app: &mut App) {
         ("[v] Info", "v"),
         ("[s] Search", "s"),
         ("[x] Del", "x"),
-        ("[r] Refresh", "r"),
+        ("[r] Ref", "r"),
         ("[k] Curated", "k"),
-        ("[A] Auto-updates", "A"),
+        ("[A] Auto", "A"),
     ];
     if app.env.os_family == "rhel" {
         actions.push(("[E] EPEL", "E"));
@@ -573,7 +573,7 @@ fn render_repos(frame: &mut Frame, area: Rect, app: &mut App) {
             ("[a] Add", "a"),
             ("[x] Remove", "x"),
             ("[o] Sort", "o"),
-            ("[r] Refresh", "r"),
+            ("[r] Ref", "r"),
         ],
     );
 }

@@ -7,7 +7,7 @@ use crate::tui::widgets::{
     draw_scrollbar, draw_table, loading_line, padded_inner, render_action_bar, split_scrollbar,
     table_divider, table_header, table_row, table_widths, title_with_spinner, wrap_text,
 };
-use crate::vpn::{Handshake, WgPeerConfig};
+use crate::vpn::Handshake;
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::Style;
 use ratatui::text::{Line, Span};
@@ -81,7 +81,10 @@ fn message_lines(app: &App, width: usize) -> (Vec<Line<'static>>, u16) {
 
 fn render_interfaces(frame: &mut Frame, area: Rect, app: &mut App) {
     let rows = app.vpn_interface_rows();
-    let loading = app.vpn.rx.is_some() || app.vpn.action_rx.is_some() || app.vpn.gen_rx.is_some();
+    let loading = app.vpn.rx.is_some()
+        || app.vpn.action_rx.is_some()
+        || app.vpn.gen_rx.is_some()
+        || app.vpn.psk_rx.is_some();
     let wg_missing = app
         .vpn
         .snapshot
@@ -173,7 +176,7 @@ fn render_interfaces(frame: &mut Frame, area: Rect, app: &mut App) {
             selected,
             app.vpn.iface_scroll,
             ScrollArea::Vpn,
-            None,
+            Some(&|idx| HitAction::VpnIfaceRow(idx)),
         );
         app.vpn.iface_scroll = start;
     }
@@ -184,41 +187,50 @@ fn render_interfaces(frame: &mut Frame, area: Rect, app: &mut App) {
         Paragraph::new(table_divider(body.width as usize)).style(theme::base()),
         Rect::new(chunks[2].x, chunks[2].y, chunks[2].width, 1),
     );
-    let cfg = app
-        .vpn
-        .snapshot
-        .as_ref()
-        .and_then(|s| s.configs.get(selected));
-    let (line1, line2) = match cfg {
-        Some(cfg) => (
+    let selected_iface = rows.get(selected).map(|r| r.0.clone()).unwrap_or_default();
+    let snap = app.vpn.snapshot.as_ref();
+    let cfg = snap.and_then(|s| s.configs.iter().find(|c| c.name == selected_iface));
+    let live = snap.and_then(|s| s.wg.iter().find(|w| w.name == selected_iface));
+    let public_key = cfg
+        .map(|c| c.public_key.clone())
+        .filter(|k| !k.is_empty())
+        .or_else(|| live.map(|w| w.public_key.clone()))
+        .unwrap_or_default();
+    let mtu = cfg.map(|c| c.mtu.clone()).unwrap_or_default();
+    let dns = cfg.map(|c| c.dns.clone()).unwrap_or_default();
+    let post_up = cfg.map(|c| c.post_up.clone()).unwrap_or_default();
+    let post_down = cfg.map(|c| c.post_down.clone()).unwrap_or_default();
+    let (line1, line2) = if cfg.is_some() || live.is_some() {
+        (
             format!(
                 "PublicKey: {}   MTU: {}   DNS: {}",
-                if cfg.public_key.is_empty() {
+                if public_key.is_empty() {
                     "(derived on demand)"
                 } else {
-                    cfg.public_key.as_str()
+                    public_key.as_str()
                 },
-                if cfg.mtu.is_empty() { "-" } else { &cfg.mtu },
-                if cfg.dns.is_empty() { "-" } else { &cfg.dns }
+                if mtu.is_empty() { "-" } else { mtu.as_str() },
+                if dns.is_empty() { "-" } else { dns.as_str() }
             ),
             format!(
                 "PostUp: {}   PostDown: {}",
-                if cfg.post_up.is_empty() {
+                if post_up.is_empty() {
                     "-"
                 } else {
-                    cfg.post_up.as_str()
+                    post_up.as_str()
                 },
-                if cfg.post_down.is_empty() {
+                if post_down.is_empty() {
                     "-"
                 } else {
-                    cfg.post_down.as_str()
+                    post_down.as_str()
                 }
             ),
-        ),
-        None => (
+        )
+    } else {
+        (
             "PublicKey: (none)   MTU: -   DNS: -".to_string(),
             "PostUp: -   PostDown: -".to_string(),
-        ),
+        )
     };
     frame.render_widget(
         Paragraph::new(vec![
@@ -240,49 +252,26 @@ fn render_interfaces(frame: &mut Frame, area: Rect, app: &mut App) {
             frame,
             chunks[4],
             app,
-            &[("[v] View", "v"), ("[r] Refresh", "r")],
+            &[
+                ("[n] New", "n"),
+                ("[e] Edit", "e"),
+                ("[s] Up/Down", "s"),
+                ("[E] Boot", "E"),
+                ("[v] View", "v"),
+                ("[x] Del", "x"),
+                ("[r] Refresh", "r"),
+            ],
         );
     }
 }
 
 fn render_peers(frame: &mut Frame, area: Rect, app: &mut App) {
     let snapshot = app.vpn.snapshot.clone();
-    let mut rows: Vec<(String, WgPeerConfig, Option<crate::vpn::WgPeer>)> = Vec::new();
-    if let Some(snap) = &snapshot {
-        for cfg in &snap.configs {
-            for peer in &cfg.peers {
-                let live = snap
-                    .wg
-                    .iter()
-                    .flat_map(|iface| iface.peers.iter())
-                    .find(|p| p.public_key == peer.public_key)
-                    .cloned();
-                rows.push((cfg.name.clone(), peer.clone(), live));
-            }
-        }
-        for iface in &snap.wg {
-            for peer in &iface.peers {
-                if rows
-                    .iter()
-                    .any(|(_, cfg, _)| cfg.public_key == peer.public_key)
-                {
-                    continue;
-                }
-                rows.push((
-                    iface.name.clone(),
-                    WgPeerConfig {
-                        public_key: peer.public_key.clone(),
-                        allowed_ips: peer.allowed_ips.clone(),
-                        endpoint: peer.endpoint.clone(),
-                        persistent_keepalive: peer.persistent_keepalive.clone(),
-                        ..Default::default()
-                    },
-                    Some(peer.clone()),
-                ));
-            }
-        }
-    }
-    let loading = app.vpn.rx.is_some() || app.vpn.action_rx.is_some() || app.vpn.gen_rx.is_some();
+    let rows = app.vpn_peer_rows();
+    let loading = app.vpn.rx.is_some()
+        || app.vpn.action_rx.is_some()
+        || app.vpn.gen_rx.is_some()
+        || app.vpn.psk_rx.is_some();
     let wg_missing = snapshot.as_ref().map(|s| !s.wg_installed).unwrap_or(false);
     let title = title_with_spinner(
         app,
@@ -474,6 +463,8 @@ fn render_peers(frame: &mut Frame, area: Rect, app: &mut App) {
             app,
             &[
                 ("[a] Add peer", "a"),
+                ("[e] Edit", "e"),
+                ("[c] Client cfg", "c"),
                 ("[x] Remove", "x"),
                 ("[g] Gen key", "g"),
                 ("[r] Refresh", "r"),

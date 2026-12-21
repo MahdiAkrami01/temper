@@ -4,8 +4,8 @@ use crate::tui::app::{App, StacksFocus};
 use crate::tui::hitmap::{HitAction, ScrollArea};
 use crate::tui::theme;
 use crate::tui::widgets::{
-    draw_scrollbar, loading_line, padded_inner, split_scrollbar, title_with_spinner, value_lines,
-    value_lines_selected,
+    draw_scrollbar, loading_line, padded_inner, render_action_bar, split_scrollbar,
+    title_with_spinner, value_lines, value_lines_selected,
 };
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::Style;
@@ -250,6 +250,32 @@ fn render_details(frame: &mut Frame, area: Rect, app: &mut App) {
 }
 
 pub fn render(frame: &mut Frame, area: Rect, app: &mut App) {
+    let no_runtime = app
+        .containers
+        .runtime
+        .as_ref()
+        .map(|r| !r.docker.installed && !r.podman.installed)
+        .unwrap_or(false);
+    if no_runtime && area.height > 1 {
+        let chunks = Layout::vertical([Constraint::Min(0), Constraint::Length(1)]).split(area);
+        let left_w = if chunks[0].width < 100 { 26 } else { 34 };
+        let panes = Layout::horizontal([Constraint::Length(left_w), Constraint::Min(0)])
+            .spacing(1)
+            .split(chunks[0]);
+        render_list(frame, panes[0], app);
+        render_details(frame, panes[1], app);
+        render_action_bar(
+            frame,
+            chunks[1],
+            app,
+            &[
+                ("[I] Install Podman", "I"),
+                ("[D] Install Docker", "D"),
+                ("[r] Refresh", "r"),
+            ],
+        );
+        return;
+    }
     let left_w = if area.width < 100 { 26 } else { 34 };
     let chunks = Layout::horizontal([Constraint::Length(left_w), Constraint::Min(0)])
         .spacing(1)

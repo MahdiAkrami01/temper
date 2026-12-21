@@ -974,4 +974,65 @@ mod tests {
         );
         assert!(fail2ban_effective_banaction("bad action", true).is_err());
     }
+
+    #[test]
+    fn docker_guard_assets_and_dry_run_logs_expected_paths() {
+        assert!(DOCKER_GUARD_SCRIPT.contains("-A DOCKER-USER -j DROP"));
+        assert!(
+            DOCKER_GUARD_SCRIPT.contains("-m conntrack --ctstate RELATED,ESTABLISHED -j RETURN")
+        );
+        assert!(DOCKER_GUARD_SCRIPT.contains("-i lo -j RETURN"));
+        assert!(DOCKER_GUARD_SCRIPT.contains("-i docker0 -j RETURN"));
+        assert!(DOCKER_GUARD_SCRIPT.contains("-i br-+ -j RETURN"));
+        assert!(DOCKER_GUARD_UNIT.contains("After=docker.service"));
+        assert!(DOCKER_GUARD_UNIT.contains("Requires=docker.service"));
+        assert!(DOCKER_GUARD_UNIT.contains("PartOf=docker.service"));
+        assert!(DOCKER_GUARD_UNIT.contains("ExecStart=/usr/local/sbin/temper-docker-firewall.sh"));
+        assert!(DOCKER_GUARD_UNIT.contains("WantedBy=multi-user.target"));
+
+        let script = "/usr/local/sbin/temper-docker-firewall.sh";
+        let unit = "/etc/systemd/system/temper-docker-firewall.service";
+        let settings = Settings {
+            firewall_docker_protect: "1".into(),
+            ..Default::default()
+        };
+        let mut ctx = Ctx::new(settings, false, true, false);
+        firewall_configure_docker_protection(&mut ctx)
+            .expect("docker guard dry-run should succeed");
+        assert!(!Path::new(script).exists());
+        assert!(!Path::new(unit).exists());
+        let log =
+            std::fs::read_to_string(ctx.log_file_path().expect("dry-run context has a log file"))
+                .unwrap_or_default();
+        assert!(
+            log.contains(&format!("[dry-run] would write {} (mode 0755)", script)),
+            "{log}"
+        );
+        assert!(
+            log.contains(&format!("[dry-run] would write {} (mode 0644)", unit)),
+            "{log}"
+        );
+        assert!(
+            log.contains("[dry-run] would enable temper-docker-firewall.service (DOCKER-USER guard applied once Docker is running)"),
+            "{log}"
+        );
+    }
+
+    #[test]
+    fn docker_guard_disabled_setting_is_a_noop() {
+        let settings = Settings {
+            firewall_docker_protect: "0".into(),
+            ..Default::default()
+        };
+        let mut ctx = Ctx::new(settings, false, true, false);
+        firewall_configure_docker_protection(&mut ctx).expect("disabled guard should be a no-op");
+        let log =
+            std::fs::read_to_string(ctx.log_file_path().expect("dry-run context has a log file"))
+                .unwrap_or_default();
+        assert!(!log.contains("temper-docker-firewall"), "{log}");
+        assert!(
+            !log.contains("[dry-run] would write /usr/local/sbin/temper-docker-firewall.sh"),
+            "{log}"
+        );
+    }
 }

@@ -957,6 +957,8 @@ pub enum ConfirmAction {
     CertbotDelete { name: String },
     WgPeerRemove { iface: String, pubkey: String },
     WgIfaceToggle { iface: String, up: bool },
+    WgIfaceDelete { iface: String },
+    WgIfaceBoot { iface: String, enable: bool },
     ImageRemove { runtime: String, id: String },
     ImagePrune { runtime: String },
     Noop,
@@ -1110,6 +1112,8 @@ pub enum Overlay {
     Commands(CommandModal),
     Picker(PickerModal),
     ServiceWizard(ServiceWizardModal),
+    WgInterfaceWizard(WgInterfaceWizardModal),
+    WgPeerWizard(WgPeerWizardModal),
 }
 
 #[derive(Debug, Clone, Default)]
@@ -1489,6 +1493,8 @@ pub struct VpnState {
     pub last_selected: Option<usize>,
     pub action_rx: Option<Receiver<Result<String, String>>>,
     pub gen_rx: Option<Receiver<Result<(String, String), String>>>,
+    pub psk_rx: Option<Receiver<Result<String, String>>>,
+    pub generated_client_privkey: Option<String>,
     pub message: Option<String>,
 }
 
@@ -1580,6 +1586,254 @@ impl ServiceWizardModal {
             restart: self.restart.clone(),
             env_file: self.env_file.clone(),
             enable_now: self.enable_now,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct WgInterfaceWizardModal {
+    pub editing: Option<TextInput>,
+    pub editing_existing: bool,
+    pub name: String,
+    pub address: String,
+    pub listen_port: String,
+    pub private_key: String,
+    pub public_key: String,
+    pub dns: String,
+    pub mtu: String,
+    pub table: String,
+    pub pre_up: String,
+    pub post_up: String,
+    pub pre_down: String,
+    pub post_down: String,
+    pub save_config: bool,
+    pub enable_start: bool,
+    pub peers: Vec<crate::vpn::WgPeerConfig>,
+    pub comments: Vec<String>,
+    pub selected: usize,
+    pub error: Option<String>,
+}
+
+impl Default for WgInterfaceWizardModal {
+    fn default() -> Self {
+        Self {
+            editing: None,
+            editing_existing: false,
+            name: "wg0".into(),
+            address: "10.8.0.1/24".into(),
+            listen_port: "51820".into(),
+            private_key: String::new(),
+            public_key: String::new(),
+            dns: String::new(),
+            mtu: String::new(),
+            table: String::new(),
+            pre_up: String::new(),
+            post_up: String::new(),
+            pre_down: String::new(),
+            post_down: String::new(),
+            save_config: false,
+            enable_start: true,
+            peers: Vec::new(),
+            comments: Vec::new(),
+            selected: 0,
+            error: None,
+        }
+    }
+}
+
+impl WgInterfaceWizardModal {
+    pub fn field_count() -> usize {
+        13
+    }
+    pub fn field_label(idx: usize) -> &'static str {
+        match idx {
+            0 => "Name",
+            1 => "Address",
+            2 => "ListenPort",
+            3 => "PrivateKey",
+            4 => "DNS",
+            5 => "MTU",
+            6 => "Table",
+            7 => "PreUp",
+            8 => "PostUp",
+            9 => "PreDown",
+            10 => "PostDown",
+            11 => "SaveConfig",
+            _ => "Enable & start now",
+        }
+    }
+    pub fn value(&self, idx: usize) -> String {
+        match idx {
+            0 => self.name.clone(),
+            1 => self.address.clone(),
+            2 => self.listen_port.clone(),
+            3 => self.private_key.clone(),
+            4 => self.dns.clone(),
+            5 => self.mtu.clone(),
+            6 => self.table.clone(),
+            7 => self.pre_up.clone(),
+            8 => self.post_up.clone(),
+            9 => self.pre_down.clone(),
+            10 => self.post_down.clone(),
+            11 => if self.save_config { "yes" } else { "no" }.to_string(),
+            _ => if self.enable_start { "yes" } else { "no" }.to_string(),
+        }
+    }
+    pub fn from_config(name: &str, cfg: &crate::vpn::WgInterfaceConfig) -> Self {
+        Self {
+            editing_existing: true,
+            name: name.to_string(),
+            address: cfg.address.clone(),
+            listen_port: cfg.listen_port.clone(),
+            private_key: cfg.private_key.clone(),
+            public_key: cfg.public_key.clone(),
+            dns: cfg.dns.clone(),
+            mtu: cfg.mtu.clone(),
+            table: cfg.table.clone(),
+            pre_up: cfg.pre_up.clone(),
+            post_up: cfg.post_up.clone(),
+            pre_down: cfg.pre_down.clone(),
+            post_down: cfg.post_down.clone(),
+            save_config: cfg.save_config,
+            enable_start: false,
+            peers: cfg.peers.clone(),
+            comments: cfg.comments.clone(),
+            ..Self::default()
+        }
+    }
+    pub fn commit_edit(&mut self) {
+        let Some(input) = self.editing.take() else {
+            return;
+        };
+        let value = input.value().to_string();
+        match self.selected {
+            0 if !self.editing_existing => self.name = value,
+            1 => self.address = value,
+            2 => self.listen_port = value,
+            3 => self.private_key = value,
+            4 => self.dns = value,
+            5 => self.mtu = value,
+            6 => self.table = value,
+            7 => self.pre_up = value,
+            8 => self.post_up = value,
+            9 => self.pre_down = value,
+            10 => self.post_down = value,
+            _ => {}
+        }
+        self.error = None;
+    }
+    pub fn to_config(&self) -> crate::vpn::WgInterfaceConfig {
+        crate::vpn::WgInterfaceConfig {
+            name: self.name.trim().to_string(),
+            address: self.address.trim().to_string(),
+            listen_port: self.listen_port.trim().to_string(),
+            private_key: self.private_key.trim().to_string(),
+            public_key: self.public_key.clone(),
+            dns: self.dns.trim().to_string(),
+            mtu: self.mtu.trim().to_string(),
+            table: self.table.trim().to_string(),
+            pre_up: self.pre_up.trim().to_string(),
+            post_up: self.post_up.trim().to_string(),
+            pre_down: self.pre_down.trim().to_string(),
+            post_down: self.post_down.trim().to_string(),
+            save_config: self.save_config,
+            peers: self.peers.clone(),
+            comments: self.comments.clone(),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct WgPeerWizardModal {
+    pub editing: Option<TextInput>,
+    pub interfaces: Vec<String>,
+    pub iface_idx: usize,
+    pub name: String,
+    pub public_key: String,
+    pub preshared_key: String,
+    pub allowed_ips: String,
+    pub endpoint: String,
+    pub persistent_keepalive: String,
+    pub original_pubkey: Option<String>,
+    pub selected: usize,
+    pub error: Option<String>,
+}
+
+impl Default for WgPeerWizardModal {
+    fn default() -> Self {
+        Self {
+            editing: None,
+            interfaces: vec!["wg0".into()],
+            iface_idx: 0,
+            name: String::new(),
+            public_key: String::new(),
+            preshared_key: String::new(),
+            allowed_ips: String::new(),
+            endpoint: String::new(),
+            persistent_keepalive: "25".into(),
+            original_pubkey: None,
+            selected: 0,
+            error: None,
+        }
+    }
+}
+
+impl WgPeerWizardModal {
+    pub fn field_count() -> usize {
+        7
+    }
+    pub fn field_label(idx: usize) -> &'static str {
+        match idx {
+            0 => "Interface",
+            1 => "Name",
+            2 => "PublicKey",
+            3 => "PresharedKey",
+            4 => "AllowedIPs",
+            5 => "Endpoint",
+            _ => "PersistentKeepalive",
+        }
+    }
+    pub fn interface(&self) -> String {
+        self.interfaces
+            .get(self.iface_idx)
+            .cloned()
+            .unwrap_or_else(|| "wg0".into())
+    }
+    pub fn value(&self, idx: usize) -> String {
+        match idx {
+            0 => self.interface(),
+            1 => self.name.clone(),
+            2 => self.public_key.clone(),
+            3 => self.preshared_key.clone(),
+            4 => self.allowed_ips.clone(),
+            5 => self.endpoint.clone(),
+            _ => self.persistent_keepalive.clone(),
+        }
+    }
+    pub fn commit_edit(&mut self) {
+        let Some(input) = self.editing.take() else {
+            return;
+        };
+        let value = input.value().to_string();
+        match self.selected {
+            1 => self.name = value,
+            2 => self.public_key = value,
+            3 => self.preshared_key = value,
+            4 => self.allowed_ips = value,
+            5 => self.endpoint = value,
+            6 => self.persistent_keepalive = value,
+            _ => {}
+        }
+        self.error = None;
+    }
+    pub fn to_peer(&self) -> crate::vpn::WgPeerConfig {
+        crate::vpn::WgPeerConfig {
+            name: self.name.trim().to_string(),
+            public_key: self.public_key.trim().to_string(),
+            preshared_key: self.preshared_key.trim().to_string(),
+            allowed_ips: self.allowed_ips.trim().to_string(),
+            endpoint: self.endpoint.trim().to_string(),
+            persistent_keepalive: self.persistent_keepalive.trim().to_string(),
         }
     }
 }
@@ -2591,9 +2845,7 @@ impl App {
                     );
                 }
                 KeyCode::Char('r') => {
-                    self.storage.rx = None;
-                    self.storage.loaded = false;
-                    self.refresh_storage();
+                    self.refresh_single(self.storage.rx.is_some(), Self::refresh_storage);
                 }
                 _ => {}
             },
@@ -2707,9 +2959,7 @@ impl App {
                         }));
                     }
                     KeyCode::Char('r') => {
-                        self.storage.rx = None;
-                        self.storage.loaded = false;
-                        self.refresh_storage();
+                        self.refresh_single(self.storage.rx.is_some(), Self::refresh_storage);
                     }
                     _ => {}
                 }
@@ -2827,9 +3077,7 @@ impl App {
                         }
                     }
                     KeyCode::Char('r') => {
-                        self.storage.rx = None;
-                        self.storage.loaded = false;
-                        self.refresh_storage();
+                        self.refresh_single(self.storage.rx.is_some(), Self::refresh_storage);
                     }
                     _ => {}
                 }
@@ -4452,9 +4700,7 @@ impl App {
                 }));
             }
             KeyCode::Char('r') => {
-                self.containers.images_rx = None;
-                self.containers.images_loaded = false;
-                self.refresh_images();
+                self.refresh_single(self.containers.images_rx.is_some(), Self::refresh_images);
             }
             _ => {}
         }
@@ -4822,8 +5068,7 @@ impl App {
                     self.open_fail2ban_unban();
                 }
                 KeyCode::Char('r') => {
-                    self.fail2ban.rx = None;
-                    self.refresh_fail2ban();
+                    self.refresh_single(self.fail2ban.rx.is_some(), Self::refresh_fail2ban);
                 }
                 _ => {}
             },
@@ -4853,8 +5098,7 @@ impl App {
                     self.fail2ban.focus = Fail2banFocus::Jails
                 }
                 KeyCode::Char('r') => {
-                    self.fail2ban.rx = None;
-                    self.refresh_fail2ban();
+                    self.refresh_single(self.fail2ban.rx.is_some(), Self::refresh_fail2ban);
                 }
                 _ => {}
             },
@@ -5008,10 +5252,9 @@ impl App {
             }
             KeyCode::Char('t') => self.refresh_ssh_test(),
             KeyCode::Char('r') => {
-                self.ssh_view.rx = None;
                 self.ssh_view.test_rx = None;
                 self.ssh_view.message = Some("Refreshing SSH configuration".into());
-                self.refresh_ssh_config();
+                self.refresh_single(self.ssh_view.rx.is_some(), Self::refresh_ssh_config);
             }
             _ => {}
         }
@@ -5482,8 +5725,7 @@ impl App {
     fn refresh_after_guided(&mut self) {
         match self.section {
             Section::Fail2ban => {
-                self.fail2ban.rx = None;
-                self.refresh_fail2ban();
+                self.refresh_single(self.fail2ban.rx.is_some(), Self::refresh_fail2ban);
             }
             Section::Firewall => {
                 self.refresh_single(self.network.rx.is_some(), Self::refresh_network);
@@ -5501,18 +5743,19 @@ impl App {
                 self.refresh_single(self.storage.rx.is_some(), Self::refresh_storage);
             }
             Section::Packages => {
-                self.packages.updates_rx = None;
-                self.packages.updates_loaded = false;
-                self.refresh_packages_updates();
-                self.packages.repos_rx = None;
-                self.packages.repos_loaded = false;
-                self.refresh_packages_repos();
+                self.refresh_single(
+                    self.packages.updates_rx.is_some(),
+                    Self::refresh_packages_updates,
+                );
+                self.refresh_single(
+                    self.packages.repos_rx.is_some(),
+                    Self::refresh_packages_repos,
+                );
             }
             Section::Containers => {
                 self.refresh_single(self.containers.rx.is_some(), Self::refresh_containers);
                 self.refresh_single(self.containers.runtime_rx.is_some(), Self::refresh_runtime);
                 self.refresh_single(self.containers.images_rx.is_some(), Self::refresh_images);
-                self.refresh_runtime();
             }
             _ => {}
         }
@@ -5744,7 +5987,7 @@ impl App {
             self.set_active_sub((self.packages_sub + 1) % 3);
             return;
         }
-        if key.code == KeyCode::Char('k') {
+        if key.code == KeyCode::Char('k') && self.packages_sub != 2 {
             self.overlay = Some(Overlay::Packages(PackagesModal {
                 install_on_confirm: true,
                 ..PackagesModal::open(&self.settings.packages)
@@ -6118,9 +6361,10 @@ impl App {
                         self.packages.repo_last_selected = None;
                     }
                     KeyCode::Char('r') => {
-                        self.packages.repos_rx = None;
-                        self.packages.repos_loaded = false;
-                        self.refresh_packages_repos();
+                        self.refresh_single(
+                            self.packages.repos_rx.is_some(),
+                            Self::refresh_packages_repos,
+                        );
                     }
                     _ => {}
                 }
@@ -6236,9 +6480,10 @@ impl App {
                         }));
                     }
                     KeyCode::Char('r') => {
-                        self.kernel.sysctl_rx = None;
-                        self.kernel.sysctl_loaded = false;
-                        self.refresh_kernel_sysctl();
+                        self.refresh_single(
+                            self.kernel.sysctl_rx.is_some(),
+                            Self::refresh_kernel_sysctl,
+                        );
                     }
                     _ => {}
                 }
@@ -6681,6 +6926,79 @@ impl App {
             .unwrap_or_default()
     }
 
+    /// Config peers and live-only peers, unified so every view and key handler
+    /// addresses the same row list.
+    pub fn vpn_peer_rows(
+        &self,
+    ) -> Vec<(String, crate::vpn::WgPeerConfig, Option<crate::vpn::WgPeer>)> {
+        let mut rows: Vec<(String, crate::vpn::WgPeerConfig, Option<crate::vpn::WgPeer>)> =
+            Vec::new();
+        let Some(snap) = self.vpn.snapshot.as_ref() else {
+            return rows;
+        };
+        for cfg in &snap.configs {
+            for peer in &cfg.peers {
+                let live = snap
+                    .wg
+                    .iter()
+                    .flat_map(|iface| iface.peers.iter())
+                    .find(|p| p.public_key == peer.public_key)
+                    .cloned();
+                rows.push((cfg.name.clone(), peer.clone(), live));
+            }
+        }
+        for iface in &snap.wg {
+            for peer in &iface.peers {
+                if rows
+                    .iter()
+                    .any(|(_, cfg, _)| cfg.public_key == peer.public_key)
+                {
+                    continue;
+                }
+                rows.push((
+                    iface.name.clone(),
+                    crate::vpn::WgPeerConfig {
+                        public_key: peer.public_key.clone(),
+                        allowed_ips: peer.allowed_ips.clone(),
+                        endpoint: peer.endpoint.clone(),
+                        persistent_keepalive: peer.persistent_keepalive.clone(),
+                        ..Default::default()
+                    },
+                    Some(peer.clone()),
+                ));
+            }
+        }
+        rows
+    }
+
+    fn vpn_interface_config(&self, iface: &str) -> Option<crate::vpn::WgInterfaceConfig> {
+        self.vpn
+            .snapshot
+            .as_ref()
+            .and_then(|s| s.configs.iter().find(|c| c.name == iface).cloned())
+    }
+
+    fn vpn_interfaces_list(&self) -> Vec<String> {
+        let mut names: Vec<String> = Vec::new();
+        if let Some(snap) = self.vpn.snapshot.as_ref() {
+            for cfg in &snap.configs {
+                if !names.contains(&cfg.name) {
+                    names.push(cfg.name.clone());
+                }
+            }
+            for iface in &snap.wg {
+                if !names.contains(&iface.name) {
+                    names.push(iface.name.clone());
+                }
+            }
+        }
+        names.sort();
+        if names.is_empty() {
+            names.push("wg0".into());
+        }
+        names
+    }
+
     fn spawn_wg_peer_op(
         &mut self,
         add: bool,
@@ -6721,6 +7039,76 @@ impl App {
         });
     }
 
+    fn spawn_wg_save_iface(
+        &mut self,
+        cfg: crate::vpn::WgInterfaceConfig,
+        start_now: bool,
+        enable_boot: bool,
+    ) {
+        if self.vpn.action_rx.is_some() {
+            self.set_status("Another VPN action is still running", StatusKind::Warn);
+            return;
+        }
+        let mut ctx = self.make_action_ctx();
+        let (tx, rx) = channel::<Result<String, String>>();
+        self.vpn.action_rx = Some(rx);
+        std::thread::spawn(move || {
+            let res = crate::vpn::wg_save_interface_config(&mut ctx, &cfg, start_now, enable_boot)
+                .map_err(|e| e.to_string());
+            let _ = tx.send(res);
+        });
+    }
+
+    fn spawn_wg_delete_iface(&mut self, iface: String) {
+        if self.vpn.action_rx.is_some() {
+            self.vpn.message = Some("Another VPN action is still running".into());
+            return;
+        }
+        let mut ctx = self.make_action_ctx();
+        let (tx, rx) = channel::<Result<String, String>>();
+        self.vpn.action_rx = Some(rx);
+        std::thread::spawn(move || {
+            let res = crate::vpn::wg_delete_interface(&mut ctx, &iface).map_err(|e| e.to_string());
+            let _ = tx.send(res);
+        });
+    }
+
+    fn spawn_wg_toggle_boot(&mut self, iface: String, enable: bool) {
+        if self.vpn.action_rx.is_some() {
+            self.vpn.message = Some("Another VPN action is still running".into());
+            return;
+        }
+        let mut ctx = self.make_action_ctx();
+        let (tx, rx) = channel::<Result<String, String>>();
+        self.vpn.action_rx = Some(rx);
+        std::thread::spawn(move || {
+            let res =
+                crate::vpn::wg_toggle_boot(&mut ctx, &iface, enable).map_err(|e| e.to_string());
+            let _ = tx.send(res);
+        });
+    }
+
+    fn spawn_wg_upsert_peer(
+        &mut self,
+        iface: String,
+        original_pubkey: Option<String>,
+        peer: crate::vpn::WgPeerConfig,
+    ) {
+        if self.vpn.action_rx.is_some() {
+            self.set_status("Another VPN action is still running", StatusKind::Warn);
+            return;
+        }
+        let mut ctx = self.make_action_ctx();
+        let (tx, rx) = channel::<Result<String, String>>();
+        self.vpn.action_rx = Some(rx);
+        std::thread::spawn(move || {
+            let res =
+                crate::vpn::wg_upsert_peer(&mut ctx, &iface, original_pubkey.as_deref(), &peer)
+                    .map_err(|e| e.to_string());
+            let _ = tx.send(res);
+        });
+    }
+
     fn spawn_wg_genkey(&mut self) {
         if self.vpn.gen_rx.is_some() {
             self.vpn.message = Some("Key generation is already running".into());
@@ -6734,9 +7122,158 @@ impl App {
         });
     }
 
+    fn spawn_wg_genpsk(&mut self) {
+        if self.vpn.psk_rx.is_some() {
+            self.vpn.message = Some("Preshared key generation is already running".into());
+            return;
+        }
+        let (tx, rx) = channel::<Result<String, String>>();
+        self.vpn.psk_rx = Some(rx);
+        std::thread::spawn(move || {
+            let res = crate::vpn::wg_gen_psk().map_err(|e| e.to_string());
+            let _ = tx.send(res);
+        });
+    }
+
+    fn open_wg_interface_wizard(&mut self, modal: WgInterfaceWizardModal) {
+        self.vpn.message = None;
+        self.overlay = Some(Overlay::WgInterfaceWizard(modal));
+    }
+
+    fn open_wg_peer_wizard(&mut self, editing: Option<(String, crate::vpn::WgPeerConfig)>) {
+        let interfaces = self.vpn_interfaces_list();
+        let mut modal = WgPeerWizardModal {
+            interfaces,
+            ..Default::default()
+        };
+        if let Some((iface, peer)) = editing {
+            if let Some(pos) = modal.interfaces.iter().position(|i| *i == iface) {
+                modal.iface_idx = pos;
+            }
+            modal.name = peer.name;
+            modal.public_key = peer.public_key.clone();
+            modal.preshared_key = peer.preshared_key;
+            modal.allowed_ips = peer.allowed_ips;
+            modal.endpoint = peer.endpoint;
+            modal.persistent_keepalive = peer.persistent_keepalive;
+            modal.original_pubkey = Some(peer.public_key);
+        } else if let Some((iface, _, _)) =
+            self.vpn_peer_rows().get(self.vpn.selected_peer).cloned()
+        {
+            if let Some(pos) = modal.interfaces.iter().position(|i| *i == iface) {
+                modal.iface_idx = pos;
+            }
+        }
+        self.vpn.generated_client_privkey = None;
+        self.vpn.message = None;
+        self.overlay = Some(Overlay::WgPeerWizard(modal));
+    }
+
+    fn open_wg_redacted_view(&mut self, iface: &str) {
+        let Some(cfg) = self.vpn_interface_config(iface) else {
+            self.set_status(
+                format!("No saved WireGuard configuration for {}", iface),
+                StatusKind::Warn,
+            );
+            return;
+        };
+        let text = crate::vpn::render_wg_config_redacted(&cfg);
+        self.overlay = Some(Overlay::Confirm(ConfirmModal {
+            title: format!("WireGuard {} (redacted)", cfg.name),
+            lines: text.lines().map(str::to_string).collect(),
+            action: ConfirmAction::Noop,
+            scroll: 0,
+        }));
+    }
+
+    fn open_wg_client_config(&mut self, row_idx: usize) {
+        let Some((iface_name, peer, _live)) = self.vpn_peer_rows().get(row_idx).cloned() else {
+            self.set_status("No WireGuard peer selected", StatusKind::Warn);
+            return;
+        };
+        let mut iface = self.vpn_interface_config(&iface_name).unwrap_or_default();
+        if iface.name.is_empty() {
+            iface.name = iface_name.clone();
+        }
+        if iface.public_key.is_empty() || iface.listen_port.is_empty() {
+            if let Some(snap) = self.vpn.snapshot.as_ref() {
+                if let Some(live) = snap.wg.iter().find(|w| w.name == iface_name) {
+                    if iface.public_key.is_empty() {
+                        iface.public_key = live.public_key.clone();
+                    }
+                    if iface.listen_port.is_empty() {
+                        iface.listen_port = live.listen_port.to_string();
+                    }
+                }
+            }
+        }
+        let server_ip = self
+            .system_state
+            .dashboard
+            .as_ref()
+            .map(|d| d.primary_ip.trim().to_string())
+            .filter(|ip| !ip.is_empty() && ip != "none")
+            .unwrap_or_else(|| "<SERVER_IP>".to_string());
+        let port = if iface.listen_port.trim().is_empty() {
+            "51820"
+        } else {
+            iface.listen_port.trim()
+        };
+        let endpoint = if server_ip.contains(':') && !server_ip.starts_with('[') {
+            format!("[{}]:{}", server_ip, port)
+        } else {
+            format!("{}:{}", server_ip, port)
+        };
+        let privkey = self
+            .vpn
+            .generated_client_privkey
+            .clone()
+            .unwrap_or_default();
+        let rendered = crate::vpn::wg_render_client_config(&iface, &peer, &privkey, &endpoint);
+        let label = if peer.name.is_empty() {
+            iface_name.clone()
+        } else {
+            format!("{} / {}", iface_name, peer.name)
+        };
+        self.overlay = Some(Overlay::Confirm(ConfirmModal {
+            title: format!("WireGuard client config — {}", label),
+            lines: rendered.lines().map(str::to_string).collect(),
+            action: ConfirmAction::Noop,
+            scroll: 0,
+        }));
+    }
+
+    fn wg_install_overlay(&mut self) {
+        self.overlay = Some(Overlay::Confirm(ConfirmModal {
+            title: "Install WireGuard".into(),
+            lines: vec![
+                "Install wireguard-tools (`wg`)?".to_string(),
+                "Honors --dry-run and is recorded in the audit trail.".to_string(),
+            ],
+            action: ConfirmAction::WireguardInstall,
+            scroll: 0,
+        }));
+    }
+
     fn key_vpn(&mut self, key: KeyEvent) {
+        let wg_missing = self
+            .vpn
+            .snapshot
+            .as_ref()
+            .map(|s| !s.wg_installed)
+            .unwrap_or(false);
         if self.vpn_sub == 0 {
-            let len = self.vpn_interface_rows().len();
+            let rows = self.vpn_interface_rows();
+            let len = rows.len();
+            if len > 0 {
+                self.vpn.iface_selected = self.vpn.iface_selected.min(len - 1);
+            } else {
+                self.vpn.iface_selected = 0;
+            }
+            if key.code == KeyCode::Char('I') && wg_missing {
+                self.wg_install_overlay();
+                return;
+            }
             match key.code {
                 KeyCode::Up | KeyCode::Char('k') => {
                     self.vpn.iface_selected = self.vpn.iface_selected.saturating_sub(1)
@@ -6748,120 +7285,24 @@ impl App {
                 }
                 KeyCode::Home => self.vpn.iface_selected = 0,
                 KeyCode::End => self.vpn.iface_selected = len.saturating_sub(1),
-                KeyCode::Char('v') => {
-                    if let Some(cfg) = self
-                        .vpn
-                        .snapshot
-                        .as_ref()
-                        .and_then(|s| s.configs.get(self.vpn.iface_selected))
-                    {
-                        let text = crate::vpn::render_wg_config(cfg);
-                        self.overlay = Some(Overlay::Confirm(ConfirmModal {
-                            title: format!("WireGuard {}", cfg.name),
-                            lines: text.lines().map(str::to_string).collect(),
-                            action: ConfirmAction::Noop,
-                            scroll: 0,
-                        }));
+                KeyCode::Char('n') if !wg_missing => {
+                    self.open_wg_interface_wizard(WgInterfaceWizardModal::default());
+                }
+                KeyCode::Char('e') if !wg_missing => {
+                    if let Some((iface, ..)) = rows.get(self.vpn.iface_selected) {
+                        let iface = iface.clone();
+                        let modal = match self.vpn_interface_config(&iface) {
+                            Some(cfg) => WgInterfaceWizardModal::from_config(&iface, &cfg),
+                            None => WgInterfaceWizardModal {
+                                name: iface,
+                                ..Default::default()
+                            },
+                        };
+                        self.open_wg_interface_wizard(modal);
                     }
                 }
-                KeyCode::Char('r') => {
-                    self.refresh_single(self.vpn.rx.is_some(), Self::refresh_vpn);
-                }
-                _ => {}
-            }
-            return;
-        }
-        if key.code == KeyCode::Char('I') {
-            self.overlay = Some(Overlay::Confirm(ConfirmModal {
-                title: "Install WireGuard".into(),
-                lines: vec![
-                    "Install wireguard-tools (`wg`)?".to_string(),
-                    "Honors --dry-run and is recorded in the audit trail.".to_string(),
-                ],
-                action: ConfirmAction::WireguardInstall,
-                scroll: 0,
-            }));
-            return;
-        }
-        let peers = self.vpn_peers();
-        let len = peers.len();
-        if len > 0 {
-            self.vpn.selected_peer = self.vpn.selected_peer.min(len - 1);
-        } else {
-            self.vpn.selected_peer = 0;
-        }
-        match key.code {
-            KeyCode::Up | KeyCode::Char('k') => {
-                self.vpn.selected_peer = self.vpn.selected_peer.saturating_sub(1);
-                self.vpn.last_selected = None;
-            }
-            KeyCode::Down | KeyCode::Char('j') => {
-                if len > 0 {
-                    self.vpn.selected_peer = (self.vpn.selected_peer + 1).min(len - 1);
-                    self.vpn.last_selected = None;
-                }
-            }
-            KeyCode::PageUp => {
-                self.vpn.selected_peer = self.vpn.selected_peer.saturating_sub(10);
-                self.vpn.last_selected = None;
-            }
-            KeyCode::PageDown => {
-                if len > 0 {
-                    self.vpn.selected_peer = (self.vpn.selected_peer + 10).min(len - 1);
-                    self.vpn.last_selected = None;
-                }
-            }
-            KeyCode::Home => {
-                self.vpn.selected_peer = 0;
-                self.vpn.last_selected = None;
-            }
-            KeyCode::End => {
-                self.vpn.selected_peer = len.saturating_sub(1);
-                self.vpn.last_selected = None;
-            }
-            KeyCode::Char('a') => {
-                self.overlay = Some(Overlay::Input(InputModal {
-                    title: "Add WireGuard peer".into(),
-                    prompt: "<iface> | <pubkey> | <allowed_ips> [| <endpoint>]".into(),
-                    input: TextInput::new(""),
-                    masked: false,
-                    multiline: false,
-                    key: "wg-add-peer".into(),
-                    env: None,
-                    default: None,
-                    hint: None,
-                }));
-            }
-            KeyCode::Char('x') => {
-                if let Some((iface, peer)) = peers.get(self.vpn.selected_peer).cloned() {
-                    self.overlay = Some(Overlay::Confirm(ConfirmModal {
-                        title: format!("Remove peer from {}", iface),
-                        lines: vec![
-                            format!("Peer: {}", peer.public_key),
-                            format!("Allowed IPs: {}", peer.allowed_ips),
-                            "Remove this WireGuard peer?".to_string(),
-                        ],
-                        action: ConfirmAction::WgPeerRemove {
-                            iface,
-                            pubkey: peer.public_key,
-                        },
-                        scroll: 0,
-                    }));
-                }
-            }
-            KeyCode::Char('g') => self.spawn_wg_genkey(),
-            KeyCode::Char('s') => {
-                let iface = peers
-                    .get(self.vpn.selected_peer)
-                    .map(|(iface, _)| iface.clone())
-                    .or_else(|| {
-                        self.vpn
-                            .snapshot
-                            .as_ref()
-                            .and_then(|s| s.wg.first().map(|w| w.name.clone()))
-                    });
-                match iface {
-                    Some(iface) => {
+                KeyCode::Char('s') if !wg_missing => {
+                    if let Some((iface, ..)) = rows.get(self.vpn.iface_selected).cloned() {
                         let unit = format!("wg-quick@{}.service", iface);
                         let active = self
                             .vpn
@@ -6906,21 +7347,133 @@ impl App {
                             scroll: 0,
                         }));
                     }
-                    None => {
-                        self.overlay = Some(Overlay::Input(InputModal {
-                            title: "WireGuard interface".into(),
-                            prompt: "<iface> up|down".into(),
-                            input: TextInput::new("wg0 up"),
-                            masked: false,
-                            multiline: false,
-                            key: "wg-iface-toggle".into(),
-                            env: None,
-                            default: None,
-                            hint: None,
+                }
+                KeyCode::Char('E') if !wg_missing => {
+                    if let Some((iface, ..)) = rows.get(self.vpn.iface_selected).cloned() {
+                        let boot = self
+                            .vpn
+                            .snapshot
+                            .as_ref()
+                            .and_then(|s| s.boot_enabled.get(&iface).copied())
+                            .unwrap_or(false);
+                        let enable = !boot;
+                        self.overlay = Some(Overlay::Confirm(ConfirmModal {
+                            title: format!(
+                                "{} wg-quick@{} at boot",
+                                if enable { "Enable" } else { "Disable" },
+                                iface
+                            ),
+                            lines: vec![format!(
+                                "Run: systemctl {} wg-quick@{}",
+                                if enable { "enable" } else { "disable" },
+                                iface
+                            )],
+                            action: ConfirmAction::WgIfaceBoot { iface, enable },
+                            scroll: 0,
                         }));
                     }
                 }
+                KeyCode::Char('v') if !wg_missing => {
+                    if let Some((iface, ..)) = rows.get(self.vpn.iface_selected).cloned() {
+                        self.open_wg_redacted_view(&iface);
+                    }
+                }
+                KeyCode::Char('x') if !wg_missing => {
+                    if let Some((iface, ..)) = rows.get(self.vpn.iface_selected).cloned() {
+                        self.overlay = Some(Overlay::Confirm(ConfirmModal {
+                            title: format!("Delete WireGuard interface {}", iface),
+                            lines: vec![
+                                format!("Delete /etc/wireguard/{}.conf and bring it down?", iface),
+                                "Disabled at boot; the SSH-carrying interface is refused."
+                                    .to_string(),
+                            ],
+                            action: ConfirmAction::WgIfaceDelete { iface },
+                            scroll: 0,
+                        }));
+                    }
+                }
+                KeyCode::Char('r') => {
+                    self.refresh_single(self.vpn.rx.is_some(), Self::refresh_vpn);
+                }
+                _ => {}
             }
+            return;
+        }
+        if self.vpn_sub == 2 {
+            if key.code == KeyCode::Char('r') {
+                self.refresh_single(self.vpn.rx.is_some(), Self::refresh_vpn);
+            }
+            return;
+        }
+        if key.code == KeyCode::Char('I') && wg_missing {
+            self.wg_install_overlay();
+            return;
+        }
+        let rows = self.vpn_peer_rows();
+        let len = rows.len();
+        if len > 0 {
+            self.vpn.selected_peer = self.vpn.selected_peer.min(len - 1);
+        } else {
+            self.vpn.selected_peer = 0;
+        }
+        match key.code {
+            KeyCode::Up | KeyCode::Char('k') => {
+                self.vpn.selected_peer = self.vpn.selected_peer.saturating_sub(1);
+                self.vpn.last_selected = None;
+            }
+            KeyCode::Down | KeyCode::Char('j') => {
+                if len > 0 {
+                    self.vpn.selected_peer = (self.vpn.selected_peer + 1).min(len - 1);
+                    self.vpn.last_selected = None;
+                }
+            }
+            KeyCode::PageUp => {
+                self.vpn.selected_peer = self.vpn.selected_peer.saturating_sub(10);
+                self.vpn.last_selected = None;
+            }
+            KeyCode::PageDown => {
+                if len > 0 {
+                    self.vpn.selected_peer = (self.vpn.selected_peer + 10).min(len - 1);
+                    self.vpn.last_selected = None;
+                }
+            }
+            KeyCode::Home => {
+                self.vpn.selected_peer = 0;
+                self.vpn.last_selected = None;
+            }
+            KeyCode::End => {
+                self.vpn.selected_peer = len.saturating_sub(1);
+                self.vpn.last_selected = None;
+            }
+            KeyCode::Char('a') if !wg_missing => {
+                self.open_wg_peer_wizard(None);
+            }
+            KeyCode::Char('e') if !wg_missing => {
+                if let Some((iface, cfg, _)) = rows.get(self.vpn.selected_peer).cloned() {
+                    self.open_wg_peer_wizard(Some((iface, cfg)));
+                }
+            }
+            KeyCode::Char('c') if !wg_missing => {
+                self.open_wg_client_config(self.vpn.selected_peer);
+            }
+            KeyCode::Char('x') if !wg_missing => {
+                if let Some((iface, peer, _)) = rows.get(self.vpn.selected_peer).cloned() {
+                    self.overlay = Some(Overlay::Confirm(ConfirmModal {
+                        title: format!("Remove peer from {}", iface),
+                        lines: vec![
+                            format!("Peer: {}", peer.public_key),
+                            format!("Allowed IPs: {}", peer.allowed_ips),
+                            "Remove this WireGuard peer?".to_string(),
+                        ],
+                        action: ConfirmAction::WgPeerRemove {
+                            iface,
+                            pubkey: peer.public_key,
+                        },
+                        scroll: 0,
+                    }));
+                }
+            }
+            KeyCode::Char('g') if !wg_missing => self.spawn_wg_genkey(),
             KeyCode::Char('r') => {
                 self.refresh_single(self.vpn.rx.is_some(), Self::refresh_vpn);
             }
@@ -8462,21 +9015,77 @@ impl App {
         if let Some(res) = key_done {
             match res {
                 Ok((public, private)) => {
-                    // One-shot display only; nothing is written to disk or logs.
-                    self.overlay = Some(Overlay::Confirm(ConfirmModal {
-                        title: "Generated WireGuard keypair".into(),
-                        lines: vec![
-                            format!("Public key:  {}", public),
-                            format!("Private key: {}", private),
-                            "Shown once. Copy the private key now; it is never logged.".to_string(),
-                        ],
-                        action: ConfirmAction::Noop,
-                        scroll: 0,
-                    }));
+                    let mut handled = false;
+                    match self.overlay.as_mut() {
+                        Some(Overlay::WgInterfaceWizard(modal)) => {
+                            modal.private_key = private.clone();
+                            modal.public_key = public.clone();
+                            modal.error = None;
+                            handled = true;
+                        }
+                        Some(Overlay::WgPeerWizard(modal)) => {
+                            modal.public_key = public.clone();
+                            modal.error = None;
+                            self.vpn.generated_client_privkey = Some(private.clone());
+                            handled = true;
+                        }
+                        _ => {}
+                    }
+                    if !handled {
+                        // One-shot display only; nothing is written to disk or logs.
+                        self.overlay = Some(Overlay::Confirm(ConfirmModal {
+                            title: "Generated WireGuard keypair".into(),
+                            lines: vec![
+                                format!("Public key:  {}", public),
+                                format!("Private key: {}", private),
+                                "Shown once. Copy the private key now; it is never logged."
+                                    .to_string(),
+                            ],
+                            action: ConfirmAction::Noop,
+                            scroll: 0,
+                        }));
+                    }
                 }
                 Err(e) => {
-                    self.vpn.message = Some(format!("Key generation failed: {}", e));
-                    self.set_status(format!("Key generation failed: {}", e), StatusKind::Error);
+                    let msg = format!("Key generation failed: {}", e);
+                    if let Some(Overlay::WgInterfaceWizard(modal)) = self.overlay.as_mut() {
+                        modal.error = Some(msg);
+                    } else if let Some(Overlay::WgPeerWizard(modal)) = self.overlay.as_mut() {
+                        modal.error = Some(msg);
+                    } else {
+                        self.vpn.message = Some(msg.clone());
+                        self.set_status(msg, StatusKind::Error);
+                    }
+                }
+            }
+        }
+        let mut psk_done: Option<Result<String, String>> = None;
+        if let Some(rx) = &self.vpn.psk_rx {
+            match rx.try_recv() {
+                Ok(res) => {
+                    psk_done = Some(res);
+                    self.vpn.psk_rx = None;
+                }
+                Err(TryRecvError::Disconnected) => self.vpn.psk_rx = None,
+                Err(TryRecvError::Empty) => {}
+            }
+        }
+        if let Some(res) = psk_done {
+            match res {
+                Ok(psk) => {
+                    if let Some(Overlay::WgPeerWizard(modal)) = self.overlay.as_mut() {
+                        modal.preshared_key = psk;
+                        modal.error = None;
+                    }
+                }
+                Err(e) => {
+                    let msg = format!("Preshared key generation failed: {}", e);
+                    if let Some(Overlay::WgPeerWizard(modal)) = self.overlay.as_mut() {
+                        modal.error = Some(msg);
+                    } else {
+                        self.vpn.message = Some(msg.clone());
+                        self.set_status(msg, StatusKind::Error);
+                    }
                 }
             }
         }
@@ -8866,7 +9475,7 @@ impl App {
                 match self.containers_sub {
                     1 => self.refresh_containers(),
                     2 => self.refresh_images(),
-                    3 => self.refresh_runtime(),
+                    3 if self.containers.runtime.is_none() => self.refresh_runtime(),
                     _ => {}
                 }
             }
@@ -9284,6 +9893,16 @@ impl App {
                     input.handle_paste(text);
                 }
             }
+            Some(Overlay::WgInterfaceWizard(modal)) => {
+                if let Some(input) = modal.editing.as_mut() {
+                    input.handle_paste(text);
+                }
+            }
+            Some(Overlay::WgPeerWizard(modal)) => {
+                if let Some(input) = modal.editing.as_mut() {
+                    input.handle_paste(text);
+                }
+            }
             Some(Overlay::Input(modal)) => modal.input.handle_paste(text),
             Some(Overlay::Commands(modal)) => modal.query.handle_paste(text),
             Some(Overlay::Packages(modal)) if modal.adding_custom => {
@@ -9534,6 +10153,10 @@ impl App {
                     _ => {}
                 }
             }
+            if self.section == Section::Vpn && key.code == KeyCode::Tab {
+                self.set_active_sub((self.vpn_sub + 1) % 3);
+                return;
+            }
             match key.code {
                 KeyCode::Left => {
                     // The Stacks sub-tab keeps its own two-pane navigation.
@@ -9579,6 +10202,7 @@ impl App {
                 Section::Kernel => self.key_kernel(key),
                 Section::Ssh => self.key_ssh(key),
                 Section::Fail2ban => self.key_fail2ban(key),
+                Section::Vpn => self.key_vpn(key),
                 _ => {}
             }
             return;
@@ -9809,10 +10433,35 @@ impl App {
                 let next = self.scroll_clamped(self.triage.scroll, delta, area);
                 self.triage.scroll = next;
             }
-            ScrollArea::Vpn => {
-                let next = self.scroll_clamped(self.vpn.scroll, delta, area);
-                self.vpn.scroll = next;
-            }
+            ScrollArea::Vpn => match self.vpn_sub {
+                0 => {
+                    let len = self.vpn_interface_rows().len();
+                    if len > 0 {
+                        let next = if delta >= 0 {
+                            (self.vpn.iface_selected + delta as usize).min(len - 1)
+                        } else {
+                            self.vpn.iface_selected.saturating_sub(delta.unsigned_abs())
+                        };
+                        self.vpn.iface_selected = next;
+                    }
+                }
+                1 => {
+                    let len = self.vpn_peer_rows().len();
+                    if len > 0 {
+                        let next = if delta >= 0 {
+                            (self.vpn.selected_peer + delta as usize).min(len - 1)
+                        } else {
+                            self.vpn.selected_peer.saturating_sub(delta.unsigned_abs())
+                        };
+                        self.vpn.selected_peer = next;
+                        self.vpn.last_selected = None;
+                    }
+                }
+                _ => {
+                    let next = self.scroll_clamped(self.vpn.scroll, delta, area);
+                    self.vpn.scroll = next;
+                }
+            },
             ScrollArea::UsersAccounts => {
                 let len = self.users.accounts.len();
                 if len > 0 {
@@ -10240,6 +10889,8 @@ impl App {
                     | HitAction::StackActionRow(_)
                     | HitAction::ContainerRow(_)
                     | HitAction::ImageRow(_)
+                    | HitAction::RuntimeSettingRow(_)
+                    | HitAction::Fail2banConfigRow(_)
                     | HitAction::Fail2banJailRow(_)
                     | HitAction::Fail2banIpRow(_)
                     | HitAction::TimerRow(_)
@@ -10255,7 +10906,12 @@ impl App {
                     | HitAction::IfaceRow(_)
                     | HitAction::RouteRow(_)
                     | HitAction::ArpRow(_)
+                    | HitAction::VpnIfaceRow(_)
                     | HitAction::VpnPeerRow(_)
+                    | HitAction::WgIfaceWizardRow(_)
+                    | HitAction::WgIfaceWizardSave
+                    | HitAction::WgPeerWizardRow(_)
+                    | HitAction::WgPeerWizardSave
                     | HitAction::SecAuditRow(_)
                     | HitAction::SslRow(_)
                     | HitAction::SubView(_)
@@ -10407,9 +11063,14 @@ impl App {
                     self.containers.image_last_selected = None;
                 }
             }
+            HitAction::RuntimeSettingRow(idx) => {
+                let len = RUNTIME_SETTINGS.len();
+                if len > 0 {
+                    self.containers.runtime_selected = idx.min(len - 1);
+                }
+            }
             HitAction::Fail2banConfigRow(idx) => {
                 self.fail2ban_sub = 1;
-                self.fail2ban.config = crate::fail2ban::read_config();
                 self.fail2ban.config_selected =
                     idx.min(crate::fail2ban::CONFIG_ROWS.len().saturating_sub(1));
                 self.fail2ban.focus = Fail2banFocus::Jails;
@@ -10541,16 +11202,90 @@ impl App {
                     self.network.arp_last_selected = None;
                 }
             }
+            HitAction::VpnIfaceRow(idx) => {
+                let len = self.vpn_interface_rows().len();
+                if idx < len {
+                    self.vpn.iface_selected = idx;
+                }
+            }
             HitAction::VpnPeerRow(idx) => {
-                let len: usize = self
-                    .vpn
-                    .snapshot
-                    .as_ref()
-                    .map(|s| s.wg.iter().map(|w| w.peers.len()).sum())
-                    .unwrap_or(0);
+                let len = self.vpn_peer_rows().len();
                 if idx < len {
                     self.vpn.selected_peer = idx;
                     self.vpn.last_selected = None;
+                }
+            }
+            HitAction::WgIfaceWizardRow(idx) => {
+                if let Some(Overlay::WgInterfaceWizard(modal)) = self.overlay.as_ref() {
+                    let mut modal = modal.clone();
+                    modal.commit_edit();
+                    modal.selected = idx.min(WgInterfaceWizardModal::field_count() - 1);
+                    match modal.selected {
+                        11 => modal.save_config = !modal.save_config,
+                        12 => modal.enable_start = !modal.enable_start,
+                        0 if modal.editing_existing => {}
+                        selected => {
+                            modal.editing = Some(TextInput::new(modal.value(selected)));
+                        }
+                    }
+                    self.overlay = Some(Overlay::WgInterfaceWizard(modal));
+                }
+            }
+            HitAction::WgIfaceWizardSave => {
+                if let Some(Overlay::WgInterfaceWizard(modal)) = self.overlay.as_ref() {
+                    let mut modal = modal.clone();
+                    modal.commit_edit();
+                    let cfg = modal.to_config();
+                    match crate::vpn::validate_wg_iface_config(&cfg) {
+                        Ok(()) => {
+                            let start = modal.enable_start;
+                            self.overlay = None;
+                            self.spawn_wg_save_iface(cfg, start, start);
+                        }
+                        Err(e) => {
+                            modal.error = Some(e.to_string());
+                            self.overlay = Some(Overlay::WgInterfaceWizard(modal));
+                        }
+                    }
+                }
+            }
+            HitAction::WgPeerWizardRow(idx) => {
+                if let Some(Overlay::WgPeerWizard(modal)) = self.overlay.as_ref() {
+                    let mut modal = modal.clone();
+                    modal.commit_edit();
+                    modal.selected = idx.min(WgPeerWizardModal::field_count() - 1);
+                    if modal.selected == 0 {
+                        if !modal.interfaces.is_empty() {
+                            modal.iface_idx = (modal.iface_idx + 1) % modal.interfaces.len();
+                        }
+                    } else {
+                        modal.editing = Some(TextInput::new(modal.value(modal.selected)));
+                    }
+                    self.overlay = Some(Overlay::WgPeerWizard(modal));
+                }
+            }
+            HitAction::WgPeerWizardSave => {
+                if let Some(Overlay::WgPeerWizard(modal)) = self.overlay.as_ref() {
+                    let mut modal = modal.clone();
+                    modal.commit_edit();
+                    let iface = modal.interface();
+                    let peer = modal.to_peer();
+                    let check: Result<(), String> = if !crate::vpn::valid_wg_iface(&iface) {
+                        Err(format!("invalid WireGuard interface '{}'", iface))
+                    } else {
+                        crate::vpn::validate_wg_peer(&peer).map_err(|e| e.to_string())
+                    };
+                    match check {
+                        Ok(()) => {
+                            let original = modal.original_pubkey.clone();
+                            self.overlay = None;
+                            self.spawn_wg_upsert_peer(iface, original, peer);
+                        }
+                        Err(e) => {
+                            modal.error = Some(e.to_string());
+                            self.overlay = Some(Overlay::WgPeerWizard(modal));
+                        }
+                    }
                 }
             }
             HitAction::UserAction(idx) => {
@@ -10867,14 +11602,16 @@ impl App {
                     }
                     Some(ToolKind::Cron) => {
                         if self.cron_sub == 1 {
-                            self.tools.cron.timers_rx = None;
-                            self.tools.cron.timers_loaded = false;
-                            self.refresh_timers();
+                            self.refresh_single(
+                                self.tools.cron.timers_rx.is_some(),
+                                Self::refresh_timers,
+                            );
                         } else {
-                            self.tools.cron.rx = None;
-                            self.tools.cron.managed_rx = None;
-                            self.tools.cron.loaded = false;
-                            self.refresh_cron();
+                            self.refresh_single(
+                                self.tools.cron.rx.is_some()
+                                    || self.tools.cron.managed_rx.is_some(),
+                                Self::refresh_cron,
+                            );
                         }
                     }
                     Some(ToolKind::Quick) => self.refresh_quick_values(),
@@ -10897,9 +11634,10 @@ impl App {
                                     );
                                 }
                                 2 => {
-                                    self.containers.images_rx = None;
-                                    self.containers.images_loaded = false;
-                                    self.refresh_images();
+                                    self.refresh_single(
+                                        self.containers.images_rx.is_some(),
+                                        Self::refresh_images,
+                                    );
                                 }
                                 _ => {
                                     self.refresh_single(
@@ -10913,41 +11651,46 @@ impl App {
                         }
                     }
                     Some(ToolKind::Fail2ban) => {
-                        self.fail2ban.rx = None;
-                        self.refresh_fail2ban();
+                        self.refresh_single(self.fail2ban.rx.is_some(), Self::refresh_fail2ban);
                     }
                     Some(ToolKind::Packages) => match self.packages_sub {
                         0 => {
-                            self.packages.updates_rx = None;
-                            self.packages.updates_loaded = false;
-                            self.refresh_packages_updates();
+                            self.refresh_single(
+                                self.packages.updates_rx.is_some(),
+                                Self::refresh_packages_updates,
+                            );
                         }
                         1 => {
-                            self.packages.installed_rx = None;
-                            self.packages.installed_loaded = false;
-                            self.refresh_packages_installed();
+                            self.refresh_single(
+                                self.packages.installed_rx.is_some(),
+                                Self::refresh_packages_installed,
+                            );
                         }
                         _ => {
-                            self.packages.repos_rx = None;
-                            self.packages.repos_loaded = false;
-                            self.refresh_packages_repos();
+                            self.refresh_single(
+                                self.packages.repos_rx.is_some(),
+                                Self::refresh_packages_repos,
+                            );
                         }
                     },
                     Some(ToolKind::Kernel) => match self.kernel_sub {
                         0 => {
-                            self.kernel.sysctl_rx = None;
-                            self.kernel.sysctl_loaded = false;
-                            self.refresh_kernel_sysctl();
+                            self.refresh_single(
+                                self.kernel.sysctl_rx.is_some(),
+                                Self::refresh_kernel_sysctl,
+                            );
                         }
                         1 => {
-                            self.kernel.modules_rx = None;
-                            self.kernel.modules_loaded = false;
-                            self.refresh_kernel_modules();
+                            self.refresh_single(
+                                self.kernel.modules_rx.is_some(),
+                                Self::refresh_kernel_modules,
+                            );
                         }
                         _ => {
-                            self.kernel.limits_rx = None;
-                            self.kernel.limits_loaded = false;
-                            self.refresh_kernel_limits();
+                            self.refresh_single(
+                                self.kernel.limits_rx.is_some(),
+                                Self::refresh_kernel_limits,
+                            );
                         }
                     },
                     Some(ToolKind::Storage) => {
@@ -10957,9 +11700,7 @@ impl App {
                                 Self::refresh_cleanup,
                             );
                         } else {
-                            self.storage.rx = None;
-                            self.storage.loaded = false;
-                            self.refresh_storage();
+                            self.refresh_single(self.storage.rx.is_some(), Self::refresh_storage);
                         }
                     }
                     Some(ToolKind::DnsHosts) => self.refresh_dns_hosts(),
@@ -11897,7 +12638,12 @@ impl App {
                     }
                     KeyCode::Enter => {
                         self.settings.packages = modal.to_csv();
-                        let install: Vec<String> = modal.selected.iter().cloned().collect();
+                        let mut install: Vec<String> = modal.selected.iter().cloned().collect();
+                        for name in &modal.custom {
+                            if !install.contains(name) {
+                                install.push(name.clone());
+                            }
+                        }
                         if modal.install_on_confirm && !install.is_empty() {
                             self.spawn_packages_action(PackagesAction::InstallMany(install));
                         } else {
@@ -12091,6 +12837,115 @@ impl App {
                 }
                 if keep {
                     self.overlay = Some(Overlay::ServiceWizard(modal));
+                }
+            }
+            Overlay::WgInterfaceWizard(mut modal) => {
+                if modal.editing.is_some() {
+                    match key.code {
+                        KeyCode::Esc => modal.editing = None,
+                        KeyCode::Enter => modal.commit_edit(),
+                        _ => {
+                            if let Some(input) = modal.editing.as_mut() {
+                                let _ = input.handle_key(key);
+                            }
+                        }
+                    }
+                    self.overlay = Some(Overlay::WgInterfaceWizard(modal));
+                    return;
+                }
+                let mut keep = true;
+                match key.code {
+                    KeyCode::Up => modal.selected = modal.selected.saturating_sub(1),
+                    KeyCode::Down => {
+                        if modal.selected + 1 < WgInterfaceWizardModal::field_count() {
+                            modal.selected += 1;
+                        }
+                    }
+                    KeyCode::Enter | KeyCode::Char(' ') => match modal.selected {
+                        11 => modal.save_config = !modal.save_config,
+                        12 => modal.enable_start = !modal.enable_start,
+                        0 if modal.editing_existing => {}
+                        idx => modal.editing = Some(TextInput::new(modal.value(idx))),
+                    },
+                    KeyCode::Char('g') => self.spawn_wg_genkey(),
+                    KeyCode::Char('c') | KeyCode::Char('s')
+                        if key.modifiers.contains(KeyModifiers::CONTROL)
+                            || key.code == KeyCode::Char('c') =>
+                    {
+                        let cfg = modal.to_config();
+                        match crate::vpn::validate_wg_iface_config(&cfg) {
+                            Ok(()) => {
+                                let start = modal.enable_start;
+                                self.spawn_wg_save_iface(cfg, start, start);
+                                keep = false;
+                            }
+                            Err(e) => modal.error = Some(e.to_string()),
+                        }
+                    }
+                    KeyCode::Esc => keep = false,
+                    _ => {}
+                }
+                if keep {
+                    self.overlay = Some(Overlay::WgInterfaceWizard(modal));
+                }
+            }
+            Overlay::WgPeerWizard(mut modal) => {
+                if modal.editing.is_some() {
+                    match key.code {
+                        KeyCode::Esc => modal.editing = None,
+                        KeyCode::Enter => modal.commit_edit(),
+                        _ => {
+                            if let Some(input) = modal.editing.as_mut() {
+                                let _ = input.handle_key(key);
+                            }
+                        }
+                    }
+                    self.overlay = Some(Overlay::WgPeerWizard(modal));
+                    return;
+                }
+                let mut keep = true;
+                match key.code {
+                    KeyCode::Up => modal.selected = modal.selected.saturating_sub(1),
+                    KeyCode::Down => {
+                        if modal.selected + 1 < WgPeerWizardModal::field_count() {
+                            modal.selected += 1;
+                        }
+                    }
+                    KeyCode::Enter | KeyCode::Char(' ') => match modal.selected {
+                        0 => {
+                            if !modal.interfaces.is_empty() {
+                                modal.iface_idx = (modal.iface_idx + 1) % modal.interfaces.len();
+                            }
+                        }
+                        idx => modal.editing = Some(TextInput::new(modal.value(idx))),
+                    },
+                    KeyCode::Char('g') => self.spawn_wg_genkey(),
+                    KeyCode::Char('p') => self.spawn_wg_genpsk(),
+                    KeyCode::Char('c') | KeyCode::Char('s')
+                        if key.modifiers.contains(KeyModifiers::CONTROL)
+                            || key.code == KeyCode::Char('c') =>
+                    {
+                        let iface = modal.interface();
+                        let peer = modal.to_peer();
+                        let check: Result<(), String> = if !crate::vpn::valid_wg_iface(&iface) {
+                            Err(format!("invalid WireGuard interface '{}'", iface))
+                        } else {
+                            crate::vpn::validate_wg_peer(&peer).map_err(|e| e.to_string())
+                        };
+                        match check {
+                            Ok(()) => {
+                                let original = modal.original_pubkey.clone();
+                                self.spawn_wg_upsert_peer(iface, original, peer);
+                                keep = false;
+                            }
+                            Err(e) => modal.error = Some(e),
+                        }
+                    }
+                    KeyCode::Esc => keep = false,
+                    _ => {}
+                }
+                if keep {
+                    self.overlay = Some(Overlay::WgPeerWizard(modal));
                 }
             }
             Overlay::Commands(mut modal) => match key.code {
@@ -12459,6 +13314,12 @@ impl App {
             }
             ConfirmAction::WgIfaceToggle { iface, up } => {
                 self.spawn_wg_iface_op(iface, up);
+            }
+            ConfirmAction::WgIfaceDelete { iface } => {
+                self.spawn_wg_delete_iface(iface);
+            }
+            ConfirmAction::WgIfaceBoot { iface, enable } => {
+                self.spawn_wg_toggle_boot(iface, enable);
             }
             ConfirmAction::ImageRemove { runtime, id } => {
                 if let Some(row) = self
@@ -13664,7 +14525,8 @@ impl App {
         match crate::firewall::ban_ip(&mut ctx, &ip) {
             Ok(()) => {
                 self.set_status(format!("Banned {}", ip), StatusKind::Ok);
-                self.refresh_single(self.network.snapshot.is_some(), Self::refresh_network);
+                self.network.snapshot = None;
+                self.refresh_single(self.network.rx.is_some(), Self::refresh_network);
             }
             Err(e) => self.set_status(format!("Ban failed: {}", e), StatusKind::Error),
         }
@@ -13812,11 +14674,10 @@ impl App {
                 }
             }
             ToolKind::Cleanup => {
-                self.tools.cleanup.rx = None;
                 self.tools.cleanup.cursor = 0;
                 self.tools.cleanup.scroll = 0;
                 self.tools.cleanup.last_cursor = usize::MAX;
-                self.refresh_cleanup();
+                self.refresh_single(self.tools.cleanup.rx.is_some(), Self::refresh_cleanup);
             }
             ToolKind::Vps => {
                 self.tools.vps.scroll = 0;
@@ -14188,10 +15049,10 @@ impl App {
                 }
             }
             KeyCode::Char('r') => {
-                self.tools.cron.rx = None;
-                self.tools.cron.managed_rx = None;
-                self.tools.cron.loaded = false;
-                self.refresh_cron();
+                self.refresh_single(
+                    self.tools.cron.rx.is_some() || self.tools.cron.managed_rx.is_some(),
+                    Self::refresh_cron,
+                );
             }
             _ => {}
         }

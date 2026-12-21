@@ -330,8 +330,13 @@ fn render_images(frame: &mut Frame, area: Rect, app: &mut App) {
     });
 }
 
-fn runtime_lines(app: &App, snapshot: &RuntimeSnapshot, width: usize) -> Vec<Line<'static>> {
+fn runtime_lines(
+    app: &App,
+    snapshot: &RuntimeSnapshot,
+    width: usize,
+) -> (Vec<Line<'static>>, Vec<usize>) {
     let mut lines: Vec<Line> = Vec::new();
+    let mut setting_lines: Vec<usize> = Vec::new();
     if !snapshot.docker.installed && !snapshot.podman.installed {
         for part in wrap_text(
             "Neither Docker nor Podman is installed. Press [I] to install Podman or [D] for Docker.",
@@ -406,6 +411,7 @@ fn runtime_lines(app: &App, snapshot: &RuntimeSnapshot, width: usize) -> Vec<Lin
         } else {
             theme::base()
         };
+        setting_lines.push(lines.len());
         lines.push(Line::from(Span::styled(
             format!("{} ── {}", label, display),
             style,
@@ -424,7 +430,7 @@ fn runtime_lines(app: &App, snapshot: &RuntimeSnapshot, width: usize) -> Vec<Lin
             lines.push(Line::from(Span::styled(part, theme::muted())));
         }
     }
-    lines
+    (lines, setting_lines)
 }
 
 fn render_runtime(frame: &mut Frame, area: Rect, app: &mut App) {
@@ -460,14 +466,16 @@ fn render_runtime(frame: &mut Frame, area: Rect, app: &mut App) {
     };
     let none_installed = !snapshot.docker.installed && !snapshot.podman.installed;
     let view = body.height as usize;
-    let mut lines = runtime_lines(app, &snapshot, width);
+    let (mut lines, mut setting_lines) = runtime_lines(app, &snapshot, width);
     let mut content_rect = body;
     let mut track: Option<Rect> = None;
     if lines.len() > view && body.width > 2 {
         let (cr, t) = split_scrollbar(body, lines.len(), view);
         content_rect = cr;
         track = t;
-        lines = runtime_lines(app, &snapshot, content_rect.width as usize);
+        let reflowed = runtime_lines(app, &snapshot, content_rect.width as usize);
+        lines = reflowed.0;
+        setting_lines = reflowed.1;
     }
     let total = lines.len();
     let max_scroll = total.saturating_sub(view);
@@ -477,6 +485,16 @@ fn render_runtime(frame: &mut Frame, area: Rect, app: &mut App) {
         .add_scroll(content_rect, ScrollArea::ContainersRuntime);
     app.containers.runtime_scroll = app.containers.runtime_scroll.min(max_scroll);
     let offset = app.containers.runtime_scroll;
+    let visible_end = offset.saturating_add(content_rect.height as usize);
+    for (idx, line_idx) in setting_lines.iter().enumerate() {
+        if *line_idx >= offset && *line_idx < visible_end {
+            let row = content_rect.y + (*line_idx - offset) as u16;
+            app.hitmap.add(
+                Rect::new(content_rect.x, row, content_rect.width, 1),
+                HitAction::RuntimeSettingRow(idx),
+            );
+        }
+    }
     frame.render_widget(
         Paragraph::new(lines)
             .style(theme::base())
@@ -498,7 +516,16 @@ fn render_runtime(frame: &mut Frame, area: Rect, app: &mut App) {
             ],
         );
     } else {
-        render_action_bar(frame, chunks[1], app, &[("[r] Refresh", "r")]);
+        render_action_bar(
+            frame,
+            chunks[1],
+            app,
+            &[
+                ("[Enter] Edit", "Enter"),
+                ("[a] Apply", "a"),
+                ("[r] Refresh", "r"),
+            ],
+        );
     }
 }
 

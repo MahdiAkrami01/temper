@@ -356,14 +356,27 @@ fn write_env(ctx: &mut Ctx) {
     ctx.write_config_file(path, 0o644, &content);
 }
 
-fn write_docker(ctx: &mut Ctx) -> Result<()> {
-    let path = "/etc/systemd/system/docker.service.d/http-proxy.conf";
-    let e_url = escape_dq(&ctx.settings.proxy_url);
-    let e_noproxy = escape_dq(&ctx.settings.no_proxy);
-    let content = format!(
+fn docker_proxy_content(settings: &Settings) -> String {
+    let e_url = escape_dq(&settings.proxy_url);
+    let e_noproxy = escape_dq(&settings.no_proxy);
+    format!(
         "# Managed by temper - Docker daemon proxy\n[Service]\nEnvironment=\"HTTP_PROXY={}\" \"HTTPS_PROXY={}\" \"ALL_PROXY={}\" \"NO_PROXY={}\" \"http_proxy={}\" \"https_proxy={}\" \"all_proxy={}\" \"no_proxy={}\"\n",
         e_url, e_url, e_url, e_noproxy, e_url, e_url, e_url, e_noproxy
-    );
+    )
+}
+
+fn podman_proxy_content(settings: &Settings) -> String {
+    let e_url = escape_dq(&settings.proxy_url);
+    let e_noproxy = escape_dq(&settings.no_proxy);
+    format!(
+        "# Managed by temper - Podman engine proxy environment\n[engine]\nenv = [\n  \"http_proxy={}\",\n  \"https_proxy={}\",\n  \"all_proxy={}\",\n  \"no_proxy={}\",\n  \"HTTP_PROXY={}\",\n  \"HTTPS_PROXY={}\",\n  \"ALL_PROXY={}\",\n  \"NO_PROXY={}\",\n]\n",
+        e_url, e_url, e_url, e_noproxy, e_url, e_url, e_url, e_noproxy
+    )
+}
+
+fn write_docker(ctx: &mut Ctx) -> Result<()> {
+    let path = "/etc/systemd/system/docker.service.d/http-proxy.conf";
+    let content = docker_proxy_content(&ctx.settings);
     ctx.write_config_file(path, 0o644, &content);
     if ctx.is_systemd() {
         let _ = ctx.run_cmd(
@@ -382,12 +395,7 @@ fn write_docker(ctx: &mut Ctx) -> Result<()> {
 
 fn write_podman(ctx: &mut Ctx) -> Result<()> {
     let path = "/etc/containers/containers.conf.d/99-temper-proxy.conf";
-    let e_url = escape_dq(&ctx.settings.proxy_url);
-    let e_noproxy = escape_dq(&ctx.settings.no_proxy);
-    let content = format!(
-        "# Managed by temper - Podman engine proxy environment\n[engine]\nenv = [\n  \"http_proxy={}\",\n  \"https_proxy={}\",\n  \"all_proxy={}\",\n  \"no_proxy={}\",\n  \"HTTP_PROXY={}\",\n  \"HTTPS_PROXY={}\",\n  \"ALL_PROXY={}\",\n  \"NO_PROXY={}\",\n]\n",
-        e_url, e_url, e_url, e_noproxy, e_url, e_url, e_url, e_noproxy
-    );
+    let content = podman_proxy_content(&ctx.settings);
     ctx.write_config_file(path, 0o644, &content);
     if ctx.is_systemd() && ctx.service_active("podman.socket") {
         let _ = ctx.run_cmd(
@@ -759,5 +767,91 @@ mod tests {
             .as_deref(),
             Some("socks5://10.0.0.1:1080")
         );
+    }
+
+    #[test]
+    fn container_proxy_content_has_expected_environment() {
+        let settings = Settings {
+            proxy_url: "http://user:pass@proxy.example:3128".into(),
+            no_proxy: "localhost,127.0.0.1,10.0.0.0/8".into(),
+            ..Default::default()
+        };
+        let docker = docker_proxy_content(&settings);
+        assert!(
+            docker.starts_with("# Managed by temper - Docker daemon proxy\n"),
+            "{docker}"
+        );
+        assert!(docker.contains("[Service]"), "{docker}");
+        assert!(
+            docker.contains(
+                "Environment=\"HTTP_PROXY=http://user:pass@proxy.example:3128\" \"HTTPS_PROXY=http://user:pass@proxy.example:3128\" \"ALL_PROXY=http://user:pass@proxy.example:3128\" \"NO_PROXY=localhost,127.0.0.1,10.0.0.0/8\" \"http_proxy=http://user:pass@proxy.example:3128\" \"https_proxy=http://user:pass@proxy.example:3128\" \"all_proxy=http://user:pass@proxy.example:3128\" \"no_proxy=localhost,127.0.0.1,10.0.0.0/8\""
+            ),
+            "{docker}"
+        );
+        let podman = podman_proxy_content(&settings);
+        assert!(
+            podman.starts_with("# Managed by temper - Podman engine proxy environment\n"),
+            "{podman}"
+        );
+        assert!(podman.contains("[engine]"), "{podman}");
+        assert!(podman.contains("env = ["), "{podman}");
+        assert!(
+            podman.contains("  \"http_proxy=http://user:pass@proxy.example:3128\","),
+            "{podman}"
+        );
+        assert!(
+            podman.contains("  \"NO_PROXY=localhost,127.0.0.1,10.0.0.0/8\","),
+            "{podman}"
+        );
+    }
+
+    #[test]
+    fn configure_containers_ignores_selected_runtime_and_dry_runs() {
+        let docker_path = "/etc/systemd/system/docker.service.d/http-proxy.conf";
+        let podman_path = "/etc/containers/containers.conf.d/99-temper-proxy.conf";
+        let docker_present = crate::sys::cmd::have("docker")
+            || Path::new("/etc/systemd/system/docker.service").exists()
+            || Path::new("/usr/lib/systemd/system/docker.service").exists();
+        let podman_present = crate::sys::cmd::have("podman");
+        for selected in ["none", "docker", "podman"] {
+            let settings = Settings {
+                proxy_url: "http://proxy.example:3128".into(),
+                no_proxy: "localhost,127.0.0.1".into(),
+                container_runtime: selected.into(),
+                ..Default::default()
+            };
+            let mut ctx = Ctx::new(settings, false, true, false);
+            configure_containers(&mut ctx).expect("dry-run container proxy configure");
+            let log = std::fs::read_to_string(
+                ctx.log_file_path().expect("dry-run context has a log file"),
+            )
+            .unwrap_or_default();
+            if docker_present {
+                assert!(
+                    log.contains(&format!(
+                        "[dry-run] would write {} (mode 0644)",
+                        docker_path
+                    )),
+                    "runtime={selected}: {log}"
+                );
+                assert!(!Path::new(docker_path).exists());
+            }
+            if podman_present {
+                assert!(
+                    log.contains(&format!(
+                        "[dry-run] would write {} (mode 0644)",
+                        podman_path
+                    )),
+                    "runtime={selected}: {log}"
+                );
+                assert!(!Path::new(podman_path).exists());
+            }
+            if !docker_present && !podman_present {
+                assert!(
+                    log.contains("No container runtime detected"),
+                    "runtime={selected}: {log}"
+                );
+            }
+        }
     }
 }

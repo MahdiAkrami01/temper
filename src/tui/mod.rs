@@ -826,6 +826,7 @@ mod tests {
             boot_enabled: std::collections::BTreeMap::new(),
             wg: vec![crate::vpn::WgInterface {
                 name: "wg0".into(),
+                public_key: "iface-public".into(),
                 listen_port: 51820,
                 peers: vec![
                     crate::vpn::WgPeer {
@@ -1354,7 +1355,7 @@ mod tests {
         assert!(text.contains("curl"), "{text}");
         assert!(text.contains("[SECURITY]"), "{text}");
         assert!(text.contains("[U] All"), "{text}");
-        assert!(text.contains("[r] Refresh"), "{text}");
+        assert!(text.contains("[r] Ref"), "{text}");
         assert!(!text.contains('…'), "{text}");
 
         app.set_active_sub(1);
@@ -1374,7 +1375,7 @@ mod tests {
         assert!(text.contains("[v] Info"), "{text}");
         assert!(text.contains("[s] Search"), "{text}");
         assert!(text.contains("[x] Del"), "{text}");
-        assert!(text.contains("[r] Refresh"), "{text}");
+        assert!(text.contains("[r] Ref"), "{text}");
         assert!(!text.contains('…'), "{text}");
 
         app.set_active_sub(2);
@@ -1495,7 +1496,7 @@ mod tests {
         }
         app.overlay = None;
         let text = frame_text(&mut app, 110, 30);
-        assert!(text.contains("[a] Install"), "{text}");
+        assert!(text.contains("[a] Add"), "{text}");
         assert!(text.contains("[/] Filter"), "{text}");
     }
 
@@ -1782,6 +1783,7 @@ mod tests {
             boot_enabled: std::collections::BTreeMap::new(),
             wg: vec![crate::vpn::WgInterface {
                 name: "wg0".into(),
+                public_key: "iface-public".into(),
                 listen_port: 51820,
                 peers: vec![crate::vpn::WgPeer {
                     public_key: "peer-public-key".into(),
@@ -2768,6 +2770,7 @@ mod tests {
             boot_enabled: std::collections::BTreeMap::new(),
             wg: vec![crate::vpn::WgInterface {
                 name: "wg0".into(),
+                public_key: "iface-public".into(),
                 listen_port: 51820,
                 peers: vec![crate::vpn::WgPeer {
                     public_key: "peer-public".into(),
@@ -3187,7 +3190,7 @@ mod tests {
             "[a] Add",
             "[x] Remove",
             "[o] Sort",
-            "[r] Refresh",
+            "[r] Ref",
         ] {
             assert!(text.contains(needle), "{needle}: {text}");
         }
@@ -3715,7 +3718,7 @@ mod tests {
         app.set_active_sub(0);
         let text = frame_text(&mut app, 160, 30);
         assert!(text.contains("[k] Curated"), "{text}");
-        assert!(text.contains("[A] Auto-updates"), "{text}");
+        assert!(text.contains("[A] Auto"), "{text}");
         app.env.os_family = "rhel".into();
         let text = frame_text(&mut app, 160, 30);
         assert!(text.contains("[E] EPEL"), "{text}");
@@ -3833,5 +3836,426 @@ mod tests {
         }
         let text = frame_text(&mut app, 140, 40);
         assert!(text.contains("●1"), "dirty count missing: {text}");
+    }
+
+    fn wg_test_key(ch: char) -> String {
+        format!("{}{}=", ch, ch.to_string().repeat(42))
+    }
+
+    fn wg_test_snapshot(
+        installed: bool,
+        configs: Vec<crate::vpn::WgInterfaceConfig>,
+        wg: Vec<crate::vpn::WgInterface>,
+    ) -> crate::vpn::VpnSnapshot {
+        crate::vpn::VpnSnapshot {
+            wg_installed: installed,
+            configs,
+            wg,
+            ..Default::default()
+        }
+    }
+
+    fn wg_test_iface(
+        name: &str,
+        private_key: &str,
+        peer_psk: &str,
+    ) -> crate::vpn::WgInterfaceConfig {
+        crate::vpn::WgInterfaceConfig {
+            name: name.into(),
+            address: "10.8.0.1/24".into(),
+            listen_port: "51820".into(),
+            private_key: private_key.into(),
+            public_key: wg_test_key('I'),
+            dns: "1.1.1.1".into(),
+            peers: vec![crate::vpn::WgPeerConfig {
+                name: "laptop".into(),
+                public_key: wg_test_key('P'),
+                preshared_key: peer_psk.into(),
+                allowed_ips: "10.8.0.2/32".into(),
+                endpoint: "vpn.example.com:51820".into(),
+                persistent_keepalive: "25".into(),
+            }],
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn vpn_three_tabs_cycle_and_install_overlay_is_tab_scoped() {
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+        let mut app = test_app();
+        app.switch_section(app::Section::Vpn);
+        app.vpn.rx = None;
+        app.vpn.snapshot = Some(wg_test_snapshot(false, Vec::new(), Vec::new()));
+        app.nav_focus = app::NavFocus::Content;
+        app.set_active_sub(0);
+        assert_eq!(app.vpn_sub, 0);
+        for expected in [1usize, 2, 0] {
+            app.handle_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE));
+            assert_eq!(app.vpn_sub, expected);
+        }
+
+        app.overlay = None;
+        app.set_active_sub(0);
+        app.handle_key(KeyEvent::new(KeyCode::Char('I'), KeyModifiers::NONE));
+        match &app.overlay {
+            Some(app::Overlay::Confirm(modal)) => {
+                assert_eq!(modal.action, app::ConfirmAction::WireguardInstall)
+            }
+            other => panic!("expected WireGuard install overlay, got {other:?}"),
+        }
+        app.overlay = None;
+        app.set_active_sub(1);
+        app.handle_key(KeyEvent::new(KeyCode::Char('I'), KeyModifiers::NONE));
+        match &app.overlay {
+            Some(app::Overlay::Confirm(modal)) => {
+                assert_eq!(modal.action, app::ConfirmAction::WireguardInstall)
+            }
+            other => panic!("expected WireGuard install overlay on peers tab, got {other:?}"),
+        }
+        app.overlay = None;
+        app.set_active_sub(2);
+        app.handle_key(KeyEvent::new(KeyCode::Char('I'), KeyModifiers::NONE));
+        assert!(app.overlay.is_none(), "{:?}", app.overlay);
+
+        app.vpn.snapshot = Some(wg_test_snapshot(true, Vec::new(), Vec::new()));
+        app.set_active_sub(0);
+        app.handle_key(KeyEvent::new(KeyCode::Char('I'), KeyModifiers::NONE));
+        assert!(app.overlay.is_none(), "{:?}", app.overlay);
+    }
+
+    #[test]
+    fn vpn_view_redacted_and_client_config_modals_are_scrollable_noops() {
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+        let private_key = wg_test_key('S');
+        let psk = wg_test_key('X');
+        let mut cfg = wg_test_iface("wg0", &private_key, &psk);
+        for idx in 0..12 {
+            let mut peer = cfg.peers[0].clone();
+            peer.name = format!("peer-{idx}");
+            peer.public_key = format!("PEER{:0>39}=", idx);
+            cfg.peers.push(peer);
+        }
+        let mut app = test_app();
+        app.switch_section(app::Section::Vpn);
+        app.vpn.rx = None;
+        app.vpn.action_rx = None;
+        app.vpn.snapshot = Some(wg_test_snapshot(true, vec![cfg], Vec::new()));
+        app.set_active_sub(0);
+        let text = frame_text(&mut app, 130, 30);
+        assert!(text.contains("[v] View"), "{text}");
+
+        app.handle_key(KeyEvent::new(KeyCode::Char('v'), KeyModifiers::NONE));
+        match &app.overlay {
+            Some(app::Overlay::Confirm(modal)) => {
+                assert_eq!(modal.title, "WireGuard wg0 (redacted)");
+                assert_eq!(modal.action, app::ConfirmAction::Noop);
+                assert!(modal.lines.iter().any(|line| line.contains("<redacted>")));
+                assert!(!modal.lines.iter().any(|line| line.contains(&private_key)));
+                assert!(!modal.lines.iter().any(|line| line.contains(&psk)));
+            }
+            other => panic!("expected redacted view modal, got {other:?}"),
+        }
+        let text = frame_text(&mut app, 130, 20);
+        assert!(text.contains("WireGuard wg0 (redacted)"), "{text}");
+        assert!(text.contains("<redacted>"), "{text}");
+        assert!(!text.contains(&private_key), "{text}");
+        assert!(!text.contains(&psk), "{text}");
+        app.handle_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
+        match &app.overlay {
+            Some(app::Overlay::Confirm(modal)) => assert_eq!(modal.scroll, 1),
+            other => panic!("expected redacted view modal, got {other:?}"),
+        }
+        app.handle_key(KeyEvent::new(KeyCode::PageDown, KeyModifiers::NONE));
+        match &app.overlay {
+            Some(app::Overlay::Confirm(modal)) => assert!(modal.scroll > 1),
+            other => panic!("expected redacted view modal, got {other:?}"),
+        }
+        app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        assert!(app.overlay.is_none(), "{:?}", app.overlay);
+
+        app.set_active_sub(1);
+        app.vpn.selected_peer = 0;
+        app.vpn.last_selected = None;
+        app.vpn.generated_client_privkey = None;
+        let text = frame_text(&mut app, 130, 30);
+        assert!(text.contains("[c] Client cfg"), "{text}");
+        app.handle_key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::NONE));
+        match &app.overlay {
+            Some(app::Overlay::Confirm(modal)) => {
+                assert!(
+                    modal.title.starts_with("WireGuard client config — "),
+                    "{}",
+                    modal.title
+                );
+                assert_eq!(modal.action, app::ConfirmAction::Noop);
+                let body = modal.lines.join("\n");
+                assert!(body.contains("[Interface]"), "{body}");
+                assert!(
+                    body.contains("PrivateKey = <INSERT_CLIENT_PRIVATE_KEY>"),
+                    "{body}"
+                );
+                assert!(body.contains("Endpoint = <SERVER_IP>:51820"), "{body}");
+                assert!(
+                    body.contains(&format!("PublicKey = {}", wg_test_key('I'))),
+                    "{body}"
+                );
+            }
+            other => panic!("expected client config modal, got {other:?}"),
+        }
+        let text = frame_text(&mut app, 130, 30);
+        assert!(text.contains("WireGuard client config"), "{text}");
+        app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        assert!(app.overlay.is_none(), "{:?}", app.overlay);
+    }
+
+    #[test]
+    fn vpn_interface_and_peer_wizards_validate_and_save() {
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+        let mut app = test_app();
+        app.switch_section(app::Section::Vpn);
+        app.vpn.rx = None;
+        app.vpn.action_rx = None;
+        app.vpn.snapshot = Some(wg_test_snapshot(
+            true,
+            vec![
+                wg_test_iface("wg0", &wg_test_key('S'), &wg_test_key('X')),
+                wg_test_iface("wg1", &wg_test_key('T'), &wg_test_key('Y')),
+            ],
+            Vec::new(),
+        ));
+        app.set_active_sub(0);
+        app.handle_key(KeyEvent::new(KeyCode::Char('n'), KeyModifiers::NONE));
+        let text = frame_text(&mut app, 130, 34);
+        assert!(text.contains("New WireGuard Interface"), "{text}");
+        assert!(text.contains("PrivateKey"), "{text}");
+
+        app.handle_hit(crate::tui::hitmap::HitAction::WgIfaceWizardRow(11));
+        match &app.overlay {
+            Some(app::Overlay::WgInterfaceWizard(modal)) => {
+                assert!(modal.save_config);
+                assert_eq!(modal.selected, 11);
+            }
+            other => panic!("expected interface wizard, got {other:?}"),
+        }
+        app.handle_hit(crate::tui::hitmap::HitAction::WgIfaceWizardRow(12));
+        match &app.overlay {
+            Some(app::Overlay::WgInterfaceWizard(modal)) => {
+                assert!(!modal.enable_start);
+                assert_eq!(modal.selected, 12);
+            }
+            other => panic!("expected interface wizard, got {other:?}"),
+        }
+        app.handle_hit(crate::tui::hitmap::HitAction::WgIfaceWizardRow(1));
+        match &app.overlay {
+            Some(app::Overlay::WgInterfaceWizard(modal)) => {
+                assert_eq!(modal.selected, 1);
+                assert!(modal.editing.is_some());
+            }
+            other => panic!("expected interface wizard, got {other:?}"),
+        }
+        if let Some(app::Overlay::WgInterfaceWizard(modal)) = app.overlay.as_mut() {
+            modal.editing = None;
+            modal.address = "not-an-address".into();
+        }
+        app.handle_hit(crate::tui::hitmap::HitAction::WgIfaceWizardSave);
+        match &app.overlay {
+            Some(app::Overlay::WgInterfaceWizard(modal)) => {
+                assert!(
+                    modal
+                        .error
+                        .as_deref()
+                        .map(|e| e.contains("Address"))
+                        .unwrap_or(false),
+                    "{:?}",
+                    modal.error
+                );
+            }
+            other => panic!("invalid interface should keep modal open, got {other:?}"),
+        }
+        if let Some(app::Overlay::WgInterfaceWizard(modal)) = app.overlay.as_mut() {
+            modal.address = "10.8.0.1/24".into();
+            modal.private_key = wg_test_key('K');
+        }
+        app.handle_hit(crate::tui::hitmap::HitAction::WgIfaceWizardSave);
+        assert!(app.overlay.is_none(), "{:?}", app.overlay);
+        assert!(app.vpn.action_rx.is_some());
+        app.vpn.action_rx = None;
+
+        app.set_active_sub(1);
+        app.handle_key(KeyEvent::new(KeyCode::Char('a'), KeyModifiers::NONE));
+        let text = frame_text(&mut app, 130, 34);
+        assert!(text.contains("Add WireGuard Peer"), "{text}");
+        match &app.overlay {
+            Some(app::Overlay::WgPeerWizard(modal)) => {
+                assert_eq!(modal.interface(), "wg0");
+                assert_eq!(modal.interfaces, vec!["wg0".to_string(), "wg1".into()]);
+            }
+            other => panic!("expected peer wizard, got {other:?}"),
+        }
+        app.handle_hit(crate::tui::hitmap::HitAction::WgPeerWizardRow(0));
+        match &app.overlay {
+            Some(app::Overlay::WgPeerWizard(modal)) => assert_eq!(modal.interface(), "wg1"),
+            other => panic!("expected peer wizard, got {other:?}"),
+        }
+        app.handle_hit(crate::tui::hitmap::HitAction::WgPeerWizardRow(1));
+        match &app.overlay {
+            Some(app::Overlay::WgPeerWizard(modal)) => {
+                assert_eq!(modal.selected, 1);
+                assert!(modal.editing.is_some());
+            }
+            other => panic!("expected peer wizard, got {other:?}"),
+        }
+        if let Some(app::Overlay::WgPeerWizard(modal)) = app.overlay.as_mut() {
+            modal.editing = None;
+            modal.public_key = "bad".into();
+            modal.allowed_ips = "10.8.0.2/32".into();
+        }
+        app.handle_hit(crate::tui::hitmap::HitAction::WgPeerWizardSave);
+        match &app.overlay {
+            Some(app::Overlay::WgPeerWizard(modal)) => {
+                assert!(
+                    modal
+                        .error
+                        .as_deref()
+                        .map(|e| e.contains("public key"))
+                        .unwrap_or(false),
+                    "{:?}",
+                    modal.error
+                );
+            }
+            other => panic!("invalid peer should keep modal open, got {other:?}"),
+        }
+        if let Some(app::Overlay::WgPeerWizard(modal)) = app.overlay.as_mut() {
+            modal.public_key = wg_test_key('Q');
+        }
+        app.handle_hit(crate::tui::hitmap::HitAction::WgPeerWizardSave);
+        assert!(app.overlay.is_none(), "{:?}", app.overlay);
+        assert!(app.vpn.action_rx.is_some());
+    }
+
+    #[test]
+    fn fail2ban_config_row_click_preserves_edits() {
+        let mut app = test_app();
+        app.switch_section(app::Section::Fail2ban);
+        app.fail2ban.rx = None;
+        app.fail2ban_sub = 0;
+        app.fail2ban.config = crate::fail2ban::Fail2banConfig {
+            backend: "custom-backend".into(),
+            banaction: "custom-action".into(),
+            bantime: "1h".into(),
+            findtime: "10m".into(),
+            maxretry: "9".into(),
+            ignoreip: "203.0.113.9".into(),
+        };
+        app.handle_hit(crate::tui::hitmap::HitAction::Fail2banConfigRow(4));
+        assert_eq!(app.fail2ban_sub, 1);
+        assert_eq!(app.fail2ban.config_selected, 4);
+        assert_eq!(app.fail2ban.focus, app::Fail2banFocus::Jails);
+        assert_eq!(app.fail2ban.config.backend, "custom-backend");
+        assert_eq!(app.fail2ban.config.maxretry, "9");
+        assert_eq!(app.fail2ban.config.ignoreip, "203.0.113.9");
+        let text = frame_text(&mut app, 120, 30);
+        assert!(text.contains("custom-backend"), "{text}");
+        assert!(text.contains("203.0.113.9"), "{text}");
+        assert!(text.contains("[g] Ignore SSH IP"), "{text}");
+        assert!(!text.contains("[i] Ignore SSH IP"), "{text}");
+    }
+
+    #[test]
+    fn packages_curated_key_is_scoped_to_updates_and_installed_tabs() {
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+        let mut app = test_app();
+        app.switch_section(app::Section::Packages);
+        for sub in [0usize, 1] {
+            app.packages_sub = sub;
+            app.handle_key(KeyEvent::new(KeyCode::Char('k'), KeyModifiers::NONE));
+            match &app.overlay {
+                Some(app::Overlay::Packages(modal)) => {
+                    assert!(modal.install_on_confirm, "sub {sub}")
+                }
+                other => panic!("sub {sub}: expected packages overlay, got {other:?}"),
+            }
+            app.overlay = None;
+        }
+        app.packages_sub = 2;
+        app.handle_key(KeyEvent::new(KeyCode::Char('k'), KeyModifiers::NONE));
+        assert!(app.overlay.is_none(), "{:?}", app.overlay);
+    }
+
+    #[test]
+    fn containers_runtime_action_bar_selection_hitbox_and_scroll() {
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+        let mut app = test_app();
+        app.switch_section(app::Section::Containers);
+        app.containers.rx = None;
+        app.containers_sub = 3;
+        app.containers.runtime_rx = None;
+        app.containers.action_rx = None;
+        app.containers.runtime = Some(crate::containers::RuntimeSnapshot {
+            docker: crate::containers::ContainerRuntime {
+                name: "Docker".into(),
+                installed: true,
+                version: "Docker version 27.3.1".into(),
+                service: "active".into(),
+                settings: vec![("Log driver".into(), "json-file".into())],
+            },
+            podman: crate::containers::ContainerRuntime {
+                name: "Podman".into(),
+                ..Default::default()
+            },
+            compose: vec![("docker compose".into(), "2.29.7".into())],
+            network: vec![(
+                "Docker registry mirrors".into(),
+                "https://mirror.example.com".into(),
+            )],
+            disk: vec!["Images  12  4  1.2GB  800MB".into()],
+        });
+        app.containers.runtime_selected = 0;
+        app.containers.runtime_scroll = 0;
+        let lines = frame_lines(&mut app, 130, 30);
+        let text = lines.join("\n");
+        for needle in [
+            "[Enter] Edit",
+            "[a] Apply",
+            "[r] Refresh",
+            "Editable settings",
+            "Registry mirror",
+        ] {
+            assert!(text.contains(needle), "{needle}: {text}");
+        }
+        let y = lines
+            .iter()
+            .position(|line| line.contains("Registry mirror ──"))
+            .unwrap_or_else(|| panic!("registry mirror row missing: {text}"));
+        let x = char_pos(&lines[y], "Registry");
+        assert_eq!(
+            app.hitmap.hit(x as u16, y as u16),
+            Some(&crate::tui::hitmap::HitAction::RuntimeSettingRow(0))
+        );
+
+        app.handle_hit(crate::tui::hitmap::HitAction::RuntimeSettingRow(5));
+        assert_eq!(app.containers.runtime_selected, 5);
+        app.handle_key(KeyEvent::new(KeyCode::Up, KeyModifiers::NONE));
+        assert_eq!(app.containers.runtime_selected, 4);
+        app.handle_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
+        assert_eq!(app.containers.runtime_selected, 5);
+        app.handle_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
+        assert_eq!(app.containers.runtime_selected, 5);
+
+        app.containers.runtime_scroll = 0;
+        app.handle_key(KeyEvent::new(KeyCode::PageDown, KeyModifiers::NONE));
+        assert_eq!(app.containers.runtime_scroll, 10);
+        let _ = frame_text(&mut app, 130, 18);
+        let max = app
+            .scroll_max
+            .get(&crate::tui::hitmap::ScrollArea::ContainersRuntime)
+            .copied()
+            .unwrap_or(0);
+        assert!(
+            app.containers.runtime_scroll <= max,
+            "scroll {} exceeds max {}",
+            app.containers.runtime_scroll,
+            max
+        );
     }
 }

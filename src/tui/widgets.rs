@@ -786,6 +786,7 @@ fn subtab_specs(app: &App) -> Vec<SubTab> {
         Section::Ssh => (&["Config", "Logins"], app.ssh_sub),
         Section::State => (&["Config", "Manifest", "Activity"], app.state_sub),
         Section::Fail2ban => (&["Jails", "Config"], app.fail2ban_sub),
+        Section::Vpn => (&["Interfaces", "Peers", "Tunnels"], app.vpn_sub),
         _ => return Vec::new(),
     };
     labels
@@ -1290,6 +1291,8 @@ pub fn render_overlay(frame: &mut Frame, area: Rect, app: &mut App) {
         Overlay::Commands(modal) => render_commands(frame, area, app, modal),
         Overlay::Picker(modal) => render_picker(frame, area, app, modal),
         Overlay::ServiceWizard(modal) => render_service_wizard(frame, area, app, modal),
+        Overlay::WgInterfaceWizard(modal) => render_wg_interface_wizard(frame, area, app, modal),
+        Overlay::WgPeerWizard(modal) => render_wg_peer_wizard(frame, area, app, modal),
     }
 }
 
@@ -1881,7 +1884,8 @@ fn render_help(frame: &mut Frame, area: Rect, app: &mut App, modal: &crate::tui:
 
         "  Import/Export: ↑↓ select, Enter run, Tab preview, n name, 1/2/3 format, t secrets, c copy, w save, p import",
         "  State: ←/→ Config|Manifest|Activity; Tab file, b backup /etc, n preset name, f filter, r refresh",
-        "  VPN: ↑↓ peer, a add peer, x remove, g gen key, s up/down, r refresh",
+        "  VPN: ←/→ Interfaces|Peers|Tunnels; Interfaces: n new, e edit, s up/down, E boot, v view (redacted), x delete, r refresh",
+        "  Peers: a add, e edit, c client cfg, x remove, g gen key, r refresh | Wizards: ↑↓ field, Enter edit/cycle, g gen key, p gen PSK, c save, Esc cancel",
         "  Certs: p probe, n issue, R renew, x delete (LE only), r rescan | Audit: f fix, r rescan | Revert: p/r/u",
         "  About: u check for updates, U update, I install/reinstall",
         "",
@@ -2378,27 +2382,36 @@ fn render_packages(
         inner.width,
         1,
     );
-    let hint_text = if modal.adding_custom {
-        "[Enter] Add    [Esc] Cancel"
+    let (hint_text, action_label) = if modal.adding_custom {
+        ("[Enter] Add    [Esc] Cancel", "[Enter] Add")
+    } else if modal.install_on_confirm {
+        (
+            "[a] All  [n] None  [d] Remove  [Enter] Install  [Esc] Cancel",
+            "[Enter] Install",
+        )
     } else {
-        "[a] All  [n] None  [d] Remove  [Enter] Save  [Esc] Cancel"
+        (
+            "[a] All  [n] None  [d] Remove  [Enter] Save  [Esc] Cancel",
+            "[Enter] Save",
+        )
+    };
+    let hint_keys = if modal.adding_custom {
+        vec![("[Enter] Add", "Enter"), ("[Esc] Cancel", "Esc")]
+    } else {
+        vec![
+            ("[a] All", "a"),
+            ("[n] None", "n"),
+            ("[d] Remove", "d"),
+            (action_label, "Enter"),
+            ("[Esc] Cancel", "Esc"),
+        ]
     };
     register_hint_buttons(
         app,
         inner,
         inner.height.saturating_sub(1) as usize,
         hint_text,
-        if modal.adding_custom {
-            &[("[Enter] Add", "Enter"), ("[Esc] Cancel", "Esc")]
-        } else {
-            &[
-                ("[a] All", "a"),
-                ("[n] None", "n"),
-                ("[d] Remove", "d"),
-                ("[Enter] Save", "Enter"),
-                ("[Esc] Cancel", "Esc"),
-            ]
-        },
+        &hint_keys,
     );
     frame.render_widget(
         Paragraph::new(Line::from(Span::styled(
@@ -2707,6 +2720,380 @@ fn render_service_wizard(
                 ),
                 action,
             );
+        }
+    }
+    frame.render_widget(
+        Paragraph::new(Line::from(Span::styled(
+            hint,
+            theme::on_panel(theme::accent()),
+        )))
+        .style(theme::panel()),
+        Rect::new(inner.x, hint_y, inner.width, 1),
+    );
+}
+
+fn render_wg_interface_wizard(
+    frame: &mut Frame,
+    area: Rect,
+    app: &mut App,
+    modal: &crate::tui::app::WgInterfaceWizardModal,
+) {
+    use crate::tui::app::WgInterfaceWizardModal;
+
+    let width = area
+        .width
+        .saturating_sub(8)
+        .clamp(area.width.min(60), area.width.min(110));
+    let height = area.height.saturating_sub(4).max(15);
+    let modal_rect = centered_rect(area, width.min(area.width), height.min(area.height));
+    let title = if modal.editing_existing {
+        "Edit WireGuard Interface"
+    } else {
+        "New WireGuard Interface"
+    };
+    let inner = draw_modal_block(frame, modal_rect, title, theme::border_focus(), app);
+    if inner.height == 0 || inner.width == 0 {
+        return;
+    }
+    let layout = Layout::vertical([Constraint::Min(0), Constraint::Length(1)]).split(inner);
+    let wide = layout[0].width >= 86;
+    let mut preview_area = None;
+    let fields_area;
+    if wide {
+        let panes = Layout::horizontal([
+            Constraint::Length(44),
+            Constraint::Length(1),
+            Constraint::Min(0),
+        ])
+        .spacing(1)
+        .split(layout[0]);
+        fields_area = panes[0];
+        preview_area = Some(panes[2]);
+        let divider: Vec<Line> = (0..panes[1].height)
+            .map(|_| Line::from(Span::styled("│", theme::on_panel(theme::dim()))))
+            .collect();
+        frame.render_widget(Paragraph::new(divider).style(theme::panel()), panes[1]);
+    } else {
+        fields_area = layout[0];
+    }
+    let left_w = fields_area.width as usize;
+    let mut lines: Vec<Line> = Vec::new();
+    let mut rows: Vec<(usize, u16, u16)> = Vec::new();
+    for idx in 0..WgInterfaceWizardModal::field_count() {
+        let selected = idx == modal.selected;
+        let label = WgInterfaceWizardModal::field_label(idx);
+        let start = lines.len() as u16;
+        if selected {
+            if let Some(input) = modal.editing.as_ref() {
+                let vis =
+                    input.visible_lines(left_w.saturating_sub(display_width(label) + 2), false);
+                let mut spans = vec![Span::styled(format!("{}: ", label), theme::accent())];
+                if let Some(v) = vis.first() {
+                    spans.push(Span::styled(v.before.clone(), theme::bold()));
+                    spans.push(Span::styled(
+                        v.cursor.clone(),
+                        Style::default()
+                            .fg(theme::BG)
+                            .bg(theme::ACCENT)
+                            .add_modifier(ratatui::style::Modifier::BOLD),
+                    ));
+                    spans.push(Span::styled(v.after.clone(), theme::bold()));
+                }
+                lines.push(Line::from(spans));
+                rows.push((idx, start, lines.len() as u16 - start));
+                continue;
+            }
+        }
+        let mut value = modal.value(idx);
+        if idx == 11 || idx == 12 {
+            let checked = if idx == 11 {
+                modal.save_config
+            } else {
+                modal.enable_start
+            };
+            value = format!(
+                "{} {}",
+                if checked {
+                    app.glyphs.box_checked()
+                } else {
+                    app.glyphs.box_unchecked()
+                },
+                if checked { "enabled" } else { "disabled" }
+            );
+        } else if idx == 3 {
+            value = if modal.private_key.trim().is_empty() {
+                "(auto-generate — press g or Enter to paste)".to_string()
+            } else {
+                "(set — press Enter to replace)".to_string()
+            };
+        } else if idx == 0 && modal.editing_existing {
+            value = format!("{} (read-only)", modal.name);
+        } else if value.trim().is_empty() {
+            value = match idx {
+                1 => "(required)",
+                4..=10 => "(optional)",
+                _ => "",
+            }
+            .to_string();
+        }
+        let row = if selected {
+            crate::tui::widgets::value_lines_selected(label, &value, left_w)
+        } else {
+            crate::tui::widgets::value_lines(label, &value, left_w)
+        };
+        lines.extend(row);
+        rows.push((idx, start, lines.len() as u16 - start));
+    }
+    if let Some(err) = &modal.error {
+        lines.push(Line::from(Span::styled(err.clone(), theme::err())));
+    }
+    frame.render_widget(
+        Paragraph::new(on_panel_lines(lines)).style(theme::panel()),
+        fields_area,
+    );
+    for (idx, y, h) in rows {
+        if y < fields_area.height {
+            app.hitmap.add(
+                Rect::new(fields_area.x, fields_area.y + y, fields_area.width, h),
+                HitAction::WgIfaceWizardRow(idx),
+            );
+        }
+    }
+    if let Some(preview_area) = preview_area {
+        let chunks =
+            Layout::vertical([Constraint::Length(1), Constraint::Min(0)]).split(preview_area);
+        frame.render_widget(
+            Paragraph::new(Line::from(Span::styled(
+                "Config preview (redacted)",
+                theme::on_panel(theme::bold()),
+            )))
+            .style(theme::panel()),
+            chunks[0],
+        );
+        let cfg = modal.to_config();
+        let text = crate::vpn::render_wg_config_redacted(&cfg);
+        let mut preview: Vec<Line> = Vec::new();
+        for raw in text.lines() {
+            for part in wrap_text(raw, chunks[1].width as usize) {
+                preview.push(Line::from(Span::styled(part, theme::base())));
+            }
+        }
+        frame.render_widget(
+            Paragraph::new(on_panel_lines(preview)).style(theme::panel()),
+            chunks[1],
+        );
+    }
+    let hint_y = inner.y + inner.height - 1;
+    let (hint, buttons): (&str, Vec<(&str, HitAction)>) = if modal.editing.is_some() {
+        (
+            "[Enter] Apply    [Esc] Done",
+            vec![
+                ("[Enter] Apply", HitAction::FooterKey("Enter".to_string())),
+                ("[Esc] Done", HitAction::FooterKey("Esc".to_string())),
+            ],
+        )
+    } else {
+        (
+            "[g] Generate keypair    [c] Save    [Esc] Cancel",
+            vec![
+                (
+                    "[g] Generate keypair",
+                    HitAction::FooterKey("g".to_string()),
+                ),
+                ("[c] Save", HitAction::WgIfaceWizardSave),
+                ("[Esc] Cancel", HitAction::FooterKey("Esc".to_string())),
+            ],
+        )
+    };
+    for (label, action) in buttons {
+        if let Some(pos) = hint.find(label) {
+            let x = inner.x + display_width(&hint[..pos]) as u16;
+            let w = display_width(label) as u16;
+            if w > 0 && x.saturating_add(w) <= inner.x.saturating_add(inner.width) {
+                app.hitmap.add(Rect::new(x, hint_y, w, 1), action);
+            }
+        }
+    }
+    frame.render_widget(
+        Paragraph::new(Line::from(Span::styled(
+            hint,
+            theme::on_panel(theme::accent()),
+        )))
+        .style(theme::panel()),
+        Rect::new(inner.x, hint_y, inner.width, 1),
+    );
+}
+
+fn render_wg_peer_wizard(
+    frame: &mut Frame,
+    area: Rect,
+    app: &mut App,
+    modal: &crate::tui::app::WgPeerWizardModal,
+) {
+    use crate::tui::app::WgPeerWizardModal;
+
+    let width = area
+        .width
+        .saturating_sub(8)
+        .clamp(area.width.min(60), area.width.min(110));
+    let height = area.height.saturating_sub(4).max(13);
+    let modal_rect = centered_rect(area, width.min(area.width), height.min(area.height));
+    let title = if modal.original_pubkey.is_some() {
+        "Edit WireGuard Peer"
+    } else {
+        "Add WireGuard Peer"
+    };
+    let inner = draw_modal_block(frame, modal_rect, title, theme::border_focus(), app);
+    if inner.height == 0 || inner.width == 0 {
+        return;
+    }
+    let layout = Layout::vertical([Constraint::Min(0), Constraint::Length(1)]).split(inner);
+    let wide = layout[0].width >= 86;
+    let mut preview_area = None;
+    let fields_area;
+    if wide {
+        let panes = Layout::horizontal([
+            Constraint::Length(44),
+            Constraint::Length(1),
+            Constraint::Min(0),
+        ])
+        .spacing(1)
+        .split(layout[0]);
+        fields_area = panes[0];
+        preview_area = Some(panes[2]);
+        let divider: Vec<Line> = (0..panes[1].height)
+            .map(|_| Line::from(Span::styled("│", theme::on_panel(theme::dim()))))
+            .collect();
+        frame.render_widget(Paragraph::new(divider).style(theme::panel()), panes[1]);
+    } else {
+        fields_area = layout[0];
+    }
+    let left_w = fields_area.width as usize;
+    let mut lines: Vec<Line> = Vec::new();
+    let mut rows: Vec<(usize, u16, u16)> = Vec::new();
+    for idx in 0..WgPeerWizardModal::field_count() {
+        let selected = idx == modal.selected;
+        let label = WgPeerWizardModal::field_label(idx);
+        let start = lines.len() as u16;
+        if selected {
+            if let Some(input) = modal.editing.as_ref() {
+                let vis =
+                    input.visible_lines(left_w.saturating_sub(display_width(label) + 2), false);
+                let mut spans = vec![Span::styled(format!("{}: ", label), theme::accent())];
+                if let Some(v) = vis.first() {
+                    spans.push(Span::styled(v.before.clone(), theme::bold()));
+                    spans.push(Span::styled(
+                        v.cursor.clone(),
+                        Style::default()
+                            .fg(theme::BG)
+                            .bg(theme::ACCENT)
+                            .add_modifier(ratatui::style::Modifier::BOLD),
+                    ));
+                    spans.push(Span::styled(v.after.clone(), theme::bold()));
+                }
+                lines.push(Line::from(spans));
+                rows.push((idx, start, lines.len() as u16 - start));
+                continue;
+            }
+        }
+        let mut value = modal.value(idx);
+        if idx == 0 && modal.interfaces.len() > 1 {
+            value = format!("{} (Enter to cycle)", modal.interface());
+        } else if idx == 2 && modal.public_key.trim().is_empty() {
+            value = "(required — press g to generate a client keypair)".to_string();
+        } else if idx == 3 && modal.preshared_key.trim().is_empty() {
+            value = "(optional — press p to generate a PSK)".to_string();
+        } else if idx == 3 {
+            value = "(set — press Enter to replace)".to_string();
+        } else if value.trim().is_empty() {
+            value = match idx {
+                1 | 4 => "(optional)",
+                6 => "25",
+                _ => "",
+            }
+            .to_string();
+        }
+        let row = if selected {
+            crate::tui::widgets::value_lines_selected(label, &value, left_w)
+        } else {
+            crate::tui::widgets::value_lines(label, &value, left_w)
+        };
+        lines.extend(row);
+        rows.push((idx, start, lines.len() as u16 - start));
+    }
+    if let Some(err) = &modal.error {
+        lines.push(Line::from(Span::styled(err.clone(), theme::err())));
+    }
+    frame.render_widget(
+        Paragraph::new(on_panel_lines(lines)).style(theme::panel()),
+        fields_area,
+    );
+    for (idx, y, h) in rows {
+        if y < fields_area.height {
+            app.hitmap.add(
+                Rect::new(fields_area.x, fields_area.y + y, fields_area.width, h),
+                HitAction::WgPeerWizardRow(idx),
+            );
+        }
+    }
+    if let Some(preview_area) = preview_area {
+        let chunks =
+            Layout::vertical([Constraint::Length(1), Constraint::Min(0)]).split(preview_area);
+        frame.render_widget(
+            Paragraph::new(Line::from(Span::styled(
+                "Config preview (redacted)",
+                theme::on_panel(theme::bold()),
+            )))
+            .style(theme::panel()),
+            chunks[0],
+        );
+        let mut cfg = crate::vpn::WgInterfaceConfig {
+            name: modal.interface(),
+            ..Default::default()
+        };
+        let peer = modal.to_peer();
+        if !peer.public_key.is_empty() || !peer.allowed_ips.is_empty() {
+            cfg.peers.push(peer);
+        }
+        let text = crate::vpn::render_wg_config_redacted(&cfg);
+        let mut preview: Vec<Line> = Vec::new();
+        for raw in text.lines() {
+            for part in wrap_text(raw, chunks[1].width as usize) {
+                preview.push(Line::from(Span::styled(part, theme::base())));
+            }
+        }
+        frame.render_widget(
+            Paragraph::new(on_panel_lines(preview)).style(theme::panel()),
+            chunks[1],
+        );
+    }
+    let hint_y = inner.y + inner.height - 1;
+    let (hint, buttons): (&str, Vec<(&str, HitAction)>) = if modal.editing.is_some() {
+        (
+            "[Enter] Apply    [Esc] Done",
+            vec![
+                ("[Enter] Apply", HitAction::FooterKey("Enter".to_string())),
+                ("[Esc] Done", HitAction::FooterKey("Esc".to_string())),
+            ],
+        )
+    } else {
+        (
+            "[g] Gen key  [p] Gen PSK  [c] Save  [Esc] Cancel",
+            vec![
+                ("[g] Gen key", HitAction::FooterKey("g".to_string())),
+                ("[p] Gen PSK", HitAction::FooterKey("p".to_string())),
+                ("[c] Save", HitAction::WgPeerWizardSave),
+                ("[Esc] Cancel", HitAction::FooterKey("Esc".to_string())),
+            ],
+        )
+    };
+    for (label, action) in buttons {
+        if let Some(pos) = hint.find(label) {
+            let x = inner.x + display_width(&hint[..pos]) as u16;
+            let w = display_width(label) as u16;
+            if w > 0 && x.saturating_add(w) <= inner.x.saturating_add(inner.width) {
+                app.hitmap.add(Rect::new(x, hint_y, w, 1), action);
+            }
         }
     }
     frame.render_widget(
@@ -3211,6 +3598,7 @@ mod tests {
             Section::Interfaces,
             Section::Ssh,
             Section::Fail2ban,
+            Section::Vpn,
         ] {
             app.switch_section(section);
             assert_eq!(subtabs_height(&app), 3, "{:?}", section);
