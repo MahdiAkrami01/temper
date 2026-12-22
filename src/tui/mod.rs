@@ -1306,7 +1306,7 @@ mod tests {
         assert!(text.contains("[a] Apply Safely"), "{text}");
         assert!(text.contains("2222"), "{text}");
         assert!(!text.contains("● unsaved changes"), "{text}");
-        assert!(!text.replace("Refreshing…", "").contains('…'), "{text}");
+        assert!(!text.contains('…'), "{text}");
         app.ssh_view.draft.port = "2200".into();
         let text = frame_text(&mut app, 110, 30);
         assert!(text.contains("● unsaved changes"), "{text}");
@@ -1325,7 +1325,7 @@ mod tests {
         let text = frame_text(&mut app, 110, 30);
         assert!(text.contains("SSH Logins (1)"), "{text}");
         assert!(text.contains("203.0.113.4"), "{text}");
-        assert!(!text.replace("Refreshing…", "").contains('…'), "{text}");
+        assert!(!text.contains('…'), "{text}");
     }
 
     #[test]
@@ -1400,19 +1400,23 @@ mod tests {
                 key: "net.ipv4.tcp_congestion_control".into(),
                 value: "bbr".into(),
                 persisted: "bbr".into(),
+                ..Default::default()
             },
             crate::kernel::SysctlRow {
                 key: "vm.swappiness".into(),
                 value: "60".into(),
                 persisted: "10".into(),
+                ..Default::default()
             },
         ];
         app.kernel.sysctl_last_selected = None;
         let text = frame_text(&mut app, 110, 30);
         assert!(text.contains("Sysctl (2)"), "{text}");
         assert!(text.contains("net.ipv4.tcp_congestion_control"), "{text}");
-        assert!(text.contains("(persisted: 10)"), "{text}");
+        assert!(text.contains("PERSISTED"), "{text}");
+        assert!(text.contains("10"), "{text}");
         assert!(text.contains("[Enter] Edit"), "{text}");
+        assert!(text.contains("[P] Presets"), "{text}");
         assert!(!text.contains('…'), "{text}");
 
         app.set_active_sub(1);
@@ -1440,9 +1444,10 @@ mod tests {
                 "* soft nofile".into(),
                 "65535  (/etc/security/limits.conf)".into(),
             )],
+            ..Default::default()
         });
         let text = frame_text(&mut app, 110, 30);
-        assert!(text.contains("Limits"), "{text}");
+        assert!(text.contains("Tuned & Limits"), "{text}");
         assert!(text.contains("Kernel release"), "{text}");
         assert!(text.contains("virtual-guest"), "{text}");
         assert!(text.contains("* soft nofile"), "{text}");
@@ -4779,6 +4784,7 @@ mod tests {
             osrelease: "6.8.0-test".into(),
             cmdline: "quiet".into(),
             limits: vec![("* soft nofile".into(), "65535".into())],
+            ..Default::default()
         };
         let mut app = test_app();
         app.switch_section(app::Section::Kernel);
@@ -4863,6 +4869,177 @@ mod tests {
                 assert!(matches!(modal.action, app::ConfirmAction::TunedInstall));
             }
             other => panic!("expected tuned install confirmation, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn kernel_sysctl_table_presets_prompt_and_conflict_detail_render_cleanly() {
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+        let mut app = test_app();
+        app.switch_section(app::Section::Kernel);
+        app.kernel_sub = 0;
+        app.kernel.sysctl_loaded = true;
+        app.kernel.sysctl_active_tuned = "throughput-performance".into();
+        app.kernel.sysctl_tuned_count = 2;
+        app.kernel.sysctl = vec![
+            crate::kernel::SysctlRow {
+                key: "vm.swappiness".into(),
+                value: "10".into(),
+                persisted: "60".into(),
+                default_val: "60".into(),
+                recommended: "10".into(),
+                desc: "Kernel tendency to swap anonymous pages; lower keeps memory resident".into(),
+                tuned_owner: String::new(),
+            },
+            crate::kernel::SysctlRow {
+                key: "net.core.somaxconn".into(),
+                value: "4096".into(),
+                persisted: "4096".into(),
+                default_val: "4096".into(),
+                recommended: "4096".into(),
+                desc: "Maximum listen backlog for pending socket connections".into(),
+                tuned_owner: "throughput-performance".into(),
+            },
+        ];
+        app.kernel.sysctl_selected = 1;
+        app.kernel.sysctl_last_selected = None;
+        let lines = frame_lines(&mut app, 130, 32);
+        let text = lines.join("\n");
+        let header = lines
+            .iter()
+            .position(|line| {
+                line.contains("KEY")
+                    && line.contains("LIVE")
+                    && line.contains("PERSISTED")
+                    && line.contains("REC")
+                    && line.contains("OWNER")
+            })
+            .unwrap_or_else(|| panic!("missing sysctl table header: {text}"));
+        assert!(lines[header + 1].contains('─'), "{text}");
+        assert!(
+            text.contains("Drop-in: /etc/sysctl.d/99-temper-kernel.conf"),
+            "{text}"
+        );
+        assert!(
+            text.contains("tuned: throughput-performance (2 sysctl keys)"),
+            "{text}"
+        );
+        assert!(text.contains("Conflict:"), "{text}");
+        assert!(text.contains("throughput-performance"), "{text}");
+        assert!(text.contains("[P] Presets"), "{text}");
+        assert!(!text.contains('…'), "{text}");
+
+        // [P] opens the curated preset chooser built from SYSCTL_PRESETS.
+        app.handle_key(KeyEvent::new(KeyCode::Char('P'), KeyModifiers::NONE));
+        match &app.overlay {
+            Some(app::Overlay::Choice(modal)) => {
+                assert_eq!(modal.target_key, "sysctl-preset");
+                assert_eq!(modal.options.len(), crate::kernel::SYSCTL_PRESETS.len());
+                assert!(!modal.allow_custom);
+                assert_eq!(modal.options[0].1, "Web server");
+                assert!(modal.options[0].2.contains("net.core.somaxconn=4096"));
+            }
+            other => panic!("expected sysctl preset choice, got {other:?}"),
+        }
+        app.overlay = None;
+
+        // Enter on a key opens a contextual prompt with metadata and conflict note.
+        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        match &app.overlay {
+            Some(app::Overlay::Input(modal)) => {
+                assert_eq!(modal.key, "sysctl-edit:net.core.somaxconn");
+                assert!(
+                    modal.prompt.contains("Maximum listen backlog"),
+                    "{}",
+                    modal.prompt
+                );
+                assert!(modal.prompt.contains("default: 4096"), "{}", modal.prompt);
+                assert!(
+                    modal.prompt.contains("recommended: 4096"),
+                    "{}",
+                    modal.prompt
+                );
+                assert!(
+                    modal.prompt.contains("tuned owner: throughput-performance"),
+                    "{}",
+                    modal.prompt
+                );
+                assert!(
+                    modal.prompt.contains("conflict: tuned also sets this key"),
+                    "{}",
+                    modal.prompt
+                );
+            }
+            other => panic!("expected sysctl input modal, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn kernel_limits_shows_real_values_custom_profile_and_dynamic_profiles() {
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+        let mut app = test_app();
+        app.switch_section(app::Section::Kernel);
+        app.kernel_sub = 2;
+        app.kernel.limits_loaded = true;
+        app.kernel.limits = Some(crate::kernel::LimitsSnapshot {
+            tuned: "Current active profile: custom-profile".into(),
+            tuned_installed: true,
+            tuned_service_active: true,
+            tuned_available: vec![
+                "balanced".into(),
+                "custom-profile".into(),
+                "throughput-performance".into(),
+            ],
+            tuned_custom_path: "/etc/tuned/profiles/custom-profile/tuned.conf".into(),
+            tuned_custom_exists: true,
+            tuned_sysctl_count: 7,
+            bbr_active: false,
+            osrelease: "6.8.0-test".into(),
+            cmdline: "quiet".into(),
+            journald_max_use: "500M".into(),
+            journald_max_retention: "1month".into(),
+            nofile_system: "524288".into(),
+            nofile_limits: "1048576".into(),
+            limits: vec![("* soft nofile".into(), "1048576".into())],
+        });
+        app.kernel.limits_selected = 1;
+        app.kernel.limits_last_selected = None;
+        let text = frame_text(&mut app, 140, 36);
+        assert!(text.contains("Tuned & Limits"), "{text}");
+        assert!(text.contains("cubic (BBR inactive)"), "{text}");
+        assert!(text.contains("custom-profile"), "{text}");
+        assert!(text.contains("service active"), "{text}");
+        assert!(text.contains("7 tuned sysctl keys"), "{text}");
+        assert!(text.contains("3 profiles available"), "{text}");
+        assert!(text.contains("Custom profile"), "{text}");
+        assert!(
+            text.contains("/etc/tuned/profiles/custom-profile/tuned.conf"),
+            "{text}"
+        );
+        assert!(text.contains("(exists)"), "{text}");
+        assert!(text.contains("SystemMaxUse=500M"), "{text}");
+        assert!(text.contains("MaxRetentionSec=1month"), "{text}");
+        assert!(text.contains("DefaultLimitNOFILE=524288"), "{text}");
+        assert!(text.contains("login limits=1048576"), "{text}");
+        assert!(!text.contains('…'), "{text}");
+
+        // Row 1 opens the dynamic tuned_available list with the active profile selected.
+        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        match &app.overlay {
+            Some(app::Overlay::Choice(modal)) => {
+                assert_eq!(modal.target_key, "kernel-tuned-profile");
+                let values: Vec<&str> = modal.options.iter().map(|o| o.0.as_str()).collect();
+                assert_eq!(
+                    values,
+                    vec!["balanced", "custom-profile", "throughput-performance"]
+                );
+                assert_eq!(modal.options[modal.selected].0, "custom-profile");
+                assert_eq!(
+                    modal.custom_input.as_ref().map(|i| i.value().to_string()),
+                    Some("custom-profile".into())
+                );
+            }
+            other => panic!("expected tuned profile choice, got {other:?}"),
         }
     }
 
@@ -5041,6 +5218,7 @@ mod tests {
             key: "net.ipv4.tcp_syncookies".into(),
             value: "1".into(),
             persisted: "1".into(),
+            ..Default::default()
         }];
         app.kernel.sysctl_selected = 0;
         app.kernel.sysctl_last_selected = None;

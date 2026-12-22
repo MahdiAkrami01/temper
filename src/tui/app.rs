@@ -1099,6 +1099,7 @@ enum PackagesAction {
 #[derive(Debug, Clone)]
 enum KernelAction {
     ApplySysctl { key: String, value: String },
+    ApplySysctlPreset(usize),
     LoadModule(String),
     TunedProfile(String),
     ToggleBbr(bool),
@@ -2067,7 +2068,9 @@ pub struct PackagesState {
 #[derive(Debug, Default)]
 pub struct KernelState {
     pub sysctl: Vec<crate::kernel::SysctlRow>,
-    pub sysctl_rx: Option<Receiver<Vec<crate::kernel::SysctlRow>>>,
+    pub sysctl_rx: Option<Receiver<crate::kernel::SysctlSnapshot>>,
+    pub sysctl_active_tuned: String,
+    pub sysctl_tuned_count: usize,
     pub sysctl_loaded: bool,
     pub sysctl_selected: usize,
     pub sysctl_last_selected: Option<usize>,
@@ -2561,6 +2564,14 @@ impl App {
             self.set_status_tagged("Refresh already in progress…", StatusKind::Info, tag);
         } else {
             self.set_status_tagged("Refreshing…", StatusKind::Info, tag);
+            refresh(self);
+        }
+    }
+
+    /// Silent background reload: never clobbers the status toast, and skips
+    /// when a refresh is already in flight.
+    fn refresh_if_idle(&mut self, busy: bool, refresh: fn(&mut Self)) {
+        if !busy {
             refresh(self);
         }
     }
@@ -5976,7 +5987,7 @@ impl App {
         if self.kernel.sysctl_rx.is_some() {
             return;
         }
-        let (tx, rx) = channel::<Vec<crate::kernel::SysctlRow>>();
+        let (tx, rx) = channel::<crate::kernel::SysctlSnapshot>();
         self.kernel.sysctl_rx = Some(rx);
         std::thread::spawn(move || {
             let _ = tx.send(crate::kernel::collect_sysctl());
@@ -6076,59 +6087,37 @@ impl App {
     fn refresh_after_guided(&mut self) {
         match self.section {
             Section::Fail2ban => {
-                self.refresh_single(
-                    "fail2ban",
-                    self.fail2ban.rx.is_some(),
-                    Self::refresh_fail2ban,
-                );
+                self.refresh_if_idle(self.fail2ban.rx.is_some(), Self::refresh_fail2ban);
             }
             Section::Firewall => {
-                self.refresh_single("network", self.network.rx.is_some(), Self::refresh_network);
+                self.refresh_if_idle(self.network.rx.is_some(), Self::refresh_network);
             }
             Section::Certs => {
-                self.refresh_single("ssl", self.ssl_view.rx.is_some(), Self::refresh_ssl);
+                self.refresh_if_idle(self.ssl_view.rx.is_some(), Self::refresh_ssl);
             }
             Section::Vpn => {
-                self.refresh_single("vpn", self.vpn.rx.is_some(), Self::refresh_vpn);
+                self.refresh_if_idle(self.vpn.rx.is_some(), Self::refresh_vpn);
             }
             Section::Kernel => {
-                self.refresh_single(
-                    "kernel_limits",
-                    self.kernel.limits_rx.is_some(),
-                    Self::refresh_kernel_limits,
-                );
+                self.refresh_if_idle(self.kernel.limits_rx.is_some(), Self::refresh_kernel_limits);
             }
             Section::Storage => {
-                self.refresh_single("storage", self.storage.rx.is_some(), Self::refresh_storage);
+                self.refresh_if_idle(self.storage.rx.is_some(), Self::refresh_storage);
             }
             Section::Packages => {
-                self.refresh_single(
-                    "pkg_updates",
+                self.refresh_if_idle(
                     self.packages.updates_rx.is_some(),
                     Self::refresh_packages_updates,
                 );
-                self.refresh_single(
-                    "pkg_repos",
+                self.refresh_if_idle(
                     self.packages.repos_rx.is_some(),
                     Self::refresh_packages_repos,
                 );
             }
             Section::Containers => {
-                self.refresh_single(
-                    "containers",
-                    self.containers.rx.is_some(),
-                    Self::refresh_containers,
-                );
-                self.refresh_single(
-                    "runtime",
-                    self.containers.runtime_rx.is_some(),
-                    Self::refresh_runtime,
-                );
-                self.refresh_single(
-                    "images",
-                    self.containers.images_rx.is_some(),
-                    Self::refresh_images,
-                );
+                self.refresh_if_idle(self.containers.rx.is_some(), Self::refresh_containers);
+                self.refresh_if_idle(self.containers.runtime_rx.is_some(), Self::refresh_runtime);
+                self.refresh_if_idle(self.containers.images_rx.is_some(), Self::refresh_images);
             }
             _ => {}
         }
@@ -6271,6 +6260,9 @@ impl App {
             let res = match action {
                 KernelAction::ApplySysctl { key, value } => {
                     crate::kernel::apply_sysctl(&mut ctx, &key, &value)
+                }
+                KernelAction::ApplySysctlPreset(idx) => {
+                    crate::kernel::apply_sysctl_preset(&mut ctx, idx)
                 }
                 KernelAction::LoadModule(name) => crate::kernel::load_module(&mut ctx, &name),
                 KernelAction::TunedProfile(profile) => {
@@ -6814,29 +6806,82 @@ impl App {
             return;
         }
         let current = self.kernel_active_tuned_profile();
+        let mut available = self
+            .kernel
+            .limits
+            .as_ref()
+            .map(|snapshot| snapshot.tuned_available.clone())
+            .unwrap_or_default();
+        if !current.trim().is_empty()
+            && !available
+                .iter()
+                .any(|profile| profile.eq_ignore_ascii_case(current.trim()))
+        {
+            available.insert(0, current.trim().to_string());
+        }
+        let values: Vec<&str> = available.iter().map(String::as_str).collect();
         self.overlay = Some(Overlay::Choice(simple_choice_modal(
             "Tuned profile",
-            "Profile name to activate (e.g. throughput-performance).",
+            "Profile name to activate (available profiles from tuned-adm list).",
             "kernel-tuned-profile",
             &current,
-            &[
-                "virtual-guest",
-                "throughput-performance",
-                "balanced",
-                "latency-performance",
-                "network-throughput",
-                "powersave",
-            ],
+            &values,
             true,
         )));
     }
 
+    fn open_kernel_sysctl_presets(&mut self) {
+        let options: Vec<(String, String, String)> = crate::kernel::SYSCTL_PRESETS
+            .iter()
+            .enumerate()
+            .map(|(idx, preset)| {
+                let pairs = preset
+                    .values
+                    .iter()
+                    .map(|(key, value)| format!("{}={}", key, value))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                (
+                    idx.to_string(),
+                    preset.title.to_string(),
+                    format!("{}: {}", preset.desc, pairs),
+                )
+            })
+            .collect();
+        self.overlay = Some(Overlay::Choice(make_choice_modal(
+            "Sysctl presets",
+            "Apply a curated sysctl preset live and persist every key.",
+            "sysctl-preset",
+            "",
+            options,
+            false,
+        )));
+    }
+
     fn open_kernel_journald_choice(&mut self) {
+        let current = self
+            .kernel
+            .limits
+            .as_ref()
+            .map(|snapshot| {
+                let max_use = if snapshot.journald_max_use.trim().is_empty() {
+                    "200M"
+                } else {
+                    snapshot.journald_max_use.trim()
+                };
+                let retention = if snapshot.journald_max_retention.trim().is_empty() {
+                    "2weeks"
+                } else {
+                    snapshot.journald_max_retention.trim()
+                };
+                format!("{} | {}", max_use, retention)
+            })
+            .unwrap_or_else(|| "200M | 2weeks".to_string());
         self.overlay = Some(Overlay::Choice(simple_choice_modal(
             "Journald limits",
             "SystemMaxUse | MaxRetentionSec (e.g. 200M | 2weeks).",
             "kernel-journald",
-            "200M | 2weeks",
+            &current,
             &[
                 "100M | 1week",
                 "200M | 2weeks",
@@ -6849,11 +6894,18 @@ impl App {
     }
 
     fn open_kernel_nofile_choice(&mut self) {
+        let current = self
+            .kernel
+            .limits
+            .as_ref()
+            .map(|snapshot| snapshot.nofile_system.trim().to_string())
+            .filter(|value| !value.is_empty())
+            .unwrap_or_else(|| "65535".to_string());
         self.overlay = Some(Overlay::Choice(simple_choice_modal(
             "File limits",
             "DefaultLimitNOFILE value (e.g. 65535).",
             "kernel-nofile",
-            "65535",
+            &current,
             &["65535", "131072", "262144", "524288", "1048576"],
             true,
         )));
@@ -6958,7 +7010,33 @@ impl App {
                     KeyCode::Enter => {
                         if let Some(row) = rows.get(self.kernel.sysctl_selected).cloned() {
                             let title = format!("Sysctl {}", row.key);
-                            let prompt = "New value (applied live with sysctl -w and persisted).";
+                            let mut prompt = String::new();
+                            if !row.desc.trim().is_empty() {
+                                prompt.push_str(row.desc.trim());
+                            }
+                            if !row.default_val.trim().is_empty() {
+                                prompt.push_str(&format!(" | default: {}", row.default_val.trim()));
+                            }
+                            if !row.recommended.trim().is_empty() {
+                                prompt.push_str(&format!(
+                                    " | recommended: {}",
+                                    row.recommended.trim()
+                                ));
+                            }
+                            if !row.tuned_owner.trim().is_empty() {
+                                prompt.push_str(&format!(
+                                    " | tuned owner: {}",
+                                    row.tuned_owner.trim()
+                                ));
+                            }
+                            if row.has_tuned_conflict() {
+                                prompt.push_str(" | conflict: tuned also sets this key");
+                            }
+                            if !prompt.is_empty() {
+                                prompt.push_str(". ");
+                            }
+                            prompt
+                                .push_str("New value (applied live with sysctl -w and persisted).");
                             let target = format!("sysctl-edit:{}", row.key);
                             let suffix = row.key.rsplit('.').next().unwrap_or(row.key.as_str());
                             let plain = |values: &[&str]| -> Vec<(String, String, String)> {
@@ -7031,7 +7109,7 @@ impl App {
                             if let Some((options, allow_custom)) = choices {
                                 self.overlay = Some(Overlay::Choice(make_choice_modal(
                                     &title,
-                                    prompt,
+                                    &prompt,
                                     &target,
                                     &row.value,
                                     options,
@@ -7040,7 +7118,7 @@ impl App {
                             } else {
                                 self.overlay = Some(Overlay::Input(InputModal {
                                     title,
-                                    prompt: prompt.into(),
+                                    prompt,
                                     input: TextInput::new(row.value),
                                     masked: false,
                                     multiline: false,
@@ -7065,6 +7143,7 @@ impl App {
                             hint: None,
                         }));
                     }
+                    KeyCode::Char('P') => self.open_kernel_sysctl_presets(),
                     KeyCode::Char('r') => {
                         self.refresh_single(
                             "kernel_sysctl",
@@ -8565,11 +8644,7 @@ impl App {
                 self.set_status(format!("Save failed: {}", e), StatusKind::Error);
             }
         }
-        self.refresh_single(
-            "cron",
-            self.tools.cron.managed_rx.is_some(),
-            Self::refresh_cron,
-        );
+        self.refresh_if_idle(self.tools.cron.managed_rx.is_some(), Self::refresh_cron);
     }
 
     fn toggle_cron_job(&mut self) {
@@ -8597,11 +8672,7 @@ impl App {
                 self.set_status(format!("Toggle failed: {}", e), StatusKind::Error);
             }
         }
-        self.refresh_single(
-            "cron",
-            self.tools.cron.managed_rx.is_some(),
-            Self::refresh_cron,
-        );
+        self.refresh_if_idle(self.tools.cron.managed_rx.is_some(), Self::refresh_cron);
     }
 
     fn delete_cron_job(&mut self, slug: &str) {
@@ -8616,11 +8687,7 @@ impl App {
                 self.set_status(format!("Delete failed: {}", e), StatusKind::Error);
             }
         }
-        self.refresh_single(
-            "cron",
-            self.tools.cron.managed_rx.is_some(),
-            Self::refresh_cron,
-        );
+        self.refresh_if_idle(self.tools.cron.managed_rx.is_some(), Self::refresh_cron);
     }
 
     fn run_cron_selected(&mut self) {
@@ -8789,11 +8856,7 @@ impl App {
                     } else {
                         self.stacks.message = Some(text.clone());
                         self.set_status(text, StatusKind::Ok);
-                        self.refresh_single(
-                            "stacks",
-                            self.stacks.rx.is_some(),
-                            Self::refresh_stacks,
-                        );
+                        self.refresh_if_idle(self.stacks.rx.is_some(), Self::refresh_stacks);
                     }
                 }
                 Err(e) => {
@@ -8890,8 +8953,7 @@ impl App {
                     } else {
                         self.containers.message = Some(text.clone());
                         self.set_status(text, StatusKind::Ok);
-                        self.refresh_single(
-                            "containers",
+                        self.refresh_if_idle(
                             self.containers.rx.is_some(),
                             Self::refresh_containers,
                         );
@@ -9026,11 +9088,7 @@ impl App {
                     self.ssh_view.message = Some(msg.clone());
                     self.set_status(msg, StatusKind::Ok);
                     self.ssh_view.loaded = self.ssh_view.draft.clone();
-                    self.refresh_single(
-                        "ssh",
-                        self.ssh_view.rx.is_some(),
-                        Self::refresh_ssh_config,
-                    );
+                    self.refresh_if_idle(self.ssh_view.rx.is_some(), Self::refresh_ssh_config);
                     if !self.dry_run && modules::ssh::guard_active() {
                         let deadline = modules::ssh::guard_deadline_epoch()
                             .unwrap_or_else(|| epoch_now().saturating_add(120));
@@ -9057,11 +9115,7 @@ impl App {
                 Err(e) => {
                     self.ssh_view.message = Some(format!("Apply failed: {}", e));
                     self.set_status(format!("Apply failed: {}", e), StatusKind::Error);
-                    self.refresh_single(
-                        "ssh",
-                        self.ssh_view.rx.is_some(),
-                        Self::refresh_ssh_config,
-                    );
+                    self.refresh_if_idle(self.ssh_view.rx.is_some(), Self::refresh_ssh_config);
                 }
             }
         }
@@ -9117,17 +9171,9 @@ impl App {
                 Ok(msg) => {
                     self.network.message = Some(msg.clone());
                     self.set_status(msg, StatusKind::Ok);
-                    self.refresh_single(
-                        "network",
-                        self.network.rx.is_some(),
-                        Self::refresh_network,
-                    );
-                    self.refresh_single(
-                        "routes",
-                        self.network.routes_rx.is_some(),
-                        Self::refresh_routes,
-                    );
-                    self.refresh_single("arp", self.network.arp_rx.is_some(), Self::refresh_arp);
+                    self.refresh_if_idle(self.network.rx.is_some(), Self::refresh_network);
+                    self.refresh_if_idle(self.network.routes_rx.is_some(), Self::refresh_routes);
+                    self.refresh_if_idle(self.network.arp_rx.is_some(), Self::refresh_arp);
                 }
                 Err(e) => {
                     self.network.message = Some(format!("Network action failed: {}", e));
@@ -9245,9 +9291,11 @@ impl App {
         }
         if let Some(rx) = &self.kernel.sysctl_rx {
             match rx.try_recv() {
-                Ok(rows) => {
+                Ok(snapshot) => {
                     self.finish_status_tag("kernel_sysctl", "Refreshed", StatusKind::Ok);
-                    self.kernel.sysctl = rows;
+                    self.kernel.sysctl = snapshot.rows;
+                    self.kernel.sysctl_active_tuned = snapshot.active_tuned;
+                    self.kernel.sysctl_tuned_count = snapshot.tuned_sysctl_count;
                     self.kernel.sysctl_loaded = true;
                     self.kernel.sysctl_rx = None;
                     self.kernel.sysctl_selected = self
@@ -9436,11 +9484,7 @@ impl App {
                     self.set_status(format!("DNS mode switch failed: {}", e), StatusKind::Error);
                 }
             }
-            self.refresh_single(
-                "dns_hosts",
-                self.dns_hosts.rx.is_some(),
-                Self::refresh_dns_hosts,
-            );
+            self.refresh_if_idle(self.dns_hosts.rx.is_some(), Self::refresh_dns_hosts);
         }
         if let Some(rx) = &self.users.rx {
             match rx.try_recv() {
@@ -9643,7 +9687,7 @@ impl App {
                 Ok(msg) => {
                     self.ssl_view.message = Some(msg.clone());
                     self.set_status(msg, StatusKind::Ok);
-                    self.refresh_single("ssl", self.ssl_view.rx.is_some(), Self::refresh_ssl);
+                    self.refresh_if_idle(self.ssl_view.rx.is_some(), Self::refresh_ssl);
                 }
                 Err(e) => {
                     self.ssl_view.message = Some(format!("Certificate action failed: {}", e));
@@ -9739,7 +9783,7 @@ impl App {
                 Ok(msg) => {
                     self.vpn.message = Some(msg.clone());
                     self.set_status(msg, StatusKind::Ok);
-                    self.refresh_single("vpn", self.vpn.rx.is_some(), Self::refresh_vpn);
+                    self.refresh_if_idle(self.vpn.rx.is_some(), Self::refresh_vpn);
                 }
                 Err(e) => {
                     self.vpn.message = Some(format!("VPN action failed: {}", e));
@@ -9924,11 +9968,7 @@ impl App {
                     self.tools.cron.message = Some(msg.clone());
                     self.set_status(msg, StatusKind::Ok);
                     self.tools.cron.rx = None;
-                    self.refresh_single(
-                        "cron",
-                        self.tools.cron.managed_rx.is_some(),
-                        Self::refresh_cron,
-                    );
+                    self.refresh_if_idle(self.tools.cron.managed_rx.is_some(), Self::refresh_cron);
                     if self.cron_sub == 1 {
                         self.tools.cron.timers_rx = None;
                         self.tools.cron.timers_loaded = false;
@@ -9977,11 +10017,7 @@ impl App {
             match res {
                 Ok(()) => {
                     self.set_status(format!("{} ok", label), StatusKind::Ok);
-                    self.refresh_single(
-                        "services",
-                        self.services.rx.is_some(),
-                        Self::refresh_services,
-                    );
+                    self.refresh_if_idle(self.services.rx.is_some(), Self::refresh_services);
                 }
                 Err(e) => {
                     self.set_status(format!("{} failed: {}", label, e), StatusKind::Error);
@@ -10321,7 +10357,7 @@ impl App {
             Section::Ssh => {
                 self.ssh_sub = 0;
                 self.ssh_view.scroll = 0;
-                self.refresh_single("ssh", self.ssh_view.rx.is_some(), Self::refresh_ssh_config);
+                self.refresh_if_idle(self.ssh_view.rx.is_some(), Self::refresh_ssh_config);
             }
             Section::Users => self.open_tool(ToolKind::Users),
             Section::Certs => self.open_tool(ToolKind::Ssl),
@@ -12949,6 +12985,17 @@ impl App {
                                 );
                             }
                         }
+                    } else if modal.key == "sysctl-preset" {
+                        match raw.trim().parse::<usize>() {
+                            Ok(idx) if idx < crate::kernel::SYSCTL_PRESETS.len() => {
+                                self.spawn_kernel_action(KernelAction::ApplySysctlPreset(idx))
+                            }
+                            _ => {
+                                let msg = "Invalid sysctl preset".to_string();
+                                self.kernel.message = Some(msg.clone());
+                                self.set_status(msg, StatusKind::Error);
+                            }
+                        }
                     } else if modal.key == "sysctl-add" {
                         match raw.split_once('=') {
                             Some((key, value)) => {
@@ -13175,8 +13222,7 @@ impl App {
                                             StatusKind::Ok,
                                         );
                                         self.network.snapshot = None;
-                                        self.refresh_single(
-                                            "network",
+                                        self.refresh_if_idle(
                                             self.network.rx.is_some(),
                                             Self::refresh_network,
                                         );
@@ -13213,8 +13259,7 @@ impl App {
                             Ok(()) => {
                                 self.set_status(format!("Unbanned {}", raw), StatusKind::Ok);
                                 self.network.snapshot = None;
-                                self.refresh_single(
-                                    "network",
+                                self.refresh_if_idle(
                                     self.network.rx.is_some(),
                                     Self::refresh_network,
                                 );
@@ -14162,8 +14207,7 @@ impl App {
                     match crate::secaudit::apply_fix(&mut ctx, &fix, &ssh_port) {
                         Ok(()) => {
                             self.secaudit.message = Some(format!("Applied: {}", fix.label()));
-                            self.refresh_single(
-                                "secaudit",
+                            self.refresh_if_idle(
                                 self.secaudit.rx.is_some(),
                                 Self::refresh_sec_audit,
                             );
@@ -14185,11 +14229,7 @@ impl App {
                                 StatusKind::Ok,
                             );
                             self.network.snapshot = None;
-                            self.refresh_single(
-                                "network",
-                                self.network.rx.is_some(),
-                                Self::refresh_network,
-                            );
+                            self.refresh_if_idle(self.network.rx.is_some(), Self::refresh_network);
                         }
                         Err(e) => {
                             self.set_status(format!("Delete failed: {}", e), StatusKind::Error)
@@ -14216,11 +14256,7 @@ impl App {
                             StatusKind::Ok,
                         );
                         self.network.snapshot = None;
-                        self.refresh_single(
-                            "network",
-                            self.network.rx.is_some(),
-                            Self::refresh_network,
-                        );
+                        self.refresh_if_idle(self.network.rx.is_some(), Self::refresh_network);
                     }
                     Err(e) => {
                         self.set_status(format!("ICMP change failed: {}", e), StatusKind::Error)
@@ -14314,7 +14350,7 @@ impl App {
                     }
                 }
                 self.network.snapshot = None;
-                self.refresh_single("network", self.network.rx.is_some(), Self::refresh_network);
+                self.refresh_if_idle(self.network.rx.is_some(), Self::refresh_network);
             }
             ConfirmAction::FirewallPolicy { policy } => {
                 let mut ctx = self.make_action_ctx();
@@ -14328,7 +14364,7 @@ impl App {
                     }
                 }
                 self.network.snapshot = None;
-                self.refresh_single("network", self.network.rx.is_some(), Self::refresh_network);
+                self.refresh_if_idle(self.network.rx.is_some(), Self::refresh_network);
             }
             ConfirmAction::CertbotRenew => {
                 self.spawn_certbot_action(CertbotAction::Renew);
@@ -14490,11 +14526,7 @@ impl App {
                         ),
                     }
                     self.network.snapshot = None;
-                    self.refresh_single(
-                        "network",
-                        self.network.rx.is_some(),
-                        Self::refresh_network,
-                    );
+                    self.refresh_if_idle(self.network.rx.is_some(), Self::refresh_network);
                 }
             }
             ConfirmAction::ApplyImport => {
@@ -14510,9 +14542,8 @@ impl App {
                     };
                     self.sync_view.message = Some(format!("Imported {}", name));
                     self.set_status(format!("Imported {}", name), StatusKind::Ok);
-                    self.refresh_single("health", self.health_rx.is_some(), Self::refresh_health);
-                    self.refresh_single(
-                        "dashboard",
+                    self.refresh_if_idle(self.health_rx.is_some(), Self::refresh_health);
+                    self.refresh_if_idle(
                         self.system_state.dashboard_rx.is_some(),
                         Self::refresh_dashboard,
                     );
@@ -15172,11 +15203,7 @@ impl App {
                         Ok(()) => {
                             self.set_status("Container port guard restarted", StatusKind::Ok);
                             self.network.snapshot = None;
-                            self.refresh_single(
-                                "network",
-                                self.network.rx.is_some(),
-                                Self::refresh_network,
-                            );
+                            self.refresh_if_idle(self.network.rx.is_some(), Self::refresh_network);
                         }
                         Err(e) => self.set_status(
                             format!("Could not restart the guard: {}", e),
@@ -15235,7 +15262,7 @@ impl App {
                     StatusKind::Ok,
                 );
                 self.network.snapshot = None;
-                self.refresh_single("network", self.network.rx.is_some(), Self::refresh_network);
+                self.refresh_if_idle(self.network.rx.is_some(), Self::refresh_network);
             }
             Err(e) => self.set_status(format!("{} failed: {}", verb, e), StatusKind::Error),
         }
@@ -15565,7 +15592,7 @@ impl App {
             Ok(()) => {
                 self.set_status(format!("Banned {}", ip), StatusKind::Ok);
                 self.network.snapshot = None;
-                self.refresh_single("network", self.network.rx.is_some(), Self::refresh_network);
+                self.refresh_if_idle(self.network.rx.is_some(), Self::refresh_network);
             }
             Err(e) => self.set_status(format!("Ban failed: {}", e), StatusKind::Error),
         }
@@ -15715,11 +15742,7 @@ impl App {
                 self.tools.cleanup.cursor = 0;
                 self.tools.cleanup.scroll = 0;
                 self.tools.cleanup.last_cursor = usize::MAX;
-                self.refresh_single(
-                    "cleanup",
-                    self.tools.cleanup.rx.is_some(),
-                    Self::refresh_cleanup,
-                );
+                self.refresh_if_idle(self.tools.cleanup.rx.is_some(), Self::refresh_cleanup);
             }
             ToolKind::Vps => {
                 self.tools.vps.scroll = 0;
@@ -15936,7 +15959,7 @@ impl App {
         match crate::quick::sync_now(&mut ctx) {
             Ok(()) => {
                 self.set_status("Clock sync triggered", StatusKind::Ok);
-                self.refresh_single("health", self.health_rx.is_some(), Self::refresh_health);
+                self.refresh_if_idle(self.health_rx.is_some(), Self::refresh_health);
             }
             Err(e) => self.set_status(format!("Clock sync failed: {}", e), StatusKind::Error),
         }
@@ -16001,9 +16024,8 @@ impl App {
         match result {
             Ok(()) => {
                 self.set_status(format!("Updated {}", field), StatusKind::Ok);
-                self.refresh_single("health", self.health_rx.is_some(), Self::refresh_health);
-                self.refresh_single(
-                    "dashboard",
+                self.refresh_if_idle(self.health_rx.is_some(), Self::refresh_health);
+                self.refresh_if_idle(
                     self.system_state.dashboard_rx.is_some(),
                     Self::refresh_dashboard,
                 );
@@ -16334,11 +16356,7 @@ impl App {
                 };
                 self.tools.cleanup.message = Some(msg.clone());
                 self.set_status(msg, StatusKind::Ok);
-                self.refresh_single(
-                    "cleanup",
-                    self.tools.cleanup.rx.is_some(),
-                    Self::refresh_cleanup,
-                );
+                self.refresh_if_idle(self.tools.cleanup.rx.is_some(), Self::refresh_cleanup);
             }
             Err(e) => {
                 self.tools.cleanup.message = Some(format!("Cleanup failed: {}", e));
@@ -17119,6 +17137,61 @@ mod tests {
         // Collapsed parent: second ← moves focus to the Modules pane.
         tree_left_navigation(Some(group_row(group)), &mut collapsed, &mut focus);
         assert_eq!(focus, Focus::Modules);
+    }
+
+    #[test]
+    fn refresh_if_idle_is_silent_and_manual_refresh_keeps_its_toast_lifecycle() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static CALLS: AtomicUsize = AtomicUsize::new(0);
+        fn refresh(_: &mut App) {
+            CALLS.fetch_add(1, Ordering::SeqCst);
+        }
+        let ctx = crate::sys::Ctx::new(crate::config::Settings::default(), false, true, false);
+        let mut app = App::new(
+            ctx,
+            TuiOptions {
+                dry_run: true,
+                verbose: false,
+                no_state: true,
+                state_loaded: false,
+                config_set_proxy_url: false,
+            },
+        );
+        CALLS.store(0, Ordering::SeqCst);
+        app.set_status_tagged("kept toast", StatusKind::Info, "kernel_sysctl");
+
+        // Busy idle refresh is a no-op and never touches the live toast.
+        app.refresh_if_idle(true, refresh);
+        assert_eq!(CALLS.load(Ordering::SeqCst), 0);
+        assert_eq!(
+            app.status.as_ref().map(|s| s.text.as_str()),
+            Some("kept toast")
+        );
+        assert_eq!(
+            app.status.as_ref().and_then(|s| s.tag),
+            Some("kernel_sysctl")
+        );
+
+        // Non-busy idle refresh runs silently and preserves the toast.
+        app.refresh_if_idle(false, refresh);
+        assert_eq!(CALLS.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            app.status.as_ref().map(|s| s.text.as_str()),
+            Some("kept toast")
+        );
+
+        // Manual refresh keeps the loud "Refreshing…" / busy lifecycle.
+        app.refresh_single("manual", true, refresh);
+        assert_eq!(CALLS.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            app.status.as_ref().map(|s| s.text.as_str()),
+            Some("Refresh already in progress…")
+        );
+        app.refresh_single("manual", false, refresh);
+        assert_eq!(CALLS.load(Ordering::SeqCst), 2);
+        let status = app.status.as_ref().expect("manual refreshing toast");
+        assert_eq!(status.text, "Refreshing…");
+        assert_eq!(status.tag, Some("manual"));
     }
 
     #[test]

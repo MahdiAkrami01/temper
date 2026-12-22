@@ -319,11 +319,7 @@ const TIMEZONE_OPTS: &[EnumOption] = &[
     opt("Europe/Berlin", "Europe/Berlin", ""),
     opt("Europe/London", "Europe/London", ""),
     opt("America/New_York", "America/New_York", ""),
-    opt(
-        "America/Los_Angeles",
-        "America/Los_Angeles",
-        "America/Los_Angeles",
-    ),
+    opt("America/Los_Angeles", "America/Los_Angeles", ""),
     opt("Asia/Dubai", "Asia/Dubai", ""),
     opt("Asia/Singapore", "Asia/Singapore", ""),
 ];
@@ -335,11 +331,7 @@ const LOCALE_OPTS: &[EnumOption] = &[
     opt("de_DE.UTF-8", "de_DE.UTF-8", ""),
 ];
 const ZRAM_SIZE_OPTS: &[EnumOption] = &[
-    opt(
-        "min(ram / 2, 4096)",
-        "min(ram / 2, 4096)",
-        "min(ram / 2, 4096)",
-    ),
+    opt("min(ram / 2, 4096)", "min(ram / 2, 4096)", ""),
     opt("ram / 2", "ram / 2", ""),
     opt("ram / 4", "ram / 4", ""),
     opt("ram", "ram", ""),
@@ -553,11 +545,7 @@ const DOCKER_LOG_MAX_FILE_OPTS: &[EnumOption] =
     &[opt("3", "3", ""), opt("5", "5", ""), opt("10", "10", "")];
 const REGISTRY_MIRROR_OPTS: &[EnumOption] = &[
     opt("", "[none]", ""),
-    opt(
-        "docker.arvancloud.ir",
-        "docker.arvancloud.ir",
-        "docker.arvancloud.ir",
-    ),
+    opt("docker.arvancloud.ir", "docker.arvancloud.ir", ""),
     opt("focker.ir", "focker.ir", ""),
     opt("mirror.gcr.io", "mirror.gcr.io", ""),
 ];
@@ -568,7 +556,11 @@ const TCP_FASTOPEN_OPTS: &[EnumOption] = &[
     opt("2", "2", ""),
     opt("0", "0", ""),
 ];
-const TCP_TW_REUSE_OPTS: &[EnumOption] = &[opt("1", "1", ""), opt("0", "0", "")];
+const TCP_TW_REUSE_OPTS: &[EnumOption] = &[
+    opt("2", "2", "Loopback only (Linux 4.12+ default)"),
+    opt("1", "1", ""),
+    opt("0", "0", ""),
+];
 const RP_FILTER_OPTS: &[EnumOption] = &[opt("2", "2", ""), opt("1", "1", ""), opt("0", "0", "")];
 
 const ONLY_PERSISTENT: &[&str] = &["persistent"];

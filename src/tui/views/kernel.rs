@@ -5,7 +5,7 @@ use crate::tui::hitmap::{HitAction, ScrollArea};
 use crate::tui::theme;
 use crate::tui::widgets::{
     draw_scrollbar, loading_line, padded_inner, render_action_bar, split_scrollbar,
-    title_with_spinner, value_lines, value_lines_selected, wrap_text,
+    title_with_spinner, value_lines, wrap_text,
 };
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::text::{Line, Span};
@@ -41,18 +41,6 @@ fn message_lines(app: &App, width: usize) -> (Vec<Line<'static>>, u16) {
     (lines, h)
 }
 
-fn build_spans(visual: &[(Option<usize>, Line)]) -> Vec<(usize, usize, usize)> {
-    let mut spans: Vec<(usize, usize, usize)> = Vec::new();
-    for (pos, (idx, _)) in visual.iter().enumerate() {
-        let Some(idx) = idx else { continue };
-        match spans.last_mut() {
-            Some(last) if last.0 == *idx => last.2 += 1,
-            _ => spans.push((*idx, pos, 1)),
-        }
-    }
-    spans
-}
-
 fn selection_offset(
     spans: &[(usize, usize, usize)],
     selected: usize,
@@ -69,31 +57,6 @@ fn selection_offset(
         }
     }
     s.min(max_scroll)
-}
-
-fn register_rows(
-    app: &mut App,
-    rows_area: Rect,
-    spans: &[(usize, usize, usize)],
-    offset: usize,
-    view_rows: usize,
-    make: impl Fn(usize) -> HitAction,
-) {
-    for (idx, entry_start, h) in spans {
-        let from = (*entry_start).max(offset);
-        let to = (*entry_start + *h).min(offset + view_rows);
-        if from < to {
-            app.hitmap.add(
-                Rect::new(
-                    rows_area.x,
-                    rows_area.y + (from - offset) as u16,
-                    rows_area.width,
-                    (to - from) as u16,
-                ),
-                make(*idx),
-            );
-        }
-    }
 }
 
 fn format_size(bytes: u64) -> String {
@@ -136,9 +99,14 @@ fn render_sysctl(frame: &mut Frame, area: Rect, app: &mut App) {
     let filter_lines = filter_bar(app);
     let (msg_lines, msg_h) = message_lines(app, width);
     let filter_h = filter_lines.len() as u16;
+    let selected = app.kernel.sysctl_selected.min(rows.len().saturating_sub(1));
+    let detail_lines = sysctl_detail_lines(app, &rows, selected, width);
+    let detail_h = detail_lines.len() as u16;
     let chunks = Layout::vertical([
         Constraint::Length(filter_h),
+        Constraint::Length(1),
         Constraint::Min(0),
+        Constraint::Length(detail_h),
         Constraint::Length(msg_h),
         Constraint::Length(1),
     ])
@@ -146,92 +114,181 @@ fn render_sysctl(frame: &mut Frame, area: Rect, app: &mut App) {
     if filter_h > 0 {
         frame.render_widget(Paragraph::new(filter_lines).style(theme::base()), chunks[0]);
     }
-    let body = chunks[1];
-    let view_rows = body.height as usize;
-    let selected = app.kernel.sysctl_selected.min(rows.len().saturating_sub(1));
-    let build_visual = |width: usize| -> Vec<(Option<usize>, Line)> {
-        let mut visual: Vec<(Option<usize>, Line)> = Vec::new();
-        if rows.is_empty() {
-            let line = if !app.kernel.sysctl_loaded && app.kernel.sysctl_rx.is_some() {
-                loading_line(app, "Reading kernel sysctl values")
-            } else if !app.kernel.filter.value().trim().is_empty() {
-                Line::from(Span::styled("No matching sysctl keys.", theme::muted()))
-            } else {
-                Line::from(Span::styled("No sysctl values loaded.", theme::muted()))
-            };
-            visual.push((None, line));
-        } else {
-            for (idx, row) in rows.iter().enumerate() {
-                let value = row.display_value();
-                let lines = if idx == selected {
-                    value_lines_selected(&row.key, &value, width)
-                } else {
-                    value_lines(&row.key, &value, width)
-                };
-                visual.extend(lines.into_iter().map(|line| (Some(idx), line)));
-            }
-        }
-        visual
+    let tuned_status = if app.kernel.sysctl_active_tuned.trim().is_empty() {
+        "none".to_string()
+    } else {
+        app.kernel.sysctl_active_tuned.trim().to_string()
     };
-    let mut visual = build_visual(width);
-    let mut content_rect = body;
-    let mut track: Option<Rect> = None;
-    if visual.len() > view_rows && body.width > 2 {
-        let (cr, t) = split_scrollbar(body, visual.len(), view_rows);
-        content_rect = cr;
-        track = t;
-        visual = build_visual(content_rect.width as usize);
-    }
-    let spans = build_spans(&visual);
-    let total = visual.len();
-    let max_scroll = total.saturating_sub(view_rows);
-    if !rows.is_empty() && app.kernel.sysctl_last_selected != Some(selected) {
-        app.kernel.sysctl_scroll = selection_offset(
-            &spans,
+    let status = format!(
+        "Drop-in: {} | tuned: {} ({} sysctl keys)",
+        crate::kernel::SYSCTL_FILE,
+        tuned_status,
+        app.kernel.sysctl_tuned_count
+    );
+    frame.render_widget(
+        Paragraph::new(Line::from(Span::styled(status, theme::muted()))).style(theme::base()),
+        chunks[1],
+    );
+    let body = chunks[2];
+    if rows.is_empty() {
+        app.hitmap.add_scroll(body, ScrollArea::KernelSysctl);
+        app.scroll_max.insert(ScrollArea::KernelSysctl, 0);
+        app.kernel.sysctl_last_selected = None;
+        app.kernel.sysctl_scroll = 0;
+        let line = if !app.kernel.sysctl_loaded && app.kernel.sysctl_rx.is_some() {
+            loading_line(app, "Reading kernel sysctl values")
+        } else if !app.kernel.filter.value().trim().is_empty() {
+            Line::from(Span::styled("No matching sysctl keys.", theme::muted()))
+        } else {
+            Line::from(Span::styled("No sysctl values loaded.", theme::muted()))
+        };
+        frame.render_widget(Paragraph::new(line).style(theme::base()), body);
+    } else {
+        let columns: Vec<(&'static str, usize)> = vec![
+            ("KEY", 34),
+            ("LIVE", 12),
+            ("PERSISTED", 14),
+            ("REC", 10),
+            ("OWNER", 22),
+        ];
+        let cells: Vec<Vec<(String, ratatui::style::Style)>> = rows
+            .iter()
+            .map(|row| {
+                let persisted = if row.persisted.trim().is_empty() {
+                    "-".to_string()
+                } else {
+                    row.persisted.clone()
+                };
+                let recommended = if row.recommended.trim().is_empty() {
+                    "-".to_string()
+                } else {
+                    row.recommended.clone()
+                };
+                let owner = if row.tuned_owner.trim().is_empty() {
+                    "-".to_string()
+                } else {
+                    row.tuned_owner.clone()
+                };
+                let live_style = if !row.recommended.trim().is_empty()
+                    && row
+                        .value
+                        .trim()
+                        .eq_ignore_ascii_case(row.recommended.trim())
+                {
+                    theme::ok()
+                } else {
+                    theme::base()
+                };
+                vec![
+                    (row.key.clone(), theme::accent()),
+                    (row.value.clone(), live_style),
+                    (
+                        persisted,
+                        if row.persisted.trim().is_empty() {
+                            theme::muted()
+                        } else {
+                            theme::base()
+                        },
+                    ),
+                    (
+                        recommended,
+                        if row.recommended.trim().is_empty() {
+                            theme::muted()
+                        } else {
+                            theme::ok()
+                        },
+                    ),
+                    (
+                        owner,
+                        if row.tuned_owner.trim().is_empty() {
+                            theme::muted()
+                        } else if row.has_tuned_conflict() {
+                            theme::warn()
+                        } else {
+                            theme::accent()
+                        },
+                    ),
+                ]
+            })
+            .collect();
+        let start = crate::tui::widgets::draw_table(
+            frame,
+            app,
+            body,
+            &columns,
+            &cells,
             selected,
             app.kernel.sysctl_scroll,
-            view_rows,
-            max_scroll,
+            ScrollArea::KernelSysctl,
+            Some(&|idx| HitAction::SysctlRow(idx)),
         );
-        app.kernel.sysctl_last_selected = Some(selected);
+        app.kernel.sysctl_scroll = start;
+        if app.kernel.sysctl_last_selected != Some(selected) {
+            app.kernel.sysctl_last_selected = Some(selected);
+        }
     }
-    app.kernel.sysctl_scroll = app.kernel.sysctl_scroll.min(max_scroll);
-    let offset = app.kernel.sysctl_scroll;
-    app.scroll_max.insert(ScrollArea::KernelSysctl, max_scroll);
-    app.hitmap
-        .add_scroll(content_rect, ScrollArea::KernelSysctl);
-    register_rows(
-        app,
-        content_rect,
-        &spans,
-        offset,
-        view_rows,
-        HitAction::SysctlRow,
-    );
-    let lines: Vec<Line> = visual
-        .into_iter()
-        .skip(offset)
-        .take(view_rows)
-        .map(|(_, line)| line)
-        .collect();
-    frame.render_widget(Paragraph::new(lines).style(theme::base()), content_rect);
-    if let Some(track) = track {
-        draw_scrollbar(frame, track, app.glyphs, offset, total, view_rows);
+    if detail_h > 0 {
+        frame.render_widget(Paragraph::new(detail_lines).style(theme::base()), chunks[3]);
     }
     if msg_h > 0 {
-        frame.render_widget(Paragraph::new(msg_lines).style(theme::base()), chunks[2]);
+        frame.render_widget(Paragraph::new(msg_lines).style(theme::base()), chunks[4]);
     }
     render_action_bar(
         frame,
-        chunks[3],
+        chunks[5],
         app,
         &[
             ("[/] Filter", "/"),
             ("[Enter] Edit", "Enter"),
             ("[a] Add key", "a"),
+            ("[P] Presets", "P"),
             ("[r] Refresh", "r"),
         ],
     );
+}
+
+fn sysctl_detail_lines(
+    app: &App,
+    rows: &[crate::kernel::SysctlRow],
+    selected: usize,
+    width: usize,
+) -> Vec<Line<'static>> {
+    let Some(row) = rows.get(selected) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    let mut meta = String::new();
+    if !row.desc.trim().is_empty() {
+        meta.push_str(row.desc.trim());
+    }
+    if !row.default_val.trim().is_empty() {
+        if !meta.is_empty() {
+            meta.push_str(" | ");
+        }
+        meta.push_str(&format!("default: {}", row.default_val.trim()));
+    }
+    if !row.recommended.trim().is_empty() {
+        if !meta.is_empty() {
+            meta.push_str(" | ");
+        }
+        meta.push_str(&format!("recommended: {}", row.recommended.trim()));
+    }
+    if !meta.is_empty() {
+        for part in wrap_text(&meta, width.max(1)) {
+            out.push(Line::from(Span::styled(part, theme::muted())));
+        }
+    }
+    if row.has_tuned_conflict() {
+        let warning = format!(
+            "Conflict: tuned profile '{}' also manages {} while temper persists it; tuned may override this value.",
+            app.kernel.sysctl_active_tuned.trim(),
+            row.key
+        );
+        for part in wrap_text(&warning, width.max(1)) {
+            out.push(Line::from(Span::styled(part, theme::warn())));
+        }
+    }
+    out
 }
 
 fn render_modules(frame: &mut Frame, area: Rect, app: &mut App) {
@@ -362,6 +419,14 @@ fn tuned_profile_display(tuned: &str) -> String {
     trimmed.to_string()
 }
 
+fn or_default(value: &str) -> &str {
+    if value.trim().is_empty() {
+        "(system default)"
+    } else {
+        value.trim()
+    }
+}
+
 fn limits_lines(app: &App, width: usize) -> (Vec<Line<'static>>, Vec<(usize, usize, usize)>) {
     let mut lines: Vec<Line> = Vec::new();
     let mut spans: Vec<(usize, usize, usize)> = Vec::new();
@@ -398,13 +463,14 @@ fn limits_lines(app: &App, width: usize) -> (Vec<Line<'static>>, Vec<(usize, usi
             }
         };
     let start = lines.len();
+    let bbr_value = if snapshot.bbr_active {
+        "bbr (active)"
+    } else {
+        "cubic (BBR inactive)"
+    };
     lines.extend(selected_lines(
         "TCP Congestion",
-        if snapshot.bbr_active {
-            "bbr"
-        } else {
-            "cubic / system default"
-        },
+        bbr_value,
         width,
         selected == 0,
     ));
@@ -413,7 +479,29 @@ fn limits_lines(app: &App, width: usize) -> (Vec<Line<'static>>, Vec<(usize, usi
     let tuned_value = if missing {
         "not installed".to_string()
     } else {
-        tuned_profile_display(&snapshot.tuned)
+        let profile = tuned_profile_display(&snapshot.tuned);
+        let profile = if profile.trim().is_empty() {
+            "none".to_string()
+        } else {
+            profile
+        };
+        let service = if snapshot.tuned_service_active {
+            "active"
+        } else {
+            "inactive"
+        };
+        format!(
+            "{} | {} | service {} | {} tuned sysctl keys | {} profiles available",
+            profile,
+            if snapshot.tuned_installed {
+                "installed"
+            } else {
+                "not installed"
+            },
+            service,
+            snapshot.tuned_sysctl_count,
+            snapshot.tuned_available.len()
+        )
     };
     let start = lines.len();
     lines.extend(selected_lines(
@@ -423,18 +511,43 @@ fn limits_lines(app: &App, width: usize) -> (Vec<Line<'static>>, Vec<(usize, usi
         selected == 1,
     ));
     spans.push((1, start, lines.len() - start));
+    let custom_path = if snapshot.tuned_custom_path.trim().is_empty() {
+        "(none)"
+    } else {
+        snapshot.tuned_custom_path.trim()
+    };
+    let custom_state = if snapshot.tuned_custom_exists {
+        "exists"
+    } else {
+        "not created yet"
+    };
+    lines.extend(value_lines(
+        "Custom profile",
+        &format!("{} ({})", custom_path, custom_state),
+        width,
+    ));
+    let journald_value = format!(
+        "SystemMaxUse={} | MaxRetentionSec={}",
+        or_default(&snapshot.journald_max_use),
+        or_default(&snapshot.journald_max_retention)
+    );
     let start = lines.len();
     lines.extend(selected_lines(
         "Journald limits",
-        "SystemMaxUse / MaxRetentionSec",
+        &journald_value,
         width,
         selected == 2,
     ));
     spans.push((2, start, lines.len() - start));
+    let nofile_value = format!(
+        "DefaultLimitNOFILE={} | login limits={}",
+        or_default(&snapshot.nofile_system),
+        or_default(&snapshot.nofile_limits)
+    );
     let start = lines.len();
     lines.extend(selected_lines(
         "File limits",
-        "DefaultLimitNOFILE",
+        &nofile_value,
         width,
         selected == 3,
     ));
@@ -464,7 +577,7 @@ fn limits_lines(app: &App, width: usize) -> (Vec<Line<'static>>, Vec<(usize, usi
 
 fn render_limits(frame: &mut Frame, area: Rect, app: &mut App) {
     let loading = app.kernel.limits_rx.is_some() || app.kernel.action_rx.is_some();
-    let title = title_with_spinner(app, "Limits", loading);
+    let title = title_with_spinner(app, "Tuned & Limits", loading);
     let block = frame_block(&title, app);
     let inner = padded_inner(&block, area);
     frame.render_widget(block, area);

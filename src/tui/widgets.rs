@@ -811,7 +811,7 @@ fn subtab_specs(app: &App) -> Vec<SubTab> {
             app.containers_sub,
         ),
         Section::Packages => (&["Updates", "Installed", "Repos"], app.packages_sub),
-        Section::Kernel => (&["Sysctl", "Modules", "Limits"], app.kernel_sub),
+        Section::Kernel => (&["Sysctl", "Modules", "Tuned & Limits"], app.kernel_sub),
         Section::Interfaces => (&["Interfaces", "Routes", "ARP"], app.interfaces_sub),
         Section::Ports => (&["Listening", "Connections"], app.ports_sub),
         Section::DnsHosts => (&["DNS", "Hosts"], app.dns_sub),
@@ -2168,15 +2168,15 @@ fn render_help(frame: &mut Frame, area: Rect, app: &mut App, modal: &crate::tui:
         "SIDEBAR VIEWS / ABOUT",
         "  Sidebar: F2 focuses; ↑↓ move, Space/←/→ collapse or expand, Enter opens",
         "  MONITOR: Dashboard, Diagnostics (Health|Triage|Hardware), Logs",
-        "  SYSTEM: Host & Time, Packages (Updates|Installed|Repos), Storage (Disks|Mounts|Swap|Cleanup), Services, Schedules (Cron|Timers), Containers (Stacks|Containers|Images|Runtime), Kernel (Sysctl|Modules|Limits)",
+        "  SYSTEM: Host & Time, Packages (Updates|Installed|Repos), Storage (Disks|Mounts|Swap|Cleanup), Services, Schedules (Cron|Timers), Containers (Stacks|Containers|Images|Runtime), Kernel (Sysctl|Modules|Tuned & Limits)",
         "  NETWORK: Interfaces, Ports (Listening|Connections), DNS & Hosts, Proxy, VPN",
         "  SECURITY: Firewall, Fail2ban, SSH (Config|Logins), Users, Certs, Audit",
         "  TEMPER: Setup, Import/Exp (export/import), Revert, State (Config|Manifest|Activity)",
         "  Table headers: click a column to sort (▲/▼); o/O cycles & flips",
         "  Packages: ←/→ Updates|Installed|Repos; Updates: u upgrade, U all, a install, s search, v info, r refresh",
         "  Installed: / filter, a install, h hold, v info, s search, x remove, r refresh | Repos: / filter, t toggle, v view, a add, x remove, o sort, O dir, r refresh",
-        "  Kernel: ←/→ Sysctl|Modules|Limits; Sysctl: / filter, Enter edit, a add key, r refresh",
-        "  Modules: / filter, l load module, r refresh | Limits: ↑↓/PgUp/PgDn scroll, r refresh",
+        "  Kernel: ←/→ Sysctl|Modules|Tuned & Limits; Sysctl: / filter, Enter edit, a add key, P presets, r refresh",
+        "  Modules: / filter, l load module, r refresh | Tuned & Limits: ↑↓ select, Enter/Space edit/toggle, PgUp/PgDn scroll, r refresh",
         "  Storage: ←/→ Disks|Mounts|Swap|Cleanup; Mounts: m mount/umount, a add fstab, v virtual mounts, r refresh",
         "  Swap: a new swapfile, s on/off, r refresh | Cleanup uses Space/a/n/Enter/r",
         "  Services: / filter, f state, s start/stop, e enable/disable, R restart, m mask, o override, l logs, v unit, n new, r refresh",
@@ -2184,10 +2184,10 @@ fn render_help(frame: &mut Frame, area: Rect, app: &mut App, modal: &crate::tui:
         "  Schedules: ←/→ Cron|Timers; Cron: a new, e edit, t toggle, R run now, x delete, r refresh",
         "  Timers: s start/stop, e enable/disable, R trigger, r refresh",
         "  Containers: ←/→ Stacks|Containers|Images|Runtime; s start/stop, R restart, l logs, r refresh",
-        "  Images: p pull, x remove, P prune dangling, r refresh | Runtime: ↑↓/PgUp/PgDn scroll, r refresh",
+        "  Images: p pull, x remove, P prune dangling, r refresh | Runtime: ↑↓ select, Enter/Space edit/toggle, PgUp/PgDn scroll, r refresh",
         "  DNS & Hosts: ←/→ DNS|Hosts; DNS: a apply, P presets, F flush, r refresh; Hosts: a add, e edit, x delete",
         "  SSH: ←/→ Config|Logins; Config: Enter/Space edit/cycle, a apply safely, t sshd -t, r refresh; Logins: r refresh",
-        "  Proxy: o ON, f OFF, u URL, n no_proxy, t targets, s scope",
+        "  Proxy: ↑↓ select, Enter/Space toggle or edit, o ON, f OFF, u URL, n no_proxy, t targets, s scope, r refresh",
         "  Users: Tab/←/→ panes, ↑↓ select, Enter action, s system accounts, linger/sessions shown in details",
         "  Fail2ban: ←/→ Jails|Config; Jails: Tab/←/→ panes, b ban IP, u unban, r refresh; Config: ↑↓ select, Enter edit, a apply & reload, g ignore SSH IP, r reload",
         "  Logs: ↑↓ source, Tab/→ viewer, s/f severity, / search, L live follow, Esc back",
@@ -3958,7 +3958,7 @@ mod tests {
             .into_iter()
             .map(|spec| spec.label)
             .collect();
-        assert_eq!(labels, vec!["Sysctl", "Modules", "Limits"]);
+        assert_eq!(labels, vec!["Sysctl", "Modules", "Tuned & Limits"]);
     }
 
     #[test]
