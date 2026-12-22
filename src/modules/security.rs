@@ -277,18 +277,22 @@ ExecStart=/usr/local/sbin/temper-docker-firewall.sh
 WantedBy=multi-user.target
 "#;
 
+fn docker_guard_applicable(docker_installed: bool, unit_present: bool, runtime: &str) -> bool {
+    docker_installed || unit_present || runtime.eq_ignore_ascii_case("docker")
+}
+
 fn firewall_configure_docker_protection(ctx: &mut Ctx) -> Result<()> {
     if !is_truthy(&ctx.settings.firewall_docker_protect) {
         return Ok(());
     }
-    let docker_present = crate::sys::cmd::have("docker")
-        || Path::new("/etc/systemd/system/docker.service").exists()
-        || Path::new("/usr/lib/systemd/system/docker.service").exists()
-        || ctx
-            .settings
-            .container_runtime
-            .eq_ignore_ascii_case("docker");
-    if !docker_present {
+    let docker_installed = crate::sys::cmd::have("docker");
+    let unit_present = Path::new("/etc/systemd/system/docker.service").exists()
+        || Path::new("/usr/lib/systemd/system/docker.service").exists();
+    if !docker_guard_applicable(
+        docker_installed,
+        unit_present,
+        &ctx.settings.container_runtime,
+    ) {
         ctx.log
             .info("Docker not detected; skipping DOCKER-USER protection");
         return Ok(());
@@ -994,6 +998,7 @@ mod tests {
         let unit = "/etc/systemd/system/temper-docker-firewall.service";
         let settings = Settings {
             firewall_docker_protect: "1".into(),
+            container_runtime: "docker".into(),
             ..Default::default()
         };
         let mut ctx = Ctx::new(settings, false, true, false);

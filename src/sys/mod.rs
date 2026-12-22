@@ -1200,15 +1200,63 @@ pub fn parse_proxy_url(url: &str) -> Result<ProxyParts, ()> {
     })
 }
 
+/// Parse `SSH_CLIENT` (preferred) or `SSH_CONNECTION` out of a NUL-separated
+/// `/proc/<pid>/environ` blob.
+pub fn parse_proc_environ_ssh(env_bytes: &[u8]) -> Option<String> {
+    let mut connection: Option<String> = None;
+    for entry in env_bytes.split(|b| *b == 0) {
+        if let Some(value) = entry.strip_prefix(b"SSH_CLIENT=") {
+            let value = String::from_utf8_lossy(value).trim().to_string();
+            if !value.is_empty() {
+                return Some(value);
+            }
+        } else if let Some(value) = entry.strip_prefix(b"SSH_CONNECTION=") {
+            let value = String::from_utf8_lossy(value).trim().to_string();
+            if !value.is_empty() && connection.is_none() {
+                connection = Some(value);
+            }
+        }
+    }
+    connection
+}
+
+fn proc_ppid(pid: u32) -> Option<u32> {
+    let stat = fs::read_to_string(format!("/proc/{}/stat", pid)).ok()?;
+    let rest = stat.rsplit_once(')')?.1.trim_start();
+    let mut fields = rest.split_whitespace();
+    let _state = fields.next()?;
+    fields.next()?.parse().ok()
+}
+
+/// Raw `SSH_CLIENT`/`SSH_CONNECTION` value from the environment, or from an
+/// ancestor process when running under `sudo` (which strips the variables).
+pub fn current_ssh_client_raw() -> Option<String> {
+    for key in ["SSH_CLIENT", "SSH_CONNECTION"] {
+        if let Ok(value) = std::env::var(key) {
+            let value = value.trim().to_string();
+            if !value.is_empty() {
+                return Some(value);
+            }
+        }
+    }
+    let mut pid = std::process::id();
+    for _ in 0..8 {
+        let ppid = proc_ppid(pid)?;
+        if ppid <= 1 {
+            break;
+        }
+        if let Ok(bytes) = fs::read(format!("/proc/{}/environ", ppid)) {
+            if let Some(value) = parse_proc_environ_ssh(&bytes) {
+                return Some(value);
+            }
+        }
+        pid = ppid;
+    }
+    None
+}
+
 pub fn current_ssh_client_ip() -> Option<String> {
-    let src = std::env::var("SSH_CONNECTION")
-        .ok()
-        .filter(|v| !v.trim().is_empty())
-        .or_else(|| {
-            std::env::var("SSH_CLIENT")
-                .ok()
-                .filter(|v| !v.trim().is_empty())
-        })?;
+    let src = current_ssh_client_raw()?;
     let ip = src.split_whitespace().next().unwrap_or("");
     if valid_ip(ip) {
         Some(ip.to_string())
@@ -1403,5 +1451,20 @@ mod tests {
         assert_eq!(normalize_ip("[2001:db8::1]"), "2001:db8::1");
         assert_eq!(normalize_ip("::1"), "::1");
         assert_eq!(normalize_ip("not-an-ip"), "not-an-ip");
+    }
+
+    #[test]
+    fn parse_proc_environ_ssh_prefers_ssh_client_and_falls_back() {
+        let blob = b"HOME=/root\0SSH_CLIENT=203.0.113.5 51234 22\0SSH_CONNECTION=198.51.100.9 40000 203.0.113.2 22\0";
+        assert_eq!(
+            parse_proc_environ_ssh(blob).as_deref(),
+            Some("203.0.113.5 51234 22")
+        );
+        let fallback = b"PATH=/usr/bin\0SSH_CONNECTION=198.51.100.9 40000 203.0.113.2 22\0";
+        assert_eq!(
+            parse_proc_environ_ssh(fallback).as_deref(),
+            Some("198.51.100.9 40000 203.0.113.2 22")
+        );
+        assert_eq!(parse_proc_environ_ssh(b"HOME=/root\0"), None);
     }
 }

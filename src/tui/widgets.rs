@@ -2143,7 +2143,7 @@ fn render_help(frame: &mut Frame, area: Rect, app: &mut App, modal: &crate::tui:
         "  SSH: ←/→ Config|Logins; Config: Enter/Space edit/cycle, a apply safely, t sshd -t, r refresh; Logins: r refresh",
         "  Proxy: o ON, f OFF, u URL, n no_proxy, t targets, s scope",
         "  Users: Tab/←/→ panes, ↑↓ select, Enter action, s system accounts, linger/sessions shown in details",
-        "  Fail2ban: ←/→ Jails|Config; Jails: Tab/←/→ panes, b ban IP, u unban, r refresh; Config: ↑↓ select, Enter edit, a apply & reload, i ignore SSH IP, r reload",
+        "  Fail2ban: ←/→ Jails|Config; Jails: Tab/←/→ panes, b ban IP, u unban, r refresh; Config: ↑↓ select, Enter edit, a apply & reload, g ignore SSH IP, r reload",
         "  Logs: ↑↓ source, Tab/→ viewer, s/f severity, / search, L live follow, Esc back",
         "  Interfaces: ←/→ Interfaces|Routes|ARP; s up/down, a add IP, d del IP, r refresh",
         "  Routes: a add, x delete (default route guarded over SSH) | ARP: f flush stale, r refresh",
@@ -3275,7 +3275,8 @@ fn render_wg_peer_wizard(
             value = "(set — press Enter to replace)".to_string();
         } else if value.trim().is_empty() {
             value = match idx {
-                1 | 4 => "(optional)",
+                1 | 5 => "(optional)",
+                4 => "(required — e.g. 10.8.0.2/32)",
                 6 => "25",
                 _ => "",
             }

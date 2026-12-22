@@ -192,9 +192,10 @@ fn render_list(frame: &mut Frame, area: Rect, app: &mut App) {
         }
     }
     if msg_h > 0 {
+        let style = theme::message_style(message.as_deref().unwrap_or_default());
         let msg_lines: Vec<Line> = message_lines
             .iter()
-            .map(|line| Line::from(Span::styled(line.clone(), theme::ok())))
+            .map(|line| Line::from(Span::styled(line.clone(), style)))
             .collect();
         frame.render_widget(Paragraph::new(msg_lines).style(theme::base()), chunks[1]);
     }
@@ -300,9 +301,10 @@ fn render_images(frame: &mut Frame, area: Rect, app: &mut App) {
         app.containers.image_scroll = start;
     }
     if msg_h > 0 {
+        let style = theme::message_style(message.as_deref().unwrap_or_default());
         let msg_lines: Vec<Line> = message_lines
             .iter()
-            .map(|line| Line::from(Span::styled(line.clone(), theme::ok())))
+            .map(|line| Line::from(Span::styled(line.clone(), style)))
             .collect();
         frame.render_widget(Paragraph::new(msg_lines).style(theme::base()), chunks[1]);
     }

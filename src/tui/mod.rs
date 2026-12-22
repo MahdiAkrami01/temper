@@ -3817,9 +3817,24 @@ mod tests {
             !text.contains('●'),
             "a fresh applied setup has no dots: {text}"
         );
+        assert!(
+            !text.contains(" applied"),
+            "no module should claim applied yet: {text}"
+        );
         app.applied_modules[app.setup.module_idx] = true;
-        let text = frame_text(&mut app, 140, 40);
-        assert!(text.contains('✓'), "applied module marker missing: {text}");
+        let rows = frame_lines(&mut app, 140, 40);
+        let applied_line = rows
+            .iter()
+            .find(|line| line.contains("applied"))
+            .unwrap_or_else(|| panic!("applied module badge missing: {}", rows.join("\n")));
+        assert!(
+            !applied_line.contains("applied ✓"),
+            "applied badge must not duplicate a check mark: {applied_line}"
+        );
+        assert!(
+            applied_line.matches('✓').count() <= 1,
+            "duplicate check mark in applied row: {applied_line}"
+        );
         let meta = app
             .current_tree_rows()
             .into_iter()
@@ -3836,6 +3851,338 @@ mod tests {
         }
         let text = frame_text(&mut app, 140, 40);
         assert!(text.contains("●1"), "dirty count missing: {text}");
+    }
+
+    #[test]
+    fn dashboard_swap_meter_is_bracketed_and_zero_is_visible_track() {
+        use ratatui::style::Style;
+        let zero_utf8: String = crate::tui::widgets::meter_spans(
+            0.0,
+            12,
+            true,
+            Style::default().fg(crate::tui::theme::OK),
+        )
+        .iter()
+        .map(|s| s.content.as_ref())
+        .collect();
+        assert_eq!(zero_utf8, "[············]");
+        assert!(!zero_utf8.contains("0%"));
+        let zero_ascii: String = crate::tui::widgets::meter_spans(
+            0.0,
+            12,
+            false,
+            Style::default().fg(crate::tui::theme::OK),
+        )
+        .iter()
+        .map(|s| s.content.as_ref())
+        .collect();
+        assert_eq!(zero_ascii, "[............]");
+        let tiny: String = crate::tui::widgets::meter_spans(
+            0.01,
+            12,
+            true,
+            Style::default().fg(crate::tui::theme::OK),
+        )
+        .iter()
+        .map(|s| s.content.as_ref())
+        .collect();
+        assert_eq!(tiny.matches('█').count(), 1, "{tiny}");
+
+        let mut app = test_app();
+        app.system_state.dashboard_rx = None;
+        app.system_state.dashboard = Some(crate::tui::views::system::SystemDashboard {
+            os: "Ubuntu 24.04".into(),
+            family: "debian".into(),
+            pkg_mgr: "apt".into(),
+            kernel: "6.8.0".into(),
+            arch: "x86_64".into(),
+            cpu: "Test CPU".into(),
+            cores: 4,
+            virt: "kvm".into(),
+            hostname: "srv".into(),
+            uptime: "1h 0m".into(),
+            load: "0.1 / 0.1 / 0.1".into(),
+            timezone: "UTC".into(),
+            ntp: "synchronized".into(),
+            swap_detail: "none".into(),
+            primary_ip: "192.0.2.10".into(),
+            firewall_active: true,
+            firewall_backend: "ufw".into(),
+            firewall_rules_count: 3,
+            ssh_port: "22".into(),
+            ssh_password_auth: "no".into(),
+            ssh_root_login: "no".into(),
+            fail2ban_state: "active".into(),
+            failed_units: 0,
+            reboot_required: false,
+        });
+        // Wide overview: the Resources card's swap gauge is a framed meter.
+        let rows = frame_lines(&mut app, 140, 40);
+        let swap_title = rows
+            .iter()
+            .position(|r| r.contains("Swap / ZRAM"))
+            .expect("swap gauge title");
+        let swap_bar = rows.get(swap_title + 1).expect("swap gauge row").clone();
+        assert!(
+            swap_bar.contains('[') && swap_bar.contains(']'),
+            "swap gauge is not bracketed: {swap_bar}"
+        );
+        assert!(
+            swap_bar.contains('█') || swap_bar.contains('·'),
+            "swap gauge has no visible fill/track: {swap_bar}"
+        );
+        // Narrow overview: the Swap row always carries the bracketed meter.
+        let rows = frame_lines(&mut app, 78, 34);
+        let swap_row = rows
+            .iter()
+            .find(|r| r.contains("Swap") && r.contains('[') && r.contains(']'))
+            .unwrap_or_else(|| panic!("bracketed Swap row missing: {}", rows.join("\n")));
+        assert!(
+            swap_row.contains('█') || swap_row.contains('·'),
+            "swap row has no visible meter cells: {swap_row}"
+        );
+        if !cfg_swap_configured(&mut app) {
+            assert!(
+                !swap_row.contains("(0%)"),
+                "0% swap must render a visible bracketed track, not a floating 0%: {swap_row}"
+            );
+        }
+    }
+
+    fn cfg_swap_configured(app: &mut App) -> bool {
+        let _ = app;
+        crate::sys::metrics::snapshot().swap_configured()
+    }
+
+    #[test]
+    fn select_or_custom_and_choice_pick_presets_or_open_prefilled_input() {
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+        let mut app = test_app();
+        app.switch_section(app::Section::Setup);
+        let meta = crate::tui::meta::setting_meta_by_key("timezone").expect("timezone meta");
+        let options = match meta.kind {
+            crate::tui::meta::SettingKind::SelectOrCustom(options) => options,
+            other => panic!("timezone must be SelectOrCustom, got {other:?}"),
+        };
+        assert!(!options.is_empty());
+        // Preset selection applies immediately and closes the picker.
+        app.overlay = Some(app::Overlay::Select(app::SelectModal {
+            title: "Timezone".into(),
+            meta,
+            selected: 1,
+            scroll: 0,
+        }));
+        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert!(app.overlay.is_none(), "{:?}", app.overlay);
+        assert_eq!(app.settings.get("timezone"), options[1].value);
+
+        // `+ Custom value…` transitions to a prefilled InputModal.
+        app.settings.set("timezone", "UTC");
+        app.overlay = Some(app::Overlay::Select(app::SelectModal {
+            title: "Timezone".into(),
+            meta,
+            selected: options.len(),
+            scroll: 0,
+        }));
+        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        match &app.overlay {
+            Some(app::Overlay::Input(modal)) => {
+                assert_eq!(modal.key, "timezone");
+                assert_eq!(modal.value(), "UTC");
+            }
+            other => panic!("expected custom InputModal, got {other:?}"),
+        }
+
+        // Live-menu ChoiceModal: preset commit routes through the Input
+        // dispatcher and custom opens a prefilled InputModal.
+        app.settings.set("hostname", "srv");
+        let choice = |selected: usize| app::ChoiceModal {
+            title: "Hostname choice".into(),
+            prompt: "Pick a hostname".into(),
+            options: vec![
+                ("web-1".into(), "web-1".into(), "Use web-1".into()),
+                ("web-2".into(), "web-2".into(), "Use web-2".into()),
+            ],
+            allow_custom: true,
+            custom_input: Some(app::InputModal {
+                title: "Hostname choice".into(),
+                prompt: "Pick a hostname".into(),
+                input: crate::tui::widgets::input::TextInput::new("srv"),
+                masked: false,
+                multiline: false,
+                key: "hostname".into(),
+                env: None,
+                default: None,
+                hint: None,
+            }),
+            selected,
+            scroll: 0,
+            target_key: "hostname".into(),
+        };
+        app.overlay = Some(app::Overlay::Choice(choice(0)));
+        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert!(app.overlay.is_none(), "{:?}", app.overlay);
+        assert_eq!(app.settings.get("hostname"), "web-1");
+
+        app.overlay = Some(app::Overlay::Choice(choice(2)));
+        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        match &app.overlay {
+            Some(app::Overlay::Input(modal)) => {
+                assert_eq!(modal.key, "hostname");
+                assert_eq!(modal.value(), "srv");
+            }
+            other => panic!("expected custom choice InputModal, got {other:?}"),
+        }
+        // Typing a custom value commits through the same path.
+        if let Some(app::Overlay::Input(modal)) = app.overlay.as_mut() {
+            modal.input.clear();
+            for ch in "edge-9".chars() {
+                modal.input.insert_char(ch);
+            }
+        }
+        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert!(app.overlay.is_none(), "{:?}", app.overlay);
+        assert_eq!(app.settings.get("hostname"), "edge-9");
+    }
+
+    #[test]
+    fn ssh_config_error_message_uses_semantic_error_color() {
+        let mut app = test_app();
+        app.switch_section(app::Section::Ssh);
+        app.ssh_sub = 0;
+        app.ssh_view.rx = None;
+        let load = crate::sshcfg::SshConfigLoad {
+            config: crate::sshcfg::SshConfig::default(),
+            effective: true,
+            penalty_supported: true,
+            active: true,
+            ssh_client: None,
+            guard_active: false,
+            has_authorized_keys: true,
+        };
+        app.ssh_view.draft = load.config.clone();
+        app.ssh_view.loaded = load.config.clone();
+        app.ssh_view.load = Some(load);
+        app.ssh_view.message = Some("Apply failed: permission denied".into());
+        let (buffer, text) = frame_cells(&mut app, 120, 32);
+        assert!(text.contains("Apply failed: permission denied"), "{text}");
+        assert_eq!(
+            fg_at(&buffer, &text, "Apply failed: permission denied"),
+            crate::tui::theme::ERR
+        );
+    }
+
+    #[test]
+    fn help_overlay_documents_fail2ban_ignore_ssh_ip_key() {
+        let mut app = test_app();
+        app.overlay = Some(app::Overlay::Help(app::HelpModal::default()));
+        let text = frame_text(&mut app, 160, 160);
+        assert!(text.contains("g ignore SSH IP"), "{text}");
+    }
+
+    #[test]
+    fn wg_peer_wizard_marks_allowed_ips_required() {
+        let mut app = test_app();
+        app.overlay = Some(app::Overlay::WgPeerWizard(app::WgPeerWizardModal::default()));
+        let rows = frame_lines(&mut app, 140, 36);
+        let text = rows.join("\n");
+        let normalized = text
+            .replace('│', " ")
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
+        let allowed = rows
+            .iter()
+            .find(|row| row.contains("AllowedIPs"))
+            .unwrap_or_else(|| panic!("AllowedIPs row missing: {text}"));
+        assert!(allowed.contains("required"), "{allowed}");
+        assert!(allowed.contains("10.8.0.2/32"), "{allowed}");
+        let keepalive = rows
+            .iter()
+            .find(|row| row.contains("PersistentKeepalive"))
+            .unwrap_or_else(|| panic!("PersistentKeepalive row missing: {text}"));
+        assert!(keepalive.contains("25"), "{keepalive}");
+        assert!(
+            normalized.contains("(optional — press p to generate a PSK)"),
+            "{text}"
+        );
+        assert!(
+            normalized.contains("(required — press g to generate a client keypair)"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn wg_client_config_never_leaks_another_peers_private_key() {
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+        let own_pub = wg_test_key('P');
+        let other_pub = wg_test_key('Q');
+        let own_priv = wg_test_key('L');
+        let other_priv = wg_test_key('M');
+        let mut cfg = wg_test_iface("wg0", &wg_test_key('S'), &wg_test_key('X'));
+        cfg.peers = vec![
+            crate::vpn::WgPeerConfig {
+                name: "laptop".into(),
+                public_key: own_pub.clone(),
+                allowed_ips: "10.8.0.2/32".into(),
+                endpoint: "vpn.example.com:51820".into(),
+                persistent_keepalive: "25".into(),
+                ..Default::default()
+            },
+            crate::vpn::WgPeerConfig {
+                name: "phone".into(),
+                public_key: other_pub.clone(),
+                allowed_ips: "10.8.0.3/32".into(),
+                endpoint: "vpn.example.com:51820".into(),
+                persistent_keepalive: "25".into(),
+                ..Default::default()
+            },
+        ];
+        let mut app = test_app();
+        app.switch_section(app::Section::Vpn);
+        app.vpn.rx = None;
+        app.vpn.action_rx = None;
+        app.vpn.snapshot = Some(wg_test_snapshot(true, vec![cfg], Vec::new()));
+        app.set_active_sub(1);
+        app.vpn.generated_client_privkey = Some((other_pub.clone(), other_priv.clone()));
+
+        // Selected peer is the first (laptop): the stored key belongs to phone
+        // and must never be rendered into laptop's config.
+        app.vpn.selected_peer = 0;
+        app.vpn.last_selected = None;
+        app.handle_key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::NONE));
+        let body = match &app.overlay {
+            Some(app::Overlay::Confirm(modal)) => modal.lines.join("\n"),
+            other => panic!("expected client config modal, got {other:?}"),
+        };
+        assert!(
+            body.contains("PrivateKey = <INSERT_CLIENT_PRIVATE_KEY>"),
+            "{body}"
+        );
+        assert!(
+            !body.contains(&other_priv),
+            "foreign privkey leaked: {body}"
+        );
+        assert!(
+            !body.contains(&own_priv),
+            "unrelated privkey leaked: {body}"
+        );
+        app.overlay = None;
+
+        // Selecting the matching peer uses its stored private key.
+        app.vpn.selected_peer = 1;
+        app.vpn.last_selected = None;
+        app.vpn.generated_client_privkey = Some((other_pub.clone(), other_priv.clone()));
+        app.handle_key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::NONE));
+        let body = match &app.overlay {
+            Some(app::Overlay::Confirm(modal)) => modal.lines.join("\n"),
+            other => panic!("expected client config modal, got {other:?}"),
+        };
+        assert!(
+            body.contains(&format!("PrivateKey = {}", other_priv)),
+            "{body}"
+        );
+        assert!(!body.contains(&own_priv), "{body}");
     }
 
     fn wg_test_key(ch: char) -> String {

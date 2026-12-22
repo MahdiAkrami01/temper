@@ -72,6 +72,24 @@ pub fn err() -> Style {
     Style::default().fg(ERR).bg(BG).add_modifier(Modifier::BOLD)
 }
 
+/// Style a status message by its semantic content.
+pub fn message_style(msg: &str) -> Style {
+    let lower = msg.to_ascii_lowercase();
+    if ["failed", "error", "invalid", "refusing", "cannot"]
+        .iter()
+        .any(|needle| lower.contains(needle))
+    {
+        return err();
+    }
+    if ["warning", "already", "not installed"]
+        .iter()
+        .any(|needle| lower.contains(needle))
+    {
+        return warn();
+    }
+    ok()
+}
+
 pub fn selected() -> Style {
     Style::default()
         .fg(Color::White)

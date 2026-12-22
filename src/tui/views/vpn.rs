@@ -68,10 +68,11 @@ fn message_lines(app: &App, width: usize) -> (Vec<Line<'static>>, u16) {
         .message
         .as_deref()
         .map(|msg| {
+            let style = theme::message_style(msg);
             wrap_text(msg, width)
                 .into_iter()
                 .take(3)
-                .map(|part| Line::from(Span::styled(part, theme::ok())))
+                .map(|part| Line::from(Span::styled(part, style)))
                 .collect()
         })
         .unwrap_or_default();

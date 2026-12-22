@@ -193,8 +193,9 @@ fn render_details(frame: &mut Frame, area: Rect, app: &mut App) {
         }
         if let Some(msg) = &app.stacks.message {
             lines.push(Line::from(""));
+            let style = theme::message_style(msg);
             for part in crate::tui::widgets::wrap_text(msg, width) {
-                lines.push(Line::from(Span::styled(part, theme::ok())));
+                lines.push(Line::from(Span::styled(part, style)));
             }
         }
         (lines, action_rows)

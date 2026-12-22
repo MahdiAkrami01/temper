@@ -177,10 +177,11 @@ fn render_config_tab(frame: &mut Frame, area: Rect, app: &mut App) {
         .message
         .as_deref()
         .map(|m| {
+            let style = theme::message_style(m);
             wrap_text(m, width)
                 .into_iter()
                 .take(3)
-                .map(|part| Line::from(Span::styled(part, theme::ok())))
+                .map(|part| Line::from(Span::styled(part, style)))
                 .collect()
         })
         .unwrap_or_default();

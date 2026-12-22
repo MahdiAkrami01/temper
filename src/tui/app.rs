@@ -1577,7 +1577,7 @@ pub struct VpnState {
     pub action_rx: Option<Receiver<Result<String, String>>>,
     pub gen_rx: Option<Receiver<Result<(String, String), String>>>,
     pub psk_rx: Option<Receiver<Result<String, String>>>,
-    pub generated_client_privkey: Option<String>,
+    pub generated_client_privkey: Option<(String, String)>,
     pub message: Option<String>,
 }
 
@@ -5502,13 +5502,10 @@ impl App {
                 KeyCode::Up => {
                     self.containers.runtime_selected =
                         self.containers.runtime_selected.saturating_sub(1);
-                    self.containers.runtime_scroll =
-                        self.containers.runtime_scroll.saturating_sub(1)
                 }
                 KeyCode::Down => {
                     self.containers.runtime_selected = (self.containers.runtime_selected + 1)
                         .min(RUNTIME_SETTINGS.len().saturating_sub(1));
-                    self.containers.runtime_scroll += 1
                 }
                 KeyCode::PageUp => {
                     self.containers.runtime_scroll =
@@ -6409,9 +6406,10 @@ impl App {
                         }));
                     }
                     KeyCode::Char('r') => {
-                        self.packages.installed_rx = None;
-                        self.packages.installed_loaded = false;
-                        self.refresh_packages_installed();
+                        self.refresh_single(
+                            self.packages.installed_rx.is_some(),
+                            Self::refresh_packages_installed,
+                        );
                     }
                     _ => {}
                 }
@@ -6769,9 +6767,10 @@ impl App {
                         )));
                     }
                     KeyCode::Char('r') => {
-                        self.kernel.modules_rx = None;
-                        self.kernel.modules_loaded = false;
-                        self.refresh_kernel_modules();
+                        self.refresh_single(
+                            self.kernel.modules_rx.is_some(),
+                            Self::refresh_kernel_modules,
+                        );
                     }
                     _ => {}
                 }
@@ -6880,9 +6879,10 @@ impl App {
                     );
                 }
                 KeyCode::Char('r') => {
-                    self.kernel.limits_rx = None;
-                    self.kernel.limits_loaded = false;
-                    self.refresh_kernel_limits();
+                    self.refresh_single(
+                        self.kernel.limits_rx.is_some(),
+                        Self::refresh_kernel_limits,
+                    );
                 }
                 _ => {}
             },
@@ -7134,6 +7134,7 @@ impl App {
             .collect()
     }
 
+    #[allow(dead_code)]
     pub fn vpn_peers(&self) -> Vec<(String, crate::vpn::WgPeer)> {
         self.vpn
             .snapshot
@@ -7449,11 +7450,10 @@ impl App {
         } else {
             format!("{}:{}", server_ip, port)
         };
-        let privkey = self
-            .vpn
-            .generated_client_privkey
-            .clone()
-            .unwrap_or_default();
+        let privkey = match &self.vpn.generated_client_privkey {
+            Some((pubkey, privkey)) if *pubkey == peer.public_key => privkey.clone(),
+            _ => String::new(),
+        };
         let rendered = crate::vpn::wg_render_client_config(&iface, &peer, &privkey, &endpoint);
         let label = if peer.name.is_empty() {
             iface_name.clone()
@@ -7527,18 +7527,19 @@ impl App {
                     }
                 }
                 KeyCode::Char('s') if !wg_missing => {
-                    if let Some((iface, ..)) = rows.get(self.vpn.iface_selected).cloned() {
+                    if let Some((iface, row_up, ..)) = rows.get(self.vpn.iface_selected).cloned() {
                         let unit = format!("wg-quick@{}.service", iface);
-                        let active = self
-                            .vpn
-                            .snapshot
-                            .as_ref()
-                            .map(|s| {
-                                s.services
-                                    .iter()
-                                    .any(|svc| svc.unit == unit && svc.active == "active")
-                            })
-                            .unwrap_or(false);
+                        let active = row_up
+                            || self
+                                .vpn
+                                .snapshot
+                                .as_ref()
+                                .map(|s| {
+                                    s.services
+                                        .iter()
+                                        .any(|svc| svc.unit == unit && svc.active == "active")
+                                })
+                                .unwrap_or(false);
                         let up = !active;
                         if !up {
                             let ssh_iface = crate::sys::current_ssh_client_ip()
@@ -8296,6 +8297,7 @@ impl App {
     }
 
     fn refresh_applied_modules(&mut self) {
+        let manifest = crate::manifest::Manifest::load();
         let last: Vec<String> = if self.state_loaded {
             self.settings
                 .last_modules
@@ -8307,8 +8309,17 @@ impl App {
             Vec::new()
         };
         for (idx, module) in MODULE_ORDER.iter().enumerate() {
+            let has_managed_entries = manifest
+                .modules
+                .get(*module)
+                .map(|entry| {
+                    !entry.created.is_empty()
+                        || !entry.modified.is_empty()
+                        || !entry.packages.is_empty()
+                })
+                .unwrap_or(false);
             self.applied_modules[idx] =
-                crate::uninstall::module_has_state(module) || last.iter().any(|m| m == module);
+                has_managed_entries || (self.state_loaded && last.iter().any(|m| m == module));
         }
     }
 
@@ -9195,7 +9206,7 @@ impl App {
                 Ok(snapshot) => {
                     self.vpn.snapshot = Some(snapshot);
                     self.vpn.rx = None;
-                    let len = self.vpn_peers().len();
+                    let len = self.vpn_peer_rows().len();
                     self.vpn.selected_peer = self.vpn.selected_peer.min(len.saturating_sub(1));
                 }
                 Err(TryRecvError::Disconnected) => self.vpn.rx = None,
@@ -9251,7 +9262,8 @@ impl App {
                         Some(Overlay::WgPeerWizard(modal)) => {
                             modal.public_key = public.clone();
                             modal.error = None;
-                            self.vpn.generated_client_privkey = Some(private.clone());
+                            self.vpn.generated_client_privkey =
+                                Some((public.clone(), private.clone()));
                             handled = true;
                         }
                         _ => {}
@@ -9700,8 +9712,10 @@ impl App {
                 match self.containers_sub {
                     1 => self.refresh_containers(),
                     2 => self.refresh_images(),
-                    3 if self.containers.runtime.is_none() => self.refresh_runtime(),
                     _ => {}
+                }
+                if self.containers.runtime.is_none() {
+                    self.refresh_runtime();
                 }
             }
             Section::Packages => {
@@ -9746,10 +9760,7 @@ impl App {
             Section::Ssh => {
                 self.ssh_sub = 0;
                 self.ssh_view.scroll = 0;
-                self.refresh_single(
-                    self.ssh_view.last_selected.is_some(),
-                    Self::refresh_ssh_config,
-                );
+                self.refresh_single(self.ssh_view.rx.is_some(), Self::refresh_ssh_config);
             }
             Section::Users => self.open_tool(ToolKind::Users),
             Section::Certs => self.open_tool(ToolKind::Ssl),
@@ -14851,7 +14862,9 @@ impl App {
             .network
             .snapshot
             .as_ref()
-            .and_then(|s| s.ssh_client.clone());
+            .and_then(|s| s.ssh_client.as_deref())
+            .and_then(|raw| raw.split_whitespace().next())
+            .map(str::to_string);
         if let Err(e) = crate::firewall::guard_delete(&rule, &port, client.as_deref()) {
             self.set_status(e.to_string(), StatusKind::Warn);
             return;
@@ -14900,7 +14913,9 @@ impl App {
             .network
             .snapshot
             .as_ref()
-            .and_then(|s| s.ssh_client.clone());
+            .and_then(|s| s.ssh_client.as_deref())
+            .and_then(|raw| raw.split_whitespace().next())
+            .map(str::to_string);
         if let Err(e) = crate::firewall::guard_ban(&ip, client.as_deref()) {
             self.set_status(e.to_string(), StatusKind::Warn);
             return;
@@ -15570,9 +15585,7 @@ impl App {
                 self.spawn_timer_action(row.activates, "start".into());
             }
             KeyCode::Char('r') => {
-                self.tools.cron.timers_rx = None;
-                self.tools.cron.timers_loaded = false;
-                self.refresh_timers();
+                self.refresh_single(self.tools.cron.timers_rx.is_some(), Self::refresh_timers);
             }
             _ => {}
         }

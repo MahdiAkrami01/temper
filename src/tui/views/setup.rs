@@ -52,7 +52,7 @@ fn module_row_spans(app: &App, module: &'static str) -> Vec<Span<'static>> {
             fg(if selected { theme::OK } else { theme::MUTED }),
         ),
         Span::styled(
-            format!("{:<12}", info.map(|i| i.short).unwrap_or(module)),
+            format!("{:<11}", info.map(|i| i.short).unwrap_or(module)),
             if selected {
                 fg(theme::TEXT).add_modifier(ratatui::style::Modifier::BOLD)
             } else {
@@ -60,14 +60,13 @@ fn module_row_spans(app: &App, module: &'static str) -> Vec<Span<'static>> {
             },
         ),
     ];
-    if app.applied_modules[idx] {
-        spans.push(Span::styled("✓ ".to_string(), fg(theme::OK)));
-    }
     if modified > 0 {
         spans.push(Span::styled(
             format!("{}{}", g.modified_dot(), modified),
             fg(theme::WARN).add_modifier(ratatui::style::Modifier::BOLD),
         ));
+    } else if app.applied_modules[idx] {
+        spans.push(Span::styled("applied".to_string(), fg(theme::OK)));
     }
     spans
 }
@@ -602,7 +601,7 @@ pub fn render(frame: &mut Frame, area: Rect, app: &mut App) {
     app.ensure_visible_module();
     app.clamp_tree_selection();
     let rows = Layout::vertical([Constraint::Min(0), Constraint::Length(1)]).split(area);
-    let left_w = if rows[0].width < 90 { 24 } else { 26 };
+    let left_w = if rows[0].width < 90 { 24 } else { 28 };
     let chunks = Layout::horizontal([Constraint::Length(left_w), Constraint::Min(0)])
         .spacing(1)
         .split(rows[0]);

@@ -246,8 +246,9 @@ fn render_details(frame: &mut Frame, area: Rect, app: &mut App) {
         }
         if let Some(msg) = &app.fail2ban.message {
             lines.push(Line::from(""));
+            let style = theme::message_style(msg);
             for part in wrap_text(msg, width) {
-                lines.push(Line::from(Span::styled(part, theme::ok())));
+                lines.push(Line::from(Span::styled(part, style)));
             }
         }
         (lines, ip_rows, selected_ip)
@@ -435,8 +436,9 @@ fn render_config(frame: &mut Frame, area: Rect, app: &mut App) {
     }
     if msg_h > 0 {
         let msg = app.fail2ban.message.clone().unwrap_or_default();
+        let style = theme::message_style(&msg);
         frame.render_widget(
-            Paragraph::new(Line::from(Span::styled(msg, theme::ok()))).style(theme::base()),
+            Paragraph::new(Line::from(Span::styled(msg, style))).style(theme::base()),
             chunks[1],
         );
     }

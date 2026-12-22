@@ -233,12 +233,20 @@ impl SshConfig {
                 }
             }
             PENALTY_FIELD => {
-                for token in value.split_whitespace() {
-                    if !crate::modules::ssh::valid_ip_or_cidr(token) {
-                        return Err(format!(
-                            "{} entry '{}' is not a valid IP or CIDR",
-                            spec.label, token
-                        ));
+                let mut tokens = value.split_whitespace();
+                let first = tokens.next();
+                let single_none = first
+                    .map(|t| t.eq_ignore_ascii_case("none"))
+                    .unwrap_or(false)
+                    && tokens.next().is_none();
+                if !single_none {
+                    for token in value.split_whitespace() {
+                        if !crate::modules::ssh::valid_ip_or_cidr(token) {
+                            return Err(format!(
+                                "{} entry '{}' is not a valid IP or CIDR",
+                                spec.label, token
+                            ));
+                        }
                     }
                 }
             }
@@ -306,7 +314,7 @@ impl SshConfig {
             ),
         ] {
             let value = value.trim();
-            if !value.is_empty() {
+            if !value.is_empty() && !value.eq_ignore_ascii_case("none") {
                 out.push_str(&format!("{} {}\n", key, value));
             }
         }
@@ -366,6 +374,14 @@ fn set_field_if_unset(cfg: &mut SshConfig, seen: &mut [bool; FIELD_COUNT], key: 
     }
     if matches!(idx, 1 | 2 | 3 | 4 | 9 | 10 | 11) {
         value = value.to_ascii_lowercase();
+    }
+    if matches!(idx, 12..=14) {
+        let mut tokens = value.split_whitespace();
+        if let (Some(token), None) = (tokens.next(), tokens.next()) {
+            if token.eq_ignore_ascii_case("none") {
+                value.clear();
+            }
+        }
     }
     cfg.set(idx, &value);
 }
@@ -522,11 +538,7 @@ pub fn collect_ssh_config(admin_user: &str) -> SshConfigLoad {
             .map(|s| s.trim() == "active")
             .unwrap_or(false)
     });
-    let ssh_client = std::env::var("SSH_CLIENT")
-        .ok()
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-        .or_else(crate::sys::current_ssh_client_ip);
+    let ssh_client = crate::sys::current_ssh_client_raw();
     SshConfigLoad {
         config,
         effective,
@@ -808,6 +820,39 @@ persourcepenaltyexemptlist 203.0.113.5
         assert!(rendered.contains("PerSourcePenaltyExemptList 203.0.113.5\n"));
         let reparsed = parse_effective(&rendered);
         assert_eq!(reparsed, cfg);
+    }
+
+    #[test]
+    fn single_token_none_clears_penalty_and_allow_lists() {
+        let text = "\
+persourcepenaltyexemptlist none
+allowusers NONE
+allowgroups None
+";
+        let effective = parse_effective(text);
+        assert_eq!(effective.per_source_penalty_exempt_list, "");
+        assert_eq!(effective.allow_users, "");
+        assert_eq!(effective.allow_groups, "");
+        assert!(effective.validate().is_ok());
+        let rendered = effective.render();
+        assert!(
+            !rendered.contains("PerSourcePenaltyExemptList"),
+            "{rendered}"
+        );
+        assert!(!rendered.contains("AllowUsers"), "{rendered}");
+        assert!(!rendered.contains("AllowGroups"), "{rendered}");
+
+        let files = parse_files([text]);
+        assert_eq!(files.per_source_penalty_exempt_list, "");
+        assert_eq!(files.allow_users, "");
+        assert_eq!(files.allow_groups, "");
+        assert!(files.validate().is_ok());
+
+        // A multi-token value that merely starts with "none" is not the
+        // single-token sentinel and must still be validated as an IP list.
+        let bad = parse_effective("PerSourcePenaltyExemptList none 203.0.113.5\n");
+        assert_eq!(bad.per_source_penalty_exempt_list, "none 203.0.113.5");
+        assert!(bad.validate().is_err());
     }
 
     #[test]

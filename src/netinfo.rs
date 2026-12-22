@@ -436,7 +436,7 @@ pub fn collect_snapshot() -> NetworkSnapshot {
         firewall_active: firewall_status.contains("Status: active"),
         firewall_status,
         logins: crate::logs::read_ssh_logs(),
-        ssh_client: crate::sys::current_ssh_client_ip(),
+        ssh_client: crate::sys::current_ssh_client_raw(),
         firewall_backend: crate::firewall::backend_label().to_string(),
         ping_disabled: crate::firewall::ping_disabled(),
         docker_guard: crate::firewall::docker_guard_status(),
