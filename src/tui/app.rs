@@ -2187,6 +2187,8 @@ pub struct UpdateState {
     /// An in-TUI `[I]` install to /usr/local/bin/temper is in flight.
     pub installing_binary: bool,
     pub binary_install_rx: Option<Receiver<Result<String, String>>>,
+    /// Startup check runs quietly: no transient errors when offline.
+    pub silent_check: bool,
 }
 
 #[derive(Debug, Default)]
@@ -2551,6 +2553,10 @@ impl App {
         crate::sys::metrics::start();
         app.refresh_dashboard();
         app.refresh_health();
+        #[cfg(not(test))]
+        if is_truthy(&app.settings.auto_update_check) {
+            app.refresh_update_check_silent();
+        }
         // Keyboard-first: the sidebar owns the keys from the first frame so
         // ↑/↓ work immediately on the read-only dashboard.
         app.focus_sidebar();
@@ -3989,16 +3995,6 @@ impl App {
                         && self.sync_view.focus == SyncFocus::Preview))
             }
             _ => true,
-        }
-    }
-
-    /// Border style for content panes: bright while content owns the keys,
-    /// dim while the sidebar does.
-    pub fn content_border(&self) -> ratatui::style::Style {
-        if self.content_focused() {
-            crate::tui::theme::border_focus()
-        } else {
-            crate::tui::theme::border()
         }
     }
 
@@ -8769,11 +8765,27 @@ impl App {
     }
 
     fn refresh_update_check(&mut self) {
+        self.tools.update.silent_check = false;
+        self.tools.update.checking = true;
+        self.tools.update.message = "Checking GitHub releases…".into();
         if self.tools.update.rx.is_some() {
             return;
         }
+        self.spawn_update_check();
+    }
+
+    #[cfg_attr(test, allow(dead_code))]
+    fn refresh_update_check_silent(&mut self) {
+        if self.tools.update.rx.is_some() {
+            return;
+        }
+        self.tools.update.silent_check = true;
         self.tools.update.checking = true;
-        self.tools.update.message = "Checking GitHub releases…".into();
+        self.tools.update.message.clear();
+        self.spawn_update_check();
+    }
+
+    fn spawn_update_check(&mut self) {
         let proxy = self.current_proxy();
         let (tx, rx) = channel::<Result<Option<String>, String>>();
         self.tools.update.rx = Some(rx);
@@ -10141,7 +10153,9 @@ impl App {
             }
         }
         if let Some(res) = update_checked {
+            let silent = self.tools.update.silent_check;
             self.tools.update.checking = false;
+            self.tools.update.silent_check = false;
             match res {
                 Ok(Some(v)) => {
                     self.tools.update.message =
@@ -10149,12 +10163,16 @@ impl App {
                     self.tools.update.latest = Some(v);
                 }
                 Ok(None) => {
-                    self.tools.update.message =
-                        format!("temper v{} is up to date", env!("CARGO_PKG_VERSION"));
+                    if !silent {
+                        self.tools.update.message =
+                            format!("temper v{} is up to date", env!("CARGO_PKG_VERSION"));
+                    }
                     self.tools.update.latest = None;
                 }
                 Err(e) => {
-                    self.tools.update.message = format!("Update check failed: {}", e);
+                    if !silent {
+                        self.tools.update.message = format!("Update check failed: {}", e);
+                    }
                 }
             }
         }
@@ -12325,6 +12343,7 @@ impl App {
             HitAction::OpenProxyTargets => self.open_checklist(ChecklistKind::ProxyTargets),
             HitAction::OpenPackages => self.open_packages(),
             HitAction::ToggleAbout => self.toggle_about(),
+            HitAction::OpenUpdate => self.switch_section(Section::About),
             HitAction::OpenPresets => self.open_presets(),
             HitAction::SetupModule(idx) => {
                 // `idx` is a real module index (the renderer walks
@@ -16626,6 +16645,28 @@ impl App {
             KeyCode::PageDown => self.about_scroll = self.about_scroll.saturating_add(10),
             KeyCode::Home => self.about_scroll = 0,
             KeyCode::Char('u') => self.refresh_update_check(),
+            KeyCode::Char('a') => {
+                let enabled = is_truthy(&self.settings.auto_update_check);
+                self.settings.auto_update_check = if enabled { "0" } else { "1" }.into();
+                let save_note = match self.save_state_after_action() {
+                    Ok(()) => String::new(),
+                    Err(e) => format!(" (state not saved: {})", e),
+                };
+                if enabled {
+                    self.set_status(
+                        format!("Auto update check off{}", save_note),
+                        StatusKind::Info,
+                    );
+                } else {
+                    self.set_status(
+                        format!("Auto update check on{}", save_note),
+                        StatusKind::Info,
+                    );
+                    if self.tools.update.latest.is_none() {
+                        self.refresh_update_check();
+                    }
+                }
+            }
             KeyCode::Char('I') => {
                 if matches!(
                     self.tools.update.install_status,

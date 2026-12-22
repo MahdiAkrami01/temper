@@ -5,21 +5,14 @@ use crate::tui::app::{App, LogsFocus};
 use crate::tui::hitmap::{HitAction, ScrollArea};
 use crate::tui::theme;
 use crate::tui::widgets::{
-    draw_scrollbar, loading_line, padded_inner, split_scrollbar, title_with_spinner, wrap_text,
+    draw_scrollbar, loading_line, padded_inner, pane_block, split_scrollbar, title_with_spinner,
+    wrap_text,
 };
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Borders, Paragraph};
+use ratatui::widgets::Paragraph;
 use ratatui::Frame;
-
-fn pane_border(app: &App, focused: bool) -> Style {
-    if focused && app.content_focused() {
-        theme::border_focus()
-    } else {
-        theme::border()
-    }
-}
 
 enum Row {
     Group(&'static str),
@@ -47,11 +40,7 @@ fn render_sources(frame: &mut Frame, area: Rect, app: &mut App) {
         &format!("Sources ({})", app.logs.sources.len()),
         loadsrc,
     );
-    let block = Block::default()
-        .borders(Borders::ALL)
-        .border_style(pane_border(app, focused))
-        .style(theme::base())
-        .title(Span::styled(format!(" {} ", title), theme::bold()));
+    let block = pane_block(&title, focused && app.content_focused());
     let inner = padded_inner(&block, area);
     frame.render_widget(block, area);
     if app.logs.sources.is_empty() {
@@ -221,11 +210,7 @@ fn render_viewer(frame: &mut Frame, area: Rect, app: &mut App) {
         .unwrap_or_else(|| "Logs".to_string());
     let loading = app.logs.rx.is_some() || app.logs.live_rx.is_some();
     let title = title_with_spinner(app, &title, loading);
-    let block = Block::default()
-        .borders(Borders::ALL)
-        .border_style(pane_border(app, focused))
-        .style(theme::base())
-        .title(Span::styled(format!(" {} ", title), theme::accent()));
+    let block = pane_block(&title, focused && app.content_focused());
     let inner = padded_inner(&block, area);
     frame.render_widget(block, area);
     if inner.height == 0 || inner.width == 0 {

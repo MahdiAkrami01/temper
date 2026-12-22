@@ -6,12 +6,12 @@ use crate::tui::app::{App, PROXY_TARGET_KEYS};
 use crate::tui::hitmap::{HitAction, ScrollArea};
 use crate::tui::theme;
 use crate::tui::widgets::{
-    draw_scrollbar, pad_to_width, padded_inner, render_action_bar, split_scrollbar,
+    draw_scrollbar, pad_to_width, padded_inner, pane_block, render_action_bar, split_scrollbar,
     styled_value_lines, wrap_text,
 };
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Borders, Paragraph};
+use ratatui::widgets::Paragraph;
 use ratatui::Frame;
 
 fn redact(url: &str) -> String {
@@ -69,11 +69,7 @@ fn selected_target_line(spans: Vec<Span<'static>>, width: usize, selected: bool)
 }
 
 pub fn render(frame: &mut Frame, area: Rect, app: &mut App) {
-    let block = Block::default()
-        .borders(Borders::ALL)
-        .border_style(app.content_border())
-        .style(theme::base())
-        .title(Span::styled(" Proxy ", theme::accent()));
+    let block = pane_block("Proxy", app.content_focused());
     let inner = padded_inner(&block, area);
     frame.render_widget(block, area);
     if inner.height == 0 || inner.width == 0 {

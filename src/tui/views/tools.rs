@@ -4,24 +4,17 @@ use crate::tui::app::{App, ToolKind, QUICK_FIELDS};
 use crate::tui::hitmap::{HitAction, ScrollArea};
 use crate::tui::theme;
 use crate::tui::widgets::{
-    draw_scrollbar, loading_line, pad_to_width, padded_inner, render_action_bar,
+    draw_scrollbar, loading_line, pad_to_width, padded_inner, pane_block, render_action_bar,
     render_sortable_header, split_scrollbar, styled_value_lines, title_with_spinner,
     truncate_width,
 };
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Borders, Paragraph};
+use ratatui::widgets::{Block, Paragraph};
 use ratatui::Frame;
 
 fn frame_block(title: &str, app: &App) -> Block<'static> {
-    Block::default()
-        .borders(Borders::ALL)
-        .border_style(app.content_border())
-        .style(theme::base())
-        .title(Span::styled(
-            format!(" {} ", title),
-            crate::tui::theme::accent(),
-        ))
+    pane_block(title, app.content_focused())
 }
 
 fn render_quick(frame: &mut Frame, area: Rect, app: &mut App) {

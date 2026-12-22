@@ -6,19 +6,16 @@ use crate::tui::hitmap::{HitAction, ScrollArea};
 use crate::tui::meta;
 use crate::tui::theme;
 use crate::tui::widgets::{
-    draw_scrollbar, padded_inner, render_action_bar, split_scrollbar, styled_value_lines, wrap_text,
+    draw_scrollbar, padded_inner, pane_block, render_action_bar, split_scrollbar,
+    styled_value_lines, wrap_text,
 };
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Borders, Paragraph};
+use ratatui::widgets::Paragraph;
 use ratatui::Frame;
 
 pub fn render(frame: &mut Frame, area: Rect, app: &mut App) {
-    let block = Block::default()
-        .borders(Borders::ALL)
-        .border_style(app.content_border())
-        .style(theme::base())
-        .title(Span::styled(" Revert / Uninstall ", theme::accent()));
+    let block = pane_block("Revert / Uninstall", app.content_focused());
     let outer = padded_inner(&block, area);
     frame.render_widget(block, area);
     let chunks = Layout::vertical([Constraint::Min(0), Constraint::Length(1)]).split(outer);

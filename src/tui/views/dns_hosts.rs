@@ -4,13 +4,13 @@ use crate::tui::app::App;
 use crate::tui::hitmap::{HitAction, ScrollArea};
 use crate::tui::theme;
 use crate::tui::widgets::{
-    draw_scrollbar, loading_line, padded_inner, render_action_bar, split_scrollbar,
+    draw_scrollbar, loading_line, padded_inner, pane_block, render_action_bar, split_scrollbar,
     styled_value_lines, styled_value_lines_labeled, title_with_spinner, wrap_text,
 };
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::Style;
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Borders, Paragraph};
+use ratatui::widgets::Paragraph;
 use ratatui::Frame;
 
 fn ip_style(token: &str) -> Style {
@@ -87,11 +87,7 @@ pub fn render(frame: &mut Frame, area: Rect, app: &mut App) {
 fn render_dns(frame: &mut Frame, area: Rect, app: &mut App) {
     let loading = app.dns_hosts.rx.is_some();
     let title = title_with_spinner(app, "DNS & Hosts — DNS", loading);
-    let block = Block::default()
-        .borders(Borders::ALL)
-        .border_style(app.content_border())
-        .style(theme::base())
-        .title(Span::styled(format!(" {} ", title), theme::accent()));
+    let block = pane_block(&title, app.content_focused());
     let inner = padded_inner(&block, area);
     frame.render_widget(block, area);
     if inner.height == 0 || inner.width == 0 {
@@ -410,11 +406,7 @@ fn render_dns(frame: &mut Frame, area: Rect, app: &mut App) {
 fn render_hosts(frame: &mut Frame, area: Rect, app: &mut App) {
     let loading = app.dns_hosts.rx.is_some();
     let title = title_with_spinner(app, "DNS & Hosts — Hosts", loading);
-    let block = Block::default()
-        .borders(Borders::ALL)
-        .border_style(app.content_border())
-        .style(theme::base())
-        .title(Span::styled(format!(" {} ", title), theme::accent()));
+    let block = pane_block(&title, app.content_focused());
     let inner = padded_inner(&block, area);
     frame.render_widget(block, area);
     if inner.height == 0 || inner.width == 0 {

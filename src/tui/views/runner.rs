@@ -5,11 +5,12 @@ use crate::tui::app::{App, RunStatus};
 use crate::tui::hitmap::ScrollArea;
 use crate::tui::theme;
 use crate::tui::widgets::{
-    display_width, draw_scrollbar, meter_spans, padded_inner, split_scrollbar, title_with_spinner,
+    display_width, draw_scrollbar, meter_spans, padded_inner, pane_block, split_scrollbar,
+    title_with_spinner,
 };
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Borders, Paragraph};
+use ratatui::widgets::Paragraph;
 use ratatui::Frame;
 
 fn truncate(text: &str, max: usize) -> String {
@@ -92,11 +93,7 @@ pub fn render(frame: &mut Frame, area: Rect, app: &mut App) {
         r.modules.len(),
         elapsed
     );
-    let gauge_block = Block::default()
-        .borders(Borders::ALL)
-        .border_style(theme::border_focus())
-        .style(theme::base())
-        .title(Span::styled(format!(" {} ", gauge_title), theme::accent()));
+    let gauge_block = pane_block(&gauge_title, true);
     let gauge_inner = padded_inner(&gauge_block, chunks[0]);
     frame.render_widget(gauge_block, chunks[0]);
     let label_w = display_width(&label);
@@ -110,14 +107,10 @@ pub fn render(frame: &mut Frame, area: Rect, app: &mut App) {
         gauge_inner,
     );
 
-    let modules_block = Block::default()
-        .borders(Borders::ALL)
-        .border_style(theme::border())
-        .style(theme::base())
-        .title(Span::styled(
-            format!(" Modules ({}/{}) ", completed, r.modules.len()),
-            theme::bold(),
-        ));
+    let modules_block = pane_block(
+        &format!("Modules ({}/{})", completed, r.modules.len()),
+        false,
+    );
     let modules_inner = padded_inner(&modules_block, chunks[1]);
     frame.render_widget(modules_block, chunks[1]);
     let col_w = (modules_inner.width as usize / 3).max(8);
@@ -155,11 +148,7 @@ pub fn render(frame: &mut Frame, area: Rect, app: &mut App) {
         modules_inner,
     );
 
-    let log_block = Block::default()
-        .borders(Borders::ALL)
-        .border_style(theme::border())
-        .style(theme::base())
-        .title(Span::styled(" Live log ", theme::bold()));
+    let log_block = pane_block("Live log", false);
     let log_inner = padded_inner(&log_block, chunks[2]);
     frame.render_widget(log_block, chunks[2]);
     let view_h = log_inner.height as usize;

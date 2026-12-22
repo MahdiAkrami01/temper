@@ -7,11 +7,15 @@ pub const PANEL_BG: Color = Color::Rgb(20, 30, 46);
 pub const ACCENT: Color = Color::Rgb(56, 189, 248);
 pub const ACCENT_DIM: Color = Color::Rgb(14, 116, 144);
 pub const TEXT: Color = Color::Rgb(226, 232, 240);
+pub const TEXT_BRIGHT: Color = Color::Rgb(248, 250, 252);
 pub const MUTED: Color = Color::Rgb(148, 163, 184);
 pub const OK: Color = Color::Rgb(74, 222, 128);
 pub const WARN: Color = Color::Rgb(250, 204, 21);
 pub const ERR: Color = Color::Rgb(248, 113, 113);
-pub const SELECT_BG: Color = Color::Rgb(30, 64, 175);
+pub const BORDER: Color = Color::Rgb(51, 65, 85);
+pub const CONNECTOR: Color = Color::Rgb(71, 85, 105);
+pub const SIDEBAR_ACTIVE_BG: Color = Color::Rgb(30, 41, 59);
+pub const SELECT_BG: Color = Color::Rgb(37, 99, 235);
 
 pub fn base() -> Style {
     Style::default().fg(TEXT).bg(BG)
@@ -22,14 +26,15 @@ pub fn panel() -> Style {
 }
 
 pub fn border() -> Style {
-    Style::default().fg(ACCENT_DIM).bg(BG)
+    Style::default().fg(BORDER).bg(BG)
 }
 
 pub fn border_focus() -> Style {
-    Style::default()
-        .fg(ACCENT)
-        .bg(BG)
-        .add_modifier(Modifier::BOLD)
+    Style::default().fg(ACCENT).bg(BG)
+}
+
+pub fn modal_border() -> Style {
+    Style::default().fg(ACCENT).bg(PANEL_BG)
 }
 
 pub fn bold() -> Style {
@@ -92,8 +97,75 @@ pub fn message_style(msg: &str) -> Style {
 
 pub fn selected() -> Style {
     Style::default()
-        .fg(Color::White)
+        .fg(TEXT_BRIGHT)
         .bg(SELECT_BG)
+        .add_modifier(Modifier::BOLD)
+}
+
+pub fn sidebar_group() -> Style {
+    Style::default()
+        .fg(MUTED)
+        .bg(BG)
+        .add_modifier(Modifier::BOLD)
+}
+
+pub fn sidebar_item() -> Style {
+    Style::default().fg(TEXT).bg(BG)
+}
+
+pub fn sidebar_active() -> Style {
+    Style::default()
+        .fg(TEXT_BRIGHT)
+        .bg(SIDEBAR_ACTIVE_BG)
+        .add_modifier(Modifier::BOLD)
+}
+
+pub fn sidebar_cursor() -> Style {
+    Style::default()
+        .fg(TEXT_BRIGHT)
+        .bg(SELECT_BG)
+        .add_modifier(Modifier::BOLD)
+}
+
+pub fn sidebar_active_marker() -> Style {
+    Style::default().fg(ACCENT).bg(SIDEBAR_ACTIVE_BG)
+}
+
+pub fn sidebar_cursor_marker() -> Style {
+    Style::default().fg(TEXT_BRIGHT).bg(SELECT_BG)
+}
+
+pub fn sidebar_active_glyph(utf8: bool) -> &'static str {
+    if utf8 {
+        "▎"
+    } else {
+        "|"
+    }
+}
+
+pub fn sidebar_cursor_glyph(utf8: bool) -> &'static str {
+    if utf8 {
+        "▸"
+    } else {
+        ">"
+    }
+}
+
+pub fn subtab_active() -> Style {
+    Style::default()
+        .fg(TEXT_BRIGHT)
+        .bg(SELECT_BG)
+        .add_modifier(Modifier::BOLD)
+}
+
+pub fn subtab_inactive() -> Style {
+    Style::default().fg(MUTED).bg(BG)
+}
+
+pub fn warn_pill() -> Style {
+    Style::default()
+        .fg(BG)
+        .bg(WARN)
         .add_modifier(Modifier::BOLD)
 }
 
@@ -245,6 +317,36 @@ pub fn on_panel(style: Style) -> Style {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn design_system_borders_and_surfaces_are_modifier_free_and_consistent() {
+        for style in [border(), border_focus(), modal_border()] {
+            assert!(!style.add_modifier.contains(Modifier::BOLD));
+            assert!(!style.add_modifier.contains(Modifier::DIM));
+        }
+        assert_eq!(border(), Style::default().fg(BORDER).bg(BG));
+        assert_eq!(border_focus(), Style::default().fg(ACCENT).bg(BG));
+        assert_eq!(modal_border(), Style::default().fg(ACCENT).bg(PANEL_BG));
+        assert_eq!(
+            selected(),
+            Style::default()
+                .fg(TEXT_BRIGHT)
+                .bg(SELECT_BG)
+                .add_modifier(Modifier::BOLD)
+        );
+        assert_eq!(sidebar_active().bg, Some(SIDEBAR_ACTIVE_BG));
+        assert_eq!(sidebar_active().fg, Some(TEXT_BRIGHT));
+        assert_eq!(sidebar_group().fg, Some(MUTED));
+        assert_eq!(sidebar_item().fg, Some(TEXT));
+        assert_eq!(subtab_active().bg, Some(SELECT_BG));
+        assert_eq!(subtab_inactive().fg, Some(MUTED));
+        assert_eq!(warn_pill().bg, Some(WARN));
+        assert_eq!(warn_pill().fg, Some(BG));
+        assert_eq!(sidebar_active_glyph(true), "▎");
+        assert_eq!(sidebar_active_glyph(false), "|");
+        assert_eq!(sidebar_cursor_glyph(true), "▸");
+        assert_eq!(sidebar_cursor_glyph(false), ">");
+    }
 
     #[test]
     fn state_badge_follows_the_five_tier_policy() {

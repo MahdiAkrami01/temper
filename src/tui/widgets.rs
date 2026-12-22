@@ -12,7 +12,7 @@ use crate::tui::theme;
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Borders, Clear, Paragraph, Wrap};
+use ratatui::widgets::{Block, BorderType, Borders, Clear, Paragraph, Wrap};
 use ratatui::Frame;
 use std::time::{SystemTime, UNIX_EPOCH};
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
@@ -529,14 +529,63 @@ pub fn styled_value_lines_labeled(
     out
 }
 
+/// Shared chrome frame (header, sub-tabs, telemetry): always the resting border.
+pub fn chrome_block() -> Block<'static> {
+    Block::default()
+        .borders(Borders::ALL)
+        .border_type(BorderType::Plain)
+        .border_style(theme::border())
+        .style(theme::base())
+}
+
+/// Shared content pane frame: resting border when unfocused, accent border and
+/// accent title when focused.
+pub fn pane_block(title: &str, focused: bool) -> Block<'static> {
+    let (border, title_style) = if focused {
+        (theme::border_focus(), theme::accent())
+    } else {
+        (theme::border(), theme::bold())
+    };
+    Block::default()
+        .borders(Borders::ALL)
+        .border_type(BorderType::Plain)
+        .border_style(border)
+        .style(theme::base())
+        .title(Span::styled(format!(" {} ", title), title_style))
+}
+
+/// Shared card frame with an explicit title style (Dashboard cards etc.).
+pub fn card_block(title: &str, title_style: Style, focused: bool) -> Block<'static> {
+    Block::default()
+        .borders(Borders::ALL)
+        .border_type(BorderType::Plain)
+        .border_style(if focused {
+            theme::border_focus()
+        } else {
+            theme::border()
+        })
+        .style(theme::base())
+        .title(Span::styled(format!(" {} ", title), title_style))
+}
+
+/// Shared centered modal frame: Plain border on the panel surface, never bold.
+pub fn modal_block(title: &str) -> Block<'static> {
+    Block::default()
+        .borders(Borders::ALL)
+        .border_type(BorderType::Plain)
+        .border_style(theme::modal_border())
+        .style(theme::panel())
+        .title(Span::styled(
+            format!(" {} ", title),
+            theme::on_panel(theme::accent()),
+        ))
+}
+
 pub fn render_header(frame: &mut Frame, area: Rect, app: &mut App) {
     if area.width == 0 || area.height == 0 {
         return;
     }
-    let block = Block::default()
-        .borders(Borders::ALL)
-        .border_style(theme::border_focus())
-        .style(theme::base());
+    let block = chrome_block();
     let inner = padded_inner(&block, area);
     frame.render_widget(block, area);
     if inner.height == 0 || inner.width == 0 {
@@ -557,6 +606,14 @@ pub fn render_header(frame: &mut Frame, area: Rect, app: &mut App) {
     let preset_pill = truncate_width(&preset_pill, (width / 3).max(8));
     let about = "[i] About";
     let about_w = display_width(about);
+    let update_text = app.tools.update.latest.as_ref().map(|ver| {
+        let arrow = if g.utf8 { "↑" } else { "^" };
+        format!("[{} v{}]", arrow, ver)
+    });
+    let update_w = update_text
+        .as_ref()
+        .map(|text| display_width(text))
+        .unwrap_or(0);
     let dry = if app.dry_run { "[DRY-RUN]" } else { "" };
     let dry_w = if app.dry_run {
         display_width(dry) + 1
@@ -565,11 +622,13 @@ pub fn render_header(frame: &mut Frame, area: Rect, app: &mut App) {
     };
     let left_w = display_width(&left) + dry_w + 2 + display_width(&crumb);
     let pill_w = display_width(&preset_pill);
-    let right_w = if pill_w == 0 {
-        about_w
-    } else {
-        pill_w + 1 + about_w
-    };
+    let mut right_w = about_w;
+    if pill_w > 0 {
+        right_w += pill_w + 1;
+    }
+    if update_w > 0 {
+        right_w += update_w + 1;
+    }
     let gap = width.saturating_sub(left_w + right_w).max(1);
     let left_style = Style::default()
         .fg(theme::ACCENT)
@@ -578,13 +637,7 @@ pub fn render_header(frame: &mut Frame, area: Rect, app: &mut App) {
     let mut spans = vec![Span::styled(left, left_style)];
     if app.dry_run {
         spans.push(Span::styled(" ", theme::base()));
-        spans.push(Span::styled(
-            dry,
-            Style::default()
-                .fg(theme::BG)
-                .bg(theme::WARN)
-                .add_modifier(Modifier::BOLD),
-        ));
+        spans.push(Span::styled(dry, theme::warn_pill()));
     }
     spans.push(Span::styled("  ", theme::dim()));
     spans.push(Span::styled(crumb, theme::bold()));
@@ -607,14 +660,19 @@ pub fn render_header(frame: &mut Frame, area: Rect, app: &mut App) {
     } else {
         theme::accent()
     };
+    let about_x = inner.x + inner.width.saturating_sub(about_w as u16);
+    if let Some(text) = update_text {
+        spans.push(Span::styled(text, theme::warn_pill()));
+        spans.push(Span::styled(" ", theme::base()));
+        let update_x = about_x.saturating_sub(1 + update_w as u16);
+        app.hitmap.add(
+            Rect::new(update_x, inner.y, update_w as u16, 1),
+            HitAction::OpenUpdate,
+        );
+    }
     spans.push(Span::styled(about, about_style));
     app.hitmap.add(
-        Rect::new(
-            inner.x + inner.width.saturating_sub(about_w as u16),
-            inner.y,
-            about_w as u16,
-            1,
-        ),
+        Rect::new(about_x, inner.y, about_w as u16, 1),
         HitAction::ToggleAbout,
     );
     frame.render_widget(
@@ -637,20 +695,8 @@ pub fn render_sidebar(frame: &mut Frame, area: Rect, app: &mut App) {
         return;
     }
     let focused = app.nav_focus == crate::tui::app::NavFocus::Sidebar;
-    let title = if app.sidebar_collapsed {
-        " › "
-    } else {
-        " ‹ "
-    };
-    let block = Block::default()
-        .borders(Borders::ALL)
-        .border_style(if focused {
-            theme::border_focus()
-        } else {
-            theme::border()
-        })
-        .style(theme::base())
-        .title(Span::styled(title, theme::accent()));
+    let title = if app.sidebar_collapsed { "›" } else { "‹" };
+    let block = pane_block(title, focused);
     let inner = padded_inner(&block, area);
     frame.render_widget(block, area);
     app.hitmap.add(
@@ -663,6 +709,16 @@ pub fn render_sidebar(frame: &mut Frame, area: Rect, app: &mut App) {
     let g = app.glyphs;
     let height = inner.height as usize;
     app.sidebar_view_height = height;
+    let width = inner.width as usize;
+    let cursor_active = focused;
+
+    let push_padded = |spans: &mut Vec<Span<'static>>, target: usize, fill: Style| {
+        let used: usize = spans.iter().map(|s| display_width(&s.content)).sum();
+        if used < target {
+            spans.push(Span::styled(" ".repeat(target - used), fill));
+        }
+    };
+
     if app.sidebar_collapsed {
         let sections = crate::tui::app::sidebar_sections();
         let max_scroll = sections.len().saturating_sub(height);
@@ -672,21 +728,47 @@ pub fn render_sidebar(frame: &mut Frame, area: Rect, app: &mut App) {
         let start = app.sidebar_scroll;
         let mut lines = Vec::new();
         for (i, section) in sections.iter().enumerate().skip(start).take(height) {
-            let cursor =
-                app.nav_focus == crate::tui::app::NavFocus::Sidebar && i == app.sidebar_cursor;
+            let cursor = cursor_active && i == app.sidebar_cursor;
             let active = *section == app.section;
-            let style = if cursor {
-                theme::selected()
+            let (style, marker, marker_style, fill) = if cursor {
+                (
+                    theme::sidebar_cursor(),
+                    theme::sidebar_cursor_glyph(g.utf8),
+                    theme::sidebar_cursor_marker(),
+                    theme::sidebar_cursor(),
+                )
             } else if active {
-                if app.content_focused() {
-                    theme::selected()
-                } else {
-                    theme::accent()
-                }
+                (
+                    theme::sidebar_active(),
+                    theme::sidebar_active_glyph(g.utf8),
+                    theme::sidebar_active_marker(),
+                    theme::sidebar_active(),
+                )
             } else {
-                theme::muted()
+                (
+                    theme::sidebar_item(),
+                    " ",
+                    theme::sidebar_item(),
+                    theme::sidebar_item(),
+                )
             };
-            lines.push(Line::from(Span::styled(section.short(), style)));
+            let label = format!(
+                "{}{}",
+                marker,
+                truncate_width(section.short(), width.saturating_sub(1))
+            );
+            let marker_w = display_width(marker);
+            let title_part = label
+                .chars()
+                .skip(marker.chars().count())
+                .collect::<String>();
+            let mut spans = vec![
+                Span::styled(marker.to_string(), marker_style),
+                Span::styled(title_part, style),
+            ];
+            push_padded(&mut spans, width, fill);
+            let _ = marker_w;
+            lines.push(Line::from(spans));
             app.hitmap.add(
                 Rect::new(inner.x, inner.y + (i - start) as u16, inner.width, 1),
                 HitAction::Section(*section),
@@ -701,14 +783,12 @@ pub fn render_sidebar(frame: &mut Frame, area: Rect, app: &mut App) {
     app.sidebar_scroll = app.sidebar_scroll.min(max_scroll);
     app.hitmap.add_scroll(inner, ScrollArea::Sidebar);
     let start = app.sidebar_scroll;
-    let width = inner.width as usize;
     let has_scrollbar = rows.len() > height && inner.width > 2;
-    let text_width = width.saturating_sub(if has_scrollbar { 2 } else { 0 });
+    let text_width = width.saturating_sub(if has_scrollbar { 1 } else { 0 });
     let mut lines: Vec<Line> = Vec::new();
     for (row_idx, (is_group, label, section)) in rows.iter().enumerate().skip(start).take(height) {
         let y = inner.y + (row_idx - start) as u16;
-        let cursor =
-            app.nav_focus == crate::tui::app::NavFocus::Sidebar && row_idx == app.sidebar_cursor;
+        let cursor = cursor_active && row_idx == app.sidebar_cursor;
         if *is_group {
             let collapsed = app.sidebar_groups_collapsed.contains(label);
             let arrow = if collapsed {
@@ -717,23 +797,43 @@ pub fn render_sidebar(frame: &mut Frame, area: Rect, app: &mut App) {
                 g.tree_open()
             };
             let icon = g.group_icon(label);
-            let style = if cursor {
-                theme::selected()
+            let marker = if cursor {
+                theme::sidebar_cursor_glyph(g.utf8)
             } else {
-                theme::accent()
+                " "
+            };
+            let marker_style = if cursor {
+                theme::sidebar_cursor_marker()
+            } else {
+                theme::sidebar_group()
+            };
+            let style = if cursor {
+                theme::sidebar_cursor()
+            } else {
+                theme::sidebar_group()
             };
             let icon_style = if cursor {
                 style
             } else {
-                group_icon_style(label)
+                Style::default()
+                    .fg(group_icon_style(label).fg.unwrap_or(theme::MUTED))
+                    .bg(theme::BG)
+                    .add_modifier(Modifier::BOLD)
             };
-            let prefix_w = display_width(arrow) + 1 + display_width(icon) + 1;
-            let label_shown = truncate_width(label, text_width.saturating_sub(prefix_w));
-            lines.push(Line::from(vec![
-                Span::styled(format!("{} ", arrow), style),
+            let prefix = format!("{} {} ", arrow, icon);
+            let label_shown = truncate_width(
+                label,
+                text_width.saturating_sub(display_width(marker) + display_width(&prefix)),
+            );
+            let arrow_icon = format!("{} ", arrow);
+            let mut spans = vec![
+                Span::styled(marker.to_string(), marker_style),
+                Span::styled(arrow_icon, style),
                 Span::styled(format!("{} ", icon), icon_style),
                 Span::styled(label_shown, style),
-            ]));
+            ];
+            push_padded(&mut spans, text_width, style);
+            lines.push(Line::from(spans));
             app.hitmap.add(
                 Rect::new(inner.x, y, inner.width, 1),
                 HitAction::SidebarGroup(label),
@@ -744,41 +844,57 @@ pub fn render_sidebar(frame: &mut Frame, area: Rect, app: &mut App) {
                 .map(|(is_group, _, _)| *is_group)
                 .unwrap_or(true);
             let active = *section == app.section;
-            let title_style = if cursor {
-                theme::selected()
+            let (style, marker, marker_style, fill) = if cursor {
+                (
+                    theme::sidebar_cursor(),
+                    theme::sidebar_cursor_glyph(g.utf8),
+                    theme::sidebar_cursor_marker(),
+                    theme::sidebar_cursor(),
+                )
             } else if active {
-                if app.content_focused() {
-                    theme::accent()
-                } else {
-                    theme::base()
-                }
+                (
+                    theme::sidebar_active(),
+                    theme::sidebar_active_glyph(g.utf8),
+                    theme::sidebar_active_marker(),
+                    theme::sidebar_active(),
+                )
             } else {
-                theme::base()
+                (
+                    theme::sidebar_item(),
+                    " ",
+                    theme::sidebar_item(),
+                    theme::sidebar_item(),
+                )
             };
-            let connector_style = if cursor {
-                theme::selected()
+            let connector_style = if cursor || active {
+                style
             } else {
-                Style::default().fg(theme::ACCENT_DIM).bg(theme::BG)
+                Style::default().fg(theme::CONNECTOR).bg(theme::BG)
             };
             let prefix = sidebar_child_prefix(g, last_child);
             let icon = g.section_icon(*section);
             let icon_part = format!("{} ", icon);
             let title = truncate_width(
                 section.title(),
-                text_width.saturating_sub(display_width(&prefix) + display_width(&icon_part)),
-            );
-            lines.push(Line::from(vec![
-                Span::styled(prefix, connector_style),
-                Span::styled(
-                    icon_part,
-                    if cursor {
-                        title_style
-                    } else {
-                        group_icon_style(section.group())
-                    },
+                text_width.saturating_sub(
+                    display_width(marker) + display_width(&prefix) + display_width(&icon_part),
                 ),
-                Span::styled(title, title_style),
-            ]));
+            );
+            let icon_style = if cursor || active {
+                style
+            } else {
+                Style::default()
+                    .fg(group_icon_style(section.group()).fg.unwrap_or(theme::MUTED))
+                    .bg(theme::BG)
+            };
+            let mut spans = vec![
+                Span::styled(marker.to_string(), marker_style),
+                Span::styled(prefix, connector_style),
+                Span::styled(icon_part, icon_style),
+                Span::styled(title, style),
+            ];
+            push_padded(&mut spans, text_width, fill);
+            lines.push(Line::from(spans));
             app.hitmap.add(
                 Rect::new(inner.x, y, inner.width, 1),
                 HitAction::Section(*section),
@@ -849,10 +965,7 @@ pub fn render_subtabs(frame: &mut Frame, area: Rect, app: &mut App) {
     if specs.len() <= 1 {
         return;
     }
-    let block = Block::default()
-        .borders(Borders::ALL)
-        .border_style(app.content_border())
-        .style(theme::base());
+    let block = chrome_block();
     let inner = padded_inner(&block, area);
     frame.render_widget(block, area);
     if inner.width == 0 || inner.height == 0 {
@@ -866,14 +979,19 @@ pub fn render_subtabs(frame: &mut Frame, area: Rect, app: &mut App) {
     let max_cols = inner.width as usize;
     for (idx, spec) in specs.iter().enumerate() {
         if idx > 0 {
-            if col + sep_w + display_width(&spec.label) > max_cols {
+            if col + sep_w + display_width(&spec.label) + 2 > max_cols {
                 break;
             }
-            spans.push(Span::styled(sep, theme::dim()));
+            spans.push(Span::styled(sep, theme::muted()));
             col += sep_w;
         }
-        let label = format!("{} ", spec.label);
+        let label = format!(" {} ", spec.label);
         let w = display_width(&label);
+        let style = if spec.active {
+            theme::subtab_active()
+        } else {
+            theme::subtab_inactive()
+        };
         if col + w > max_cols {
             let remaining = max_cols.saturating_sub(col);
             if remaining == 0 {
@@ -885,27 +1003,9 @@ pub fn render_subtabs(frame: &mut Frame, area: Rect, app: &mut App) {
                 Rect::new(inner.x + col as u16, inner.y, sw as u16, 1),
                 spec.action.clone(),
             );
-            spans.push(Span::styled(
-                shown,
-                if spec.active {
-                    Style::default()
-                        .fg(theme::ACCENT)
-                        .bg(theme::PANEL_BG)
-                        .add_modifier(Modifier::BOLD)
-                } else {
-                    theme::muted()
-                },
-            ));
+            spans.push(Span::styled(shown, style));
             break;
         }
-        let style = if spec.active {
-            Style::default()
-                .fg(theme::ACCENT)
-                .bg(theme::PANEL_BG)
-                .add_modifier(Modifier::BOLD)
-        } else {
-            theme::muted()
-        };
         spans.push(Span::styled(label, style));
         app.hitmap.add(
             Rect::new(inner.x + col as u16, inner.y, w as u16, 1),
@@ -1074,10 +1174,7 @@ pub fn render_bottom(frame: &mut Frame, area: Rect, app: &mut App) {
     if area.width == 0 || area.height == 0 {
         return;
     }
-    let block = Block::default()
-        .borders(Borders::ALL)
-        .border_style(theme::border())
-        .style(theme::base());
+    let block = chrome_block();
     let inner = padded_inner(&block, area);
     frame.render_widget(block, area);
     if inner.height == 0 || inner.width == 0 {
@@ -1094,19 +1191,9 @@ fn centered_rect(area: Rect, width: u16, height: u16) -> Rect {
     Rect::new(x, y, width, height)
 }
 
-fn draw_modal_block(
-    frame: &mut Frame,
-    area: Rect,
-    title: &str,
-    border_style: Style,
-    app: &mut App,
-) -> Rect {
+fn draw_modal_block(frame: &mut Frame, area: Rect, title: &str, app: &mut App) -> Rect {
     frame.render_widget(Clear, area);
-    let block = Block::default()
-        .borders(Borders::ALL)
-        .border_style(border_style)
-        .style(theme::panel())
-        .title(Span::styled(format!(" {} ", title), theme::accent()));
+    let block = modal_block(title);
     let inner = padded_inner(&block, area);
     frame.render_widget(block, area);
     // The modal body is not a backdrop: clicking it must do nothing, while a
@@ -1409,7 +1496,7 @@ fn render_input(frame: &mut Frame, area: Rect, app: &mut App, modal: &crate::tui
     lines.push(Line::from(Span::styled(hint, theme::dim())));
     let height = ((lines.len() as u16) + 2).max(7).min(area.height.max(1));
     let modal_rect = centered_rect(area, width.min(area.width), height);
-    let inner = draw_modal_block(frame, modal_rect, &modal.title, theme::border_focus(), app);
+    let inner = draw_modal_block(frame, modal_rect, &modal.title, app);
     register_hint_buttons(
         app,
         inner,
@@ -1543,7 +1630,7 @@ fn render_select(
     let hint = "[Enter] Select    [Esc] Cancel";
     let height = ((lines.len() as u16) + 4).max(10).min(area.height.max(1));
     let modal_rect = centered_rect(area, width.min(area.width), height);
-    let inner = draw_modal_block(frame, modal_rect, &modal.title, theme::border_focus(), app);
+    let inner = draw_modal_block(frame, modal_rect, &modal.title, app);
     let sections = Layout::vertical([Constraint::Min(0), Constraint::Length(2)]).split(inner);
     let content = sections[0];
     let footer = sections[1];
@@ -1728,7 +1815,7 @@ fn render_choice(
     let hint = "[Enter] Select    [Esc] Cancel";
     let height = ((lines.len() as u16) + 3).max(10).min(area.height.max(1));
     let modal_rect = centered_rect(area, width.min(area.width), height);
-    let inner = draw_modal_block(frame, modal_rect, &modal.title, theme::border_focus(), app);
+    let inner = draw_modal_block(frame, modal_rect, &modal.title, app);
     let sections = Layout::vertical([Constraint::Min(0), Constraint::Length(1)]).split(inner);
     let content = sections[0];
     let footer = sections[1];
@@ -1845,7 +1932,7 @@ fn render_presets(
     lines.push(Line::from(Span::styled(hint, theme::dim())));
     let height = ((lines.len() as u16) + 2).max(10).min(area.height.max(1));
     let modal_rect = centered_rect(area, width.min(area.width), height);
-    let inner = draw_modal_block(frame, modal_rect, "Presets", theme::border_focus(), app);
+    let inner = draw_modal_block(frame, modal_rect, "Presets", app);
     register_hint_buttons(
         app,
         inner,
@@ -1917,7 +2004,7 @@ fn render_dns_presets(
     lines.push(Line::from(Span::styled(hint, theme::dim())));
     let height = ((lines.len() as u16) + 2).max(10).min(area.height.max(1));
     let modal_rect = centered_rect(area, width.min(area.width), height);
-    let inner = draw_modal_block(frame, modal_rect, "DNS Presets", theme::border_focus(), app);
+    let inner = draw_modal_block(frame, modal_rect, "DNS Presets", app);
     register_hint_buttons(
         app,
         inner,
@@ -2004,7 +2091,7 @@ fn render_dns_mode(
     lines.push(Line::from(Span::styled(hint, theme::dim())));
     let height = ((lines.len() as u16) + 2).max(10).min(area.height.max(1));
     let modal_rect = centered_rect(area, width.min(area.width), height);
-    let inner = draw_modal_block(frame, modal_rect, "DNS Mode", theme::border_focus(), app);
+    let inner = draw_modal_block(frame, modal_rect, "DNS Mode", app);
     register_hint_buttons(
         app,
         inner,
@@ -2035,13 +2122,7 @@ fn render_plan(frame: &mut Frame, area: Rect, app: &mut App, modal: &crate::tui:
         .clamp(area.width.min(60), area.width.min(104));
     let height = area.height.saturating_sub(4).max(10);
     let modal_rect = centered_rect(area, width.min(area.width), height.min(area.height));
-    let inner = draw_modal_block(
-        frame,
-        modal_rect,
-        "Review & Confirm Plan",
-        theme::border_focus(),
-        app,
-    );
+    let inner = draw_modal_block(frame, modal_rect, "Review & Confirm Plan", app);
     let plan_text = app.plan_text();
     let chunks = Layout::vertical([Constraint::Min(0), Constraint::Length(1)]).split(inner);
     let body = chunks[0];
@@ -2114,13 +2195,7 @@ fn render_help(frame: &mut Frame, area: Rect, app: &mut App, modal: &crate::tui:
         .clamp(area.width.min(56), area.width.min(88));
     let height = area.height.saturating_sub(4).max(12);
     let modal_rect = centered_rect(area, width.min(area.width), height.min(area.height));
-    let inner = draw_modal_block(
-        frame,
-        modal_rect,
-        "Keybindings Help",
-        theme::border_focus(),
-        app,
-    );
+    let inner = draw_modal_block(frame, modal_rect, "Keybindings Help", app);
     let lines_data = [
         "GLOBAL",
         "  Ctrl+K          Open the command palette",
@@ -2311,7 +2386,7 @@ fn render_confirm(
         .max(8)
         .min(area.height.saturating_sub(4).max(8));
     let modal_rect = centered_rect(area, width.min(area.width), height);
-    let inner = draw_modal_block(frame, modal_rect, &modal.title, theme::border_focus(), app);
+    let inner = draw_modal_block(frame, modal_rect, &modal.title, app);
     if inner.height == 0 || inner.width == 0 {
         return;
     }
@@ -2376,11 +2451,6 @@ fn render_ssh_guard(
         .width
         .saturating_sub(8)
         .clamp(area.width.min(56), area.width.min(78));
-    let border_style = match modal.status {
-        SshGuardStatus::Active => theme::warn(),
-        SshGuardStatus::ConfirmedAuto | SshGuardStatus::ConfirmedManual => theme::ok(),
-        SshGuardStatus::RolledBack => theme::err(),
-    };
     let title = match modal.status {
         SshGuardStatus::Active => "SSH Verification Required",
         SshGuardStatus::ConfirmedAuto => "SSH Verified — Guard Disarmed",
@@ -2455,7 +2525,7 @@ fn render_ssh_guard(
     }
     let height = ((lines.len() as u16) + 2).max(11).min(area.height.max(1));
     let modal_rect = centered_rect(area, width.min(area.width), height);
-    let inner = draw_modal_block(frame, modal_rect, title, border_style, app);
+    let inner = draw_modal_block(frame, modal_rect, title, app);
     if let Some(idx) = hint_idx {
         match modal.status {
             SshGuardStatus::Active => register_hint_buttons(
@@ -2501,7 +2571,6 @@ fn render_packages(
         frame,
         modal_rect,
         "Packages — checkbox tree (TEMPER_PACKAGES)",
-        theme::border_focus(),
         app,
     );
     let body = Rect::new(
@@ -2753,7 +2822,7 @@ fn render_checklist(
         .min(area.height.saturating_sub(4))
         .max(9);
     let modal_rect = centered_rect(area, width.min(area.width), height.min(area.height));
-    let inner = draw_modal_block(frame, modal_rect, modal.title(), theme::border_focus(), app);
+    let inner = draw_modal_block(frame, modal_rect, modal.title(), app);
     let visible = inner.height.saturating_sub(4) as usize;
     let list_h = visible.min(inner.height.saturating_sub(4) as usize) as u16;
     let list_rect = Rect::new(inner.x, inner.y, inner.width, list_h);
@@ -2877,13 +2946,7 @@ fn render_service_wizard(
         .clamp(area.width.min(60), area.width.min(110));
     let height = area.height.saturating_sub(4).max(12);
     let modal_rect = centered_rect(area, width.min(area.width), height.min(area.height));
-    let inner = draw_modal_block(
-        frame,
-        modal_rect,
-        "New systemd Service",
-        theme::border_focus(),
-        app,
-    );
+    let inner = draw_modal_block(frame, modal_rect, "New systemd Service", app);
     if inner.height == 0 || inner.width == 0 {
         return;
     }
@@ -3065,7 +3128,7 @@ fn render_wg_interface_wizard(
     } else {
         "New WireGuard Interface"
     };
-    let inner = draw_modal_block(frame, modal_rect, title, theme::border_focus(), app);
+    let inner = draw_modal_block(frame, modal_rect, title, app);
     if inner.height == 0 || inner.width == 0 {
         return;
     }
@@ -3257,7 +3320,7 @@ fn render_wg_peer_wizard(
     } else {
         "Add WireGuard Peer"
     };
-    let inner = draw_modal_block(frame, modal_rect, title, theme::border_focus(), app);
+    let inner = draw_modal_block(frame, modal_rect, title, app);
     if inner.height == 0 || inner.width == 0 {
         return;
     }
@@ -3430,7 +3493,7 @@ fn render_picker(frame: &mut Frame, area: Rect, app: &mut App, modal: &PickerMod
         .min(area.height.saturating_sub(4))
         .max(9);
     let modal_rect = centered_rect(area, width.min(area.width), height.min(area.height));
-    let inner = draw_modal_block(frame, modal_rect, &modal.title, theme::border_focus(), app);
+    let inner = draw_modal_block(frame, modal_rect, &modal.title, app);
     if inner.height == 0 || inner.width == 0 {
         return;
     }
@@ -3598,13 +3661,7 @@ fn render_commands(
         .min(area.height.saturating_sub(4))
         .max(10);
     let modal_rect = centered_rect(area, width.min(area.width), height.min(area.height));
-    let inner = draw_modal_block(
-        frame,
-        modal_rect,
-        "Command Palette — Ctrl+K",
-        theme::border_focus(),
-        app,
-    );
+    let inner = draw_modal_block(frame, modal_rect, "Command Palette — Ctrl+K", app);
     let inner_w = inner.width.saturating_sub(2).max(1) as usize;
     if inner.height == 0 {
         return;

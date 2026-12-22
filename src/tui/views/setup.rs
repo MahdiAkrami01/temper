@@ -6,12 +6,13 @@ use crate::tui::hitmap::{HitAction, ScrollArea};
 use crate::tui::meta::{self, SettingKind, SettingMeta, TreeRow};
 use crate::tui::theme;
 use crate::tui::widgets::{
-    display_width, draw_scrollbar, pad_to_width, padded_inner, split_scrollbar, wrap_styled_spans,
+    display_width, draw_scrollbar, pad_to_width, padded_inner, pane_block, split_scrollbar,
+    wrap_styled_spans,
 };
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Borders, Paragraph};
+use ratatui::widgets::Paragraph;
 use ratatui::Frame;
 
 fn truncate(text: &str, max: usize) -> String {
@@ -73,16 +74,8 @@ fn module_row_spans(app: &App, module: &'static str) -> Vec<Span<'static>> {
 
 fn render_modules(frame: &mut Frame, area: Rect, app: &mut App) {
     let focused = app.setup.focus == Focus::Modules && app.content_focused();
-    let title = format!(" Modules ({}/9) ", app.selection_count());
-    let block = Block::default()
-        .borders(Borders::ALL)
-        .border_style(if focused {
-            theme::border_focus()
-        } else {
-            theme::border()
-        })
-        .style(theme::base())
-        .title(Span::styled(title, theme::bold()));
+    let title = format!("Modules ({}/9)", app.selection_count());
+    let block = pane_block(&title, focused);
     let inner = padded_inner(&block, area);
     frame.render_widget(block, area);
     if inner.height == 0 || inner.width == 0 {
@@ -414,16 +407,8 @@ fn render_tree(frame: &mut Frame, area: Rect, app: &mut App) {
     let focused = app.setup.focus == Focus::Tree && app.content_focused();
     let module = app.current_module();
     let info = meta::module_info(module);
-    let title = format!(" {} settings ", info.map(|i| i.name).unwrap_or(module));
-    let block = Block::default()
-        .borders(Borders::ALL)
-        .border_style(if focused {
-            theme::border_focus()
-        } else {
-            theme::border()
-        })
-        .style(theme::base())
-        .title(Span::styled(title, theme::bold()));
+    let title = format!("{} settings", info.map(|i| i.name).unwrap_or(module));
+    let block = pane_block(&title, focused);
     let inner = padded_inner(&block, area);
     frame.render_widget(block, area);
     if inner.height == 0 || inner.width == 0 {

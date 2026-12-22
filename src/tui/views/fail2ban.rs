@@ -4,22 +4,13 @@ use crate::tui::app::{App, Fail2banFocus};
 use crate::tui::hitmap::{HitAction, ScrollArea};
 use crate::tui::theme;
 use crate::tui::widgets::{
-    draw_scrollbar, loading_line, padded_inner, render_action_bar, split_scrollbar,
+    draw_scrollbar, loading_line, padded_inner, pane_block, render_action_bar, split_scrollbar,
     styled_value_lines, title_with_spinner, value_lines, wrap_text,
 };
 use ratatui::layout::{Constraint, Layout, Rect};
-use ratatui::style::Style;
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Borders, Paragraph};
+use ratatui::widgets::Paragraph;
 use ratatui::Frame;
-
-fn pane_border(app: &App, focused: bool) -> Style {
-    if focused && app.content_focused() {
-        theme::border_focus()
-    } else {
-        theme::border()
-    }
-}
 
 fn render_jails(frame: &mut Frame, area: Rect, app: &mut App) {
     let focused = app.fail2ban.focus == Fail2banFocus::Jails;
@@ -31,11 +22,7 @@ fn render_jails(frame: &mut Frame, area: Rect, app: &mut App) {
         .unwrap_or(0);
     let loading = app.fail2ban.rx.is_some() || app.fail2ban.action_rx.is_some();
     let title = title_with_spinner(app, &format!("Jails ({})", count), loading);
-    let block = Block::default()
-        .borders(Borders::ALL)
-        .border_style(pane_border(app, focused))
-        .style(theme::base())
-        .title(Span::styled(format!(" {} ", title), theme::bold()));
+    let block = pane_block(&title, focused && app.content_focused());
     let inner = padded_inner(&block, area);
     frame.render_widget(block, area);
     if inner.width == 0 || inner.height == 0 {
@@ -154,11 +141,7 @@ fn render_details(frame: &mut Frame, area: Rect, app: &mut App) {
         None => "Jail Details".to_string(),
     };
     let title = title_with_spinner(app, &title, loading);
-    let block = Block::default()
-        .borders(Borders::ALL)
-        .border_style(pane_border(app, focused))
-        .style(theme::base())
-        .title(Span::styled(format!(" {} ", title), theme::bold()));
+    let block = pane_block(&title, focused && app.content_focused());
     let inner = padded_inner(&block, area);
     frame.render_widget(block, area);
     if inner.width == 0 || inner.height == 0 {
@@ -337,11 +320,7 @@ fn render_config(frame: &mut Frame, area: Rect, app: &mut App) {
         &format!("Fail2ban Config — {}", crate::fail2ban::TEMPER_JAIL),
         loading,
     );
-    let block = Block::default()
-        .borders(Borders::ALL)
-        .border_style(app.content_border())
-        .style(theme::base())
-        .title(Span::styled(format!(" {} ", title), theme::accent()));
+    let block = pane_block(&title, app.content_focused());
     let inner = padded_inner(&block, area);
     frame.render_widget(block, area);
     if inner.width == 0 || inner.height == 0 {

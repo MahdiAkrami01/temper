@@ -5,24 +5,17 @@ use crate::tui::app::App;
 use crate::tui::hitmap::{HitAction, ScrollArea};
 use crate::tui::theme;
 use crate::tui::widgets::{
-    draw_scrollbar, draw_table, loading_line, padded_inner, render_action_bar, split_scrollbar,
-    table_divider, title_with_spinner, value_lines, wrap_text,
+    draw_scrollbar, draw_table, loading_line, padded_inner, pane_block, render_action_bar,
+    split_scrollbar, table_divider, title_with_spinner, value_lines, wrap_text,
 };
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::Style;
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Borders, Paragraph};
+use ratatui::widgets::{Block, Paragraph};
 use ratatui::Frame;
 
 fn frame_block(title: &str, app: &App) -> Block<'static> {
-    Block::default()
-        .borders(Borders::ALL)
-        .border_style(app.content_border())
-        .style(theme::base())
-        .title(Span::styled(
-            format!(" {} ", title),
-            crate::tui::theme::accent(),
-        ))
+    pane_block(title, app.content_focused())
 }
 
 fn no_runtime(app: &App) -> bool {

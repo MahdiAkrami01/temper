@@ -4,31 +4,16 @@ use crate::tui::app::App;
 use crate::tui::hitmap::{HitAction, ScrollArea};
 use crate::tui::theme;
 use crate::tui::widgets::{
-    draw_scrollbar, loading_line, padded_inner, render_action_bar, split_scrollbar,
+    draw_scrollbar, loading_line, padded_inner, pane_block, render_action_bar, split_scrollbar,
     styled_value_lines, title_with_spinner, wrap_styled_spans, wrap_text,
 };
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Borders, Paragraph};
+use ratatui::widgets::{Block, Paragraph};
 use ratatui::Frame;
 
 fn frame_block(title: &str, app: &App) -> Block<'static> {
-    Block::default()
-        .borders(Borders::ALL)
-        .border_style(app.content_border())
-        .style(theme::base())
-        .title(Span::styled(
-            format!(" {} ", title),
-            crate::tui::theme::accent(),
-        ))
-}
-
-fn status_style(app: &App) -> ratatui::style::Style {
-    if app.content_focused() {
-        theme::border_focus()
-    } else {
-        theme::border()
-    }
+    pane_block(title, app.content_focused())
 }
 
 /// 5-tier color for one SSH directive row.
@@ -108,7 +93,7 @@ fn render_config_tab(frame: &mut Frame, area: Rect, app: &mut App) {
         &format!("SSH Config — {}", crate::sshcfg::DROPIN_PATH),
         loading,
     );
-    let block = frame_block(&title, app).border_style(status_style(app));
+    let block = frame_block(&title, app);
     let inner = padded_inner(&block, area);
     frame.render_widget(block, area);
     if inner.width == 0 || inner.height == 0 {

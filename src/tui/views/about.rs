@@ -6,25 +6,21 @@ use crate::tui::app::App;
 use crate::tui::hitmap::ScrollArea;
 use crate::tui::theme;
 use crate::tui::widgets::{
-    draw_scrollbar, padded_inner, render_action_bar, split_scrollbar, styled_value_lines,
-    title_with_spinner, value_lines, wrap_text,
+    draw_scrollbar, padded_inner, pane_block, render_action_bar, split_scrollbar,
+    styled_value_lines, title_with_spinner, value_lines, wrap_text,
 };
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::text::Line;
 use ratatui::text::Span;
-use ratatui::widgets::{Block, Borders, Paragraph};
+use ratatui::widgets::Paragraph;
 use ratatui::Frame;
 
 pub fn render(frame: &mut Frame, area: Rect, app: &mut App) {
     let loading = app.tools.update.checking
         || app.tools.update.installing
         || app.tools.update.installing_binary;
-    let title = format!(" {} ", title_with_spinner(app, "About", loading));
-    let block = Block::default()
-        .borders(Borders::ALL)
-        .border_style(app.content_border())
-        .style(theme::base())
-        .title(Span::styled(title, theme::accent()));
+    let title = title_with_spinner(app, "About", loading);
+    let block = pane_block(&title, app.content_focused());
     let inner = padded_inner(&block, area);
     frame.render_widget(block, area);
     if inner.height == 0 || inner.width == 0 {
@@ -129,6 +125,20 @@ pub fn render(frame: &mut Frame, area: Rect, app: &mut App) {
             width,
             false,
         ));
+        let auto_update = config::is_truthy(&app.settings.auto_update_check);
+        lines.extend(styled_value_lines(
+            "Auto update check",
+            vec![Span::styled(
+                if auto_update { "ON" } else { "OFF" }.to_string(),
+                if auto_update {
+                    theme::ok()
+                } else {
+                    theme::muted()
+                },
+            )],
+            width,
+            false,
+        ));
         lines.push(Line::from(""));
         lines.push(Line::from(Span::styled("Active paths", theme::accent())));
         for (label, value) in [
@@ -192,6 +202,7 @@ pub fn render(frame: &mut Frame, area: Rect, app: &mut App) {
         entries.push((label, "I"));
     }
     entries.push(("[u] Check updates", "u"));
+    entries.push(("[a] Auto-check", "a"));
     if let Some(label) = update_label.as_deref() {
         entries.push((label, "U"));
     }

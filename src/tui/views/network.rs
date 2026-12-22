@@ -4,13 +4,13 @@ use crate::tui::app::App;
 use crate::tui::hitmap::{HitAction, ScrollArea};
 use crate::tui::theme;
 use crate::tui::widgets::{
-    display_width, draw_scrollbar, loading_line, pad_to_width, padded_inner, render_action_bar,
-    split_scrollbar, title_with_spinner, wrap_styled_spans, wrap_text,
+    display_width, draw_scrollbar, loading_line, pad_to_width, padded_inner, pane_block,
+    render_action_bar, split_scrollbar, title_with_spinner, wrap_styled_spans, wrap_text,
 };
 use ratatui::layout::Rect;
 use ratatui::style::Style;
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Borders, Paragraph};
+use ratatui::widgets::Paragraph;
 use ratatui::Frame;
 
 fn subview_label(idx: usize) -> &'static str {
@@ -162,11 +162,7 @@ pub fn render(frame: &mut Frame, area: Rect, app: &mut App) {
     }
     let subview = app.network.subview;
     let title = title_with_spinner(app, subview_label(subview), app.network.rx.is_some());
-    let block = Block::default()
-        .borders(Borders::ALL)
-        .border_style(app.content_border())
-        .style(theme::base())
-        .title(Span::styled(format!(" {} ", title), theme::accent()));
+    let block = pane_block(&title, app.content_focused());
     let inner = padded_inner(&block, area);
     frame.render_widget(block, area);
     let Some(snap) = app.network.snapshot.clone() else {

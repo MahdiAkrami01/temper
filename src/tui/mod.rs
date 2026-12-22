@@ -715,8 +715,10 @@ mod tests {
             .iter()
             .find(|r| r.contains("notice-msg"))
             .expect("notice row");
-        let err_col = err_row.find("err-msg").unwrap();
-        let notice_col = notice_row.find("notice-msg").unwrap();
+        let err_col = err_row[..err_row.find("err-msg").unwrap()].chars().count();
+        let notice_col = notice_row[..notice_row.find("notice-msg").unwrap()]
+            .chars()
+            .count();
         assert_eq!(err_col, notice_col, "priority badges must align");
         assert!(err_row.contains("[Error ]"), "{err_row}");
         assert!(notice_row.contains("[Notice]"), "{notice_row}");
@@ -2509,7 +2511,7 @@ mod tests {
             buffer,
             110,
             app.glyphs.utf8,
-            crate::tui::theme::ACCENT_DIM,
+            crate::tui::theme::BORDER,
             crate::tui::theme::BG,
         );
         let track_x = cells.iter().map(|(x, _)| *x).max().unwrap();
@@ -2574,7 +2576,7 @@ mod tests {
             buffer,
             100,
             app.glyphs.utf8,
-            crate::tui::theme::ACCENT_DIM,
+            crate::tui::theme::BORDER,
             crate::tui::theme::PANEL_BG,
         );
         let track_x = cells.iter().map(|(x, _)| *x).max().unwrap();
@@ -2681,7 +2683,7 @@ mod tests {
             &buffer,
             110,
             app.glyphs.utf8,
-            crate::tui::theme::ACCENT_DIM,
+            crate::tui::theme::BORDER,
             crate::tui::theme::BG,
         );
         let track_x = cells

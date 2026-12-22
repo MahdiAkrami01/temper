@@ -5,13 +5,13 @@ use crate::tui::app::App;
 use crate::tui::hitmap::ScrollArea;
 use crate::tui::theme;
 use crate::tui::widgets::{
-    draw_scrollbar, loading_line, padded_inner, render_action_bar, split_scrollbar,
+    draw_scrollbar, loading_line, padded_inner, pane_block, render_action_bar, split_scrollbar,
     title_with_spinner, wrap_text,
 };
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::Style;
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Borders, Paragraph};
+use ratatui::widgets::Paragraph;
 use ratatui::Frame;
 
 fn push_wrapped(lines: &mut Vec<Line<'static>>, text: &str, style: Style, width: usize) {
@@ -96,11 +96,7 @@ fn build_lines(app: &App, width: usize) -> Vec<Line<'static>> {
 
 pub fn render(frame: &mut Frame, area: Rect, app: &mut App) {
     let title = title_with_spinner(app, "Health", app.health_rx.is_some());
-    let block = Block::default()
-        .borders(Borders::ALL)
-        .border_style(app.content_border())
-        .style(theme::base())
-        .title(Span::styled(format!(" {} ", title), theme::accent()));
+    let block = pane_block(&title, app.content_focused());
     let inner = padded_inner(&block, area);
     frame.render_widget(block, area);
     if inner.height == 0 || inner.width == 0 {

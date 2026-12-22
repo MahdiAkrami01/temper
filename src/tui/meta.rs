@@ -1116,6 +1116,16 @@ pub const METAS: &[SettingMeta] = &[
         "1/0",
     ),
     m(
+        "auto_update_check",
+        "TEMPER_AUTO_UPDATE_CHECK",
+        "system",
+        "system_updates",
+        "Auto update check",
+        "Check GitHub releases for a newer temper version on startup.",
+        BOOL,
+        "1/0",
+    ),
+    m(
         "timezone",
         "TEMPER_TIMEZONE",
         "system",

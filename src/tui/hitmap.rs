@@ -155,6 +155,7 @@ pub enum HitAction {
     OpenPackages,
     OpenPresets,
     ToggleAbout,
+    OpenUpdate,
     SortColumn(usize),
 }
 

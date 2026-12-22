@@ -4,23 +4,14 @@ use crate::tui::app::{App, UsersFocus};
 use crate::tui::hitmap::{HitAction, ScrollArea};
 use crate::tui::theme;
 use crate::tui::widgets::{
-    draw_scrollbar, loading_line, padded_inner, render_action_bar, split_scrollbar,
+    draw_scrollbar, loading_line, padded_inner, pane_block, render_action_bar, split_scrollbar,
     styled_value_lines, title_with_spinner, value_lines, wrap_text,
 };
 use crate::users::{SudoPolicy, UserAccount};
 use ratatui::layout::{Constraint, Layout, Rect};
-use ratatui::style::Style;
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Borders, Paragraph};
+use ratatui::widgets::Paragraph;
 use ratatui::Frame;
-
-fn pane_border(app: &App, focused: bool) -> Style {
-    if focused && app.content_focused() {
-        theme::border_focus()
-    } else {
-        theme::border()
-    }
-}
 
 fn account_tags(a: &UserAccount) -> Vec<Span<'static>> {
     let mut spans = vec![Span::styled(format!("uid {}", a.uid), theme::muted())];
@@ -65,11 +56,7 @@ fn render_accounts(frame: &mut Frame, area: Rect, app: &mut App) {
         ),
         app.users.rx.is_some(),
     );
-    let block = Block::default()
-        .borders(Borders::ALL)
-        .border_style(pane_border(app, focused))
-        .style(theme::base())
-        .title(Span::styled(format!(" {} ", title), theme::bold()));
+    let block = pane_block(&title, focused && app.content_focused());
     let inner = padded_inner(&block, area);
     frame.render_widget(block, area);
     if inner.width == 0 || inner.height == 0 {
@@ -167,11 +154,7 @@ fn render_accounts(frame: &mut Frame, area: Rect, app: &mut App) {
 fn render_details(frame: &mut Frame, area: Rect, app: &mut App) {
     let focused = app.users.focus == UsersFocus::Details;
     let title = title_with_spinner(app, "Account Details & Controls", app.users.rx.is_some());
-    let block = Block::default()
-        .borders(Borders::ALL)
-        .border_style(pane_border(app, focused))
-        .style(theme::base())
-        .title(Span::styled(format!(" {} ", title), theme::bold()));
+    let block = pane_block(&title, focused && app.content_focused());
     let inner = padded_inner(&block, area);
     frame.render_widget(block, area);
     if inner.width == 0 || inner.height == 0 {

@@ -5,13 +5,13 @@ use crate::tui::app::App;
 use crate::tui::hitmap::ScrollArea;
 use crate::tui::theme;
 use crate::tui::widgets::{
-    draw_scrollbar, loading_line, meter_spans, padded_inner, render_action_bar, split_scrollbar,
-    styled_value_lines, title_with_spinner, value_lines,
+    draw_scrollbar, loading_line, meter_spans, padded_inner, pane_block, render_action_bar,
+    split_scrollbar, styled_value_lines, title_with_spinner, value_lines,
 };
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::Style;
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Borders, Paragraph};
+use ratatui::widgets::Paragraph;
 use ratatui::Frame;
 
 fn level_style(level: Level) -> Style {
@@ -129,11 +129,7 @@ fn build_lines(app: &App, width: usize) -> Vec<Line<'static>> {
 
 pub fn render(frame: &mut Frame, area: Rect, app: &mut App) {
     let title = title_with_spinner(app, "Triage", app.triage.rx.is_some());
-    let block = Block::default()
-        .borders(Borders::ALL)
-        .border_style(app.content_border())
-        .style(theme::base())
-        .title(Span::styled(format!(" {} ", title), theme::accent()));
+    let block = pane_block(&title, app.content_focused());
     let inner = padded_inner(&block, area);
     frame.render_widget(block, area);
     if inner.height == 0 || inner.width == 0 {

@@ -102,6 +102,7 @@ define_settings! {
     proxychains_conf => "TEMPER_PROXYCHAINS_CONF": "auto",
 
     update => "TEMPER_UPDATE": "1",
+    auto_update_check => "TEMPER_AUTO_UPDATE_CHECK": "1",
     distro_upgrade => "TEMPER_DISTRO_UPGRADE": "0",
     cleanup => "TEMPER_CLEANUP": "1",
     timezone => "TEMPER_TIMEZONE": "UTC",
@@ -625,6 +626,7 @@ mod tests {
         "TEMPER_PROXY_PROXYCHAINS",
         "TEMPER_PROXYCHAINS_CONF",
         "TEMPER_UPDATE",
+        "TEMPER_AUTO_UPDATE_CHECK",
         "TEMPER_DISTRO_UPGRADE",
         "TEMPER_CLEANUP",
         "TEMPER_TIMEZONE",
@@ -746,6 +748,18 @@ mod tests {
             );
         }
         assert_eq!(Settings::all_meta().len(), ALL_ENV.len());
+    }
+
+    #[test]
+    fn auto_update_check_defaults_on_and_toggles_off() {
+        let mut s = Settings::default();
+        assert_eq!(s.auto_update_check, "1");
+        assert_eq!(s.get("auto_update_check"), "1");
+        assert_eq!(s.get("TEMPER_AUTO_UPDATE_CHECK"), "1");
+        s.set("auto_update_check", "0");
+        assert_eq!(s.auto_update_check, "0");
+        assert!(s.set_by_key("TEMPER_AUTO_UPDATE_CHECK", "1".into()));
+        assert_eq!(s.auto_update_check, "1");
     }
 
     #[test]

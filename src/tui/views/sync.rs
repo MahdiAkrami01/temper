@@ -4,12 +4,12 @@ use crate::tui::app::{App, SyncFocus, SyncFormat};
 use crate::tui::hitmap::{HitAction, ScrollArea};
 use crate::tui::theme;
 use crate::tui::widgets::{
-    draw_scrollbar, pad_to_width, padded_inner, render_action_bar, split_scrollbar,
+    draw_scrollbar, pad_to_width, padded_inner, pane_block, render_action_bar, split_scrollbar,
     styled_value_lines, wrap_text,
 };
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Borders, Paragraph};
+use ratatui::widgets::Paragraph;
 use ratatui::Frame;
 
 fn control_line(
@@ -29,15 +29,7 @@ fn control_line(
 
 fn render_controls(frame: &mut Frame, area: Rect, app: &mut App) {
     let focused = app.sync_view.focus == SyncFocus::Controls;
-    let block = Block::default()
-        .borders(Borders::ALL)
-        .border_style(if focused {
-            theme::border_focus()
-        } else {
-            theme::border()
-        })
-        .style(theme::base())
-        .title(Span::styled(" Import / Export ", theme::accent()));
+    let block = pane_block("Import / Export", focused && app.content_focused());
     let inner = padded_inner(&block, area);
     frame.render_widget(block, area);
     if inner.height == 0 || inner.width == 0 {
@@ -191,18 +183,10 @@ fn render_controls(frame: &mut Frame, area: Rect, app: &mut App) {
 
 fn render_preview(frame: &mut Frame, area: Rect, app: &mut App) {
     let focused = app.sync_view.focus == SyncFocus::Preview;
-    let block = Block::default()
-        .borders(Borders::ALL)
-        .border_style(if focused {
-            theme::border_focus()
-        } else {
-            theme::border()
-        })
-        .style(theme::base())
-        .title(Span::styled(
-            format!(" Preview — {} ", app.sync_view.format.label()),
-            theme::accent(),
-        ));
+    let block = pane_block(
+        &format!("Preview — {}", app.sync_view.format.label()),
+        focused && app.content_focused(),
+    );
     let inner = padded_inner(&block, area);
     frame.render_widget(block, area);
     if inner.height == 0 || inner.width == 0 {

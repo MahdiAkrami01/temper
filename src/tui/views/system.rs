@@ -6,13 +6,13 @@ use crate::tui::app::App;
 use crate::tui::hitmap::ScrollArea;
 use crate::tui::theme;
 use crate::tui::widgets::{
-    draw_scrollbar, loading_line, meter_spans, padded_inner, split_scrollbar, styled_value_lines,
-    title_with_spinner,
+    card_block, draw_scrollbar, loading_line, meter_spans, padded_inner, split_scrollbar,
+    styled_value_lines, title_with_spinner,
 };
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::Style;
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Borders, Paragraph};
+use ratatui::widgets::{Block, Paragraph};
 use ratatui::Frame;
 use std::fs;
 use std::process::Command;
@@ -379,14 +379,6 @@ impl SystemDashboard {
     }
 }
 
-fn card_block(title: &str, color: Style, border: Style) -> Block<'static> {
-    Block::default()
-        .borders(Borders::ALL)
-        .border_style(border)
-        .style(theme::base())
-        .title(Span::styled(format!(" {} ", title), color))
-}
-
 fn status_style(color: ratatui::style::Color) -> Style {
     Style::default().fg(color).bg(theme::BG)
 }
@@ -518,7 +510,7 @@ fn render_overview(frame: &mut Frame, area: Rect, app: &mut App) {
             "System Overview",
             app.system_state.dashboard_rx.is_some(),
         );
-        let block = card_block(&title, theme::accent(), app.content_border());
+        let block = card_block(&title, theme::accent(), app.content_focused());
         let inner = padded_inner(&block, area);
         frame.render_widget(block, area);
         app.scroll_max.insert(ScrollArea::System, 0);
@@ -536,7 +528,7 @@ fn render_overview(frame: &mut Frame, area: Rect, app: &mut App) {
     let loading = app.system_state.dashboard_rx.is_some();
     if width < 80 || area.height < 12 {
         let title = title_with_spinner(app, "System Info", loading);
-        let block = card_block(&title, theme::accent(), app.content_border());
+        let block = card_block(&title, theme::accent(), app.content_focused());
         let mut scroll = app.system_state.scroll;
         let data = data.clone();
         let utf8 = app.glyphs.utf8;
@@ -671,7 +663,7 @@ fn render_overview(frame: &mut Frame, area: Rect, app: &mut App) {
 
     // OS & Hardware card
     let hw_title = title_with_spinner(app, "OS & Hardware", loading);
-    let hw_block = card_block(&hw_title, theme::accent(), app.content_border());
+    let hw_block = card_block(&hw_title, theme::accent(), app.content_focused());
     let mut hw_scroll = app.system_state.hw_scroll;
     let data_hw = data.clone();
     render_scroll_card(
@@ -710,7 +702,7 @@ fn render_overview(frame: &mut Frame, area: Rect, app: &mut App) {
 
     // Resources card with gauges — the same snapshot that feeds the telemetry
     // bar so both always show identical numbers.
-    let res_block = card_block("Resources", theme::ok(), app.content_border());
+    let res_block = card_block("Resources", theme::ok(), app.content_focused());
     let res_inner = padded_inner(&res_block, top[1]);
     frame.render_widget(res_block, top[1]);
     let mem_pct = live.ram_pct;
@@ -793,7 +785,7 @@ fn render_overview(frame: &mut Frame, area: Rect, app: &mut App) {
 
     // Server Status card — focused operational summary (no interface dump).
     let status_title = title_with_spinner(app, "Server Status", loading);
-    let status_block = card_block(&status_title, theme::accent(), app.content_border());
+    let status_block = card_block(&status_title, theme::accent(), app.content_focused());
     let mut net_scroll = app.system_state.net_scroll;
     render_scroll_card(
         frame,

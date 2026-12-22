@@ -5,13 +5,13 @@ use crate::tui::app::App;
 use crate::tui::hitmap::{HitAction, ScrollArea};
 use crate::tui::theme;
 use crate::tui::widgets::{
-    draw_scrollbar, loading_line, meter_spans, padded_inner, split_scrollbar, title_with_spinner,
-    wrap_text,
+    draw_scrollbar, loading_line, meter_spans, padded_inner, pane_block, split_scrollbar,
+    title_with_spinner, wrap_text,
 };
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::Style;
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Borders, Paragraph};
+use ratatui::widgets::Paragraph;
 use ratatui::Frame;
 
 fn status_style(status: AuditStatus) -> Style {
@@ -25,11 +25,7 @@ fn status_style(status: AuditStatus) -> Style {
 pub fn render(frame: &mut Frame, area: Rect, app: &mut App) {
     let loading = app.secaudit.rx.is_some();
     let title = title_with_spinner(app, "Security Audit", loading);
-    let block = Block::default()
-        .borders(Borders::ALL)
-        .border_style(app.content_border())
-        .style(theme::base())
-        .title(Span::styled(format!(" {} ", title), theme::accent()));
+    let block = pane_block(&title, app.content_focused());
     let inner = padded_inner(&block, area);
     frame.render_widget(block, area);
     if inner.height == 0 || inner.width == 0 {

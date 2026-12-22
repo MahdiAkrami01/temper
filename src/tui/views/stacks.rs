@@ -4,22 +4,13 @@ use crate::tui::app::{App, StacksFocus};
 use crate::tui::hitmap::{HitAction, ScrollArea};
 use crate::tui::theme;
 use crate::tui::widgets::{
-    draw_scrollbar, loading_line, padded_inner, render_action_bar, split_scrollbar,
+    draw_scrollbar, loading_line, padded_inner, pane_block, render_action_bar, split_scrollbar,
     title_with_spinner, value_lines, value_lines_selected,
 };
 use ratatui::layout::{Constraint, Layout, Rect};
-use ratatui::style::Style;
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Borders, Paragraph};
+use ratatui::widgets::Paragraph;
 use ratatui::Frame;
-
-fn pane_border(app: &App, focused: bool) -> Style {
-    if focused && app.content_focused() {
-        theme::border_focus()
-    } else {
-        theme::border()
-    }
-}
 
 fn render_list(frame: &mut Frame, area: Rect, app: &mut App) {
     let focused = app.stacks.focus == StacksFocus::List;
@@ -29,11 +20,7 @@ fn render_list(frame: &mut Frame, area: Rect, app: &mut App) {
         &format!("Stacks ({})", app.stacks.stacks.len()),
         loading,
     );
-    let block = Block::default()
-        .borders(Borders::ALL)
-        .border_style(pane_border(app, focused))
-        .style(theme::base())
-        .title(Span::styled(format!(" {} ", title), theme::bold()));
+    let block = pane_block(&title, focused && app.content_focused());
     let inner = padded_inner(&block, area);
     frame.render_widget(block, area);
     if app.stacks.stacks.is_empty() {
@@ -125,11 +112,7 @@ fn render_details(frame: &mut Frame, area: Rect, app: &mut App) {
     let focused = app.stacks.focus == StacksFocus::Details;
     let loading = app.stacks.action_rx.is_some() || app.stacks.pending_logs;
     let title = title_with_spinner(app, "Stack Details, Services & Actions", loading);
-    let block = Block::default()
-        .borders(Borders::ALL)
-        .border_style(pane_border(app, focused))
-        .style(theme::base())
-        .title(Span::styled(format!(" {} ", title), theme::bold()));
+    let block = pane_block(&title, focused && app.content_focused());
     let inner = padded_inner(&block, area);
     frame.render_widget(block, area);
     let build_lines = |width: usize| -> (Vec<Line<'static>>, Vec<(usize, usize)>) {

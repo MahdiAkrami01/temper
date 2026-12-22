@@ -5,23 +5,16 @@ use crate::tui::app::App;
 use crate::tui::hitmap::{HitAction, ScrollArea};
 use crate::tui::theme;
 use crate::tui::widgets::{
-    draw_scrollbar, loading_line, padded_inner, render_action_bar, split_scrollbar,
+    draw_scrollbar, loading_line, padded_inner, pane_block, render_action_bar, split_scrollbar,
     title_with_spinner, wrap_styled_spans,
 };
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Borders, Paragraph};
+use ratatui::widgets::{Block, Paragraph};
 use ratatui::Frame;
 
 fn frame_block(title: &str, app: &App) -> Block<'static> {
-    Block::default()
-        .borders(Borders::ALL)
-        .border_style(app.content_border())
-        .style(theme::base())
-        .title(Span::styled(
-            format!(" {} ", title),
-            crate::tui::theme::accent(),
-        ))
+    pane_block(title, app.content_focused())
 }
 
 fn build_spans(visual: &[(Option<usize>, Line)]) -> Vec<(usize, usize, usize)> {

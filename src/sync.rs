@@ -477,6 +477,29 @@ mod tests {
     }
 
     #[test]
+    fn auto_update_check_is_exported_and_diffed() {
+        let s = Settings {
+            auto_update_check: "0".into(),
+            ..Settings::default()
+        };
+        let preset = Preset::from_settings(&s, &["system".into()], false);
+        assert_eq!(
+            preset
+                .settings
+                .get("TEMPER_AUTO_UPDATE_CHECK")
+                .map(String::as_str),
+            Some("0")
+        );
+        let mut applied = Settings::default();
+        preset.apply(&mut applied);
+        assert_eq!(applied.auto_update_check, "0");
+        let rows = preset.diff(&Settings::default(), &[false; 9]);
+        assert!(rows
+            .iter()
+            .any(|row| row.label == "TEMPER_AUTO_UPDATE_CHECK"));
+    }
+
+    #[test]
     fn env_command_roundtrips_with_spaces_and_quotes() {
         let (mut s, modules) = sample();
         s.preset_name = "it's a preset".into();
