@@ -35,6 +35,7 @@ pub enum FixAction {
     BlockPort { port: u16, proto: String },
     SetSysctl { key: String, value: String },
     EnableService { unit: String },
+    SetSelinuxEnforcing,
 }
 
 impl FixAction {
@@ -48,6 +49,7 @@ impl FixAction {
             }
             FixAction::SetSysctl { key, value } => format!("Set {} = {}", key, value),
             FixAction::EnableService { unit } => format!("Enable and start {}", unit),
+            FixAction::SetSelinuxEnforcing => "Run setenforce 1".into(),
         }
     }
 }
@@ -402,6 +404,126 @@ pub fn fix_allowed(action: &FixAction, ssh_port: &str) -> bool {
     }
 }
 
+/// Pure MAC audit check builder so scoring and recommendation logic are
+/// unit-testable without a live SELinux/AppArmor host.
+pub fn mac_audit_check(
+    kind: crate::mac::MacKind,
+    selinux_mode: &str,
+    policy_type: &str,
+    apparmor_active: bool,
+    apparmor_enforced: usize,
+) -> AuditCheck {
+    match kind {
+        crate::mac::MacKind::SeLinux => match selinux_mode {
+            "Enforcing" => check(
+                "mac",
+                "MAC",
+                "SELinux / AppArmor",
+                AuditStatus::Pass,
+                10,
+                format!("SELinux is Enforcing ({})", policy_type),
+                None,
+            ),
+            "Permissive" => check(
+                "mac",
+                "MAC",
+                "SELinux / AppArmor",
+                AuditStatus::Warn,
+                10,
+                format!(
+                    "SELinux is Permissive ({}) — recommended: setenforce 1",
+                    policy_type
+                ),
+                Some(FixAction::SetSelinuxEnforcing),
+            ),
+            _ => check(
+                "mac",
+                "MAC",
+                "SELinux / AppArmor",
+                AuditStatus::Fail,
+                10,
+                "SELinux is Disabled — recommended: enable SELinux in /etc/selinux/config and reboot"
+                    .into(),
+                None,
+            ),
+        },
+        crate::mac::MacKind::AppArmor => {
+            if apparmor_active && apparmor_enforced > 0 {
+                check(
+                    "mac",
+                    "MAC",
+                    "SELinux / AppArmor",
+                    AuditStatus::Pass,
+                    10,
+                    format!("AppArmor is active ({} profiles enforced)", apparmor_enforced),
+                    None,
+                )
+            } else if apparmor_active {
+                check(
+                    "mac",
+                    "MAC",
+                    "SELinux / AppArmor",
+                    AuditStatus::Warn,
+                    10,
+                    "AppArmor is active but no profiles are enforced — recommended: aa-enforce <profile>"
+                        .into(),
+                    None,
+                )
+            } else {
+                check(
+                    "mac",
+                    "MAC",
+                    "SELinux / AppArmor",
+                    AuditStatus::Warn,
+                    10,
+                    "AppArmor is installed but not active — recommended: enable and start apparmor"
+                        .into(),
+                    Some(FixAction::EnableService {
+                        unit: "apparmor".into(),
+                    }),
+                )
+            }
+        }
+        crate::mac::MacKind::None => check(
+            "mac",
+            "MAC",
+            "SELinux / AppArmor",
+            AuditStatus::Pass,
+            10,
+            "No SELinux or AppArmor LSM detected".into(),
+            None,
+        ),
+    }
+}
+
+fn mac_check() -> AuditCheck {
+    match crate::mac::detect_mac_kind() {
+        crate::mac::MacKind::SeLinux => {
+            let st = crate::mac::collect_selinux_status();
+            mac_audit_check(
+                crate::mac::MacKind::SeLinux,
+                &st.live_mode,
+                &st.policy_type,
+                false,
+                0,
+            )
+        }
+        crate::mac::MacKind::AppArmor => {
+            let st = crate::mac::collect_apparmor_status();
+            mac_audit_check(
+                crate::mac::MacKind::AppArmor,
+                "Disabled",
+                "targeted",
+                st.active,
+                st.enforced,
+            )
+        }
+        crate::mac::MacKind::None => {
+            mac_audit_check(crate::mac::MacKind::None, "Disabled", "targeted", false, 0)
+        }
+    }
+}
+
 pub fn run_audit(settings: &Settings) -> SecurityAuditReport {
     let mut checks = ssh_checks(settings);
 
@@ -460,6 +582,8 @@ pub fn run_audit(settings: &Settings) -> SecurityAuditReport {
             None
         },
     ));
+
+    checks.push(mac_check());
 
     let auto = auto_updates_active_with(service_active);
     checks.push(check(
@@ -712,6 +836,7 @@ pub fn apply_fix(ctx: &mut Ctx, action: &FixAction, ssh_port: &str) -> Result<()
             &format!("Enable and start {}", unit),
             &["systemctl", "enable", "--now", unit],
         ),
+        FixAction::SetSelinuxEnforcing => crate::mac::set_selinux_runtime(ctx, true),
     };
     audit::append(
         "security-audit",
@@ -898,6 +1023,65 @@ mod tests {
             Some("dnf-automatic.timer")
         );
         assert_eq!(auto_updates_fix_unit(|_| false), None);
+    }
+
+    #[test]
+    fn mac_audit_scores_and_fixes_permissive_selinux() {
+        let pass = mac_audit_check(
+            crate::mac::MacKind::SeLinux,
+            "Enforcing",
+            "targeted",
+            false,
+            0,
+        );
+        assert_eq!(pass.status, AuditStatus::Pass);
+        assert_eq!(pass.weight, 10);
+        assert!(pass.fix.is_none());
+
+        let permissive = mac_audit_check(
+            crate::mac::MacKind::SeLinux,
+            "Permissive",
+            "targeted",
+            false,
+            0,
+        );
+        assert_eq!(permissive.status, AuditStatus::Warn);
+        assert_eq!(permissive.weight, 10);
+        assert_eq!(permissive.fix, Some(FixAction::SetSelinuxEnforcing));
+        assert!(permissive.detail.contains("setenforce 1"));
+        assert_eq!(compute_score(&[pass.clone(), permissive.clone()]), 75);
+
+        let disabled = mac_audit_check(
+            crate::mac::MacKind::SeLinux,
+            "Disabled",
+            "targeted",
+            false,
+            0,
+        );
+        assert_eq!(disabled.status, AuditStatus::Fail);
+        assert!(disabled.fix.is_none());
+        assert!(disabled
+            .detail
+            .contains("enable SELinux in /etc/selinux/config and reboot"));
+
+        let aa_inactive = mac_audit_check(
+            crate::mac::MacKind::AppArmor,
+            "Disabled",
+            "targeted",
+            false,
+            0,
+        );
+        assert_eq!(aa_inactive.status, AuditStatus::Warn);
+        assert_eq!(
+            aa_inactive.fix,
+            Some(FixAction::EnableService {
+                unit: "apparmor".into()
+            })
+        );
+
+        let ctx = Ctx::new(crate::config::Settings::default(), false, true, false);
+        assert!(fix_allowed(&FixAction::SetSelinuxEnforcing, "22"));
+        let _ = ctx;
     }
 
     #[test]

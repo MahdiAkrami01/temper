@@ -81,6 +81,7 @@ pub enum Section {
     Vpn,
     Firewall,
     Fail2ban,
+    Mac,
     Ssh,
     Users,
     Certs,
@@ -124,6 +125,7 @@ pub const SIDEBAR_GROUPS: &[(&str, &[Section])] = &[
         &[
             Section::Firewall,
             Section::Fail2ban,
+            Section::Mac,
             Section::Ssh,
             Section::Users,
             Section::Certs,
@@ -170,6 +172,7 @@ impl Section {
             Section::Vpn => "vpn",
             Section::Firewall => "firewall",
             Section::Fail2ban => "fail2ban",
+            Section::Mac => "mac",
             Section::Ssh => "ssh",
             Section::Users => "users",
             Section::Certs => "certs",
@@ -187,7 +190,7 @@ impl Section {
     }
 
     #[allow(dead_code)]
-    pub const ALL: [Section; 26] = [
+    pub const ALL: [Section; 27] = [
         Section::Dashboard,
         Section::Diagnostics,
         Section::Logs,
@@ -205,6 +208,7 @@ impl Section {
         Section::Vpn,
         Section::Firewall,
         Section::Fail2ban,
+        Section::Mac,
         Section::Ssh,
         Section::Users,
         Section::Certs,
@@ -235,6 +239,7 @@ impl Section {
             Section::Vpn => "VPN",
             Section::Firewall => "Firewall",
             Section::Fail2ban => "Fail2ban",
+            Section::Mac => "SELinux/MAC",
             Section::Ssh => "SSH",
             Section::Users => "Users",
             Section::Certs => "Certs",
@@ -292,6 +297,7 @@ impl Section {
             Section::Vpn => "VN",
             Section::Firewall => "Fw",
             Section::Fail2ban => "Fb",
+            Section::Mac => "SE",
             Section::Ssh => "SS",
             Section::Users => "Us",
             Section::Certs => "Ce",
@@ -407,6 +413,50 @@ fn click_sort(
     } else {
         *col = idx;
         *dir = default(idx);
+    }
+}
+
+fn nav_index(selected: &mut usize, len: usize, code: KeyCode) -> bool {
+    if len == 0 {
+        *selected = 0;
+        return matches!(
+            code,
+            KeyCode::Up
+                | KeyCode::Char('k')
+                | KeyCode::Down
+                | KeyCode::Char('j')
+                | KeyCode::PageUp
+                | KeyCode::PageDown
+                | KeyCode::Home
+                | KeyCode::End
+        );
+    }
+    match code {
+        KeyCode::Up | KeyCode::Char('k') => {
+            *selected = selected.saturating_sub(1);
+            true
+        }
+        KeyCode::Down | KeyCode::Char('j') => {
+            *selected = (*selected + 1).min(len - 1);
+            true
+        }
+        KeyCode::PageUp => {
+            *selected = selected.saturating_sub(10);
+            true
+        }
+        KeyCode::PageDown => {
+            *selected = (*selected + 10).min(len - 1);
+            true
+        }
+        KeyCode::Home => {
+            *selected = 0;
+            true
+        }
+        KeyCode::End => {
+            *selected = len - 1;
+            true
+        }
+        _ => false,
     }
 }
 
@@ -889,6 +939,7 @@ impl Command {
         Command::Section(Section::Vpn),
         Command::Section(Section::Firewall),
         Command::Section(Section::Fail2ban),
+        Command::Section(Section::Mac),
         Command::Section(Section::Ssh),
         Command::Section(Section::Users),
         Command::Section(Section::Certs),
@@ -1119,6 +1170,30 @@ pub enum ConfirmAction {
         runtime: String,
         owner: String,
     },
+    MacSetRuntime {
+        enforcing: bool,
+    },
+    MacSetBootMode {
+        mode: String,
+    },
+    MacSetBoolean {
+        name: String,
+        enabled: bool,
+    },
+    MacSetProfile {
+        profile: String,
+        mode: String,
+    },
+    MacDelPort {
+        port_type: String,
+        proto: String,
+        port: String,
+    },
+    MacRestorecon {
+        path: String,
+    },
+    MacInstallSemanage,
+    MacInstallAppArmorUtils,
     Noop,
 }
 
@@ -1224,6 +1299,33 @@ enum NetAction {
     AddRoute { spec: String },
     DelRoute { route: crate::netcfg::RouteRow },
     ArpFlush,
+}
+
+#[derive(Debug, Clone)]
+enum MacAction {
+    SetRuntime(bool),
+    SetBootMode(String),
+    SetBoolean {
+        name: String,
+        enabled: bool,
+    },
+    SetProfile {
+        profile: String,
+        mode: String,
+    },
+    AddPort {
+        port_type: String,
+        proto: String,
+        port: String,
+    },
+    DelPort {
+        port_type: String,
+        proto: String,
+        port: String,
+    },
+    Restorecon(String),
+    InstallSemanage,
+    InstallAppArmorUtils,
 }
 
 #[derive(Debug, Clone)]
@@ -1597,6 +1699,47 @@ pub const RUNTIME_SETTINGS: &[(&str, &str)] = &[
     ("docker_log_max_size", "Docker log max-size"),
     ("docker_log_max_file", "Docker log max-file"),
 ];
+
+#[derive(Debug)]
+pub struct MacState {
+    pub snapshot: Option<crate::mac::MacSnapshot>,
+    pub rx: Option<Receiver<crate::mac::MacSnapshot>>,
+    pub action_rx: Option<Receiver<Result<String, String>>>,
+    pub explain_rx: Option<Receiver<Option<String>>>,
+    pub status_selected: usize,
+    pub status_scroll: usize,
+    pub booleans_selected: usize,
+    pub profiles_selected: usize,
+    pub ports_selected: usize,
+    pub denials_selected: usize,
+    pub list_scroll: usize,
+    pub filter: TextInput,
+    pub filter_editing: bool,
+    pub message: Option<String>,
+    pub explanation: Option<String>,
+}
+
+impl Default for MacState {
+    fn default() -> Self {
+        Self {
+            snapshot: None,
+            rx: None,
+            action_rx: None,
+            explain_rx: None,
+            status_selected: 0,
+            status_scroll: 0,
+            booleans_selected: 0,
+            profiles_selected: 0,
+            ports_selected: 0,
+            denials_selected: 0,
+            list_scroll: 0,
+            filter: TextInput::new(""),
+            filter_editing: false,
+            message: None,
+            explanation: None,
+        }
+    }
+}
 
 #[derive(Debug, Default)]
 pub struct ContainersState {
@@ -2413,6 +2556,8 @@ pub struct App {
     pub users: UsersState,
     pub stacks: StacksState,
     pub fail2ban: Fail2banState,
+    pub mac_kind: crate::mac::MacKind,
+    pub mac: MacState,
     pub containers: ContainersState,
     pub ssh_view: SshState,
     pub packages: PackagesState,
@@ -2458,6 +2603,7 @@ pub struct App {
     pub containers_sub: usize,
     pub cron_sub: usize,
     pub fail2ban_sub: usize,
+    pub mac_sub: usize,
     pub vpn_sub: usize,
     pub interfaces_sub: usize,
     pub packages_sub: usize,
@@ -2576,6 +2722,8 @@ impl App {
             users: UsersState::default(),
             stacks: StacksState::default(),
             fail2ban: Fail2banState::default(),
+            mac_kind: crate::mac::detect_mac_kind(),
+            mac: MacState::default(),
             containers: ContainersState::default(),
             ssh_view: SshState::default(),
             packages: PackagesState::default(),
@@ -2618,6 +2766,7 @@ impl App {
             containers_sub: 0,
             cron_sub: 0,
             fail2ban_sub: 0,
+            mac_sub: 0,
             vpn_sub: 0,
             interfaces_sub: 0,
             packages_sub: 0,
@@ -2799,6 +2948,7 @@ impl App {
 
     fn subview_len(&self) -> Option<usize> {
         match self.section {
+            Section::Mac => Some(self.mac_tab_count()),
             Section::Storage | Section::Containers => Some(4),
             Section::Diagnostics
             | Section::State
@@ -2829,6 +2979,7 @@ impl App {
             Section::Kernel => self.kernel_sub,
             Section::Ssh => self.ssh_sub,
             Section::Fail2ban => self.fail2ban_sub,
+            Section::Mac => self.mac_sub,
             Section::Vpn => self.vpn_sub,
             _ => 0,
         }
@@ -2951,6 +3102,16 @@ impl App {
                 if idx == 1 {
                     self.fail2ban.config = crate::fail2ban::read_config();
                     self.fail2ban.config_selected = 0;
+                }
+            }
+            Section::Mac => {
+                self.mac_sub = idx.min(self.mac_tab_count().saturating_sub(1));
+                self.mac.filter.clear();
+                self.mac.filter_editing = false;
+                self.mac.explanation = None;
+                self.mac.list_scroll = 0;
+                if self.mac.snapshot.is_none() && self.mac.rx.is_none() {
+                    self.refresh_mac();
                 }
             }
             Section::Ssh => {
@@ -4873,6 +5034,17 @@ impl App {
         });
     }
 
+    fn refresh_mac(&mut self) {
+        if self.mac.rx.is_some() {
+            return;
+        }
+        let (tx, rx) = channel::<crate::mac::MacSnapshot>();
+        self.mac.rx = Some(rx);
+        std::thread::spawn(move || {
+            let _ = tx.send(crate::mac::collect_mac_snapshot());
+        });
+    }
+
     fn refresh_containers(&mut self) {
         if self.containers.rx.is_some() {
             return;
@@ -5494,6 +5666,635 @@ impl App {
                 }
                 _ => {}
             },
+        }
+    }
+
+    fn mac_tab_count(&self) -> usize {
+        if self.mac_kind == crate::mac::MacKind::AppArmor {
+            3
+        } else {
+            4
+        }
+    }
+
+    fn reset_mac_filter_selection(&mut self) {
+        self.mac.booleans_selected = 0;
+        self.mac.profiles_selected = 0;
+        self.mac.ports_selected = 0;
+    }
+
+    pub fn mac_filtered_booleans(&self) -> Vec<crate::mac::SeBoolean> {
+        let q = self.mac.filter.value().trim().to_ascii_lowercase();
+        self.mac
+            .snapshot
+            .as_ref()
+            .map(|s| {
+                s.booleans
+                    .iter()
+                    .filter(|b| {
+                        q.is_empty()
+                            || b.name.to_ascii_lowercase().contains(&q)
+                            || b.description.to_ascii_lowercase().contains(&q)
+                    })
+                    .cloned()
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    pub fn mac_filtered_profiles(&self) -> Vec<crate::mac::AaProfile> {
+        let q = self.mac.filter.value().trim().to_ascii_lowercase();
+        self.mac
+            .snapshot
+            .as_ref()
+            .and_then(|s| s.apparmor.as_ref())
+            .map(|a| {
+                a.profiles
+                    .iter()
+                    .filter(|p| q.is_empty() || p.name.to_ascii_lowercase().contains(&q))
+                    .cloned()
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    pub fn mac_filtered_ports(&self) -> Vec<crate::mac::SePort> {
+        let q = self.mac.filter.value().trim().to_ascii_lowercase();
+        self.mac
+            .snapshot
+            .as_ref()
+            .map(|s| {
+                s.ports
+                    .iter()
+                    .filter(|p| {
+                        q.is_empty()
+                            || p.port_type.to_ascii_lowercase().contains(&q)
+                            || p.proto.to_ascii_lowercase().contains(&q)
+                            || p.ports.to_ascii_lowercase().contains(&q)
+                    })
+                    .cloned()
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    fn mac_status_len(&self) -> usize {
+        match self.mac_kind {
+            crate::mac::MacKind::AppArmor => 3,
+            crate::mac::MacKind::SeLinux => 6,
+            crate::mac::MacKind::None => 1,
+        }
+    }
+
+    fn active_ssh_port_setting(&self) -> String {
+        let p = self.settings.ssh_port.trim();
+        if p.is_empty() {
+            "22".to_string()
+        } else {
+            p.to_string()
+        }
+    }
+
+    fn spawn_mac_action(&mut self, action: MacAction) {
+        if self.mac.action_rx.is_some() {
+            self.mac.message = Some("Another MAC action is still running".into());
+            self.set_status("Another MAC action is still running", StatusKind::Warn);
+            return;
+        }
+        let mut ctx = self.make_action_ctx();
+        let (tx, rx) = channel::<Result<String, String>>();
+        self.mac.action_rx = Some(rx);
+        self.mac.message = Some("Running MAC action".into());
+        self.set_status("Running MAC action…", StatusKind::Info);
+        std::thread::spawn(move || {
+            let res = match action {
+                MacAction::SetRuntime(enforcing) => {
+                    crate::mac::set_selinux_runtime(&mut ctx, enforcing).map(|()| {
+                        if enforcing {
+                            "SELinux live mode set to Enforcing".to_string()
+                        } else {
+                            "SELinux live mode set to Permissive".to_string()
+                        }
+                    })
+                }
+                MacAction::SetBootMode(mode) => crate::mac::set_selinux_boot_mode(&mut ctx, &mode)
+                    .map(|()| format!("SELinux boot mode set to {}", mode)),
+                MacAction::SetBoolean { name, enabled } => {
+                    crate::mac::set_selinux_boolean(&mut ctx, &name, enabled, true).map(|()| {
+                        format!(
+                            "{} persistently set to {}",
+                            name,
+                            if enabled { "on" } else { "off" }
+                        )
+                    })
+                }
+                MacAction::SetProfile { profile, mode } => {
+                    crate::mac::set_apparmor_profile(&mut ctx, &profile, &mode)
+                        .map(|()| format!("{} profile set to {}", profile, mode))
+                }
+                MacAction::AddPort {
+                    port_type,
+                    proto,
+                    port,
+                } => crate::mac::add_selinux_port(&mut ctx, &port_type, &proto, &port)
+                    .map(|()| format!("Added {} {}/{}", port_type, proto, port)),
+                MacAction::DelPort {
+                    port_type,
+                    proto,
+                    port,
+                } => crate::mac::del_selinux_port(&mut ctx, &port_type, &proto, &port)
+                    .map(|()| format!("Deleted {} {}/{}", port_type, proto, port)),
+                MacAction::Restorecon(path) => crate::mac::restorecon_path(&mut ctx, &path)
+                    .map(|()| format!("Restored SELinux contexts on {}", path)),
+                MacAction::InstallSemanage => crate::mac::install_semanage(&mut ctx)
+                    .map(|()| "SELinux policy tools installed".to_string()),
+                MacAction::InstallAppArmorUtils => crate::mac::install_apparmor_utils(&mut ctx)
+                    .map(|()| "apparmor-utils installed".to_string()),
+            }
+            .map_err(|e| e.to_string());
+            let _ = tx.send(res);
+        });
+    }
+
+    fn open_mac_install_semanage_confirm(&mut self) {
+        self.overlay = Some(Overlay::Confirm(ConfirmModal {
+            title: "Install SELinux policy tools".into(),
+            lines: vec![
+                "Install policycoreutils-python-utils (RHEL/Fedora) or policycoreutils (Debian)?"
+                    .to_string(),
+                "Enables semanage for booleans and port labels.".to_string(),
+                "Honors --dry-run and is recorded in the audit trail.".to_string(),
+            ],
+            action: ConfirmAction::MacInstallSemanage,
+            scroll: 0,
+        }));
+    }
+
+    fn open_mac_install_apparmor_confirm(&mut self) {
+        self.overlay = Some(Overlay::Confirm(ConfirmModal {
+            title: "Install apparmor-utils".into(),
+            lines: vec![
+                "Install apparmor-utils for aa-status, aa-enforce and aa-complain?".to_string(),
+                "Honors --dry-run and is recorded in the audit trail.".to_string(),
+            ],
+            action: ConfirmAction::MacInstallAppArmorUtils,
+            scroll: 0,
+        }));
+    }
+
+    fn open_mac_restorecon_input(&mut self) {
+        self.overlay = Some(Overlay::Input(InputModal {
+            title: "Restore SELinux context".into(),
+            prompt: "Enter an absolute path to relabel recursively (restorecon -Rv)".into(),
+            input: TextInput::new(""),
+            masked: false,
+            multiline: false,
+            key: "mac-restorecon".into(),
+            env: None,
+            default: None,
+            hint: Some("Rejects /, .., whitespace and control characters".into()),
+        }));
+    }
+
+    fn mac_activate_status_row(&mut self, idx: usize) {
+        match self.mac_kind {
+            crate::mac::MacKind::AppArmor => {
+                if idx == 2 {
+                    let installed = self
+                        .mac
+                        .snapshot
+                        .as_ref()
+                        .and_then(|s| s.apparmor.as_ref())
+                        .map(|a| a.utils_installed)
+                        .unwrap_or(false);
+                    if installed {
+                        self.set_status("apparmor-utils is installed", StatusKind::Info);
+                    } else {
+                        self.open_mac_install_apparmor_confirm();
+                    }
+                }
+            }
+            crate::mac::MacKind::SeLinux | crate::mac::MacKind::None => {
+                let Some(st) = self
+                    .mac
+                    .snapshot
+                    .as_ref()
+                    .and_then(|s| s.selinux.as_ref())
+                    .cloned()
+                else {
+                    return;
+                };
+                match idx {
+                    0 => {
+                        if st.live_mode == "Disabled" {
+                            self.set_status(
+                                "SELinux is Disabled — change the boot mode in /etc/selinux/config and reboot",
+                                StatusKind::Warn,
+                            );
+                        } else {
+                            let enforcing = st.live_mode != "Enforcing";
+                            self.overlay = Some(Overlay::Confirm(ConfirmModal {
+                                title: "Change SELinux live mode".into(),
+                                lines: vec![
+                                    format!(
+                                        "Run setenforce {} to switch the live mode to {}?",
+                                        if enforcing { "1" } else { "0" },
+                                        if enforcing { "Enforcing" } else { "Permissive" }
+                                    ),
+                                    "This changes runtime enforcement until the next boot."
+                                        .to_string(),
+                                    "Honors --dry-run and is recorded in the audit trail."
+                                        .to_string(),
+                                ],
+                                action: ConfirmAction::MacSetRuntime { enforcing },
+                                scroll: 0,
+                            }));
+                        }
+                    }
+                    1 => {
+                        let options = vec![
+                            (
+                                "enforcing".to_string(),
+                                "enforcing".to_string(),
+                                "Enforce SELinux policies at boot".to_string(),
+                            ),
+                            (
+                                "permissive".to_string(),
+                                "permissive".to_string(),
+                                "Log denials without blocking at boot".to_string(),
+                            ),
+                            (
+                                "disabled".to_string(),
+                                "disabled".to_string(),
+                                "Disable SELinux at boot".to_string(),
+                            ),
+                        ];
+                        let modal = make_choice_modal(
+                            "SELinux boot mode",
+                            "Choose SELINUX= for /etc/selinux/config (enabling from disabled schedules a relabel).",
+                            "mac-boot-mode",
+                            &st.boot_mode,
+                            options,
+                            false,
+                        );
+                        self.overlay = Some(Overlay::Choice(modal));
+                    }
+                    4 => {
+                        if st.semanage_installed {
+                            self.set_status(
+                                format!(
+                                    "semanage installed · audit2why {}",
+                                    if st.audit2why_installed {
+                                        "installed"
+                                    } else {
+                                        "missing"
+                                    }
+                                ),
+                                StatusKind::Info,
+                            );
+                        } else {
+                            self.open_mac_install_semanage_confirm();
+                        }
+                    }
+                    5 => self.open_mac_restorecon_input(),
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    fn open_mac_profile_choice(&mut self) {
+        let Some(profile) = self
+            .mac_filtered_profiles()
+            .get(self.mac.profiles_selected)
+            .cloned()
+        else {
+            return;
+        };
+        let options = vec![
+            (
+                "enforce".to_string(),
+                "enforce".to_string(),
+                "Enforce this AppArmor profile".to_string(),
+            ),
+            (
+                "complain".to_string(),
+                "complain".to_string(),
+                "Log violations without blocking".to_string(),
+            ),
+            (
+                "disable".to_string(),
+                "disable".to_string(),
+                "Unload and disable this profile".to_string(),
+            ),
+        ];
+        let modal = make_choice_modal(
+            &format!("Profile mode — {}", profile.name),
+            "Choose the AppArmor mode for this profile.",
+            &format!("mac-profile-mode:{}", profile.name),
+            &profile.mode,
+            options,
+            false,
+        );
+        self.overlay = Some(Overlay::Choice(modal));
+    }
+
+    fn open_mac_boolean_confirm(&mut self) {
+        let Some(boolean) = self
+            .mac_filtered_booleans()
+            .get(self.mac.booleans_selected)
+            .cloned()
+        else {
+            return;
+        };
+        let enabled = !boolean.persistent;
+        self.overlay = Some(Overlay::Confirm(ConfirmModal {
+            title: format!("SELinux boolean {}", boolean.name),
+            lines: vec![
+                format!(
+                    "Set {} to {} persistently with setsebool -P?",
+                    boolean.name,
+                    if enabled { "on" } else { "off" }
+                ),
+                format!(
+                    "Live: {} · Persistent: {}",
+                    if boolean.live { "on" } else { "off" },
+                    if boolean.persistent { "on" } else { "off" }
+                ),
+                "Honors --dry-run and is recorded in the audit trail.".to_string(),
+            ],
+            action: ConfirmAction::MacSetBoolean {
+                name: boolean.name,
+                enabled,
+            },
+            scroll: 0,
+        }));
+    }
+
+    fn open_mac_add_port_chooser(&mut self) {
+        let options = vec![
+            (
+                "http_port_t".to_string(),
+                "http_port_t".to_string(),
+                "HTTP web server ports (80, 443, ...)".to_string(),
+            ),
+            (
+                "ssh_port_t".to_string(),
+                "ssh_port_t".to_string(),
+                "SSH server port".to_string(),
+            ),
+            (
+                "redis_port_t".to_string(),
+                "redis_port_t".to_string(),
+                "Redis server port".to_string(),
+            ),
+            (
+                "postgresql_port_t".to_string(),
+                "postgresql_port_t".to_string(),
+                "PostgreSQL server port".to_string(),
+            ),
+            (
+                "mysqld_port_t".to_string(),
+                "mysqld_port_t".to_string(),
+                "MySQL/MariaDB server port".to_string(),
+            ),
+            (
+                "container_port_t".to_string(),
+                "container_port_t".to_string(),
+                "Container workload ports".to_string(),
+            ),
+        ];
+        let modal = make_choice_modal(
+            "Add SELinux port",
+            "Choose a common port type or enter a custom SELinux type.",
+            "mac-add-port-type",
+            "",
+            options,
+            true,
+        );
+        self.overlay = Some(Overlay::Choice(modal));
+    }
+
+    fn open_mac_delete_port_input(&mut self) {
+        let Some(port) = self
+            .mac_filtered_ports()
+            .get(self.mac.ports_selected)
+            .cloned()
+        else {
+            return;
+        };
+        let default = port
+            .ports
+            .split(',')
+            .next()
+            .map(str::trim)
+            .unwrap_or("")
+            .to_string();
+        self.overlay = Some(Overlay::Input(InputModal {
+            title: "Delete SELinux port".into(),
+            prompt: format!(
+                "Enter the {} port or range to delete from {}",
+                port.proto, port.port_type
+            ),
+            input: TextInput::new(&default),
+            masked: false,
+            multiline: false,
+            key: format!("mac-del-port:{}:{}", port.port_type, port.proto),
+            env: None,
+            default: None,
+            hint: Some("The active SSH port is protected from deletion".into()),
+        }));
+    }
+
+    fn open_mac_explain_selected(&mut self) {
+        if self.mac_kind != crate::mac::MacKind::SeLinux {
+            return;
+        }
+        let audit2why = self
+            .mac
+            .snapshot
+            .as_ref()
+            .and_then(|s| s.selinux.as_ref())
+            .map(|s| s.audit2why_installed)
+            .unwrap_or(false);
+        if !audit2why {
+            self.set_status("audit2why is not installed", StatusKind::Warn);
+            return;
+        }
+        let Some(denial) = self
+            .mac
+            .snapshot
+            .as_ref()
+            .and_then(|s| s.denials.get(self.mac.denials_selected))
+            .cloned()
+        else {
+            return;
+        };
+        if self.mac.explain_rx.is_some() {
+            self.set_status("audit2why is already running", StatusKind::Info);
+            return;
+        }
+        let (tx, rx) = channel::<Option<String>>();
+        self.mac.explain_rx = Some(rx);
+        self.mac.explanation = None;
+        self.set_status("Running audit2why…", StatusKind::Info);
+        std::thread::spawn(move || {
+            let _ = tx.send(crate::mac::explain_denial(&denial.raw));
+        });
+    }
+
+    fn key_mac(&mut self, key: KeyEvent) {
+        if self.mac.filter_editing {
+            match key.code {
+                KeyCode::Esc => {
+                    self.mac.filter.clear();
+                    self.mac.filter_editing = false;
+                    self.reset_mac_filter_selection();
+                }
+                KeyCode::Enter => {
+                    self.mac.filter_editing = false;
+                }
+                _ => {
+                    let _ = self.mac.filter.handle_key(key);
+                    self.reset_mac_filter_selection();
+                }
+            }
+            return;
+        }
+        if key.code == KeyCode::Tab {
+            let count = self.mac_tab_count();
+            self.set_active_sub((self.mac_sub + 1) % count);
+            return;
+        }
+        if key.code == KeyCode::Char('r') {
+            self.refresh_single("mac", self.mac.rx.is_some(), Self::refresh_mac);
+            return;
+        }
+        match self.mac_sub {
+            0 => match key.code {
+                KeyCode::Char('I') => match self.mac_kind {
+                    crate::mac::MacKind::AppArmor => {
+                        let installed = self
+                            .mac
+                            .snapshot
+                            .as_ref()
+                            .and_then(|s| s.apparmor.as_ref())
+                            .map(|a| a.utils_installed)
+                            .unwrap_or(false);
+                        if installed {
+                            self.set_status("apparmor-utils is installed", StatusKind::Info);
+                        } else {
+                            self.open_mac_install_apparmor_confirm();
+                        }
+                    }
+                    _ => {
+                        let installed = self
+                            .mac
+                            .snapshot
+                            .as_ref()
+                            .and_then(|s| s.selinux.as_ref())
+                            .map(|s| s.semanage_installed)
+                            .unwrap_or(false);
+                        if installed {
+                            self.set_status("semanage is installed", StatusKind::Info);
+                        } else {
+                            self.open_mac_install_semanage_confirm();
+                        }
+                    }
+                },
+                KeyCode::Char('R') if self.mac_kind != crate::mac::MacKind::AppArmor => {
+                    self.open_mac_restorecon_input()
+                }
+                code => {
+                    let len = self.mac_status_len();
+                    if nav_index(&mut self.mac.status_selected, len, code) {
+                        return;
+                    }
+                    if matches!(code, KeyCode::Enter | KeyCode::Char(' ')) {
+                        self.mac_activate_status_row(self.mac.status_selected);
+                    }
+                }
+            },
+            1 => {
+                if key.code == KeyCode::Char('/') {
+                    self.mac.filter_editing = true;
+                    return;
+                }
+                if self.mac_kind == crate::mac::MacKind::AppArmor {
+                    let len = self.mac_filtered_profiles().len();
+                    if nav_index(&mut self.mac.profiles_selected, len, key.code) {
+                        return;
+                    }
+                    if self.mac.profiles_selected >= len {
+                        self.mac.profiles_selected = len.saturating_sub(1);
+                    }
+                    if matches!(key.code, KeyCode::Enter | KeyCode::Char(' ')) && len > 0 {
+                        self.open_mac_profile_choice();
+                    }
+                } else {
+                    let len = self.mac_filtered_booleans().len();
+                    if nav_index(&mut self.mac.booleans_selected, len, key.code) {
+                        return;
+                    }
+                    if self.mac.booleans_selected >= len {
+                        self.mac.booleans_selected = len.saturating_sub(1);
+                    }
+                    if matches!(key.code, KeyCode::Enter | KeyCode::Char(' ')) && len > 0 {
+                        self.open_mac_boolean_confirm();
+                    }
+                }
+            }
+            2 if self.mac_kind == crate::mac::MacKind::AppArmor => {
+                let len = self
+                    .mac
+                    .snapshot
+                    .as_ref()
+                    .map(|s| s.denials.len())
+                    .unwrap_or(0);
+                if nav_index(&mut self.mac.denials_selected, len, key.code) {
+                    self.mac.explanation = None;
+                    return;
+                }
+                if key.code == KeyCode::Char('w') {
+                    self.open_mac_explain_selected();
+                }
+            }
+            2 => {
+                if key.code == KeyCode::Char('/') {
+                    self.mac.filter_editing = true;
+                    return;
+                }
+                if key.code == KeyCode::Char('a') {
+                    self.open_mac_add_port_chooser();
+                    return;
+                }
+                if key.code == KeyCode::Char('x') {
+                    self.open_mac_delete_port_input();
+                    return;
+                }
+                let len = self.mac_filtered_ports().len();
+                if nav_index(&mut self.mac.ports_selected, len, key.code) {
+                    return;
+                }
+                if self.mac.ports_selected >= len {
+                    self.mac.ports_selected = len.saturating_sub(1);
+                }
+            }
+            _ => {
+                let len = self
+                    .mac
+                    .snapshot
+                    .as_ref()
+                    .map(|s| s.denials.len())
+                    .unwrap_or(0);
+                if nav_index(&mut self.mac.denials_selected, len, key.code) {
+                    self.mac.explanation = None;
+                    return;
+                }
+                if key.code == KeyCode::Char('w') {
+                    self.open_mac_explain_selected();
+                }
+            }
         }
     }
 
@@ -6191,6 +6992,9 @@ impl App {
         match self.section {
             Section::Fail2ban => {
                 self.refresh_if_idle(self.fail2ban.rx.is_some(), Self::refresh_fail2ban);
+            }
+            Section::Mac => {
+                self.refresh_if_idle(self.mac.rx.is_some(), Self::refresh_mac);
             }
             Section::Firewall => {
                 self.refresh_if_idle(self.network.rx.is_some(), Self::refresh_network);
@@ -9050,6 +9854,86 @@ impl App {
             self.fail2ban.rx = None;
             self.refresh_fail2ban();
         }
+        if let Some(rx) = &self.mac.rx {
+            match rx.try_recv() {
+                Ok(snapshot) => {
+                    self.finish_status_tag("mac", "Refreshed", StatusKind::Ok);
+                    self.mac_kind = snapshot.kind;
+                    self.mac.snapshot = Some(snapshot);
+                    self.mac.rx = None;
+                    if self.mac_sub >= self.mac_tab_count() {
+                        self.mac_sub = self.mac_tab_count().saturating_sub(1);
+                    }
+                    let status_len = self.mac_status_len();
+                    self.mac.status_selected = self.mac.status_selected.min(status_len - 1);
+                    let booleans = self.mac_filtered_booleans().len();
+                    self.mac.booleans_selected =
+                        self.mac.booleans_selected.min(booleans.saturating_sub(1));
+                    let profiles = self.mac_filtered_profiles().len();
+                    self.mac.profiles_selected =
+                        self.mac.profiles_selected.min(profiles.saturating_sub(1));
+                    let ports = self.mac_filtered_ports().len();
+                    self.mac.ports_selected = self.mac.ports_selected.min(ports.saturating_sub(1));
+                    let denials = self
+                        .mac
+                        .snapshot
+                        .as_ref()
+                        .map(|s| s.denials.len())
+                        .unwrap_or(0);
+                    self.mac.denials_selected =
+                        self.mac.denials_selected.min(denials.saturating_sub(1));
+                }
+                Err(TryRecvError::Disconnected) => {
+                    self.clear_status_tag("mac");
+                    self.mac.rx = None;
+                }
+                Err(TryRecvError::Empty) => {}
+            }
+        }
+        let mut mac_done: Option<Result<String, String>> = None;
+        if let Some(rx) = &self.mac.action_rx {
+            match rx.try_recv() {
+                Ok(res) => {
+                    mac_done = Some(res);
+                    self.mac.action_rx = None;
+                }
+                Err(TryRecvError::Disconnected) => self.mac.action_rx = None,
+                Err(TryRecvError::Empty) => {}
+            }
+        }
+        if let Some(res) = mac_done {
+            match res {
+                Ok(msg) => {
+                    self.mac.message = Some(msg.clone());
+                    self.set_status(msg, StatusKind::Ok);
+                }
+                Err(e) => {
+                    let msg = format!("MAC action failed: {}", e);
+                    self.mac.message = Some(msg.clone());
+                    self.set_status(msg, StatusKind::Error);
+                }
+            }
+            self.refresh_if_idle(self.mac.rx.is_some(), Self::refresh_mac);
+            self.refresh_if_idle(
+                self.system_state.dashboard_rx.is_some(),
+                Self::refresh_dashboard,
+            );
+        }
+        if let Some(rx) = &self.mac.explain_rx {
+            match rx.try_recv() {
+                Ok(Some(text)) => {
+                    self.mac.explanation = Some(text);
+                    self.set_status("audit2why explanation ready", StatusKind::Ok);
+                    self.mac.explain_rx = None;
+                }
+                Ok(None) => {
+                    self.set_status("audit2why returned no explanation", StatusKind::Warn);
+                    self.mac.explain_rx = None;
+                }
+                Err(TryRecvError::Disconnected) => self.mac.explain_rx = None,
+                Err(TryRecvError::Empty) => {}
+            }
+        }
         if let Some(rx) = &self.containers.rx {
             match rx.try_recv() {
                 Ok(rows) => {
@@ -10378,6 +11262,7 @@ impl App {
         self.users.message = None;
         self.stacks.message = None;
         self.fail2ban.message = None;
+        self.mac.message = None;
         self.containers.message = None;
         self.secaudit.message = None;
         self.ssl_view.message = None;
@@ -10492,6 +11377,14 @@ impl App {
                 self.ensure_network();
             }
             Section::Fail2ban => self.open_tool(ToolKind::Fail2ban),
+            Section::Mac => {
+                self.mac_sub = 0;
+                self.mac.filter.clear();
+                self.mac.filter_editing = false;
+                self.mac.explanation = None;
+                self.mac.message = None;
+                self.refresh_if_idle(self.mac.rx.is_some(), Self::refresh_mac);
+            }
             Section::Ssh => {
                 self.ssh_sub = 0;
                 self.ssh_view.scroll = 0;
@@ -11146,7 +12039,8 @@ impl App {
                 && self.packages.filter_editing)
             || (self.section == Section::Kernel
                 && (self.kernel_sub == 0 || self.kernel_sub == 1)
-                && self.kernel.filter_editing);
+                && self.kernel.filter_editing)
+            || (self.section == Section::Mac && self.mac.filter_editing);
         if editing_text {
             match self.active_tab {
                 Tab::Setup => self.key_setup(key),
@@ -11155,6 +12049,7 @@ impl App {
                 _ => match self.section {
                     Section::Packages => self.key_packages(key),
                     Section::Kernel => self.key_kernel(key),
+                    Section::Mac => self.key_mac(key),
                     _ => {}
                 },
             }
@@ -11305,6 +12200,12 @@ impl App {
                 self.services.last_selected = None;
                 return;
             }
+            if self.section == Section::Mac && !self.mac.filter.value().is_empty() {
+                self.mac.filter.clear();
+                self.mac.filter_editing = false;
+                self.reset_mac_filter_selection();
+                return;
+            }
             self.focus_sidebar();
             return;
         }
@@ -11400,6 +12301,7 @@ impl App {
                 Section::Kernel => self.key_kernel(key),
                 Section::Ssh => self.key_ssh(key),
                 Section::Fail2ban => self.key_fail2ban(key),
+                Section::Mac => self.key_mac(key),
                 Section::Vpn => self.key_vpn(key),
                 _ => {}
             }
@@ -11501,6 +12403,66 @@ impl App {
                     .unwrap_or(0);
                 if len > 0 {
                     self.fail2ban.ip_selected = step_index(self.fail2ban.ip_selected, len, delta);
+                }
+            }
+            ScrollArea::MacStatus => {
+                let next = self.scroll_clamped(self.mac.status_scroll, delta, area);
+                self.mac.status_scroll = next;
+            }
+            ScrollArea::MacList => {
+                if self.mac_kind == crate::mac::MacKind::AppArmor {
+                    match self.mac_sub {
+                        1 => {
+                            let len = self.mac_filtered_profiles().len();
+                            if len > 0 {
+                                self.mac.profiles_selected =
+                                    step_index(self.mac.profiles_selected, len, delta);
+                            }
+                        }
+                        _ => {
+                            let len = self
+                                .mac
+                                .snapshot
+                                .as_ref()
+                                .map(|s| s.denials.len())
+                                .unwrap_or(0);
+                            if len > 0 {
+                                self.mac.denials_selected =
+                                    step_index(self.mac.denials_selected, len, delta);
+                                self.mac.explanation = None;
+                            }
+                        }
+                    }
+                } else {
+                    match self.mac_sub {
+                        1 => {
+                            let len = self.mac_filtered_booleans().len();
+                            if len > 0 {
+                                self.mac.booleans_selected =
+                                    step_index(self.mac.booleans_selected, len, delta);
+                            }
+                        }
+                        2 => {
+                            let len = self.mac_filtered_ports().len();
+                            if len > 0 {
+                                self.mac.ports_selected =
+                                    step_index(self.mac.ports_selected, len, delta);
+                            }
+                        }
+                        _ => {
+                            let len = self
+                                .mac
+                                .snapshot
+                                .as_ref()
+                                .map(|s| s.denials.len())
+                                .unwrap_or(0);
+                            if len > 0 {
+                                self.mac.denials_selected =
+                                    step_index(self.mac.denials_selected, len, delta);
+                                self.mac.explanation = None;
+                            }
+                        }
+                    }
                 }
             }
             ScrollArea::NetInterfaces => {
@@ -12103,6 +13065,11 @@ impl App {
                     | HitAction::Fail2banConfigRow(_)
                     | HitAction::Fail2banJailRow(_)
                     | HitAction::Fail2banIpRow(_)
+                    | HitAction::MacStatusRow(_)
+                    | HitAction::MacBooleanRow(_)
+                    | HitAction::MacProfileRow(_)
+                    | HitAction::MacPortRow(_)
+                    | HitAction::MacDenialRow(_)
                     | HitAction::TimerRow(_)
                     | HitAction::SshFieldRow(_)
                     | HitAction::SshLoginRow(_)
@@ -12310,6 +13277,42 @@ impl App {
                 if idx < len {
                     self.fail2ban.ip_selected = idx;
                     self.fail2ban.focus = Fail2banFocus::BannedIps;
+                }
+            }
+            HitAction::MacStatusRow(idx) => {
+                if idx < self.mac_status_len() {
+                    self.mac.status_selected = idx;
+                    self.mac_activate_status_row(idx);
+                }
+            }
+            HitAction::MacBooleanRow(idx) => {
+                if idx < self.mac_filtered_booleans().len() {
+                    self.mac.booleans_selected = idx;
+                    self.mac.explanation = None;
+                }
+            }
+            HitAction::MacProfileRow(idx) => {
+                if idx < self.mac_filtered_profiles().len() {
+                    self.mac.profiles_selected = idx;
+                    self.mac.explanation = None;
+                }
+            }
+            HitAction::MacPortRow(idx) => {
+                if idx < self.mac_filtered_ports().len() {
+                    self.mac.ports_selected = idx;
+                    self.mac.explanation = None;
+                }
+            }
+            HitAction::MacDenialRow(idx) => {
+                let len = self
+                    .mac
+                    .snapshot
+                    .as_ref()
+                    .map(|s| s.denials.len())
+                    .unwrap_or(0);
+                if idx < len {
+                    self.mac.denials_selected = idx;
+                    self.mac.explanation = None;
                 }
             }
             HitAction::TimerRow(idx) => {
@@ -12808,42 +13811,84 @@ impl App {
                     self.switch_section(section);
                 }
             }
-            Command::Refresh => match self.active_tab {
-                Tab::System if self.section == Section::Diagnostics => match self.diagnostics_sub {
-                    0 => {
-                        self.refresh_single(
-                            "health",
-                            self.health_rx.is_some(),
-                            Self::refresh_health,
-                        );
-                    }
-                    1 => {
-                        self.refresh_single(
-                            "triage",
-                            self.triage.rx.is_some(),
-                            Self::refresh_triage,
-                        );
-                    }
-                    _ => {
-                        self.refresh_single("vps", self.tools.vps.rx.is_some(), Self::refresh_vps);
-                    }
-                },
-                Tab::System => self.refresh_system_force(),
-                Tab::Services => {
-                    self.refresh_single(
-                        "services",
-                        self.services.rx.is_some(),
-                        Self::refresh_services,
-                    );
+            Command::Refresh => {
+                if self.section == Section::Mac {
+                    self.refresh_single("mac", self.mac.rx.is_some(), Self::refresh_mac);
+                    return;
                 }
-                Tab::Network => {
-                    if self.section == Section::Ssh {
-                        if self.ssh_sub == 0 {
-                            self.refresh_single(
-                                "ssh",
-                                self.ssh_view.rx.is_some(),
-                                Self::refresh_ssh_config,
-                            );
+                match self.active_tab {
+                    Tab::System if self.section == Section::Diagnostics => {
+                        match self.diagnostics_sub {
+                            0 => {
+                                self.refresh_single(
+                                    "health",
+                                    self.health_rx.is_some(),
+                                    Self::refresh_health,
+                                );
+                            }
+                            1 => {
+                                self.refresh_single(
+                                    "triage",
+                                    self.triage.rx.is_some(),
+                                    Self::refresh_triage,
+                                );
+                            }
+                            _ => {
+                                self.refresh_single(
+                                    "vps",
+                                    self.tools.vps.rx.is_some(),
+                                    Self::refresh_vps,
+                                );
+                            }
+                        }
+                    }
+                    Tab::System => self.refresh_system_force(),
+                    Tab::Services => {
+                        self.refresh_single(
+                            "services",
+                            self.services.rx.is_some(),
+                            Self::refresh_services,
+                        );
+                    }
+                    Tab::Network => {
+                        if self.section == Section::Ssh {
+                            if self.ssh_sub == 0 {
+                                self.refresh_single(
+                                    "ssh",
+                                    self.ssh_view.rx.is_some(),
+                                    Self::refresh_ssh_config,
+                                );
+                            } else {
+                                self.refresh_single(
+                                    "network",
+                                    self.network.rx.is_some(),
+                                    Self::refresh_network,
+                                );
+                            }
+                        } else if self.section == Section::Interfaces {
+                            match self.interfaces_sub {
+                                0 => {
+                                    self.refresh_single(
+                                        "network",
+                                        self.network.rx.is_some(),
+                                        Self::refresh_network,
+                                    );
+                                }
+                                1 => {
+                                    self.refresh_single(
+                                        "routes",
+                                        self.network.routes_rx.is_some(),
+                                        Self::refresh_routes,
+                                    );
+                                }
+                                _ => {
+                                    self.refresh_single(
+                                        "arp",
+                                        self.network.arp_rx.is_some(),
+                                        Self::refresh_arp,
+                                    );
+                                }
+                            }
                         } else {
                             self.refresh_single(
                                 "network",
@@ -12851,212 +13896,194 @@ impl App {
                                 Self::refresh_network,
                             );
                         }
-                    } else if self.section == Section::Interfaces {
-                        match self.interfaces_sub {
-                            0 => {
-                                self.refresh_single(
-                                    "network",
-                                    self.network.rx.is_some(),
-                                    Self::refresh_network,
-                                );
-                            }
-                            1 => {
-                                self.refresh_single(
-                                    "routes",
-                                    self.network.routes_rx.is_some(),
-                                    Self::refresh_routes,
-                                );
-                            }
-                            _ => {
-                                self.refresh_single(
-                                    "arp",
-                                    self.network.arp_rx.is_some(),
-                                    Self::refresh_arp,
-                                );
-                            }
-                        }
-                    } else {
-                        self.refresh_single(
-                            "network",
-                            self.network.rx.is_some(),
-                            Self::refresh_network,
-                        );
                     }
-                }
-                Tab::Logs => {
-                    self.refresh_single("logs", self.logs.rx.is_some(), Self::refresh_logs);
-                }
-                Tab::Tools => match self.tools.active {
-                    Some(ToolKind::Cleanup) => {
-                        self.refresh_single(
-                            "cleanup",
-                            self.tools.cleanup.rx.is_some(),
-                            Self::refresh_cleanup,
-                        );
+                    Tab::Logs => {
+                        self.refresh_single("logs", self.logs.rx.is_some(), Self::refresh_logs);
                     }
-                    Some(ToolKind::Vps) => {
-                        self.refresh_single("vps", self.tools.vps.rx.is_some(), Self::refresh_vps);
-                    }
-                    Some(ToolKind::Cron) => {
-                        if self.cron_sub == 1 {
-                            self.refresh_single(
-                                "cron_timers",
-                                self.tools.cron.timers_rx.is_some(),
-                                Self::refresh_timers,
-                            );
-                        } else {
-                            self.refresh_single(
-                                "cron",
-                                self.tools.cron.rx.is_some()
-                                    || self.tools.cron.managed_rx.is_some(),
-                                Self::refresh_cron,
-                            );
-                        }
-                    }
-                    Some(ToolKind::Quick) => self.refresh_quick_values(),
-                    Some(ToolKind::Users) => {
-                        self.refresh_single("users", self.users.rx.is_some(), Self::refresh_users);
-                    }
-                    Some(ToolKind::Stacks) => {
-                        if self.section == Section::Containers {
-                            match self.containers_sub {
-                                0 => {
-                                    self.refresh_single(
-                                        "stacks",
-                                        self.stacks.rx.is_some(),
-                                        Self::refresh_stacks,
-                                    );
-                                }
-                                1 => {
-                                    self.refresh_single(
-                                        "containers",
-                                        self.containers.rx.is_some(),
-                                        Self::refresh_containers,
-                                    );
-                                }
-                                2 => {
-                                    self.refresh_single(
-                                        "images",
-                                        self.containers.images_rx.is_some(),
-                                        Self::refresh_images,
-                                    );
-                                }
-                                _ => {
-                                    self.refresh_single(
-                                        "runtime",
-                                        self.containers.runtime_rx.is_some(),
-                                        Self::refresh_runtime,
-                                    );
-                                }
-                            }
-                        } else {
-                            self.refresh_single(
-                                "stacks",
-                                self.stacks.rx.is_some(),
-                                Self::refresh_stacks,
-                            );
-                        }
-                    }
-                    Some(ToolKind::Fail2ban) => {
-                        self.refresh_single(
-                            "fail2ban",
-                            self.fail2ban.rx.is_some(),
-                            Self::refresh_fail2ban,
-                        );
-                    }
-                    Some(ToolKind::Packages) => match self.packages_sub {
-                        0 => {
-                            self.refresh_single(
-                                "pkg_updates",
-                                self.packages.updates_rx.is_some(),
-                                Self::refresh_packages_updates,
-                            );
-                        }
-                        1 => {
-                            self.refresh_single(
-                                "pkg_installed",
-                                self.packages.installed_rx.is_some(),
-                                Self::refresh_packages_installed,
-                            );
-                        }
-                        _ => {
-                            self.refresh_single(
-                                "pkg_repos",
-                                self.packages.repos_rx.is_some(),
-                                Self::refresh_packages_repos,
-                            );
-                        }
-                    },
-                    Some(ToolKind::Kernel) => match self.kernel_sub {
-                        0 => {
-                            self.refresh_single(
-                                "kernel_sysctl",
-                                self.kernel.sysctl_rx.is_some(),
-                                Self::refresh_kernel_sysctl,
-                            );
-                        }
-                        1 => {
-                            self.refresh_single(
-                                "kernel_modules",
-                                self.kernel.modules_rx.is_some(),
-                                Self::refresh_kernel_modules,
-                            );
-                        }
-                        _ => {
-                            self.refresh_single(
-                                "kernel_limits",
-                                self.kernel.limits_rx.is_some(),
-                                Self::refresh_kernel_limits,
-                            );
-                        }
-                    },
-                    Some(ToolKind::Storage) => {
-                        if self.storage_sub == 3 {
+                    Tab::Tools => match self.tools.active {
+                        Some(ToolKind::Cleanup) => {
                             self.refresh_single(
                                 "cleanup",
                                 self.tools.cleanup.rx.is_some(),
                                 Self::refresh_cleanup,
                             );
-                        } else {
+                        }
+                        Some(ToolKind::Vps) => {
                             self.refresh_single(
-                                "storage",
-                                self.storage.rx.is_some(),
-                                Self::refresh_storage,
+                                "vps",
+                                self.tools.vps.rx.is_some(),
+                                Self::refresh_vps,
                             );
                         }
-                    }
-                    Some(ToolKind::DnsHosts) => self.refresh_dns_hosts(),
-                    Some(ToolKind::Proxy) => self.refresh_proxy_view(),
-                    Some(ToolKind::State) => {
-                        if self.state_sub == 2 {
-                            self.tools.audit.records = crate::audit::read(500);
-                        } else {
-                            self.refresh_config_view();
+                        Some(ToolKind::Cron) => {
+                            if self.cron_sub == 1 {
+                                self.refresh_single(
+                                    "cron_timers",
+                                    self.tools.cron.timers_rx.is_some(),
+                                    Self::refresh_timers,
+                                );
+                            } else {
+                                self.refresh_single(
+                                    "cron",
+                                    self.tools.cron.rx.is_some()
+                                        || self.tools.cron.managed_rx.is_some(),
+                                    Self::refresh_cron,
+                                );
+                            }
                         }
-                    }
-                    Some(ToolKind::Vpn) => {
-                        self.refresh_single("vpn", self.vpn.rx.is_some(), Self::refresh_vpn);
-                    }
-                    Some(ToolKind::SecurityAudit) => {
-                        self.refresh_single(
-                            "secaudit",
-                            self.secaudit.rx.is_some(),
-                            Self::refresh_sec_audit,
-                        );
-                    }
-                    Some(ToolKind::Ssl) => {
-                        self.refresh_single("ssl", self.ssl_view.rx.is_some(), Self::refresh_ssl);
-                    }
-                    Some(ToolKind::Revert) => self.refresh_revert_state(),
-                    Some(ToolKind::Config) => self.refresh_config_view(),
-                    Some(ToolKind::Audit) => {
-                        self.tools.audit.records = crate::audit::read(500);
-                    }
-                    _ => {}
-                },
-                Tab::About => self.refresh_update_check(),
-                Tab::Setup => {}
-            },
+                        Some(ToolKind::Quick) => self.refresh_quick_values(),
+                        Some(ToolKind::Users) => {
+                            self.refresh_single(
+                                "users",
+                                self.users.rx.is_some(),
+                                Self::refresh_users,
+                            );
+                        }
+                        Some(ToolKind::Stacks) => {
+                            if self.section == Section::Containers {
+                                match self.containers_sub {
+                                    0 => {
+                                        self.refresh_single(
+                                            "stacks",
+                                            self.stacks.rx.is_some(),
+                                            Self::refresh_stacks,
+                                        );
+                                    }
+                                    1 => {
+                                        self.refresh_single(
+                                            "containers",
+                                            self.containers.rx.is_some(),
+                                            Self::refresh_containers,
+                                        );
+                                    }
+                                    2 => {
+                                        self.refresh_single(
+                                            "images",
+                                            self.containers.images_rx.is_some(),
+                                            Self::refresh_images,
+                                        );
+                                    }
+                                    _ => {
+                                        self.refresh_single(
+                                            "runtime",
+                                            self.containers.runtime_rx.is_some(),
+                                            Self::refresh_runtime,
+                                        );
+                                    }
+                                }
+                            } else {
+                                self.refresh_single(
+                                    "stacks",
+                                    self.stacks.rx.is_some(),
+                                    Self::refresh_stacks,
+                                );
+                            }
+                        }
+                        Some(ToolKind::Fail2ban) => {
+                            self.refresh_single(
+                                "fail2ban",
+                                self.fail2ban.rx.is_some(),
+                                Self::refresh_fail2ban,
+                            );
+                        }
+                        Some(ToolKind::Packages) => match self.packages_sub {
+                            0 => {
+                                self.refresh_single(
+                                    "pkg_updates",
+                                    self.packages.updates_rx.is_some(),
+                                    Self::refresh_packages_updates,
+                                );
+                            }
+                            1 => {
+                                self.refresh_single(
+                                    "pkg_installed",
+                                    self.packages.installed_rx.is_some(),
+                                    Self::refresh_packages_installed,
+                                );
+                            }
+                            _ => {
+                                self.refresh_single(
+                                    "pkg_repos",
+                                    self.packages.repos_rx.is_some(),
+                                    Self::refresh_packages_repos,
+                                );
+                            }
+                        },
+                        Some(ToolKind::Kernel) => match self.kernel_sub {
+                            0 => {
+                                self.refresh_single(
+                                    "kernel_sysctl",
+                                    self.kernel.sysctl_rx.is_some(),
+                                    Self::refresh_kernel_sysctl,
+                                );
+                            }
+                            1 => {
+                                self.refresh_single(
+                                    "kernel_modules",
+                                    self.kernel.modules_rx.is_some(),
+                                    Self::refresh_kernel_modules,
+                                );
+                            }
+                            _ => {
+                                self.refresh_single(
+                                    "kernel_limits",
+                                    self.kernel.limits_rx.is_some(),
+                                    Self::refresh_kernel_limits,
+                                );
+                            }
+                        },
+                        Some(ToolKind::Storage) => {
+                            if self.storage_sub == 3 {
+                                self.refresh_single(
+                                    "cleanup",
+                                    self.tools.cleanup.rx.is_some(),
+                                    Self::refresh_cleanup,
+                                );
+                            } else {
+                                self.refresh_single(
+                                    "storage",
+                                    self.storage.rx.is_some(),
+                                    Self::refresh_storage,
+                                );
+                            }
+                        }
+                        Some(ToolKind::DnsHosts) => self.refresh_dns_hosts(),
+                        Some(ToolKind::Proxy) => self.refresh_proxy_view(),
+                        Some(ToolKind::State) => {
+                            if self.state_sub == 2 {
+                                self.tools.audit.records = crate::audit::read(500);
+                            } else {
+                                self.refresh_config_view();
+                            }
+                        }
+                        Some(ToolKind::Vpn) => {
+                            self.refresh_single("vpn", self.vpn.rx.is_some(), Self::refresh_vpn);
+                        }
+                        Some(ToolKind::SecurityAudit) => {
+                            self.refresh_single(
+                                "secaudit",
+                                self.secaudit.rx.is_some(),
+                                Self::refresh_sec_audit,
+                            );
+                        }
+                        Some(ToolKind::Ssl) => {
+                            self.refresh_single(
+                                "ssl",
+                                self.ssl_view.rx.is_some(),
+                                Self::refresh_ssl,
+                            );
+                        }
+                        Some(ToolKind::Revert) => self.refresh_revert_state(),
+                        Some(ToolKind::Config) => self.refresh_config_view(),
+                        Some(ToolKind::Audit) => {
+                            self.tools.audit.records = crate::audit::read(500);
+                        }
+                        _ => {}
+                    },
+                    Tab::About => self.refresh_update_check(),
+                    Tab::Setup => {}
+                }
+            }
             Command::Help => self.open_help(),
             Command::Quit => {
                 self.should_quit = true;
@@ -13661,6 +14688,150 @@ impl App {
                             ),
                             StatusKind::Info,
                         );
+                    } else if modal.key == "mac-boot-mode" {
+                        match crate::mac::validate_boot_mode(&raw) {
+                            Ok(mode) => {
+                                let old = self
+                                    .mac
+                                    .snapshot
+                                    .as_ref()
+                                    .and_then(|s| s.selinux.as_ref())
+                                    .map(|s| s.boot_mode.clone())
+                                    .unwrap_or_else(|| "unknown".into());
+                                let mut lines =
+                                    vec![format!("Write SELINUX={} to /etc/selinux/config?", mode)];
+                                if old == "disabled"
+                                    && matches!(mode.as_str(), "enforcing" | "permissive")
+                                {
+                                    lines.push(
+                                        "A full filesystem relabel (/.autorelabel) will run on the next boot."
+                                            .to_string(),
+                                    );
+                                }
+                                lines.push(
+                                    "Honors --dry-run and is recorded in the audit trail."
+                                        .to_string(),
+                                );
+                                self.overlay = Some(Overlay::Confirm(ConfirmModal {
+                                    title: "SELinux boot mode".into(),
+                                    lines,
+                                    action: ConfirmAction::MacSetBootMode { mode },
+                                    scroll: 0,
+                                }));
+                            }
+                            Err(e) => self.set_status(e.to_string(), StatusKind::Error),
+                        }
+                    } else if let Some(profile) = modal.key.strip_prefix("mac-profile-mode:") {
+                        let profile = profile.to_string();
+                        let mode = raw.trim().to_ascii_lowercase();
+                        if !matches!(mode.as_str(), "enforce" | "complain" | "disable") {
+                            self.set_status(
+                                "Mode must be enforce, complain or disable",
+                                StatusKind::Error,
+                            );
+                        } else if let Err(e) =
+                            crate::mac::validate_apparmor_profile_public(&profile)
+                        {
+                            self.set_status(e.to_string(), StatusKind::Error);
+                        } else {
+                            self.overlay = Some(Overlay::Confirm(ConfirmModal {
+                                title: format!("AppArmor profile {}", profile),
+                                lines: vec![
+                                    format!("Run aa-{} {}?", mode, profile),
+                                    "Honors --dry-run and is recorded in the audit trail."
+                                        .to_string(),
+                                ],
+                                action: ConfirmAction::MacSetProfile { profile, mode },
+                                scroll: 0,
+                            }));
+                        }
+                    } else if modal.key == "mac-add-port-type" {
+                        let port_type = raw.trim().to_string();
+                        if let Err(e) = crate::mac::validate_port_type_public(&port_type) {
+                            self.set_status(e.to_string(), StatusKind::Error);
+                        } else {
+                            self.overlay = Some(Overlay::Input(InputModal {
+                                title: format!("Add SELinux port — {}", port_type),
+                                prompt: "Enter <tcp|udp> <port or range>".into(),
+                                input: TextInput::new(""),
+                                masked: false,
+                                multiline: false,
+                                key: format!("mac-add-port:{}", port_type),
+                                env: None,
+                                default: None,
+                                hint: Some("Example: tcp 8080 or udp 5000-5010".into()),
+                            }));
+                        }
+                    } else if let Some(port_type) = modal.key.strip_prefix("mac-add-port:") {
+                        let port_type = port_type.to_string();
+                        let tokens: Vec<&str> = raw.split_whitespace().collect();
+                        if tokens.len() != 2 {
+                            self.set_status(
+                                "Expected: <tcp|udp> <port or range>",
+                                StatusKind::Error,
+                            );
+                        } else {
+                            match crate::mac::normalize_port_spec(tokens[0], tokens[1]) {
+                                Ok((proto, port)) => self.spawn_mac_action(MacAction::AddPort {
+                                    port_type,
+                                    proto,
+                                    port,
+                                }),
+                                Err(e) => self.set_status(e.to_string(), StatusKind::Error),
+                            }
+                        }
+                    } else if let Some(rest) = modal.key.strip_prefix("mac-del-port:") {
+                        if let Some((port_type, proto)) = rest.split_once(':') {
+                            let port_type = port_type.to_string();
+                            let proto = proto.to_string();
+                            let port = raw.trim().to_string();
+                            if let Err(e) = crate::mac::normalize_port_spec(&proto, &port) {
+                                self.set_status(e.to_string(), StatusKind::Error);
+                            } else if let Err(e) = crate::mac::selinux_port_delete_guard(
+                                &port_type,
+                                &proto,
+                                &port,
+                                &self.active_ssh_port_setting(),
+                            ) {
+                                self.set_status(e.to_string(), StatusKind::Warn);
+                            } else {
+                                self.overlay = Some(Overlay::Confirm(ConfirmModal {
+                                    title: "Delete SELinux port".into(),
+                                    lines: vec![
+                                        format!(
+                                            "Remove port {} from {} ({})?",
+                                            port, port_type, proto
+                                        ),
+                                        "Honors --dry-run and is recorded in the audit trail."
+                                            .to_string(),
+                                    ],
+                                    action: ConfirmAction::MacDelPort {
+                                        port_type,
+                                        proto,
+                                        port,
+                                    },
+                                    scroll: 0,
+                                }));
+                            }
+                        }
+                    } else if modal.key == "mac-restorecon" {
+                        match crate::mac::validate_restorecon_path(&raw) {
+                            Ok(()) => {
+                                self.overlay = Some(Overlay::Confirm(ConfirmModal {
+                                    title: "Restore SELinux context".into(),
+                                    lines: vec![
+                                        format!("Run restorecon -Rv {}?", raw),
+                                        "Recursively restores default SELinux file contexts."
+                                            .to_string(),
+                                        "Honors --dry-run and is recorded in the audit trail."
+                                            .to_string(),
+                                    ],
+                                    action: ConfirmAction::MacRestorecon { path: raw },
+                                    scroll: 0,
+                                }));
+                            }
+                            Err(e) => self.set_status(e.to_string(), StatusKind::Error),
+                        }
                     } else {
                         let key = modal.key.clone();
                         self.settings.set(&key, raw);
@@ -14763,6 +15934,38 @@ impl App {
             }
             ConfirmAction::ImagePrune { runtime, owner } => {
                 self.spawn_image_action(ImageAction::Prune { runtime, owner });
+            }
+            ConfirmAction::MacSetRuntime { enforcing } => {
+                self.spawn_mac_action(MacAction::SetRuntime(enforcing));
+            }
+            ConfirmAction::MacSetBootMode { mode } => {
+                self.spawn_mac_action(MacAction::SetBootMode(mode));
+            }
+            ConfirmAction::MacSetBoolean { name, enabled } => {
+                self.spawn_mac_action(MacAction::SetBoolean { name, enabled });
+            }
+            ConfirmAction::MacSetProfile { profile, mode } => {
+                self.spawn_mac_action(MacAction::SetProfile { profile, mode });
+            }
+            ConfirmAction::MacDelPort {
+                port_type,
+                proto,
+                port,
+            } => {
+                self.spawn_mac_action(MacAction::DelPort {
+                    port_type,
+                    proto,
+                    port,
+                });
+            }
+            ConfirmAction::MacRestorecon { path } => {
+                self.spawn_mac_action(MacAction::Restorecon(path));
+            }
+            ConfirmAction::MacInstallSemanage => {
+                self.spawn_mac_action(MacAction::InstallSemanage);
+            }
+            ConfirmAction::MacInstallAppArmorUtils => {
+                self.spawn_mac_action(MacAction::InstallAppArmorUtils);
             }
             ConfirmAction::Noop => {}
             ConfirmAction::Fail2banInstall => self.spawn_guided(GuidedJob::Fail2banInstall),
@@ -17454,6 +18657,7 @@ impl App {
                     Section::Kernel => self.kernel_sub,
                     Section::Ssh => self.ssh_sub,
                     Section::Fail2ban => self.fail2ban_sub,
+                    Section::Mac => self.mac_sub,
                     Section::Vpn => self.vpn_sub,
                     _ => 0,
                 }

@@ -14,6 +14,7 @@ mod firewall;
 mod health;
 mod kernel;
 mod logs;
+mod mac;
 mod manifest;
 mod modules;
 mod netcfg;

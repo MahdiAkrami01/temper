@@ -752,6 +752,60 @@ fn collect_rows(settings: &Settings, info: &SystemInfo) -> Vec<HealthRow> {
         });
     }
 
+    // SELinux / AppArmor MAC enforcement
+    match crate::mac::detect_mac_kind() {
+        crate::mac::MacKind::SeLinux => {
+            let st = crate::mac::collect_selinux_status();
+            match st.live_mode.as_str() {
+                "Enforcing" => rows.push(HealthRow {
+                    status: Status::Ok,
+                    check: "SELinux / AppArmor".into(),
+                    detail: format!(
+                        "SELinux Enforcing ({}) | boot {}",
+                        st.policy_type, st.boot_mode
+                    ),
+                }),
+                "Permissive" => rows.push(HealthRow {
+                    status: Status::Warn,
+                    check: "SELinux / AppArmor".into(),
+                    detail: format!(
+                        "SELinux Permissive ({}) — recommended: setenforce 1",
+                        st.policy_type
+                    ),
+                }),
+                _ => rows.push(HealthRow {
+                    status: Status::Warn,
+                    check: "SELinux / AppArmor".into(),
+                    detail: "SELinux Disabled — enable it in /etc/selinux/config and reboot".into(),
+                }),
+            }
+        }
+        crate::mac::MacKind::AppArmor => {
+            let st = crate::mac::collect_apparmor_status();
+            if st.active {
+                rows.push(HealthRow {
+                    status: Status::Ok,
+                    check: "SELinux / AppArmor".into(),
+                    detail: format!(
+                        "AppArmor active ({} enforced, {} complain)",
+                        st.enforced, st.complain
+                    ),
+                });
+            } else {
+                rows.push(HealthRow {
+                    status: Status::Warn,
+                    check: "SELinux / AppArmor".into(),
+                    detail: "AppArmor is present but not active".into(),
+                });
+            }
+        }
+        crate::mac::MacKind::None => rows.push(HealthRow {
+            status: Status::Skip,
+            check: "SELinux / AppArmor".into(),
+            detail: "no SELinux or AppArmor LSM detected".into(),
+        }),
+    }
+
     rows.push(auto_update_row(&info.family));
 
     // Containers

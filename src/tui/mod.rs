@@ -123,6 +123,9 @@ fn draw(frame: &mut ratatui::Frame, app: &mut App) {
             app::Tab::Services => views::services::render(frame, main[1], app),
             app::Tab::Network => views::network::render(frame, main[1], app),
             app::Tab::Logs => views::logs::render(frame, main[1], app),
+            app::Tab::Tools if app.section == app::Section::Mac => {
+                views::mac::render(frame, main[1], app)
+            }
             app::Tab::Tools => views::tools::render(frame, main[1], app),
             app::Tab::About => views::about::render(frame, main[1], app),
         }
@@ -2383,6 +2386,9 @@ mod tests {
             ssh_password_auth: "no".into(),
             ssh_root_login: "no".into(),
             fail2ban_state: "active".into(),
+            mac_kind: crate::mac::MacKind::SeLinux,
+            mac_state: "Enforcing (targeted)".into(),
+            mac_enforcing: true,
             failed_units: 0,
             reboot_required: false,
         });
@@ -3942,6 +3948,9 @@ mod tests {
             ssh_password_auth: "no".into(),
             ssh_root_login: "no".into(),
             fail2ban_state: "active".into(),
+            mac_kind: crate::mac::MacKind::SeLinux,
+            mac_state: "Enforcing (targeted)".into(),
+            mac_enforcing: true,
             failed_units: 0,
             reboot_required: false,
         });
@@ -5541,6 +5550,9 @@ mod tests {
             ssh_password_auth: "no".into(),
             ssh_root_login: "no".into(),
             fail2ban_state: "active".into(),
+            mac_kind: crate::mac::MacKind::SeLinux,
+            mac_state: "Enforcing (targeted)".into(),
+            mac_enforcing: true,
             failed_units: 0,
             reboot_required: false,
         });
@@ -5960,6 +5972,183 @@ mod tests {
         assert!(
             modal_text.contains("System (/etc/containers)"),
             "{modal_text}"
+        );
+    }
+
+    fn sample_selinux_snapshot() -> crate::mac::MacSnapshot {
+        crate::mac::MacSnapshot {
+            kind: crate::mac::MacKind::SeLinux,
+            selinux: Some(crate::mac::SeLinuxStatus {
+                live_mode: "Enforcing".into(),
+                boot_mode: "enforcing".into(),
+                policy_type: "targeted".into(),
+                semanage_installed: true,
+                audit2why_installed: true,
+                autorelabel_pending: false,
+            }),
+            apparmor: None,
+            booleans: vec![crate::mac::SeBoolean {
+                name: "httpd_can_network_connect".into(),
+                live: true,
+                persistent: true,
+                description: "Allow HTTPD to connect to the network".into(),
+            }],
+            ports: vec![crate::mac::SePort {
+                port_type: "http_port_t".into(),
+                proto: "tcp".into(),
+                ports: "80, 443".into(),
+            }],
+            denials: vec![crate::mac::MacDenial {
+                timestamp: "1700000000.123".into(),
+                comm: "httpd".into(),
+                source: "system_u:system_r:httpd_t:s0".into(),
+                target: "system_u:object_r:foo_t:s0".into(),
+                tclass: "file".into(),
+                perms: "read write".into(),
+                raw: "avc: denied { read write } for comm=\"httpd\" tclass=file".into(),
+            }],
+        }
+    }
+
+    fn sample_apparmor_snapshot() -> crate::mac::MacSnapshot {
+        crate::mac::MacSnapshot {
+            kind: crate::mac::MacKind::AppArmor,
+            selinux: None,
+            apparmor: Some(crate::mac::AppArmorStatus {
+                active: true,
+                profiles_loaded: 2,
+                enforced: 1,
+                complain: 1,
+                unconfined: 3,
+                utils_installed: true,
+                profiles: vec![
+                    crate::mac::AaProfile {
+                        name: "/usr/bin/foo".into(),
+                        mode: "enforce".into(),
+                    },
+                    crate::mac::AaProfile {
+                        name: "/usr/bin/bar".into(),
+                        mode: "complain".into(),
+                    },
+                ],
+            }),
+            booleans: Vec::new(),
+            ports: Vec::new(),
+            denials: vec![crate::mac::MacDenial {
+                timestamp: "1700000000.124".into(),
+                comm: "cat".into(),
+                source: "/usr/bin/foo".into(),
+                target: "/etc/shadow".into(),
+                tclass: "open".into(),
+                perms: "r".into(),
+                raw: "apparmor=\"DENIED\" operation=\"open\" profile=\"/usr/bin/foo\" name=\"/etc/shadow\"".into(),
+            }],
+        }
+    }
+
+    #[test]
+    fn mac_view_renders_all_subtabs_cleanly_for_selinux_and_apparmor() {
+        let mut app = test_app();
+        app.mac_kind = crate::mac::MacKind::SeLinux;
+        app.switch_section(app::Section::Mac);
+        app.mac.rx = None;
+        app.mac.snapshot = Some(sample_selinux_snapshot());
+        for sub in 0..4 {
+            app.set_active_sub(sub);
+            let text = frame_text(&mut app, 125, 45);
+            assert!(!text.contains('…'), "SELinux sub-tab {sub}: {text}");
+            assert!(text.contains("SELinux"), "sub-tab {sub}: {text}");
+            assert!(
+                text.contains("┌") && text.contains("┐"),
+                "missing pane chrome on sub-tab {sub}: {text}"
+            );
+        }
+        // Status rows are clickable and the sidebar label follows the kind.
+        app.set_active_sub(0);
+        let text = frame_text(&mut app, 125, 45);
+        assert!(text.contains("Live Mode"), "{text}");
+        assert!(text.contains("Boot Mode"), "{text}");
+        assert!(text.contains("Policy Type"), "{text}");
+        assert!(text.contains("Restorecon Path"), "{text}");
+
+        let mut aa = test_app();
+        aa.mac_kind = crate::mac::MacKind::AppArmor;
+        aa.switch_section(app::Section::Mac);
+        aa.mac.rx = None;
+        aa.mac.snapshot = Some(sample_apparmor_snapshot());
+        for sub in 0..3 {
+            aa.set_active_sub(sub);
+            let text = frame_text(&mut aa, 125, 45);
+            assert!(!text.contains('…'), "AppArmor sub-tab {sub}: {text}");
+            assert!(text.contains("AppArmor"), "sub-tab {sub}: {text}");
+            assert!(
+                text.contains("┌") && text.contains("┐"),
+                "missing pane chrome on AppArmor sub-tab {sub}: {text}"
+            );
+        }
+        aa.set_active_sub(1);
+        let text = frame_text(&mut aa, 125, 45);
+        assert!(text.contains("PROFILE"), "{text}");
+        assert!(text.contains("/usr/bin/foo"), "{text}");
+        aa.set_active_sub(2);
+        let text = frame_text(&mut aa, 125, 45);
+        assert!(text.contains("/etc/shadow"), "{text}");
+    }
+
+    #[test]
+    fn dashboard_server_status_fits_all_seven_rows_without_scrollbar_on_125x45() {
+        let mut app = test_app();
+        app.switch_section(app::Section::Dashboard);
+        app.system_state.dashboard_rx = None;
+        app.system_state.dashboard = Some(crate::tui::views::system::SystemDashboard {
+            os: "Fedora Linux 41".into(),
+            family: "rhel".into(),
+            pkg_mgr: "dnf".into(),
+            kernel: "6.11.4".into(),
+            arch: "x86_64".into(),
+            cpu: "Test CPU".into(),
+            cores: 4,
+            virt: "none".into(),
+            hostname: "vps-01".into(),
+            uptime: "1h 0m".into(),
+            load: "0.1 / 0.1 / 0.1".into(),
+            timezone: "UTC".into(),
+            ntp: "synchronized".into(),
+            swap_detail: "none".into(),
+            primary_ip: "192.0.2.10".into(),
+            firewall_active: true,
+            firewall_backend: "ufw".into(),
+            firewall_rules_count: 3,
+            ssh_port: "22".into(),
+            ssh_password_auth: "no".into(),
+            ssh_root_login: "no".into(),
+            fail2ban_state: "active".into(),
+            mac_kind: crate::mac::MacKind::SeLinux,
+            mac_state: "Enforcing (targeted)".into(),
+            mac_enforcing: true,
+            failed_units: 0,
+            reboot_required: false,
+        });
+        let text = frame_lines(&mut app, 125, 45).join("\n");
+        for label in [
+            "Firewall",
+            "SSH",
+            "Fail2ban",
+            "SELinux",
+            "Services",
+            "Reboot",
+            "Primary IP",
+        ] {
+            assert!(text.contains(label), "missing {label}: {text}");
+        }
+        assert!(text.contains("Enforcing (targeted)"), "{text}");
+        assert_eq!(
+            app.scroll_max
+                .get(&crate::tui::hitmap::ScrollArea::DashboardNet)
+                .copied()
+                .unwrap_or(0),
+            0,
+            "Server Status triggered a scrollbar:\n{text}"
         );
     }
 }

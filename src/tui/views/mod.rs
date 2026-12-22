@@ -11,6 +11,7 @@ pub mod health;
 pub mod interfaces;
 pub mod kernel;
 pub mod logs;
+pub mod mac;
 pub mod network;
 pub mod packages;
 pub mod proxy;

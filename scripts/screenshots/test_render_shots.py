@@ -105,6 +105,8 @@ V_UBUNTU = {
     "firewall": "INACTIVE (ufw)",
     "ssh": "port 22 │ password │ root: yes",
     "fail2ban": "inactive",
+    "mac_label": "AppArmor",
+    "mac": "active (2 enforced)",
     "services": "3 failed",
     "reboot": "reboot required",
     "ip": "10.1.2.3",
@@ -139,6 +141,8 @@ V_ROCKY = {
     "firewall": "ACTIVE (firewalld, 6 rules)",
     "ssh": "port 2222 │ key-only │ root: no",
     "fail2ban": "active",
+    "mac_label": "SELinux",
+    "mac": "Permissive",
     "services": "all healthy",
     "reboot": "up to date",
     "ip": "203.0.113.9",
@@ -197,6 +201,7 @@ def build_dashboard(v):
         f" Firewall ─────────────────────────────────────────────────────── {v['firewall']}",
         f" SSH ──────────────────────────────────────────────────── {v['ssh']}",
         f" Fail2ban ─────────────────────────────────────────────────────── {v['fail2ban']}",
+        f" {v['mac_label']} ─────────────────────────────────────────────────────── {v['mac']}",
         f" Services ─────────────────────────────────────────────────────── {v['services']}",
         f" Reboot ────────────────────────────────────────────────────────── {v['reboot']}",
         f" Primary IP ─────────────────────────────────────────────────────── {v['ip']}",
@@ -255,6 +260,9 @@ class SanitizerTests(unittest.TestCase):
         self.assertIn("44.5 GiB / 50.0 GiB", text)
         self.assertIn("ACTIVE (ufw, 4 rules)", text)
         self.assertIn("port 2222 │ key-only │ root: no", text)
+        self.assertIn("SELinux", text)
+        self.assertIn("Enforcing (targeted)", text)
+        self.assertNotIn("AppArmor", text)
         self.assertIn("192.0.2.10", text)
         self.assertIn("Fedora 41 • vps-01", text)
         self.assertIn("3.0/8.0G", text)
@@ -286,6 +294,27 @@ class SanitizerTests(unittest.TestCase):
         self.assert_demo_dashboard(rows)
         self.assertNotIn("ci runner 07", joined(rows))
         self.assertNotIn("Rocky Linux 9", joined(rows))
+
+    def test_seven_row_server_status_normalizes_apparmor_to_selinux(self):
+        rows = build_dashboard(V_UBUNTU)
+        card = rs.find_card(rows, "Server Status")
+        self.assertIsNotNone(card)
+        top, bottom, left, right = card
+        labels = []
+        for y in range(top + 1, bottom):
+            interior = rs.text_of(rows[y])[left + 1:right].strip()
+            if interior:
+                labels.append(interior.split()[0])
+        self.assertEqual(len(labels), 7, labels)
+        self.assertIn("AppArmor", labels)
+        rs.sanitize_dashboard(rows)
+        status_line = next(
+            rs.text_of(r) for r in rows if "SELinux" in rs.text_of(r)
+            and "Enforcing (targeted)" in rs.text_of(r)
+        )
+        self.assertIn("SELinux", status_line)
+        self.assertIn("Enforcing (targeted)", status_line)
+        self.assertNotIn("AppArmor", joined(rows))
 
     def test_ubuntu_setup(self):
         rows = build_setup(V_UBUNTU)

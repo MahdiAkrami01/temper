@@ -41,6 +41,9 @@ pub struct SystemDashboard {
     pub ssh_password_auth: String,
     pub ssh_root_login: String,
     pub fail2ban_state: String,
+    pub mac_kind: crate::mac::MacKind,
+    pub mac_state: String,
+    pub mac_enforcing: bool,
     pub failed_units: usize,
     pub reboot_required: bool,
 }
@@ -348,6 +351,7 @@ impl SystemDashboard {
         let (firewall_active, firewall_backend, firewall_rules_count) = firewall_info();
         let (ssh_port, ssh_password_auth, ssh_root_login) = ssh_info();
         let fail2ban_state = fail2ban_state();
+        let (mac_kind, mac_state, mac_enforcing) = crate::mac::mac_summary_for_dashboard();
         let failed_units = failed_systemd_units();
         let reboot_required = reboot_required();
         Self {
@@ -373,6 +377,9 @@ impl SystemDashboard {
             ssh_password_auth,
             ssh_root_login,
             fail2ban_state,
+            mac_kind,
+            mac_state,
+            mac_enforcing,
             failed_units,
             reboot_required,
         }
@@ -381,6 +388,29 @@ impl SystemDashboard {
 
 fn status_style(color: ratatui::style::Color) -> Style {
     Style::default().fg(color).bg(theme::BG)
+}
+
+fn mac_status_spans(data: &SystemDashboard) -> Vec<Span<'static>> {
+    let style = match data.mac_kind {
+        crate::mac::MacKind::SeLinux => {
+            if data.mac_state.starts_with("Enforcing") {
+                theme::ok()
+            } else if data.mac_state.starts_with("Permissive") {
+                theme::warn()
+            } else {
+                theme::err()
+            }
+        }
+        crate::mac::MacKind::AppArmor => {
+            if data.mac_enforcing {
+                theme::ok()
+            } else {
+                theme::muted()
+            }
+        }
+        crate::mac::MacKind::None => theme::muted(),
+    };
+    vec![Span::styled(data.mac_state.clone(), style)]
 }
 
 fn server_status_rows(data: &SystemDashboard, width: usize) -> Vec<Line<'static>> {
@@ -437,6 +467,14 @@ fn server_status_rows(data: &SystemDashboard, width: usize) -> Vec<Line<'static>
     lines.extend(styled_value_lines(
         "Fail2ban",
         vec![Span::styled(data.fail2ban_state.clone(), f2b_style)],
+        width,
+        false,
+    ));
+
+    // SELinux / AppArmor MAC
+    lines.extend(styled_value_lines(
+        data.mac_kind.label(),
+        mac_status_spans(data),
         width,
         false,
     ));
@@ -587,6 +625,14 @@ fn render_overview(frame: &mut Frame, area: Rect, app: &mut App) {
                         &value,
                         w,
                     ));
+                    if label == "Firewall" {
+                        lines.extend(crate::tui::widgets::styled_value_lines(
+                            &format!("{:<14}", data.mac_kind.label()),
+                            mac_status_spans(&data),
+                            w,
+                            false,
+                        ));
+                    }
                 }
                 let ram_spans = {
                     let mut spans = meter_spans(live.ram_pct, 12, utf8, theme::accent());
@@ -656,7 +702,7 @@ fn render_overview(frame: &mut Frame, area: Rect, app: &mut App) {
     }
     app.scroll_max.insert(ScrollArea::System, 0);
     app.hitmap.add_scroll(area, ScrollArea::System);
-    let outer = Layout::vertical([Constraint::Min(0), Constraint::Length(9)]).split(area);
+    let outer = Layout::vertical([Constraint::Min(0), Constraint::Length(10)]).split(area);
     let top = Layout::horizontal([Constraint::Percentage(50), Constraint::Percentage(50)])
         .spacing(1)
         .split(outer[0]);

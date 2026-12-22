@@ -915,8 +915,17 @@ pub fn render_sidebar(frame: &mut Frame, area: Rect, app: &mut App) {
             let prefix = sidebar_child_prefix(g, last_child);
             let icon = g.section_icon(*section);
             let icon_part = format!("{} ", icon);
+            let section_title = if *section == Section::Mac {
+                match app.mac_kind {
+                    crate::mac::MacKind::SeLinux => "SELinux",
+                    crate::mac::MacKind::AppArmor => "AppArmor",
+                    crate::mac::MacKind::None => "SELinux/MAC",
+                }
+            } else {
+                section.title()
+            };
             let title = truncate_width(
-                section.title(),
+                section_title,
                 text_width.saturating_sub(
                     display_width(marker) + display_width(&prefix) + display_width(&icon_part),
                 ),
@@ -975,6 +984,14 @@ fn subtab_specs(app: &App) -> Vec<SubTab> {
         Section::Ssh => (&["Config", "Logins"], app.ssh_sub),
         Section::State => (&["Config", "Manifest", "Activity"], app.state_sub),
         Section::Fail2ban => (&["Jails", "Config"], app.fail2ban_sub),
+        Section::Mac => (
+            if app.mac_kind == crate::mac::MacKind::AppArmor {
+                &["Status", "Profiles", "Denials"][..]
+            } else {
+                &["Status", "Booleans", "Ports", "Denials"][..]
+            },
+            app.mac_sub,
+        ),
         Section::Vpn => (&["Interfaces", "Peers", "Tunnels"], app.vpn_sub),
         _ => return Vec::new(),
     };
@@ -2292,7 +2309,8 @@ fn render_help(frame: &mut Frame, area: Rect, app: &mut App, modal: &crate::tui:
         "  MONITOR: Dashboard, Diagnostics (Health|Triage|Hardware), Logs",
         "  SYSTEM: Host & Time, Packages (Updates|Installed|Repos), Storage (Disks|Mounts|Swap|Cleanup), Services, Schedules (Cron|Timers), Containers (Stacks|Containers|Images|Runtime), Kernel (Sysctl|Modules|Tuned & Limits)",
         "  NETWORK: Interfaces, Ports (Listening|Connections), DNS & Hosts, Proxy, VPN",
-        "  SECURITY: Firewall, Fail2ban, SSH (Config|Logins), Users, Certs, Audit",
+        "  SECURITY: Firewall, Fail2ban, SELinux/MAC, SSH (Config|Logins), Users, Certs, Audit",
+        "  SELinux/MAC: ←/→ Status|Booleans|Ports|Denials (AppArmor: Status|Profiles|Denials); ↑↓ select, Enter/Space toggle/open, / filter, a add port, x delete port, w explain denial, R restorecon, I install tools, r refresh",
         "  TEMPER: Setup, Import/Exp (export/import), Revert, State (Config|Manifest|Activity)",
         "  Table headers: click a column to sort (▲/▼); o/O cycles & flips",
         "  Packages: ←/→ Updates|Installed|Repos; Updates: u upgrade, U all, a install, s search, v info, r refresh",

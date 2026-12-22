@@ -352,17 +352,21 @@ def sanitize_status_card(rows, card):
     top, bottom, left, right = card
     width = right - left - 1
     specs = [
-        ("Firewall", "ACTIVE (ufw, 4 rules)", GREEN),
-        ("SSH", "port 2222 │ key-only │ root: no", BLUE),
-        ("Fail2ban", "active", GREEN),
-        ("Services", "all healthy", GREEN),
-        ("Reboot", "up to date", GREEN),
-        ("Primary IP", DEMO["ip"], BLUE),
+        (("Firewall",), "Firewall", "ACTIVE (ufw, 4 rules)", GREEN),
+        (("SSH",), "SSH", "port 2222 │ key-only │ root: no", BLUE),
+        (("Fail2ban",), "Fail2ban", "active", GREEN),
+        # The demo machine is Fedora (SELinux); normalize captured AppArmor /
+        # generic MAC rows from CI hosts to the same SELinux status row.
+        (("SELinux", "SELinux/MAC", "AppArmor", "MAC"), "SELinux",
+         "Enforcing (targeted)", GREEN),
+        (("Services",), "Services", "all healthy", GREEN),
+        (("Reboot",), "Reboot", "up to date", GREEN),
+        (("Primary IP",), "Primary IP", DEMO["ip"], BLUE),
     ]
-    for label, value, color in specs:
+    for labels, label, value, color in specs:
         for y in range(top + 1, bottom):
             interior = text_of(rows[y])[left + 1:right].strip()
-            if interior == label or interior.startswith(label + " "):
+            if any(interior == l or interior.startswith(l + " ") for l in labels):
                 bg = bg_at(rows, y, left + 1)
                 cells = make_label_line(width, label, value, MUTED, color, bg, align="right")
                 set_interior(rows, y, left, right, cells)
