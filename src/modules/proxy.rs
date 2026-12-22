@@ -348,6 +348,18 @@ fn write_env(ctx: &mut Ctx) {
         qurl, qurl, qurl, qnoproxy
     );
     ctx.write_config_file(path, 0o644, &content);
+    let target = ctx.target_user().clone();
+    if !target.is_root && target.exists {
+        let user_content = format!(
+            "# Managed by temper - user shell proxy environment\nhttp_proxy={}\nhttps_proxy={}\nall_proxy={}\nno_proxy={}\nHTTP_PROXY={}\nHTTPS_PROXY={}\nALL_PROXY={}\nNO_PROXY={}\n",
+            qurl, qurl, qurl, qnoproxy, qurl, qurl, qurl, qnoproxy
+        );
+        ctx.write_user_config_file(
+            ".config/environment.d/99-temper-proxy.conf",
+            0o600,
+            &user_content,
+        );
+    }
 }
 
 fn docker_proxy_content(settings: &Settings) -> String {
@@ -391,6 +403,14 @@ fn write_podman(ctx: &mut Ctx) -> Result<()> {
     let path = "/etc/containers/containers.conf.d/99-temper-proxy.conf";
     let content = podman_proxy_content(&ctx.settings);
     ctx.write_config_file(path, 0o644, &content);
+    let target = ctx.target_user().clone();
+    if !target.is_root && target.exists {
+        ctx.write_user_config_file(
+            ".config/containers/containers.conf.d/99-temper-proxy.conf",
+            0o644,
+            &content,
+        );
+    }
     if ctx.is_systemd() && ctx.service_active("podman.socket") {
         let _ = ctx.run_cmd(
             "Restart podman.socket to apply proxy environment",
@@ -518,6 +538,16 @@ pub fn proxy_remove_all(ctx: &mut Ctx) -> Result<()> {
     ctx.remove_file("/etc/profile.d/99-temper-proxy.sh");
     ctx.remove_file("/etc/systemd/system/docker.service.d/http-proxy.conf");
     ctx.remove_file("/etc/containers/containers.conf.d/99-temper-proxy.conf");
+    let target = ctx.target_user().clone();
+    if !target.is_root && target.exists {
+        for rel in [
+            ".config/environment.d/99-temper-proxy.conf",
+            ".config/containers/containers.conf.d/99-temper-proxy.conf",
+        ] {
+            let user_path = ctx.target_home().join(rel).to_string_lossy().to_string();
+            ctx.remove_file(&user_path);
+        }
+    }
     if ctx.is_systemd() {
         let _ = ctx.run_cmd(
             "Reload systemd manager configuration",

@@ -486,17 +486,129 @@ fn container_port_map() -> BTreeMap<(u16, String), String> {
 
 /// Well-known firewalld service names mapped to their listening ports.
 pub fn service_ports(service: &str) -> &'static [(u16, &'static str)] {
-    match service {
+    match service.trim().to_ascii_lowercase().as_str() {
         "ssh" => &[(22, "tcp")],
         "http" => &[(80, "tcp")],
         "https" => &[(443, "tcp")],
+        "http3" => &[(443, "udp")],
         "dns" => &[(53, "tcp"), (53, "udp")],
         "smtp" => &[(25, "tcp")],
         "smtps" => &[(465, "tcp")],
+        "submission" => &[(587, "tcp")],
+        "imap" => &[(143, "tcp")],
         "imaps" => &[(993, "tcp")],
+        "pop3" => &[(110, "tcp")],
+        "pop3s" => &[(995, "tcp")],
         "mysql" => &[(3306, "tcp")],
         "postgresql" => &[(5432, "tcp")],
+        "redis" => &[(6379, "tcp")],
+        "samba" => &[(445, "tcp")],
+        "cockpit" => &[(9090, "tcp")],
+        "wireguard" => &[(51820, "udp")],
         _ => &[],
+    }
+}
+
+/// Extract the `(port, protocol)` entries declared by a firewalld service XML
+/// file (`<port protocol="tcp" port="8080"/>`, including simple `a-b` ranges).
+pub fn parse_firewalld_service_xml(xml: &str) -> Vec<(u16, String)> {
+    let mut out: Vec<(u16, String)> = Vec::new();
+    let mut rest = xml;
+    while let Some(pos) = rest.find("<port") {
+        let after = &rest[pos + "<port".len()..];
+        let Some(rel_end) = after.find('>') else {
+            break;
+        };
+        let tag = &after[..rel_end];
+        rest = &after[rel_end + 1..];
+        if tag.starts_with(|c: char| c.is_ascii_alphanumeric() || c == '-' || c == '_') {
+            // A different tag such as <ports> or <portrange>.
+            continue;
+        }
+        let attr = |name: &str| -> Option<String> {
+            let needle = format!("{}=", name);
+            let at = tag.find(&needle)?;
+            let value = tag[at + needle.len()..].trim_start();
+            let quote = value.chars().next()?;
+            if quote != '"' && quote != '\'' {
+                return None;
+            }
+            let inner = &value[1..];
+            let end = inner.find(quote)?;
+            Some(inner[..end].trim().to_string())
+        };
+        let proto = attr("protocol")
+            .map(|p| p.to_ascii_lowercase())
+            .filter(|p| !p.is_empty())
+            .unwrap_or_else(|| "tcp".to_string());
+        let Some(raw_port) = attr("port") else {
+            continue;
+        };
+        for piece in raw_port.split(',') {
+            let piece = piece.trim();
+            if let Some((a, b)) = piece.split_once('-') {
+                if let (Ok(start), Ok(end)) = (a.trim().parse::<u16>(), b.trim().parse::<u16>()) {
+                    if start <= end && end - start <= 1024 {
+                        for port in start..=end {
+                            out.push((port, proto.clone()));
+                        }
+                    }
+                }
+            } else if let Ok(port) = piece.parse::<u16>() {
+                out.push((port, proto.clone()));
+            }
+        }
+    }
+    out
+}
+
+fn firewalld_service_ports_in(service: &str, dirs: &[&str]) -> Vec<(u16, String)> {
+    let mut out: Vec<(u16, String)> = service_ports(service)
+        .iter()
+        .map(|(port, proto)| (*port, (*proto).to_string()))
+        .collect();
+    let name = service.trim().to_ascii_lowercase();
+    if name.is_empty()
+        || name.contains('/')
+        || name.contains('\\')
+        || name.contains("..")
+        || name.chars().any(|c| c.is_whitespace())
+    {
+        return out;
+    }
+    for dir in dirs {
+        let path = std::path::Path::new(dir).join(format!("{}.xml", name));
+        let Ok(xml) = fs::read_to_string(&path) else {
+            continue;
+        };
+        for (port, proto) in parse_firewalld_service_xml(&xml) {
+            if !out.iter().any(|(p, pr)| *p == port && pr == &proto) {
+                out.push((port, proto));
+            }
+        }
+    }
+    out
+}
+
+/// Resolve a firewalld service to known standard ports plus optional XML
+/// definitions from `/etc/firewalld/services` and `/usr/lib/firewalld/services`.
+pub fn firewalld_service_ports(service: &str) -> Vec<(u16, String)> {
+    firewalld_service_ports_in(
+        service,
+        &["/etc/firewalld/services", "/usr/lib/firewalld/services"],
+    )
+}
+
+fn service_rule_name(rule: &crate::firewall::Rule) -> Option<String> {
+    if let Some(service) = rule.to.strip_suffix(" (service)") {
+        return Some(service.trim().to_string());
+    }
+    match &rule.kind {
+        crate::firewall::RuleKind::FirewalldService(service) => {
+            let service = service.trim();
+            (!service.is_empty()).then(|| service.to_string())
+        }
+        _ => None,
     }
 }
 
@@ -504,7 +616,7 @@ pub fn service_ports(service: &str) -> &'static [(u16, &'static str)] {
 pub fn firewall_port_map(rules: &[crate::firewall::Rule]) -> BTreeMap<(u16, String), String> {
     let mut map: BTreeMap<(u16, String), String> = BTreeMap::new();
     for rule in rules {
-        if let Some(service) = rule.to.strip_suffix(" (service)") {
+        if let Some(service) = service_rule_name(rule) {
             let upper = rule.action.to_ascii_uppercase();
             let verdict =
                 if upper.contains("DENY") || upper.contains("DROP") || upper.contains("REJECT") {
@@ -512,9 +624,9 @@ pub fn firewall_port_map(rules: &[crate::firewall::Rule]) -> BTreeMap<(u16, Stri
                 } else {
                     "ALLOW"
                 };
-            for (port, proto) in service_ports(service) {
-                map.insert((*port, (*proto).to_string()), verdict.to_string());
-                map.insert((*port, "any".to_string()), verdict.to_string());
+            for (port, proto) in firewalld_service_ports(&service) {
+                map.insert((port, proto.clone()), verdict.to_string());
+                map.insert((port, "any".to_string()), verdict.to_string());
             }
             continue;
         }
@@ -557,9 +669,9 @@ fn usage_for_port(port: u16, proto: &str, ports: &[ListenPort]) -> Option<String
 
 /// Human badge for a firewall rule: which process/container owns the port, if any.
 pub fn usage_for_rule(rule: &crate::firewall::Rule, ports: &[ListenPort]) -> String {
-    if let Some(service) = rule.to.strip_suffix(" (service)") {
-        for (port, proto) in service_ports(service) {
-            if let Some(usage) = usage_for_port(*port, proto, ports) {
+    if let Some(service) = service_rule_name(rule) {
+        for (port, proto) in firewalld_service_ports(&service) {
+            if let Some(usage) = usage_for_port(port, &proto, ports) {
                 return usage;
             }
         }
@@ -744,8 +856,98 @@ Netid State  Recv-Q Send-Q Local Peer
         assert_eq!(usage_for_rule(&rule, &ports), "sshd (22)");
         let unknown = crate::firewall::Rule {
             to: "mystery (service)".into(),
-            ..rule
+            ..rule.clone()
         };
         assert_eq!(usage_for_rule(&unknown, &ports), "Unused");
+        // Additional standard services resolve to their listening ports.
+        let wireguard = crate::firewall::Rule {
+            to: "wireguard (service)".into(),
+            action: "ALLOW (firewalld)".into(),
+            from: "anywhere".into(),
+            kind: crate::firewall::RuleKind::FirewalldService("wireguard".into()),
+            ..rule.clone()
+        };
+        let wg_ports = vec![ListenPort {
+            port: 51820,
+            proto: "udp".into(),
+            process: "wireguard (99)".into(),
+            pid: 99,
+            ..Default::default()
+        }];
+        assert_eq!(usage_for_rule(&wireguard, &wg_ports), "wireguard (51820)");
+        let cockpit = crate::firewall::Rule {
+            to: "cockpit (service)".into(),
+            kind: crate::firewall::RuleKind::FirewalldService("cockpit".into()),
+            ..rule
+        };
+        let cockpit_ports = vec![ListenPort {
+            port: 9090,
+            proto: "tcp".into(),
+            process: "cockpit-ws (55)".into(),
+            pid: 55,
+            ..Default::default()
+        }];
+        assert_eq!(
+            usage_for_rule(&cockpit, &cockpit_ports),
+            "cockpit-ws (9090)"
+        );
+        // Rule kind alone is enough when the display text has no suffix.
+        let kind_only = crate::firewall::Rule {
+            to: "ssh".into(),
+            action: "ALLOW (firewalld)".into(),
+            from: "anywhere".into(),
+            kind: crate::firewall::RuleKind::FirewalldService("ssh".into()),
+            num: 3,
+        };
+        assert_eq!(usage_for_rule(&kind_only, &ports), "sshd (22)");
+        assert!(
+            firewall_port_map(std::slice::from_ref(&kind_only))
+                .get(&(22, "tcp".into()))
+                .map(String::as_str)
+                == Some("ALLOW")
+        );
+    }
+
+    #[test]
+    fn firewalld_service_xml_ports_are_parsed() {
+        let xml = r#"<?xml version="1.0" encoding="utf-8"?>
+<service>
+  <short>Custom</short>
+  <port protocol="tcp" port="8080"/>
+  <port port="9000-9001" protocol="udp"/>
+  <port protocol="tcp" port="7000"/>
+  <ports><port protocol="tcp" port="1"/></ports>
+</service>"#;
+        let parsed = parse_firewalld_service_xml(xml);
+        assert!(parsed.contains(&(8080, "tcp".to_string())));
+        assert!(parsed.contains(&(9000, "udp".to_string())));
+        assert!(parsed.contains(&(9001, "udp".to_string())));
+        assert!(parsed.contains(&(7000, "tcp".to_string())));
+        assert!(!parsed.is_empty());
+        // XML lookup from explicit directories merges standard + custom ports.
+        let dir = std::env::temp_dir().join(format!("temper-fw-xml-{}", std::process::id()));
+        let _ = fs::create_dir_all(&dir);
+        fs::write(
+            dir.join("tempercustom.xml"),
+            r#"<service><port protocol="tcp" port="12345"/></service>"#,
+        )
+        .unwrap();
+        let ports = firewalld_service_ports_in("tempercustom", &[dir.to_str().unwrap()]);
+        assert!(ports.contains(&(12345, "tcp".to_string())));
+        let rule = crate::firewall::Rule {
+            num: 1,
+            to: "ssh (service)".into(),
+            action: "ALLOW (firewalld)".into(),
+            from: "anywhere".into(),
+            kind: crate::firewall::RuleKind::FirewalldService("ssh".into()),
+        };
+        let custom = crate::firewall::Rule {
+            num: 2,
+            to: "tempercustom (service)".into(),
+            kind: crate::firewall::RuleKind::FirewalldService("tempercustom".into()),
+            ..rule
+        };
+        let _ = custom;
+        let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -125,21 +125,22 @@ fn valid_username(user: &str) -> bool {
 }
 
 fn ensure_admin_user(ctx: &mut Ctx) -> Result<()> {
-    let user = ctx.settings.admin_user.clone();
-    if user.is_empty() {
+    let target = ctx.target_user().clone();
+    if target.is_root {
         ctx.log
-            .info("No admin user configured (TEMPER_ADMIN_USER is empty) - skipping user creation");
+            .info("Target user is root - skipping non-root user creation and sudo rule");
         return Ok(());
     }
-    if user == "root" {
+    let user = target.name.clone();
+    if user.is_empty() {
         ctx.log
-            .error("TEMPER_ADMIN_USER must be a non-root username");
-        return Err(anyhow::anyhow!("admin user must be non-root"));
+            .info("No target user configured - skipping user creation");
+        return Ok(());
     }
     if !valid_username(&user) {
         ctx.log
-            .error(&format!("Invalid TEMPER_ADMIN_USER '{}'", user));
-        return Err(anyhow::anyhow!("invalid admin username"));
+            .error(&format!("Invalid TEMPER_TARGET_USER '{}'", user));
+        return Err(anyhow::anyhow!("invalid target username"));
     }
     let group = resolve_sudo_group(&ctx.settings, &ctx.env.os_family);
 
@@ -168,17 +169,17 @@ fn ensure_admin_user(ctx: &mut Ctx) -> Result<()> {
 
     if user_exists(&user) {
         ctx.log.info(&format!(
-            "Admin user '{}' already exists; ensuring group membership, password and sudoers",
+            "Target user '{}' already exists; ensuring group membership, password and sudoers",
             user
         ));
     } else if ctx.dry_run {
         ctx.log.info(&format!(
-            "[dry-run] would create admin user '{}' (home directory, /bin/bash, group {})",
+            "[dry-run] would create target user '{}' (home directory, /bin/bash, group {})",
             user, group
         ));
     } else {
         ctx.run_cmd(
-            &format!("Create admin user {}", user),
+            &format!("Create target user {}", user),
             &[
                 "useradd",
                 "--create-home",
@@ -189,7 +190,7 @@ fn ensure_admin_user(ctx: &mut Ctx) -> Result<()> {
                 &user,
             ],
         )?;
-        ctx.log.ok(&format!("Created admin user '{}'", user));
+        ctx.log.ok(&format!("Created target user '{}'", user));
     }
 
     if !ctx.dry_run && user_exists(&user) {
@@ -541,6 +542,8 @@ fn install_keys(ctx: &mut Ctx) -> Result<()> {
         ctx.settings.ssh_key_target_user.clone()
     } else if !ctx.admin_user_effective.is_empty() {
         ctx.admin_user_effective.clone()
+    } else if !ctx.target_user().is_root {
+        ctx.target_user().name.clone()
     } else {
         "root".into()
     };
@@ -1751,7 +1754,7 @@ fn harden(ctx: &mut Ctx) -> Result<()> {
                 eff_pw = "yes".into();
             }
         } else if !root_key_ok && !admin_key_ok {
-            ctx.log.warn("Anti-lockout: refusing PasswordAuthentication no because no verified SSH public key is installed for root or the admin user");
+            ctx.log.warn("Anti-lockout: refusing PasswordAuthentication no because no verified SSH public key is installed for root or the target user");
             eff_pw = "yes".into();
         }
     }
@@ -1759,7 +1762,7 @@ fn harden(ctx: &mut Ctx) -> Result<()> {
         if admin_key_ok || (admin_pw_ok && eff_pw == "yes") {
             eff_root = "no".into();
         } else {
-            ctx.log.warn("Anti-lockout: refusing PermitRootLogin no because no non-root admin user can log in (needs a verified SSH key or password)");
+            ctx.log.warn("Anti-lockout: refusing PermitRootLogin no because no non-root target user can log in (needs a verified SSH key or password)");
             eff_root = "prohibit-password".into();
         }
     }
@@ -1781,7 +1784,7 @@ fn harden(ctx: &mut Ctx) -> Result<()> {
         ));
     } else {
         ctx.log
-            .warn("No verified SSH keys found for root or the admin user");
+            .warn("No verified SSH keys found for root or the target user");
     }
 
     // Validate the exemption list even in dry-run so typos fail fast.
@@ -1938,6 +1941,7 @@ fn harden(ctx: &mut Ctx) -> Result<()> {
 }
 
 pub fn summary(settings: &Settings) -> String {
+    let target_user = crate::sys::TargetUser::resolve(&settings.admin_user);
     let key_source = if !settings.ssh_pubkey.is_empty() {
         "manual public key (TEMPER_SSH_PUBKEY)".to_string()
     } else if !settings.ssh_key_file.is_empty() {
@@ -1950,10 +1954,10 @@ pub fn summary(settings: &Settings) -> String {
         "none".into()
     };
     let mut out = String::new();
-    if !settings.admin_user.is_empty() {
+    if !target_user.is_root {
         out.push_str(&format!(
-            "  Admin user: {} (sudo {}, password set: {})\n",
-            settings.admin_user,
+            "  Target user: {} (sudo {}, password set: {})\n",
+            target_user.name,
             if is_truthy(&settings.sudo_nopasswd) {
                 "NOPASSWD"
             } else {
@@ -1966,12 +1970,14 @@ pub fn summary(settings: &Settings) -> String {
             }
         ));
     } else {
-        out.push_str("  Admin user: <none - skip user creation>\n");
+        out.push_str(
+            "  Target user: root (system / root account only; non-root user creation skipped)\n",
+        );
     }
     let target = if !settings.ssh_key_target_user.is_empty() {
-        &settings.ssh_key_target_user
-    } else if !settings.admin_user.is_empty() {
-        &settings.admin_user
+        settings.ssh_key_target_user.as_str()
+    } else if !target_user.is_root {
+        target_user.name.as_str()
     } else {
         "root"
     };
@@ -2111,10 +2117,11 @@ pub fn uninstall(ctx: &mut Ctx, _purge_packages: bool) -> Result<()> {
             }
         }
     }
-    if !ctx.settings.admin_user.trim().is_empty() {
+    let target = ctx.target_user().clone();
+    if !target.is_root {
         ctx.log.info(&format!(
             "User account '{}' and its home directory were left intact (remove manually if no longer needed)",
-            ctx.settings.admin_user
+            target.name
         ));
     }
     ctx.log.info("ssh module reverted");

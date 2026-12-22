@@ -337,12 +337,21 @@ fn highlight_line(line: Line<'static>) -> Line<'static> {
     Line::from(Span::styled(text, theme::selected()))
 }
 
+fn highlight_line_width(line: Line<'static>, width: usize) -> Line<'static> {
+    let text: String = line.spans.iter().map(|s| s.content.as_ref()).collect();
+    Line::from(Span::styled(pad_to_width(&text, width), theme::selected()))
+}
+
 fn value_lines_inner(label: &str, value: &str, width: usize, selected: bool) -> Vec<Line<'static>> {
     let width = width.max(1);
     let label_w = display_width(label);
     if label_w + 3 + display_width(value) <= width {
         let line = value_line(label, value, width);
-        return vec![if selected { highlight_line(line) } else { line }];
+        return vec![if selected {
+            highlight_line_width(line, width)
+        } else {
+            line
+        }];
     }
     // Very narrow (or a label that eats the row): show the label, then the
     // value wrapped with a two-space hanging indent.
@@ -359,7 +368,13 @@ fn value_lines_inner(label: &str, value: &str, width: usize, selected: bool) -> 
         }
         return lines
             .into_iter()
-            .map(|l| if selected { highlight_line(l) } else { l })
+            .map(|l| {
+                if selected {
+                    highlight_line_width(l, width)
+                } else {
+                    l
+                }
+            })
             .collect();
     }
     // Hanging layout: `Label ── first chunk`, continuation aligned to the
@@ -381,7 +396,11 @@ fn value_lines_inner(label: &str, value: &str, width: usize, selected: bool) -> 
                 theme::base(),
             ))
         };
-        lines.push(if selected { highlight_line(line) } else { line });
+        lines.push(if selected {
+            highlight_line_width(line, width)
+        } else {
+            line
+        });
     }
     lines
 }
@@ -606,6 +625,20 @@ pub fn render_header(frame: &mut Frame, area: Rect, app: &mut App) {
     let preset_pill = truncate_width(&preset_pill, (width / 3).max(8));
     let about = "[i] About";
     let about_w = display_width(about);
+    let target = &app.resolved_target_user;
+    let target_text = if g.utf8 {
+        format!("👤 {}", target.name)
+    } else {
+        format!("user: {}", target.name)
+    };
+    let target_style = if target.is_root {
+        theme::warn()
+    } else if target.exists {
+        theme::ok()
+    } else {
+        theme::accent()
+    };
+    let target_w = display_width(&target_text);
     let update_text = app.tools.update.latest.as_ref().map(|ver| {
         let arrow = if g.utf8 { "↑" } else { "^" };
         format!("[{} v{}]", arrow, ver)
@@ -622,7 +655,7 @@ pub fn render_header(frame: &mut Frame, area: Rect, app: &mut App) {
     };
     let left_w = display_width(&left) + dry_w + 2 + display_width(&crumb);
     let pill_w = display_width(&preset_pill);
-    let mut right_w = about_w;
+    let mut right_w = about_w + target_w + 1;
     if pill_w > 0 {
         right_w += pill_w + 1;
     }
@@ -661,15 +694,23 @@ pub fn render_header(frame: &mut Frame, area: Rect, app: &mut App) {
         theme::accent()
     };
     let about_x = inner.x + inner.width.saturating_sub(about_w as u16);
+    let mut target_x = about_x.saturating_sub(1 + target_w as u16);
     if let Some(text) = update_text {
+        let update_x = about_x.saturating_sub(1 + update_w as u16);
+        target_x = update_x.saturating_sub(1 + target_w as u16);
         spans.push(Span::styled(text, theme::warn_pill()));
         spans.push(Span::styled(" ", theme::base()));
-        let update_x = about_x.saturating_sub(1 + update_w as u16);
         app.hitmap.add(
             Rect::new(update_x, inner.y, update_w as u16, 1),
             HitAction::OpenUpdate,
         );
     }
+    spans.push(Span::styled(target_text, target_style));
+    spans.push(Span::styled(" ", theme::base()));
+    app.hitmap.add(
+        Rect::new(target_x, inner.y, target_w as u16, 1),
+        HitAction::SelectTargetUser,
+    );
     spans.push(Span::styled(about, about_style));
     app.hitmap.add(
         Rect::new(about_x, inner.y, about_w as u16, 1),
@@ -1782,10 +1823,15 @@ fn render_choice(
                 .options
                 .iter()
                 .any(|(v, _, _)| v.eq_ignore_ascii_case(&current));
-            let label = if !current.is_empty() && !curated {
-                format!("+ Custom value… (current: {})", current)
+            let base_label = if modal.target_key == "target_user" {
+                "+ Custom / new user…"
             } else {
-                "+ Custom value…".to_string()
+                "+ Custom value…"
+            };
+            let label = if !current.is_empty() && !curated {
+                format!("{} (current: {})", base_label, current)
+            } else {
+                base_label.to_string()
             };
             let line_idx = lines.len();
             let style = if selected {
@@ -2200,6 +2246,7 @@ fn render_help(frame: &mut Frame, area: Rect, app: &mut App, modal: &crate::tui:
         "GLOBAL",
         "  Ctrl+K          Open the command palette",
         "  Ctrl+B          Collapse / expand the sidebar",
+        "  Ctrl+U          Switch the global target user (header badge is clickable)",
         "  F2 / Shift+Tab  Focus the sidebar (Enter / → / Tab returns to content)",
         "  F1 / i          Toggle About (version, paths, update) and return to the page",
         "  1..7            Switch top-level views (System, Setup, Services, Network, Logs, Tools, About)",

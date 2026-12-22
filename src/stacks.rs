@@ -207,7 +207,7 @@ fn unique_dir(dir: &Path) -> PathBuf {
 
 /// Discover stacks from compose listings plus common directories. Runs
 /// subprocesses, so the TUI calls it on a worker thread.
-pub fn discover_stacks(admin_user: &str) -> Vec<Stack> {
+pub fn discover_stacks(target_user: &str) -> Vec<Stack> {
     let mut stacks: Vec<Stack> = Vec::new();
     for runtime in ["docker", "podman"] {
         if !runtime_available(runtime) {
@@ -231,8 +231,12 @@ pub fn discover_stacks(admin_user: &str) -> Vec<Stack> {
         PathBuf::from("/opt/docker"),
         PathBuf::from("/root/stacks"),
     ];
-    if !admin_user.trim().is_empty() {
-        roots.push(PathBuf::from(format!("/home/{}/stacks", admin_user.trim())));
+    let target = crate::sys::TargetUser::resolve(target_user);
+    if !target.is_root && !target.name.trim().is_empty() {
+        let home_stacks = target.home.join("stacks");
+        if !roots.contains(&home_stacks) {
+            roots.push(home_stacks);
+        }
     }
     let mut found: Vec<PathBuf> = Vec::new();
     for root in roots {
@@ -280,7 +284,12 @@ pub fn run_action(ctx: &mut Ctx, stack: &Stack, action: StackAction) -> Result<S
     let mut argv = compose_argv(&stack.runtime, &stack.compose_file);
     argv.extend(action.args().iter().map(|a| a.to_string()));
     let desc = format!("{} stack {}", action.label(), stack.name);
-    let result = ctx.run_cmd(&desc, &argv);
+    let result = if stack.runtime == "podman" && !ctx.target_user().is_root {
+        let refs: Vec<&str> = argv.iter().map(String::as_str).collect();
+        ctx.run_as_target_user(&desc, &refs)
+    } else {
+        ctx.run_cmd(&desc, &argv)
+    };
     audit::append(
         "stacks",
         format!("{:?}", action).to_ascii_lowercase(),

@@ -476,11 +476,12 @@ pub struct SshConfigLoad {
     pub has_authorized_keys: bool,
 }
 
-fn any_authorized_keys(admin_user: &str) -> bool {
+fn any_authorized_keys(target_user: &str) -> bool {
     let passwd = fs::read_to_string("/etc/passwd").unwrap_or_default();
-    let mut users: Vec<String> = vec!["root".into(), crate::users::current_user()];
-    if !admin_user.trim().is_empty() {
-        users.push(admin_user.trim().to_string());
+    let target = crate::sys::TargetUser::resolve(target_user);
+    let mut users: Vec<String> = vec!["root".into()];
+    if !target.name.trim().is_empty() {
+        users.push(target.name.trim().to_string());
     }
     users.sort();
     users.dedup();
@@ -523,7 +524,7 @@ fn ssh_active<F: FnMut(&str) -> bool>(mut is_active: F) -> bool {
 
 /// Gather effective SSH configuration plus top-strip status. Runs
 /// subprocesses: call it on a worker thread.
-pub fn collect_ssh_config(admin_user: &str) -> SshConfigLoad {
+pub fn collect_ssh_config(target_user: &str) -> SshConfigLoad {
     let bin = sshd_bin();
     let effective_text = if bin.is_empty() {
         None
@@ -552,7 +553,7 @@ pub fn collect_ssh_config(admin_user: &str) -> SshConfigLoad {
         active,
         ssh_client,
         guard_active: crate::modules::ssh::guard_active(),
-        has_authorized_keys: any_authorized_keys(admin_user),
+        has_authorized_keys: any_authorized_keys(target_user),
     }
 }
 

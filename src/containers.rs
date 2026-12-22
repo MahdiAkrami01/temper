@@ -72,10 +72,17 @@ fn is_root() -> bool {
     unsafe { libc::geteuid() == 0 }
 }
 
+/// True when `docker --version` output comes from the Podman Docker shim
+/// (`podman-docker`), which emulates the Docker CLI on top of Podman.
+pub fn is_podman_docker_shim(version_output: &str) -> bool {
+    let lower = version_output.to_ascii_lowercase();
+    lower.contains("podman")
+}
+
 /// Base argv for a runtime. Rootless Podman belongs to the admin user, so
 /// when temper runs as root it drops to that account for every command.
-pub fn runtime_argv(runtime: &str, admin_user: &str) -> Vec<String> {
-    let user = admin_user.trim();
+pub fn runtime_argv(runtime: &str, target_user: &str) -> Vec<String> {
+    let user = target_user.trim();
     if runtime == "podman" && !user.is_empty() && is_root() && have("runuser") {
         vec![
             "runuser".into(),
@@ -89,21 +96,21 @@ pub fn runtime_argv(runtime: &str, admin_user: &str) -> Vec<String> {
     }
 }
 
-fn runtime_command(runtime: &str, admin_user: &str) -> Command {
-    let argv = runtime_argv(runtime, admin_user);
+fn runtime_command(runtime: &str, target_user: &str) -> Command {
+    let argv = runtime_argv(runtime, target_user);
     let mut cmd = Command::new(&argv[0]);
     cmd.args(&argv[1..]);
     cmd
 }
 
 /// Query every installed runtime. Runs subprocesses: call it on a worker.
-pub fn collect_containers(admin_user: &str) -> Vec<ContainerRow> {
+pub fn collect_containers(target_user: &str) -> Vec<ContainerRow> {
     let mut rows = Vec::new();
     for runtime in ["docker", "podman"] {
         if !have(runtime) {
             continue;
         }
-        let out = runtime_command(runtime, admin_user)
+        let out = runtime_command(runtime, target_user)
             .args(["ps", "-a", "--format", PS_FORMAT])
             .output();
         if let Ok(out) = out {
@@ -166,9 +173,9 @@ pub fn run_action(
     ctx: &mut Ctx,
     row: &ContainerRow,
     action: ContainerAction,
-    admin_user: &str,
+    target_user: &str,
 ) -> Result<String> {
-    let mut argv = runtime_argv(&row.runtime, admin_user);
+    let mut argv = runtime_argv(&row.runtime, target_user);
     argv.push(action.verb().to_string());
     argv.push(row.id.clone());
     let result = ctx
@@ -178,8 +185,8 @@ pub fn run_action(
     Ok(format!("{}: {} ok", row.name, action.label()))
 }
 
-pub fn capture_logs(ctx: &mut Ctx, row: &ContainerRow, admin_user: &str) -> Result<String> {
-    let mut argv = runtime_argv(&row.runtime, admin_user);
+pub fn capture_logs(ctx: &mut Ctx, row: &ContainerRow, target_user: &str) -> Result<String> {
+    let mut argv = runtime_argv(&row.runtime, target_user);
     argv.extend(["logs".into(), "--tail".into(), "200".into(), row.id.clone()]);
     if ctx.dry_run {
         let text = format!("[dry-run] would run {}", argv.join(" "));
@@ -300,13 +307,13 @@ fn valid_runtime(runtime: &str) -> bool {
 }
 
 /// Query images from every installed runtime. Runs subprocesses: worker thread.
-pub fn collect_images(admin_user: &str) -> Vec<ImageRow> {
+pub fn collect_images(target_user: &str) -> Vec<ImageRow> {
     let mut rows = Vec::new();
     for runtime in ["docker", "podman"] {
         if !have(runtime) {
             continue;
         }
-        let out = runtime_command(runtime, admin_user)
+        let out = runtime_command(runtime, target_user)
             .args(["images", "--format", IMAGES_FORMAT])
             .output();
         if let Ok(out) = out {
@@ -336,7 +343,7 @@ pub fn pull_image(
     ctx: &mut Ctx,
     runtime: &str,
     image_ref: &str,
-    admin_user: &str,
+    target_user: &str,
 ) -> Result<String> {
     if !valid_runtime(runtime) {
         return Err(anyhow::anyhow!(
@@ -347,7 +354,7 @@ pub fn pull_image(
     if !valid_image_ref(image_ref) {
         return Err(anyhow::anyhow!("invalid image reference '{}'", image_ref));
     }
-    let mut argv = runtime_argv(runtime, admin_user);
+    let mut argv = runtime_argv(runtime, target_user);
     argv.extend(["pull".into(), image_ref.to_string()]);
     let result = ctx
         .run_cmd(&format!("Pull image {}", image_ref), &argv)
@@ -361,7 +368,7 @@ pub fn pull_image(
     })
 }
 
-pub fn remove_image(ctx: &mut Ctx, row: &ImageRow, admin_user: &str) -> Result<String> {
+pub fn remove_image(ctx: &mut Ctx, row: &ImageRow, target_user: &str) -> Result<String> {
     if !valid_runtime(&row.runtime) {
         return Err(anyhow::anyhow!(
             "unsupported container runtime '{}'",
@@ -371,7 +378,7 @@ pub fn remove_image(ctx: &mut Ctx, row: &ImageRow, admin_user: &str) -> Result<S
     if !valid_image_id(&row.id) {
         return Err(anyhow::anyhow!("invalid image id '{}'", row.id));
     }
-    let mut argv = runtime_argv(&row.runtime, admin_user);
+    let mut argv = runtime_argv(&row.runtime, target_user);
     argv.extend(["rmi".into(), row.id.clone()]);
     let target = format!("{} {}", row.runtime, row.reference());
     let result = ctx
@@ -387,14 +394,14 @@ pub fn remove_image(ctx: &mut Ctx, row: &ImageRow, admin_user: &str) -> Result<S
 }
 
 /// Prune DANGLING images only (`image prune -f`): never `-a`, never volumes.
-pub fn prune_dangling_images(ctx: &mut Ctx, runtime: &str, admin_user: &str) -> Result<String> {
+pub fn prune_dangling_images(ctx: &mut Ctx, runtime: &str, target_user: &str) -> Result<String> {
     if !valid_runtime(runtime) {
         return Err(anyhow::anyhow!(
             "unsupported container runtime '{}'",
             runtime
         ));
     }
-    let mut argv = runtime_argv(runtime, admin_user);
+    let mut argv = runtime_argv(runtime, target_user);
     argv.extend(["image".into(), "prune".into(), "-f".into()]);
     let result = ctx
         .run_cmd(&format!("Prune dangling images ({})", runtime), &argv)
@@ -471,15 +478,24 @@ fn daemon_json(settings: &mut Vec<(String, String)>, network: &mut Vec<(String, 
     }
 }
 
-fn containers_conf_value(key: &str) -> Option<String> {
-    let mut paths: Vec<PathBuf> = vec![PathBuf::from("/etc/containers/containers.conf")];
-    if let Some(home) = std::env::var_os("HOME") {
-        paths.push(
-            PathBuf::from(home)
-                .join(".config")
-                .join("containers")
-                .join("containers.conf"),
-        );
+fn containers_conf_value(key: &str, target_user: &str) -> Option<String> {
+    let target = crate::sys::TargetUser::resolve(target_user);
+    let mut paths: Vec<PathBuf> = vec![
+        target
+            .home
+            .join(".config")
+            .join("containers")
+            .join("containers.conf"),
+        PathBuf::from("/etc/containers/containers.conf"),
+    ];
+    if let Ok(home) = std::env::var("HOME") {
+        let env_path = PathBuf::from(home)
+            .join(".config")
+            .join("containers")
+            .join("containers.conf");
+        if !paths.contains(&env_path) {
+            paths.push(env_path);
+        }
     }
     for path in paths {
         let Ok(text) = fs::read_to_string(&path) else {
@@ -542,7 +558,7 @@ fn normalize_df(text: &str) -> Vec<String> {
 
 /// Read runtime versions, service state, networking knobs and disk usage.
 /// Runs subprocesses: call it on a worker thread.
-pub fn collect_runtime(admin_user: &str) -> RuntimeSnapshot {
+pub fn collect_runtime(target_user: &str) -> RuntimeSnapshot {
     let mut snap = RuntimeSnapshot::default();
     let mut network: Vec<(String, String)> = Vec::new();
 
@@ -552,8 +568,20 @@ pub fn collect_runtime(admin_user: &str) -> RuntimeSnapshot {
         ..ContainerRuntime::default()
     };
     if docker.installed {
-        docker.version = capture(&["docker", "--version"]).unwrap_or_default();
-        docker.service = service_state("docker");
+        let raw_version = capture(&["docker", "--version"]).unwrap_or_default();
+        if is_podman_docker_shim(&raw_version) {
+            docker.version =
+                "podman-docker shim (Podman emulating docker; not Docker Engine)".into();
+            let socket = service_state("podman.socket");
+            docker.service = if socket == "unknown" {
+                "not a Docker service (podman-docker shim)".into()
+            } else {
+                format!("podman.socket: {}", socket)
+            };
+        } else {
+            docker.version = raw_version;
+            docker.service = service_state("docker");
+        }
         daemon_json(&mut docker.settings, &mut network);
         snap.compose.push((
             "docker compose".into(),
@@ -571,7 +599,7 @@ pub fn collect_runtime(admin_user: &str) -> RuntimeSnapshot {
         ..ContainerRuntime::default()
     };
     if podman.installed {
-        let argv = runtime_argv("podman", admin_user);
+        let argv = runtime_argv("podman", target_user);
         let refs: Vec<&str> = argv.iter().map(String::as_str).collect();
         let mut version_argv = refs.clone();
         version_argv.push("--version");
@@ -579,7 +607,8 @@ pub fn collect_runtime(admin_user: &str) -> RuntimeSnapshot {
         podman.service = service_state("podman.socket");
         podman.settings.push((
             "Rootless port forwarder".into(),
-            containers_conf_value("rootless_port_forwarder").unwrap_or_else(|| "default".into()),
+            containers_conf_value("rootless_port_forwarder", target_user)
+                .unwrap_or_else(|| "default".into()),
         ));
         podman.settings.push((
             "Unprivileged ports start".into(),
@@ -717,6 +746,18 @@ malformed
         assert!(!argv.contains(&"-a".to_string()));
         assert!(!argv.contains(&"--volumes".to_string()));
         assert_eq!(argv[argv.len() - 1], "-f");
+    }
+
+    #[test]
+    fn podman_docker_shim_is_detected_from_version_output() {
+        assert!(is_podman_docker_shim(
+            "podman version 4.9.4\nEmulate Docker CLI using podman. Create /etc/containers/nodocker to quiet msg."
+        ));
+        assert!(is_podman_docker_shim("Podman version 5.0.0"));
+        assert!(!is_podman_docker_shim(
+            "Docker version 27.3.1, build ce12230"
+        ));
+        assert!(!is_podman_docker_shim(""));
     }
 
     #[test]

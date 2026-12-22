@@ -579,6 +579,42 @@ mod tests {
     }
 
     #[test]
+    fn legacy_admin_user_presets_map_to_target_user() {
+        let legacy = Preset::from_json(
+            r#"{"schema_version":1,"preset_name":"Old","modules":["ssh"],"settings":{"TEMPER_ADMIN_USER":"deploy"}}"#,
+        )
+        .unwrap();
+        let mut applied = Settings::default();
+        legacy.apply(&mut applied);
+        assert_eq!(applied.admin_user, "deploy");
+
+        let exported = Preset::from_settings(
+            &Settings {
+                admin_user: "deploy".into(),
+                ..Settings::default()
+            },
+            &["ssh".into()],
+            false,
+        );
+        assert!(exported.settings.contains_key("TEMPER_TARGET_USER"));
+        assert!(!exported.settings.contains_key("TEMPER_ADMIN_USER"));
+
+        // Primary TEMPER_TARGET_USER wins when both keys are present.
+        let mut both = BTreeMap::new();
+        both.insert("TEMPER_ADMIN_USER".to_string(), "legacy".to_string());
+        both.insert("TEMPER_TARGET_USER".to_string(), "primary".to_string());
+        let preset = Preset {
+            schema_version: SCHEMA_VERSION,
+            preset_name: String::new(),
+            modules: None,
+            settings: both,
+        };
+        let mut target = Settings::default();
+        preset.apply(&mut target);
+        assert_eq!(target.admin_user, "primary");
+    }
+
+    #[test]
     fn osc52_sequence_is_well_formed() {
         assert_eq!(osc52_wrapped("hi", false, false), "\x1b]52;c;aGk=\x07");
         assert!(osc52_wrapped("hi", true, false).starts_with("\x1bPtmux;\x1b\x1b]52;c;"));

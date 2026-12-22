@@ -93,7 +93,7 @@ pub const MODULE_INFOS: &[ModuleInfo] = &[
         key: "ssh",
         short: "ssh",
         name: "SSH",
-        desc: "Admin user, SSH keys, hardening and auto-rollback safety guard.",
+        desc: "Target user, sudo, SSH keys, hardening and auto-rollback safety guard.",
     },
     ModuleInfo {
         key: "security",
@@ -736,11 +736,11 @@ pub const GROUPS: &[GroupMeta] = &[
     g(
         "ssh",
         "ssh_admin",
-        "Admin user",
+        "Target user",
         None,
         None,
         None,
-        "Non-root administrative user and sudo rule.",
+        "Global target account for user-scoped settings and sudo rule.",
     ),
     g(
         "ssh",
@@ -1622,13 +1622,13 @@ pub const METAS: &[SettingMeta] = &[
     // ssh
     m(
         "admin_user",
-        "TEMPER_ADMIN_USER",
+        "TEMPER_TARGET_USER (alias: TEMPER_ADMIN_USER)",
         "ssh",
         "ssh_admin",
-        "Username",
-        "Non-root sudo admin username; empty skips user creation.",
+        "Target user",
+        "Global target account for all user-scoped settings (SSH keys & sudo, rootless Podman/containers, ~/.config files, lsd/shell aliases). Set to 'root' for root-only, leave empty to auto-detect the logged-in sudo user, or enter a non-root username (created automatically if missing).",
         TEXT,
-        "Lowercase username, max 32 chars",
+        "e.g. mahdi, deploy, or root (empty = auto-detect)",
     ),
     m(
         "admin_password",
@@ -1636,7 +1636,7 @@ pub const METAS: &[SettingMeta] = &[
         "ssh",
         "ssh_admin",
         "Password",
-        "Password for the admin user (never logged or saved).",
+        "Password for the target user (never logged or saved).",
         PASSWORD,
         "Empty keeps key-only/current password",
     ),
@@ -1708,7 +1708,7 @@ pub const METAS: &[SettingMeta] = &[
         "Target user",
         "User whose authorized_keys receives the public keys.",
         TEXT,
-        "Empty uses admin user or root",
+        "Empty uses target user or root",
     ),
     m(
         "ssh_harden",
@@ -2048,7 +2048,7 @@ pub const METAS: &[SettingMeta] = &[
         "containers",
         "containers_docker",
         "Add admin to docker group",
-        "Add the admin user to the docker group (root-equivalent).",
+        "Add the target user to the docker group (root-equivalent).",
         BOOL,
         "1/0",
     ),
@@ -2190,7 +2190,11 @@ pub fn setting_meta_by_key(key: &str) -> Option<&'static SettingMeta> {
 
 #[allow(dead_code)]
 pub fn setting_meta_by_env(env: &str) -> Option<&'static SettingMeta> {
-    METAS.iter().find(|m| m.env == env)
+    METAS.iter().find(|m| {
+        m.env == env
+            || m.env.split_whitespace().next() == Some(env)
+            || (m.key == "admin_user" && env == "TEMPER_ADMIN_USER")
+    })
 }
 
 #[allow(dead_code)]
@@ -2679,7 +2683,11 @@ mod tests {
             }
             let meta = setting_meta_by_key(field)
                 .unwrap_or_else(|| panic!("missing metadata for field {}", field));
-            assert_eq!(meta.env, env);
+            if field == "admin_user" {
+                assert_eq!(meta.env, "TEMPER_TARGET_USER (alias: TEMPER_ADMIN_USER)");
+            } else {
+                assert_eq!(meta.env, env);
+            }
             assert!(!meta.label.is_empty());
             assert!(!meta.desc.is_empty());
             assert_eq!(

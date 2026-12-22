@@ -2296,6 +2296,9 @@ pub struct TuiOutcome {
 
 pub struct App {
     pub settings: Settings,
+    /// Cached resolution of the global target user (refreshed on startup and
+    /// whenever `settings.admin_user` changes; never probed during render).
+    pub resolved_target_user: crate::sys::TargetUser,
     pub env: EnvInfo,
     pub glyphs: Glyphs,
     /// 50ms poll counter driving animated spinners.
@@ -2452,11 +2455,13 @@ impl App {
     pub fn new(ctx: Ctx, opts: TuiOptions) -> Self {
         let settings = ctx.settings.clone();
         let env = ctx.env.clone();
+        let resolved_target_user = ctx.target_user.clone();
         let selected = initial_selection(&settings);
         let first_selected = selected.iter().position(|b| *b).unwrap_or(1);
         let temp_dirs = vec![ctx.tmpdir.clone()];
         let mut app = Self {
             settings,
+            resolved_target_user,
             env,
             glyphs: Glyphs::detect(),
             tick: 0,
@@ -2538,6 +2543,7 @@ impl App {
         if opts.state_loaded {
             app.applied_settings = app.settings.clone();
         }
+        app.refresh_target_user();
         app.refresh_applied_modules();
         app.network.remote_sort_col = 1;
         app.network.remote_sort_dir = crate::tui::hitmap::SortDir::Desc;
@@ -4707,11 +4713,7 @@ impl App {
         if self.stacks.rx.is_some() {
             return;
         }
-        let admin = if !self.settings.admin_user.trim().is_empty() {
-            self.settings.admin_user.clone()
-        } else {
-            crate::users::current_user()
-        };
+        let admin = self.resolved_target_user.name.clone();
         let (tx, rx) = channel::<Vec<crate::stacks::Stack>>();
         self.stacks.rx = Some(rx);
         std::thread::spawn(move || {
@@ -4774,14 +4776,6 @@ impl App {
         }));
     }
 
-    fn admin_user(&self) -> String {
-        if !self.settings.admin_user.trim().is_empty() {
-            self.settings.admin_user.clone()
-        } else {
-            crate::users::current_user()
-        }
-    }
-
     fn refresh_fail2ban(&mut self) {
         if self.fail2ban.rx.is_some() {
             return;
@@ -4797,7 +4791,7 @@ impl App {
         if self.containers.rx.is_some() {
             return;
         }
-        let admin = self.admin_user();
+        let admin = self.resolved_target_user.name.clone();
         let (tx, rx) = channel::<Vec<crate::containers::ContainerRow>>();
         self.containers.rx = Some(rx);
         std::thread::spawn(move || {
@@ -4809,7 +4803,7 @@ impl App {
         if self.containers.runtime_rx.is_some() {
             return;
         }
-        let admin = self.admin_user();
+        let admin = self.resolved_target_user.name.clone();
         let (tx, rx) = channel::<crate::containers::RuntimeSnapshot>();
         self.containers.runtime_rx = Some(rx);
         std::thread::spawn(move || {
@@ -4821,7 +4815,7 @@ impl App {
         if self.containers.images_rx.is_some() {
             return;
         }
-        let admin = self.admin_user();
+        let admin = self.resolved_target_user.name.clone();
         let (tx, rx) = channel::<Vec<crate::containers::ImageRow>>();
         self.containers.images_rx = Some(rx);
         std::thread::spawn(move || {
@@ -4834,7 +4828,7 @@ impl App {
             self.containers.message = Some("Another image action is still running".into());
             return;
         }
-        let admin = self.admin_user();
+        let admin = self.resolved_target_user.name.clone();
         let mut ctx = self.make_action_ctx();
         let (tx, rx) = channel::<Result<String, String>>();
         self.containers.image_action_rx = Some(rx);
@@ -5002,7 +4996,7 @@ impl App {
         let Some(row) = self.containers.rows.get(idx).cloned() else {
             return;
         };
-        let admin = self.admin_user();
+        let admin = self.resolved_target_user.name.clone();
         let mut ctx = self.make_action_ctx();
         let (tx, rx) = channel::<Result<String, String>>();
         self.containers.action_rx = Some(rx);
@@ -5022,7 +5016,7 @@ impl App {
         let Some(row) = self.containers.rows.get(idx).cloned() else {
             return;
         };
-        let admin = self.admin_user();
+        let admin = self.resolved_target_user.name.clone();
         let mut ctx = self.make_action_ctx();
         let (tx, rx) = channel::<Result<String, String>>();
         self.containers.action_rx = Some(rx);
@@ -5416,7 +5410,7 @@ impl App {
         if self.ssh_view.rx.is_some() {
             return;
         }
-        let admin = self.admin_user();
+        let admin = self.resolved_target_user.name.clone();
         let (tx, rx) = channel::<crate::sshcfg::SshConfigLoad>();
         self.ssh_view.rx = Some(rx);
         std::thread::spawn(move || {
@@ -9128,11 +9122,7 @@ impl App {
                         let deadline = modules::ssh::guard_deadline_epoch()
                             .unwrap_or_else(|| epoch_now().saturating_add(120));
                         let port = self.ssh_view.draft.port.clone();
-                        let user = if self.settings.admin_user.trim().is_empty() {
-                            "root".to_string()
-                        } else {
-                            self.settings.admin_user.clone()
-                        };
+                        let user = self.resolved_target_user.name.clone();
                         let log_path = PathBuf::from("/var/log/temper.log");
                         let log_offset = fs::metadata(&log_path).map(|m| m.len()).unwrap_or(0);
                         self.overlay = Some(Overlay::SshGuard(SshGuardModal {
@@ -10675,9 +10665,145 @@ impl App {
         }));
     }
 
+    pub fn refresh_target_user(&mut self) {
+        self.resolved_target_user = crate::sys::TargetUser::resolve(&self.settings.admin_user);
+    }
+
+    fn refresh_target_user_if_changed(&mut self, previous_admin_user: &str) {
+        if previous_admin_user != self.settings.admin_user {
+            self.refresh_target_user();
+            self.refresh_target_user_views();
+        }
+    }
+
+    pub fn refresh_target_user_views(&mut self) {
+        self.stacks.rx = None;
+        self.stacks.action_rx = None;
+        self.stacks.pending_logs = false;
+        self.stacks.logs = None;
+        self.stacks.stacks.clear();
+        self.stacks.selected = 0;
+        self.refresh_stacks();
+
+        self.containers.rx = None;
+        self.containers.action_rx = None;
+        self.containers.pending_logs = false;
+        self.containers.logs = None;
+        self.containers.rows.clear();
+        self.containers.selected = 0;
+        self.refresh_containers();
+
+        self.containers.images_rx = None;
+        self.containers.image_action_rx = None;
+        self.containers.images.clear();
+        self.containers.images_loaded = false;
+        self.containers.image_selected = 0;
+        self.containers.image_last_selected = None;
+        self.refresh_images();
+
+        self.containers.runtime_rx = None;
+        self.containers.runtime = None;
+        self.containers.runtime_last_selected = None;
+        self.refresh_runtime();
+
+        self.ssh_view.rx = None;
+        self.ssh_view.load = None;
+        self.ssh_view.draft = crate::sshcfg::SshConfig::default();
+        self.ssh_view.loaded = crate::sshcfg::SshConfig::default();
+        self.ssh_view.selected = 0;
+        self.ssh_view.last_selected = None;
+        self.refresh_ssh_config();
+    }
+
+    fn target_user_switcher_options(&self) -> Vec<(String, String, String)> {
+        let mut options = vec![(
+            "root".to_string(),
+            "root (system / root account only)".to_string(),
+            String::new(),
+        )];
+        let passwd_text = fs::read_to_string("/etc/passwd").unwrap_or_default();
+        let group_text = fs::read_to_string("/etc/group").unwrap_or_default();
+        let groups = crate::users::parse_group(&group_text);
+        let current_login = crate::users::current_user();
+        let subuid = fs::read_to_string("/etc/subuid").unwrap_or_default();
+        let mut seen: BTreeSet<String> = BTreeSet::new();
+        for entry in crate::users::parse_passwd(&passwd_text) {
+            if entry.uid < 1000 || entry.uid == 65534 {
+                continue;
+            }
+            if entry.name.eq_ignore_ascii_case("root") || !seen.insert(entry.name.clone()) {
+                continue;
+            }
+            let mut tags: Vec<&str> = Vec::new();
+            if !current_login.trim().is_empty() && entry.name == current_login.trim() {
+                tags.push("current login");
+            }
+            let home = PathBuf::from(&entry.home);
+            let has_podman = home.join(".config/containers").is_dir()
+                || home.join(".local/share/containers").is_dir()
+                || subuid
+                    .lines()
+                    .any(|line| line.trim_start().starts_with(&format!("{}:", entry.name)));
+            if has_podman {
+                tags.push("podman");
+            }
+            let user_groups = crate::users::groups_for(&entry.name, entry.gid, &groups);
+            let has_sudoers =
+                PathBuf::from(format!("/etc/sudoers.d/90-temper-{}", entry.name)).is_file();
+            if user_groups.iter().any(|g| g == "sudo" || g == "wheel") || has_sudoers {
+                tags.push("sudo");
+            }
+            let mut label = entry.name.clone();
+            for tag in tags {
+                label.push_str(&format!(" ({})", tag));
+            }
+            options.push((
+                entry.name.clone(),
+                label,
+                format!("uid {} · {}", entry.uid, entry.home),
+            ));
+        }
+        options
+    }
+
+    pub fn open_target_user_switcher(&mut self) {
+        let current = if self.settings.admin_user.trim().is_empty() {
+            self.resolved_target_user.name.clone()
+        } else {
+            self.settings.admin_user.trim().to_string()
+        };
+        let options = self.target_user_switcher_options();
+        let modal = make_choice_modal(
+            "Target User — active account for all modules",
+            "All user-scoped settings (SSH, rootless Podman, ~/.config, shell) apply to this account.",
+            "target_user",
+            &current,
+            options,
+            true,
+        );
+        self.overlay = Some(Overlay::Choice(modal));
+    }
+
+    fn commit_target_user(&mut self, raw: &str) {
+        let value = raw.trim().to_string();
+        self.settings.set("target_user", value);
+        self.refresh_target_user();
+        let save_error = self.save_state_after_action().err();
+        let name = self.resolved_target_user.name.clone();
+        match save_error {
+            Some(e) => self.set_status(
+                format!("Target user set to {} (state not saved: {})", name, e),
+                StatusKind::Warn,
+            ),
+            None => self.set_status(format!("Target user set to {}", name), StatusKind::Ok),
+        }
+        self.refresh_target_user_views();
+    }
+
     fn make_action_ctx(&mut self) -> Ctx {
         let mut ctx = if let Some(mut c) = self.pending_ctx.take() {
             c.settings = self.settings.clone();
+            c.target_user = crate::sys::TargetUser::resolve(&c.settings.admin_user);
             c.dry_run = self.dry_run;
             c.verbose = self.verbose;
             c.ssh_port_effective = if self.settings.ssh_port.trim().is_empty() {
@@ -10887,6 +11013,10 @@ impl App {
             self.sidebar_collapsed = !self.sidebar_collapsed;
             let rows = self.sidebar_nav_rows();
             self.sidebar_cursor = self.sidebar_cursor.min(rows.len().saturating_sub(1));
+            return;
+        }
+        if is_ctrl && matches!(key.code, KeyCode::Char('u') | KeyCode::Char('U')) {
+            self.open_target_user_switcher();
             return;
         }
         if key.code == KeyCode::F(1) || (key.code == KeyCode::Char('i') && !is_ctrl && !is_alt) {
@@ -12344,6 +12474,7 @@ impl App {
             HitAction::OpenPackages => self.open_packages(),
             HitAction::ToggleAbout => self.toggle_about(),
             HitAction::OpenUpdate => self.switch_section(Section::About),
+            HitAction::SelectTargetUser => self.open_target_user_switcher(),
             HitAction::OpenPresets => self.open_presets(),
             HitAction::SetupModule(idx) => {
                 // `idx` is a real module index (the renderer walks
@@ -12407,6 +12538,7 @@ impl App {
         let event = match key {
             "Ctrl+K" => KeyEvent::new(KeyCode::Char('k'), KeyModifiers::CONTROL),
             "Ctrl+B" => KeyEvent::new(KeyCode::Char('b'), KeyModifiers::CONTROL),
+            "Ctrl+U" => KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL),
             "Ctrl+C" => KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL),
             "Space" => KeyEvent::new(KeyCode::Char(' '), KeyModifiers::NONE),
             "Enter" => KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
@@ -12492,7 +12624,9 @@ impl App {
             }
             HitAction::PresetOption(idx) => {
                 if let Some(preset) = PRESETS.get(idx) {
+                    let previous_admin = self.settings.admin_user.clone();
                     meta::apply_preset(&mut self.settings, &mut self.selected, preset);
+                    self.refresh_target_user_if_changed(&previous_admin);
                     self.ensure_visible_module();
                     self.clamp_tree_selection();
                     let modules = self.selection_count();
@@ -13348,8 +13482,15 @@ impl App {
                                 self.sync_view.message = Some(format!("Import failed: {}", e));
                             }
                         }
+                    } else if modal.key == "target_user" {
+                        self.commit_target_user(&raw);
                     } else {
-                        self.settings.set(&modal.key, raw);
+                        let key = modal.key.clone();
+                        self.settings.set(&key, raw);
+                        if crate::config::Settings::field_name(&key) == Some("admin_user") {
+                            self.refresh_target_user();
+                            self.refresh_target_user_views();
+                        }
                     }
                 }
                 _ => {
@@ -13463,7 +13604,9 @@ impl App {
                 }
                 KeyCode::Enter | KeyCode::Char(' ') => {
                     if let Some(preset) = PRESETS.get(modal.selected) {
+                        let previous_admin = self.settings.admin_user.clone();
                         meta::apply_preset(&mut self.settings, &mut self.selected, preset);
+                        self.refresh_target_user_if_changed(&previous_admin);
                         self.ensure_visible_module();
                         self.clamp_tree_selection();
                         let modules = self.selection_count();
@@ -13478,7 +13621,9 @@ impl App {
                 }
                 KeyCode::Char('r') => {
                     if let Some(preset) = PRESETS.get(modal.selected) {
+                        let previous_admin = self.settings.admin_user.clone();
                         meta::apply_preset(&mut self.settings, &mut self.selected, preset);
+                        self.refresh_target_user_if_changed(&previous_admin);
                         self.ensure_visible_module();
                         self.clamp_tree_selection();
                         self.open_plan();
@@ -14088,7 +14233,9 @@ impl App {
         match action {
             ConfirmAction::ResetModule => {
                 let module = self.current_module().to_string();
+                let previous_admin = self.settings.admin_user.clone();
                 let changed = meta::reset_module(&mut self.settings, &module);
+                self.refresh_target_user_if_changed(&previous_admin);
                 self.set_status(
                     format!("Reset {} setting(s) in {}", changed, module),
                     StatusKind::Ok,
@@ -14573,7 +14720,9 @@ impl App {
             }
             ConfirmAction::ApplyImport => {
                 if let Some(preset) = self.sync_view.pending_import.take() {
+                    let previous_admin = self.settings.admin_user.clone();
                     preset.apply(&mut self.settings);
+                    self.refresh_target_user_if_changed(&previous_admin);
                     preset.apply_selection(&mut self.selected);
                     self.ensure_visible_module();
                     self.clamp_tree_selection();
@@ -16054,11 +16203,7 @@ impl App {
             "locale" => crate::quick::set_locale(&mut ctx, value),
             "ntp" => crate::quick::set_ntp(&mut ctx, value),
             "password" => {
-                let user = if self.settings.admin_user.trim().is_empty() {
-                    "root".to_string()
-                } else {
-                    self.settings.admin_user.clone()
-                };
+                let user = self.resolved_target_user.name.clone();
                 crate::quick::change_password(&mut ctx, &user, value)
             }
             _ => Ok(()),
@@ -16768,6 +16913,7 @@ impl App {
         let title = job.title().to_string();
         let mut ctx = if let Some(mut c) = self.pending_ctx.take() {
             c.settings = self.settings.clone();
+            c.target_user = crate::sys::TargetUser::resolve(&c.settings.admin_user);
             c.dry_run = self.dry_run;
             c.verbose = self.verbose;
             c.unattended = false;
@@ -17013,11 +17159,7 @@ impl App {
         let ssh_guard_armed = finished.ssh_guard_armed;
         let log_file = finished.log_file.clone();
         let port = finished.ssh_port_effective.clone();
-        let user = if self.settings.admin_user.trim().is_empty() {
-            "root".to_string()
-        } else {
-            self.settings.admin_user.clone()
-        };
+        let user = self.resolved_target_user.name.clone();
         let full_uninstall = finished.full_uninstall;
         self.last_run = Some(finished.clone());
         self.runner = None;

@@ -2863,9 +2863,12 @@ mod tests {
         let (buffer, text) = frame_cells(&mut app, 120, 30);
         assert_eq!(fg_at(&buffer, &text, "[WARN]"), crate::tui::theme::WARN);
 
-        // Proxy: a benign OFF is muted, never red.
+        // Proxy: a benign OFF is muted, never red. Select another row so the
+        // status row renders in its resting semantic color.
         app.switch_section(app::Section::Proxy);
         app.settings.proxy_enabled = "false".into();
+        app.proxy_view.selected = 1;
+        app.proxy_view.last_selected = Some(1);
         let (buffer, text) = frame_cells(&mut app, 120, 30);
         let off = fg_after(&buffer, &text, "Status", "OFF");
         assert_eq!(off, crate::tui::theme::MUTED);
@@ -5627,6 +5630,227 @@ mod tests {
             char_pos(user, "["),
             char_pos(system, "["),
             "meter bars differ:\n{user}\n{system}"
+        );
+    }
+    #[test]
+    fn header_target_user_badge_is_clickable_and_opens_switcher() {
+        let mut app = test_app();
+        app.settings.admin_user = "root".into();
+        app.refresh_target_user();
+        app.section = app::Section::Dashboard;
+        let lines = frame_lines(&mut app, 110, 30);
+        let header_row = 1usize;
+        let header = &lines[header_row];
+        assert!(
+            header.contains("root") || header.contains("user: root"),
+            "{header}"
+        );
+        let mut target_x: Option<u16> = None;
+        for x in 0..110u16 {
+            if app.hitmap.hit(x, header_row as u16)
+                == Some(&crate::tui::hitmap::HitAction::SelectTargetUser)
+            {
+                target_x = Some(x);
+                break;
+            }
+        }
+        let x = target_x.expect("target user badge must register a hit target");
+        app.handle_hit(crate::tui::hitmap::HitAction::SelectTargetUser);
+        match &app.overlay {
+            Some(app::Overlay::Choice(modal)) => {
+                assert_eq!(modal.title, "Target User — active account for all modules");
+                assert_eq!(
+                    modal.prompt,
+                    "All user-scoped settings (SSH, rootless Podman, ~/.config, shell) apply to this account."
+                );
+                assert_eq!(modal.target_key, "target_user");
+                assert!(modal.allow_custom);
+                assert_eq!(modal.options[0].0, "root");
+                assert_eq!(modal.options[0].1, "root (system / root account only)");
+            }
+            other => panic!("expected Target User choice modal, got {other:?}"),
+        }
+        let _ = x;
+    }
+
+    #[test]
+    fn ctrl_u_opens_target_user_switcher_and_commits_resolution() {
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+        let mut app = test_app();
+        app.handle_key(KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL));
+        match app.overlay.as_mut() {
+            Some(app::Overlay::Choice(modal)) => {
+                assert_eq!(modal.target_key, "target_user");
+                modal.selected = 0;
+            }
+            other => panic!("expected target user switcher, got {other:?}"),
+        }
+        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert_eq!(app.settings.admin_user, "root");
+        assert_eq!(app.resolved_target_user.name, "root");
+        assert!(app.resolved_target_user.is_root);
+        assert_eq!(
+            app.resolved_target_user.source,
+            crate::sys::TargetUserSource::Explicit
+        );
+        assert!(app.overlay.is_none());
+        let status = app.status.as_ref().expect("target user toast");
+        assert!(
+            status.text.contains("Target user set to root"),
+            "{}",
+            status.text
+        );
+        // Account-scoped views were invalidated and kicked off refresh threads.
+        assert!(app.stacks.rx.is_some());
+        assert!(app.containers.rx.is_some());
+        assert!(app.containers.images_rx.is_some());
+        assert!(app.containers.runtime_rx.is_some());
+        assert!(app.ssh_view.rx.is_some());
+    }
+
+    #[test]
+    fn setup_shows_target_user_and_target_user_alias_metadata() {
+        let meta = crate::tui::meta::setting_meta_by_key("admin_user").expect("admin_user meta");
+        assert_eq!(meta.label, "Target user");
+        assert_eq!(meta.env, "TEMPER_TARGET_USER (alias: TEMPER_ADMIN_USER)");
+        assert_eq!(
+            meta.desc,
+            "Global target account for all user-scoped settings (SSH keys & sudo, rootless Podman/containers, ~/.config files, lsd/shell aliases). Set to 'root' for root-only, leave empty to auto-detect the logged-in sudo user, or enter a non-root username (created automatically if missing)."
+        );
+        assert_eq!(
+            meta.hint,
+            "e.g. mahdi, deploy, or root (empty = auto-detect)"
+        );
+        let group = crate::tui::meta::groups_for_module("ssh")
+            .into_iter()
+            .find(|g| g.id == "ssh_admin")
+            .expect("ssh_admin group");
+        assert_eq!(group.title, "Target user");
+        assert!(crate::sys::module_labels()
+            .get("ssh")
+            .copied()
+            .unwrap_or("")
+            .contains("Target user, sudo, SSH keys, SSH hardening"));
+        let mut app = test_app();
+        app.switch_section(app::Section::Setup);
+        app.setup.module_idx = crate::sys::MODULE_ORDER
+            .iter()
+            .position(|m| *m == "ssh")
+            .expect("ssh module index");
+        app.setup.selected_row = app
+            .current_tree_rows()
+            .iter()
+            .position(|row| {
+                matches!(
+                    row,
+                    crate::tui::meta::TreeRow::Setting { meta, .. } if meta.key == "admin_user"
+                )
+            })
+            .unwrap_or(0);
+        app.setup.focus = app::Focus::Tree;
+        app.setup.last_tree_row = usize::MAX;
+        let text = frame_text(&mut app, 130, 40);
+        assert!(text.contains("Target user"), "{text}");
+    }
+
+    #[test]
+    fn proxy_selected_status_row_uses_full_width_selected_style() {
+        use ratatui::backend::TestBackend;
+        use ratatui::Terminal;
+        let mut app = test_app();
+        app.switch_section(app::Section::Proxy);
+        app.settings.proxy_enabled = "0".into();
+        app.proxy_view.detected = "http://10.0.0.1:3128".into();
+        app.proxy_view.selected = 0;
+        app.proxy_view.last_selected = Some(0);
+        let backend = TestBackend::new(100, 24);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal.draw(|f| draw(f, &mut app)).unwrap();
+        let width = 100usize;
+        let rows: Vec<Vec<&ratatui::buffer::Cell>> = terminal
+            .backend()
+            .buffer()
+            .content()
+            .chunks(width)
+            .map(|r| r.iter().collect())
+            .collect();
+        let row = rows
+            .iter()
+            .find(|r| {
+                r.iter()
+                    .map(|c| c.symbol())
+                    .collect::<String>()
+                    .contains("Status")
+            })
+            .expect("Status row");
+        let start = (25..width)
+            .find(|x| {
+                row[*x].symbol() == "S"
+                    && row[*x + 1].symbol() == "t"
+                    && row[*x + 2].symbol() == "a"
+            })
+            .expect("Status cell in content pane");
+        assert_eq!(row[start].symbol(), "S");
+        for cell in &row[start..(start + 55).min(width - 1)] {
+            assert_eq!(
+                cell.bg,
+                crate::tui::theme::SELECT_BG,
+                "selected cell {:?} not on SELECT_BG",
+                cell.symbol()
+            );
+            assert_eq!(
+                cell.fg,
+                crate::tui::theme::TEXT_BRIGHT,
+                "selected cell {:?} not bright",
+                cell.symbol()
+            );
+        }
+    }
+
+    #[test]
+    fn containers_runtime_selected_setting_row_is_full_width_multiline() {
+        let mut app = test_app();
+        app.switch_section(app::Section::Containers);
+        app.containers_sub = 3;
+        app.containers.runtime_rx = None;
+        app.containers.action_rx = None;
+        app.containers.runtime = Some(crate::containers::RuntimeSnapshot {
+            docker: crate::containers::ContainerRuntime {
+                name: "Docker".into(),
+                installed: true,
+                version: "podman-docker shim (Podman emulating docker; not Docker Engine)".into(),
+                service: "podman.socket: active".into(),
+                settings: vec![("Log driver".into(), "json-file".into())],
+            },
+            podman: crate::containers::ContainerRuntime {
+                name: "Podman".into(),
+                ..Default::default()
+            },
+            compose: vec![("docker compose".into(), "2.29.7".into())],
+            network: Vec::new(),
+            disk: Vec::new(),
+        });
+        app.settings.registry_mirror = format!("mirror.{}", "x".repeat(120));
+        app.containers.runtime_selected = 0;
+        app.containers.runtime_last_selected = None;
+        app.containers.runtime_scroll = 0;
+        let lines = frame_lines(&mut app, 70, 30);
+        let text = lines.join("\n");
+        assert!(text.contains("Registry mirror"), "{text}");
+        assert!(text.contains("podman-docker shim"), "{text}");
+        let y = lines
+            .iter()
+            .position(|line| line.contains("Registry mirror"))
+            .unwrap();
+        let x = char_pos(&lines[y], "Registry") as u16;
+        assert_eq!(
+            app.hitmap.hit(x, y as u16),
+            Some(&crate::tui::hitmap::HitAction::RuntimeSettingRow(0))
+        );
+        // A wrapped value keeps the whole multi-line row clickable.
+        assert_eq!(
+            app.hitmap.hit(x, (y + 1) as u16),
+            Some(&crate::tui::hitmap::HitAction::RuntimeSettingRow(0))
         );
     }
 }

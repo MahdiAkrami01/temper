@@ -358,7 +358,7 @@ fn docker_install_distro(ctx: &mut Ctx) -> Result<()> {
         .output()
         .map(|o| String::from_utf8_lossy(&o.stdout).to_ascii_lowercase())
         .unwrap_or_default();
-    if ver.contains("podman") {
+    if crate::containers::is_podman_docker_shim(&ver) {
         ctx.log.warn(
             "The native 'docker' on this distro is the Podman Docker shim (podman-docker), not Docker Engine",
         );
@@ -514,10 +514,11 @@ fn docker_configure(ctx: &mut Ctx) -> Result<()> {
     }
 
     if is_truthy(&ctx.settings.docker_group) {
-        let target_user = if !ctx.admin_user_effective.is_empty() {
-            ctx.admin_user_effective.clone()
+        let target = ctx.target_user().clone();
+        let target_user = if target.is_root {
+            String::new()
         } else {
-            ctx.settings.admin_user.clone()
+            target.name.clone()
         };
         if !target_user.is_empty() && user_exists(&target_user) {
             let in_group = Command::new("id")
@@ -549,11 +550,10 @@ fn docker_configure(ctx: &mut Ctx) -> Result<()> {
     Ok(())
 }
 
-fn toml_section_set(ctx: &mut Ctx, file: &str, section: &str, pairs: &[(String, String)]) {
+fn toml_section_merge(existing: Option<&str>, section: &str, pairs: &[(String, String)]) -> String {
     let header = format!("[{}]", section);
     let mut out = String::new();
-    if Path::new(file).is_file() {
-        let existing = fs::read_to_string(file).unwrap_or_default();
+    if let Some(existing) = existing {
         let keys: Vec<&str> = pairs.iter().map(|(k, _)| k.as_str()).collect();
         let mut in_section = false;
         let mut seen = false;
@@ -609,6 +609,16 @@ fn toml_section_set(ctx: &mut Ctx, file: &str, section: &str, pairs: &[(String, 
             out.push_str(&format!("{} = {}\n", k, v));
         }
     }
+    out
+}
+
+fn toml_section_set(ctx: &mut Ctx, file: &str, section: &str, pairs: &[(String, String)]) {
+    let existing = if Path::new(file).is_file() {
+        fs::read_to_string(file).ok()
+    } else {
+        None
+    };
+    let out = toml_section_merge(existing.as_deref(), section, pairs);
     ctx.write_config_file(file, 0o644, &out);
 }
 
@@ -1079,16 +1089,17 @@ fn profile_script() -> &'static str {
 }
 
 fn podman_configure_socket_and_user(ctx: &mut Ctx) -> Result<()> {
-    let linger_user = if !ctx.admin_user_effective.is_empty() {
-        ctx.admin_user_effective.clone()
+    let target = ctx.target_user().clone();
+    let linger_user = if target.is_root {
+        String::new()
     } else {
-        ctx.settings.admin_user.clone()
+        target.name.clone()
     };
     if ctx.dry_run {
         ctx.log.info(&format!(
             "[dry-run] would enable podman.socket (system), configure linger and user podman.socket + podman-restart for {}, and create docker.sock compatibility",
             if linger_user.is_empty() {
-                "<no admin user>"
+                "<no target user>"
             } else {
                 &linger_user
             }
@@ -1139,44 +1150,39 @@ fn podman_configure_socket_and_user(ctx: &mut Ctx) -> Result<()> {
             ctx.log
                 .warn(&format!("Could not enable linger for {}", linger_user));
         }
-        let uid = Command::new("id")
-            .args(["-u", &linger_user])
-            .output()
-            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
-            .unwrap_or_default();
-        if !uid.is_empty() && ctx.is_systemd() {
+        if ctx.is_systemd() {
             let mut ok = false;
-            for attempt in 0..3 {
-                let _ = attempt;
-                let xdg = format!("/run/user/{}", uid);
-                let dbus = format!("unix:path=/run/user/{}/bus", uid);
-                let mut args: Vec<String> = vec![
-                    "runuser".into(),
-                    "-u".into(),
-                    linger_user.clone(),
-                    "--".into(),
-                    "env".into(),
-                    format!("XDG_RUNTIME_DIR={}", xdg),
-                    format!("DBUS_SESSION_BUS_ADDRESS={}", dbus),
-                    "systemctl".into(),
-                    "--user".into(),
-                    "enable".into(),
-                    "--now".into(),
-                    "podman.socket".into(),
-                    "podman-restart.service".into(),
-                ];
+            for _ in 0..3 {
                 let desc = format!(
                     "Enable user-level podman.socket + podman-restart for {}",
                     linger_user
                 );
-                if ctx.run_cmd(&desc, &args).is_ok() {
+                if ctx
+                    .run_as_target_user(
+                        &desc,
+                        &[
+                            "systemctl",
+                            "--user",
+                            "enable",
+                            "--now",
+                            "podman.socket",
+                            "podman-restart.service",
+                        ],
+                    )
+                    .is_ok()
+                {
                     ok = true;
                     break;
                 }
                 // podman-restart.service is missing on some versions; the
                 // socket alone is still useful.
-                args.pop();
-                if ctx.run_cmd(&desc, &args).is_ok() {
+                if ctx
+                    .run_as_target_user(
+                        &desc,
+                        &["systemctl", "--user", "enable", "--now", "podman.socket"],
+                    )
+                    .is_ok()
+                {
                     ok = true;
                     break;
                 }
@@ -1191,7 +1197,7 @@ fn podman_configure_socket_and_user(ctx: &mut Ctx) -> Result<()> {
         }
     } else if is_truthy(&ctx.settings.podman_linger) {
         ctx.log
-            .debug("No admin user available for rootless linger setup");
+            .debug("No target user available for rootless linger setup");
     }
 
     if is_truthy(&ctx.settings.podman_docker_socket) {
@@ -1354,68 +1360,34 @@ fn podman_configure_user_files(
     mirror: &str,
     insecure: bool,
 ) {
-    let user = if !ctx.admin_user_effective.is_empty() {
-        ctx.admin_user_effective.clone()
-    } else {
-        ctx.settings.admin_user.clone()
-    };
-    if user.is_empty() || !user_exists(&user) {
+    let target = ctx.target_user().clone();
+    if target.is_root || !target.exists {
         return;
     }
-    let passwd = fs::read_to_string("/etc/passwd").unwrap_or_default();
-    let Some(entry) = crate::users::parse_passwd(&passwd)
-        .into_iter()
-        .find(|e| e.name == user)
-    else {
-        return;
-    };
-    let config_dir = Path::new(&entry.home).join(".config");
-    let config_existed = config_dir.exists();
-    let dir = config_dir.join("containers");
-    if !ctx.dry_run {
-        let _ = fs::create_dir_all(&dir);
-    }
-    let dir_s = dir.to_string_lossy().to_string();
-    let containers = dir.join("containers.conf").to_string_lossy().to_string();
-    let registries = dir.join("registries.conf").to_string_lossy().to_string();
-    let nodocker = dir.join("nodocker").to_string_lossy().to_string();
-    toml_engine_set(
-        ctx,
-        &containers,
+    let containers_path = ctx.target_config_dir().join("containers/containers.conf");
+    let existing = fs::read_to_string(&containers_path).ok();
+    let mut merged = toml_section_merge(
+        existing.as_deref(),
+        "engine",
         &[
             ("compose_providers".into(), providers.to_string()),
             ("compose_warning_logs".into(), "false".into()),
         ],
     );
     if pasta {
-        toml_section_set(
-            ctx,
-            &containers,
+        merged = toml_section_merge(
+            Some(&merged),
             "network",
             &[("rootless_port_forwarder".into(), "\"pasta\"".into())],
         );
     }
-    ctx.write_config_file(
-        &registries,
+    ctx.write_user_config_file(".config/containers/containers.conf", 0o644, &merged);
+    ctx.write_user_config_file(
+        ".config/containers/registries.conf",
         0o644,
         &podman_registries_conf(mirror, insecure),
     );
-    ctx.write_config_file(&nodocker, 0o644, "");
-    if !ctx.dry_run {
-        let mut owned: Vec<String> = vec![dir_s, containers, registries, nodocker];
-        if !config_existed {
-            // We just created ~/.config as root; hand it back to the user.
-            owned.push(config_dir.to_string_lossy().to_string());
-        }
-        for path in owned {
-            let _ = Command::new("chown")
-                .arg(format!("{}:{}", entry.uid, entry.gid))
-                .arg(path)
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .status();
-        }
-    }
+    ctx.write_user_config_file(".config/containers/nodocker", 0o644, "");
 }
 
 fn podman_configure(ctx: &mut Ctx) -> Result<()> {
@@ -1434,7 +1406,7 @@ fn podman_configure(ctx: &mut Ctx) -> Result<()> {
     }
     if ctx.dry_run {
         ctx.log.info(&format!(
-            "[dry-run] would set [engine] compose_providers={} and compose_warning_logs=false in /etc/containers/containers.conf{}, mirror {:?}, unprivileged ports {}, and user-scoped container files for the admin user",
+            "[dry-run] would set [engine] compose_providers={} and compose_warning_logs=false in /etc/containers/containers.conf{}, mirror {:?}, unprivileged ports {}, and user-scoped container files for the target user",
             providers,
             if pasta {
                 " with [network] rootless_port_forwarder=\"pasta\""

@@ -156,6 +156,7 @@ pub enum HitAction {
     OpenPresets,
     ToggleAbout,
     OpenUpdate,
+    SelectTargetUser,
     SortColumn(usize),
 }
 

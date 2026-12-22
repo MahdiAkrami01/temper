@@ -7,6 +7,20 @@ use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 
+/// Normalize setting keys and legacy env aliases to the canonical environment
+/// variable name used by the settings macro.
+fn canonical_setting_env(key: &str) -> String {
+    let env = if key.starts_with("TEMPER_") {
+        key.trim().to_string()
+    } else {
+        format!("TEMPER_{}", key.trim().to_ascii_uppercase())
+    };
+    match env.as_str() {
+        "TEMPER_ADMIN_USER" | "TEMPER_TARGET_USER" => "TEMPER_TARGET_USER".to_string(),
+        _ => env,
+    }
+}
+
 macro_rules! define_settings {
     ( $( $field:ident => $env:literal : $default:expr ),* $(,)? ) => {
         #[derive(Debug, Clone, Serialize)]
@@ -20,22 +34,14 @@ macro_rules! define_settings {
         }
         impl Settings {
             pub fn set_by_key(&mut self, key: &str, value: String) -> bool {
-                let env = if key.starts_with("TEMPER_") {
-                    key.trim().to_string()
-                } else {
-                    format!("TEMPER_{}", key.trim().to_ascii_uppercase())
-                };
+                let env = canonical_setting_env(key);
                 match env.as_str() {
                     $( $env => { self.$field = value; true } )*
                     _ => false,
                 }
             }
             pub fn get_by_key(&self, key: &str) -> Option<&str> {
-                let env = if key.starts_with("TEMPER_") {
-                    key.trim().to_string()
-                } else {
-                    format!("TEMPER_{}", key.trim().to_ascii_uppercase())
-                };
+                let env = canonical_setting_env(key);
                 match env.as_str() {
                     $( $env => Some(self.$field.as_str()), )*
                     _ => None,
@@ -43,11 +49,7 @@ macro_rules! define_settings {
             }
             #[allow(dead_code)]
             pub fn field_name(key: &str) -> Option<&'static str> {
-                let env = if key.starts_with("TEMPER_") {
-                    key.trim().to_string()
-                } else {
-                    format!("TEMPER_{}", key.trim().to_ascii_uppercase())
-                };
+                let env = canonical_setting_env(key);
                 match env.as_str() {
                     $( $env => Some(stringify!($field)), )*
                     _ => None,
@@ -65,7 +67,7 @@ macro_rules! define_settings {
                     return true;
                 }
                 if let Some((_, name)) = key.rsplit_once('.') {
-                    let env = format!("TEMPER_{}", name.to_ascii_uppercase());
+                    let env = canonical_setting_env(name);
                     if let Some(real) = Settings::all_meta().iter().find(|(e, _)| *e == env) {
                         return self.set_by_key(real.0, value);
                     }
@@ -161,7 +163,7 @@ define_settings! {
     user_nofile => "TEMPER_USER_NOFILE": "524288",
     limits_nofile => "TEMPER_LIMITS_NOFILE": "1048576",
 
-    admin_user => "TEMPER_ADMIN_USER": "",
+    admin_user => "TEMPER_TARGET_USER": "",
     admin_password => "TEMPER_ADMIN_PASSWORD": "",
     sudo_group => "TEMPER_SUDO_GROUP": "auto",
     sudo_nopasswd => "TEMPER_SUDO_NOPASSWD": "0",
@@ -339,6 +341,14 @@ pub fn explicit_env_snapshot() -> BTreeMap<String, String> {
 
 pub fn apply_explicit_env(settings: &mut Settings, snapshot: &BTreeMap<String, String>) {
     settings.apply_kv_map(snapshot);
+    // TEMPER_TARGET_USER is the primary name; legacy TEMPER_ADMIN_USER is only
+    // a fallback when the primary is absent.
+    if let Some(v) = snapshot
+        .get("TEMPER_TARGET_USER")
+        .or_else(|| snapshot.get("TEMPER_ADMIN_USER"))
+    {
+        settings.admin_user = v.clone();
+    }
     if snapshot
         .get("TEMPER_PROXY_URL")
         .map(|v| !v.trim().is_empty())
@@ -680,7 +690,7 @@ mod tests {
         "TEMPER_SYSTEM_NOFILE",
         "TEMPER_USER_NOFILE",
         "TEMPER_LIMITS_NOFILE",
-        "TEMPER_ADMIN_USER",
+        "TEMPER_TARGET_USER",
         "TEMPER_ADMIN_PASSWORD",
         "TEMPER_SUDO_GROUP",
         "TEMPER_SUDO_NOPASSWD",
@@ -909,6 +919,60 @@ mod tests {
         .unwrap();
         assert!(n >= 1);
         assert_eq!(s.proxy_url, "http://1.2.3.4:8080");
+    }
+
+    #[test]
+    fn target_user_env_primary_and_legacy_alias() {
+        let mut s = Settings::default();
+        assert!(s.set_by_key("TEMPER_TARGET_USER", "primary".into()));
+        assert_eq!(s.admin_user, "primary");
+        assert!(s.set_by_key("target_user", "alias".into()));
+        assert_eq!(s.admin_user, "alias");
+        assert!(s.set_by_key("TEMPER_ADMIN_USER", "legacy".into()));
+        assert_eq!(s.admin_user, "legacy");
+        assert_eq!(s.get_by_key("target_user"), Some("legacy"));
+        assert_eq!(s.get("target_user"), "legacy");
+        assert_eq!(s.get_by_key("TEMPER_TARGET_USER"), Some("legacy"));
+        assert_eq!(
+            Settings::field_name("TEMPER_ADMIN_USER"),
+            Some("admin_user")
+        );
+        assert_eq!(
+            Settings::field_name("TEMPER_TARGET_USER"),
+            Some("admin_user")
+        );
+        assert_eq!(Settings::field_name("target_user"), Some("admin_user"));
+
+        let mut dotted = Settings::default();
+        assert!(dotted.set_dotted("target_user", "dot".into()));
+        assert_eq!(dotted.admin_user, "dot");
+        assert!(dotted.set_dotted("ssh.admin_user", "dotted".into()));
+        assert_eq!(dotted.admin_user, "dotted");
+
+        // Existing saved configs carry the admin_user field name.
+        let mut saved = Settings::default();
+        saved.load_toml("admin_user = \"saved\"\n").unwrap();
+        assert_eq!(saved.admin_user, "saved");
+
+        // TEMPER_TARGET_USER wins when both env names are set.
+        let mut map = BTreeMap::new();
+        map.insert("TEMPER_ADMIN_USER".to_string(), "legacy".to_string());
+        map.insert("TEMPER_TARGET_USER".to_string(), "primary".to_string());
+        let mut both = Settings::default();
+        both.apply_kv_map(&map);
+        assert_eq!(both.admin_user, "primary");
+        both.admin_user.clear();
+        apply_explicit_env(&mut both, &map);
+        assert_eq!(both.admin_user, "primary");
+        // Legacy fallback when only TEMPER_ADMIN_USER is set.
+        let mut only = BTreeMap::new();
+        only.insert("TEMPER_ADMIN_USER".to_string(), "old-admin".to_string());
+        let mut legacy_only = Settings::default();
+        apply_explicit_env(&mut legacy_only, &only);
+        assert_eq!(legacy_only.admin_user, "old-admin");
+        let mut parsed = Settings::default();
+        parse_config_text("[ssh]\ntarget_user = \"deploy\"\n", &mut parsed).unwrap();
+        assert_eq!(parsed.admin_user, "deploy");
     }
 
     #[test]

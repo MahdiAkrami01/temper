@@ -6,7 +6,8 @@ use crate::tui::hitmap::{HitAction, ScrollArea};
 use crate::tui::theme;
 use crate::tui::widgets::{
     draw_scrollbar, draw_table, loading_line, padded_inner, pane_block, render_action_bar,
-    split_scrollbar, table_divider, title_with_spinner, value_lines, wrap_text,
+    split_scrollbar, table_divider, title_with_spinner, value_lines, value_lines_selected,
+    wrap_text,
 };
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::Style;
@@ -329,9 +330,9 @@ fn runtime_lines(
     app: &App,
     snapshot: &RuntimeSnapshot,
     width: usize,
-) -> (Vec<Line<'static>>, Vec<usize>) {
+) -> (Vec<Line<'static>>, Vec<(usize, usize)>) {
     let mut lines: Vec<Line> = Vec::new();
-    let mut setting_lines: Vec<usize> = Vec::new();
+    let mut setting_lines: Vec<(usize, usize)> = Vec::new();
     if !snapshot.docker.installed && !snapshot.podman.installed {
         for part in wrap_text(
             "Neither Docker nor Podman is installed. Press [I] to install Podman or [D] for Docker.",
@@ -401,16 +402,15 @@ fn runtime_lines(
         } else {
             value.to_string()
         };
-        let style = if idx == app.containers.runtime_selected {
-            theme::selected()
+        let row = if idx == app.containers.runtime_selected {
+            value_lines_selected(label, &display, width)
         } else {
-            theme::base()
+            value_lines(label, &display, width)
         };
-        setting_lines.push(lines.len());
-        lines.push(Line::from(Span::styled(
-            format!("{} ── {}", label, display),
-            style,
-        )));
+        let start = lines.len();
+        let height = row.len().max(1);
+        lines.extend(row);
+        setting_lines.push((start, height));
     }
     lines.push(Line::from(""));
     lines.push(Line::from(Span::styled("Disk Usage", theme::accent())));
@@ -483,11 +483,12 @@ fn render_runtime(frame: &mut Frame, area: Rect, app: &mut App) {
         .runtime_selected
         .min(crate::tui::app::RUNTIME_SETTINGS.len().saturating_sub(1));
     if !setting_lines.is_empty() && app.containers.runtime_last_selected != Some(selected) {
-        if let Some(line_idx) = setting_lines.get(selected).copied() {
+        if let Some(&(line_idx, height)) = setting_lines.get(selected) {
             if line_idx < app.containers.runtime_scroll {
                 app.containers.runtime_scroll = line_idx;
-            } else if line_idx + 1 > app.containers.runtime_scroll + view {
-                app.containers.runtime_scroll = (line_idx + 1).saturating_sub(view).min(max_scroll);
+            } else if line_idx + height > app.containers.runtime_scroll + view {
+                app.containers.runtime_scroll =
+                    (line_idx + height).saturating_sub(view).min(max_scroll);
             }
         }
         app.containers.runtime_last_selected = Some(selected);
@@ -495,11 +496,13 @@ fn render_runtime(frame: &mut Frame, area: Rect, app: &mut App) {
     app.containers.runtime_scroll = app.containers.runtime_scroll.min(max_scroll);
     let offset = app.containers.runtime_scroll;
     let visible_end = offset.saturating_add(content_rect.height as usize);
-    for (idx, line_idx) in setting_lines.iter().enumerate() {
-        if *line_idx >= offset && *line_idx < visible_end {
-            let row = content_rect.y + (*line_idx - offset) as u16;
+    for (idx, &(line_idx, height)) in setting_lines.iter().enumerate() {
+        let from = line_idx.max(offset);
+        let to = (line_idx + height.max(1)).min(visible_end);
+        if from < to {
+            let row = content_rect.y + (from - offset) as u16;
             app.hitmap.add(
-                Rect::new(content_rect.x, row, content_rect.width, 1),
+                Rect::new(content_rect.x, row, content_rect.width, (to - from) as u16),
                 HitAction::RuntimeSettingRow(idx),
             );
         }

@@ -388,29 +388,9 @@ fn deploy_lsd_config(ctx: &mut Ctx) {
         ctx.record_created_path(skel_link);
     }
 
-    if let Ok(passwd) = fs::read_to_string("/etc/passwd") {
-        for line in passwd.lines() {
-            let fields: Vec<&str> = line.split(':').collect();
-            if fields.len() < 7 {
-                continue;
-            }
-            let (name, uid, home, shell) = (fields[0], fields[2], fields[5], fields[6]);
-            if name == "root" || home.is_empty() || !Path::new(home).is_dir() {
-                continue;
-            }
-            if shell.is_empty()
-                || shell.ends_with("/nologin")
-                || shell.ends_with("/false")
-                || shell.ends_with("/sync")
-                || shell.ends_with("/shutdown")
-                || shell.ends_with("/halt")
-            {
-                continue;
-            }
-            if uid.parse::<u32>().map(|u| u >= 1000).unwrap_or(false) {
-                lsd_ensure_user_symlink(ctx, name, home);
-            }
-        }
+    let target = ctx.target_user().clone();
+    if !target.is_root && target.exists {
+        ctx.write_user_config_file(".config/lsd/config.yaml", 0o644, LSD_CONFIG_CONTENT);
     }
 
     if !ctx.dry_run && crate::sys::cmd::have("lsd") {
@@ -441,6 +421,10 @@ fn deploy_lsd_config(ctx: &mut Ctx) {
 fn deploy_global_aliases(ctx: &mut Ctx) {
     let path = ctx.settings.aliases_file.clone();
     ctx.write_config_file(&path, 0o644, ALIASES_CONTENT);
+    let target = ctx.target_user().clone();
+    if !target.is_root && target.exists {
+        ctx.write_user_config_file(".config/temper/aliases.sh", 0o644, ALIASES_CONTENT);
+    }
 }
 
 fn deploy_zsh_alias_hook(ctx: &mut Ctx) {

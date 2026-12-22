@@ -49,7 +49,7 @@ pub fn module_labels() -> BTreeMap<&'static str, &'static str> {
         "systemd",
         "journald, systemd manager drop-ins, security limits",
     );
-    m.insert("ssh", "Admin user, sudo, SSH keys, SSH hardening");
+    m.insert("ssh", "Target user, sudo, SSH keys, SSH hardening");
     m.insert(
         "security",
         "Firewall, fail2ban, unattended security updates",
@@ -442,8 +442,185 @@ impl Logger {
     }
 }
 
+/// How the global target user was chosen.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TargetUserSource {
+    Explicit,
+    SudoUser,
+    LoginUid,
+    RootDefault,
+}
+
+/// Resolved global target account for every user-scoped operation (SSH keys
+/// and sudo, rootless Podman/containers, `~/.config` files, shell aliases).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TargetUser {
+    pub name: String,
+    pub uid: u32,
+    pub gid: u32,
+    pub home: PathBuf,
+    pub is_root: bool,
+    pub exists: bool,
+    pub source: TargetUserSource,
+}
+
+fn passwd_entry_by_name<'a>(
+    passwd: &'a [crate::users::PasswdEntry],
+    name: &str,
+) -> Option<&'a crate::users::PasswdEntry> {
+    passwd.iter().find(|e| e.name == name)
+}
+
+fn target_from_entry(entry: &crate::users::PasswdEntry, source: TargetUserSource) -> TargetUser {
+    TargetUser {
+        name: entry.name.clone(),
+        uid: entry.uid,
+        gid: entry.gid,
+        home: if entry.home.trim().is_empty() {
+            if entry.name == "root" {
+                PathBuf::from("/root")
+            } else {
+                PathBuf::from(format!("/home/{}", entry.name))
+            }
+        } else {
+            PathBuf::from(entry.home.clone())
+        },
+        is_root: entry.name == "root" || entry.uid == 0,
+        exists: true,
+        source,
+    }
+}
+
+fn missing_target(name: &str, source: TargetUserSource) -> TargetUser {
+    let is_root = name == "root";
+    TargetUser {
+        name: name.to_string(),
+        uid: 0,
+        gid: 0,
+        home: if is_root {
+            PathBuf::from("/root")
+        } else {
+            PathBuf::from(format!("/home/{}", name))
+        },
+        is_root,
+        exists: false,
+        source,
+    }
+}
+
+impl TargetUser {
+    /// Pure resolver with explicit inputs. Resolution order:
+    /// 1. non-empty `configured` (including `"root"`) -> Explicit
+    /// 2. non-empty `sudo_user` other than `"root"` -> SudoUser
+    /// 3. `login_uid` (ignoring 0/u32::MAX) matching a regular account -> LoginUid
+    /// 4. `root` -> RootDefault
+    pub fn resolve_with(
+        configured: &str,
+        sudo_user: Option<&str>,
+        login_uid: Option<u32>,
+        passwd_text: &str,
+    ) -> TargetUser {
+        let passwd = crate::users::parse_passwd(passwd_text);
+        let configured = configured.trim();
+        if !configured.is_empty() {
+            return match passwd_entry_by_name(&passwd, configured) {
+                Some(entry) => target_from_entry(entry, TargetUserSource::Explicit),
+                None => missing_target(configured, TargetUserSource::Explicit),
+            };
+        }
+        if let Some(sudo) = sudo_user
+            .map(str::trim)
+            .filter(|u| !u.is_empty() && *u != "root")
+        {
+            return match passwd_entry_by_name(&passwd, sudo) {
+                Some(entry) => target_from_entry(entry, TargetUserSource::SudoUser),
+                None => missing_target(sudo, TargetUserSource::SudoUser),
+            };
+        }
+        if let Some(uid) = login_uid.filter(|uid| *uid != 0 && *uid != u32::MAX) {
+            if uid >= 1000 && uid != 65534 {
+                if let Some(entry) = passwd
+                    .iter()
+                    .find(|e| e.uid == uid && e.uid >= 1000 && e.uid != 65534)
+                {
+                    return target_from_entry(entry, TargetUserSource::LoginUid);
+                }
+            }
+        }
+        match passwd
+            .iter()
+            .find(|e| e.name == "root")
+            .or_else(|| passwd.iter().find(|e| e.uid == 0))
+        {
+            Some(entry) => target_from_entry(entry, TargetUserSource::RootDefault),
+            None => missing_target("root", TargetUserSource::RootDefault),
+        }
+    }
+
+    /// Resolve using the live process environment (`TEMPER_TARGET_USER` is
+    /// passed in as `configured`), `SUDO_USER`/ancestor `/proc`, loginuid and
+    /// `/etc/passwd`.
+    pub fn resolve(configured: &str) -> TargetUser {
+        let sudo = detect_sudo_user();
+        let login_uid = detect_login_uid();
+        let passwd = fs::read_to_string("/etc/passwd").unwrap_or_default();
+        Self::resolve_with(configured, sudo.as_deref(), login_uid, &passwd)
+    }
+}
+
+fn parse_proc_environ_key(env_bytes: &[u8], key: &[u8]) -> Option<String> {
+    for entry in env_bytes.split(|b| *b == 0) {
+        if let Some(value) = entry.strip_prefix(key) {
+            let value = String::from_utf8_lossy(value).trim().to_string();
+            if !value.is_empty() {
+                return Some(value);
+            }
+        }
+    }
+    None
+}
+
+fn detect_sudo_user() -> Option<String> {
+    if let Ok(value) = std::env::var("SUDO_USER") {
+        let value = value.trim().to_string();
+        if !value.is_empty() {
+            return Some(value);
+        }
+    }
+    let mut pid = std::process::id();
+    for _ in 0..8 {
+        let Some(ppid) = proc_ppid(pid) else {
+            break;
+        };
+        if ppid <= 1 {
+            break;
+        }
+        if let Ok(bytes) = fs::read(format!("/proc/{}/environ", ppid)) {
+            if let Some(value) = parse_proc_environ_key(&bytes, b"SUDO_USER=") {
+                return Some(value);
+            }
+        }
+        pid = ppid;
+    }
+    None
+}
+
+fn detect_login_uid() -> Option<u32> {
+    let text = fs::read_to_string("/proc/self/loginuid").ok()?;
+    text.trim().parse::<u32>().ok()
+}
+
+fn chown_path_uid_gid(path: &Path, uid: u32, gid: u32) {
+    if let Ok(cpath) = std::ffi::CString::new(path.to_string_lossy().as_bytes()) {
+        unsafe {
+            libc::chown(cpath.as_ptr(), uid, gid);
+        }
+    }
+}
+
 pub struct Ctx {
     pub settings: Settings,
+    pub target_user: TargetUser,
     pub dry_run: bool,
     pub unattended: bool,
     pub verbose: bool,
@@ -495,6 +672,7 @@ impl Ctx {
         };
         let backup_root = PathBuf::from(backup_base).join(format!("temper-{}", ts));
         let env = EnvInfo::detect();
+        let target_user = TargetUser::resolve(&settings.admin_user);
         let ssh_port_effective = settings.ssh_port.clone();
         let log_settings_file = if settings.log_file.trim().is_empty() {
             None
@@ -543,6 +721,7 @@ impl Ctx {
         );
         let ctx = Ctx {
             settings,
+            target_user,
             dry_run,
             unattended,
             verbose,
@@ -583,6 +762,7 @@ impl Ctx {
     /// without creating temporary directories or touching the log file.
     pub fn preview(settings: Settings, dry_run: bool) -> Self {
         let env = EnvInfo::detect();
+        let target_user = TargetUser::resolve(&settings.admin_user);
         let backup_base = if settings.backup_dir.trim().is_empty() {
             "/var/backups".to_string()
         } else {
@@ -609,6 +789,7 @@ impl Ctx {
         };
         Self {
             settings,
+            target_user,
             dry_run,
             unattended: false,
             verbose: false,
@@ -636,6 +817,92 @@ impl Ctx {
             current_module: None,
             ssh_guard_armed: false,
         }
+    }
+
+    pub fn target_user(&self) -> &TargetUser {
+        &self.target_user
+    }
+
+    pub fn target_home(&self) -> &Path {
+        &self.target_user.home
+    }
+
+    pub fn target_config_dir(&self) -> PathBuf {
+        self.target_user.home.join(".config")
+    }
+
+    /// Atomically write a managed file under the target user's home. Creates
+    /// parent directories, chowns created directories/file to the target
+    /// uid:gid when the account is non-root and exists, tracks the manifest
+    /// and honors `--dry-run`.
+    pub fn write_user_config_file(&mut self, rel_path: &str, mode: u32, content: &str) -> bool {
+        let rel = rel_path.trim_start_matches('/');
+        let target = self.target_user.clone();
+        let full = if rel.is_empty() {
+            target.home.clone()
+        } else {
+            target.home.join(rel)
+        };
+        let path_str = full.to_string_lossy().to_string();
+        if self.dry_run {
+            return self.write_config_file(&path_str, mode, content);
+        }
+        let existed_before = full.exists() || fs::symlink_metadata(&full).is_ok();
+        let mut created_dirs: Vec<PathBuf> = Vec::new();
+        if let Some(parent) = full.parent() {
+            let mut missing: Vec<PathBuf> = Vec::new();
+            let mut cur = parent.to_path_buf();
+            while !cur.exists() {
+                missing.push(cur.clone());
+                match cur.parent() {
+                    Some(p) if p != cur => cur = p.to_path_buf(),
+                    _ => break,
+                }
+            }
+            if fs::create_dir_all(parent).is_ok() {
+                for dir in missing.into_iter().rev() {
+                    created_dirs.push(dir);
+                }
+            }
+        }
+        let changed = self.write_config_file(&path_str, mode, content);
+        if !target.is_root && target.exists {
+            for dir in &created_dirs {
+                chown_path_uid_gid(dir, target.uid, target.gid);
+            }
+            if (changed || !existed_before) && full.exists() {
+                chown_path_uid_gid(&full, target.uid, target.gid);
+            }
+        }
+        for dir in &created_dirs {
+            self.record_created_path(&dir.to_string_lossy());
+        }
+        changed
+    }
+
+    /// Run a command as the target user. Root runs directly; other accounts
+    /// go through `runuser` with HOME/USER/XDG runtime variables set. Honors
+    /// `--dry-run` and logs through the standard command runner.
+    pub fn run_as_target_user(&mut self, desc: &str, args: &[&str]) -> anyhow::Result<()> {
+        let target = self.target_user.clone();
+        if target.is_root || target.name == "root" {
+            return self.run_cmd(desc, args);
+        }
+        let xdg = format!("/run/user/{}", target.uid);
+        let bus = format!("unix:path=/run/user/{}/bus", target.uid);
+        let mut argv: Vec<String> = vec![
+            "runuser".into(),
+            "-u".into(),
+            target.name.clone(),
+            "--".into(),
+            "env".into(),
+            format!("HOME={}", target.home.display()),
+            format!("USER={}", target.name),
+            format!("XDG_RUNTIME_DIR={}", xdg),
+            format!("DBUS_SESSION_BUS_ADDRESS={}", bus),
+        ];
+        argv.extend(args.iter().map(|a| (*a).to_string()));
+        self.run_cmd(desc, &argv)
     }
 
     pub fn manifest_entry(&self, module: &str) -> Option<ModuleManifest> {
@@ -1535,5 +1802,172 @@ mod tests {
             Some("198.51.100.9 40000 203.0.113.2 22")
         );
         assert_eq!(parse_proc_environ_ssh(b"HOME=/root\0"), None);
+    }
+
+    const SAMPLE_PASSWD: &str = "\
+root:x:0:0:root:/root:/bin/bash
+mahdi:x:1000:1000:Mahdi:/home/mahdi:/bin/bash
+deploy:x:1001:1001:Deploy:/srv/deploy:/bin/sh
+nobody:x:65534:65534:Nobody:/nonexistent:/usr/sbin/nologin
+";
+
+    #[test]
+    fn target_user_resolution_order_and_sources() {
+        // Explicit non-root wins over SUDO_USER and loginuid.
+        let u = TargetUser::resolve_with("deploy", Some("mahdi"), Some(1000), SAMPLE_PASSWD);
+        assert_eq!(u.name, "deploy");
+        assert_eq!(u.uid, 1001);
+        assert_eq!(u.gid, 1001);
+        assert_eq!(u.home, PathBuf::from("/srv/deploy"));
+        assert!(!u.is_root);
+        assert!(u.exists);
+        assert_eq!(u.source, TargetUserSource::Explicit);
+
+        // Explicit "root" also wins over SUDO_USER/loginuid.
+        let root = TargetUser::resolve_with(" root ", Some("mahdi"), Some(1000), SAMPLE_PASSWD);
+        assert_eq!(root.name, "root");
+        assert!(root.is_root);
+        assert!(root.exists);
+        assert_eq!(root.home, PathBuf::from("/root"));
+        assert_eq!(root.source, TargetUserSource::Explicit);
+
+        // Empty configured falls back to SUDO_USER.
+        let sudo = TargetUser::resolve_with("", Some("mahdi"), Some(1001), SAMPLE_PASSWD);
+        assert_eq!(sudo.name, "mahdi");
+        assert_eq!(sudo.uid, 1000);
+        assert_eq!(sudo.home, PathBuf::from("/home/mahdi"));
+        assert_eq!(sudo.source, TargetUserSource::SudoUser);
+
+        // SUDO_USER=root is ignored; loginuid picks the regular account.
+        let login = TargetUser::resolve_with("", Some("root"), Some(1000), SAMPLE_PASSWD);
+        assert_eq!(login.name, "mahdi");
+        assert_eq!(login.source, TargetUserSource::LoginUid);
+
+        // Empty configured + no sudo user falls back to loginuid.
+        let login2 = TargetUser::resolve_with("", None, Some(1001), SAMPLE_PASSWD);
+        assert_eq!(login2.name, "deploy");
+        assert_eq!(login2.source, TargetUserSource::LoginUid);
+
+        // loginuid 0 and u32::MAX are ignored -> root default.
+        for bad in [0u32, u32::MAX] {
+            let def = TargetUser::resolve_with("", None, Some(bad), SAMPLE_PASSWD);
+            assert_eq!(def.name, "root");
+            assert!(def.is_root);
+            assert_eq!(def.source, TargetUserSource::RootDefault);
+        }
+        // loginuid 65534 (nobody) is ignored -> root default.
+        let nobody = TargetUser::resolve_with("", None, Some(65534), SAMPLE_PASSWD);
+        assert_eq!(nobody.name, "root");
+        assert_eq!(nobody.source, TargetUserSource::RootDefault);
+    }
+
+    #[test]
+    fn target_user_missing_passwd_entries_have_expected_shape() {
+        let ghost = TargetUser::resolve_with("ghost", None, None, SAMPLE_PASSWD);
+        assert_eq!(ghost.name, "ghost");
+        assert!(!ghost.exists);
+        assert!(!ghost.is_root);
+        assert_eq!(ghost.home, PathBuf::from("/home/ghost"));
+        assert_eq!(ghost.source, TargetUserSource::Explicit);
+
+        let root = TargetUser::resolve_with("root", None, None, "");
+        assert_eq!(root.name, "root");
+        assert!(!root.exists);
+        assert!(root.is_root);
+        assert_eq!(root.home, PathBuf::from("/root"));
+        assert_eq!(root.source, TargetUserSource::Explicit);
+
+        let empty_root = TargetUser::resolve_with("", None, None, "");
+        assert_eq!(empty_root.name, "root");
+        assert!(empty_root.is_root);
+        assert_eq!(empty_root.source, TargetUserSource::RootDefault);
+    }
+
+    #[test]
+    fn ctx_exposes_target_user_helpers() {
+        let settings = Settings {
+            admin_user: "root".into(),
+            ..Settings::default()
+        };
+        let ctx = Ctx::new(settings, false, true, false);
+        assert_eq!(ctx.target_user().name, "root");
+        assert!(ctx.target_user().is_root);
+        assert_eq!(ctx.target_home(), Path::new("/root"));
+        assert_eq!(ctx.target_config_dir(), PathBuf::from("/root/.config"));
+
+        // Write helper creates target dirs/file under the target home and
+        // honors dry-run.
+        let dir = std::env::temp_dir().join(format!("temper-target-user-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let settings = Settings {
+            admin_user: "root".into(),
+            ..Settings::default()
+        };
+        let mut writer = Ctx::new(settings, false, false, false);
+        writer.target_user = TargetUser {
+            name: "deploy".into(),
+            uid: 1001,
+            gid: 1001,
+            home: dir.clone(),
+            is_root: false,
+            exists: false,
+            source: TargetUserSource::Explicit,
+        };
+        assert!(writer.write_user_config_file(".config/temper/test.conf", 0o600, "x\n"));
+        assert_eq!(
+            fs::read_to_string(dir.join(".config/temper/test.conf")).unwrap(),
+            "x\n"
+        );
+        let mut dry = Ctx::new(Settings::default(), false, true, false);
+        let dry_dir =
+            std::env::temp_dir().join(format!("temper-target-user-dry-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dry_dir);
+        dry.target_user = TargetUser {
+            name: "deploy".into(),
+            uid: 1001,
+            gid: 1001,
+            home: dry_dir.clone(),
+            is_root: false,
+            exists: false,
+            source: TargetUserSource::Explicit,
+        };
+        assert!(dry.write_user_config_file(".config/temper/test.conf", 0o600, "x\n"));
+        assert!(!dry_dir.exists());
+        let log = fs::read_to_string(dry.log_file_path().expect("dry-run log")).unwrap();
+        assert!(
+            log.contains("[dry-run] would write") && log.contains(".config/temper/test.conf"),
+            "{log}"
+        );
+
+        // run_as_target_user root runs directly and honors dry-run.
+        let settings = Settings {
+            admin_user: "root".into(),
+            ..Settings::default()
+        };
+        let mut root_ctx = Ctx::new(settings, false, true, false);
+        assert!(root_ctx.run_as_target_user("noop", &["true"]).is_ok());
+        // Non-root target wraps through runuser with target environment.
+        root_ctx.target_user = TargetUser {
+            name: "deploy".into(),
+            uid: 1001,
+            gid: 1001,
+            home: PathBuf::from("/srv/deploy"),
+            is_root: false,
+            exists: true,
+            source: TargetUserSource::Explicit,
+        };
+        root_ctx
+            .run_as_target_user("env check", &["env"])
+            .expect("dry-run runuser succeeds");
+        let log = fs::read_to_string(root_ctx.log_file_path().expect("dry-run log")).unwrap();
+        assert!(log.contains("runuser -u deploy -- env"), "{log}");
+        assert!(log.contains("HOME=/srv/deploy"), "{log}");
+        assert!(log.contains("USER=deploy"), "{log}");
+        assert!(log.contains("XDG_RUNTIME_DIR=/run/user/1001"), "{log}");
+        assert!(
+            log.contains("DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/1001/bus"),
+            "{log}"
+        );
+        let _ = fs::remove_dir_all(&dir);
     }
 }

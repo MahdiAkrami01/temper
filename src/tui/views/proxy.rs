@@ -99,31 +99,7 @@ pub fn render(frame: &mut Frame, area: Rect, app: &mut App) {
             ),
             Span::styled(format!("  (detected: {})", detected_text), theme::muted()),
         ];
-        let status_lines = {
-            let plain = styled_value_lines("Status", status_spans.clone(), width, false);
-            if selected == 0 {
-                if plain.len() == 1 {
-                    plain
-                        .into_iter()
-                        .map(|line| {
-                            let spans: Vec<Span<'static>> = line
-                                .spans
-                                .into_iter()
-                                .map(|mut span| {
-                                    span.style.bg = Some(theme::SELECT_BG);
-                                    span
-                                })
-                                .collect();
-                            Line::from(spans)
-                        })
-                        .collect()
-                } else {
-                    styled_value_lines("Status", status_spans, width, true)
-                }
-            } else {
-                plain
-            }
-        };
+        let status_lines = styled_value_lines("Status", status_spans, width, selected == 0);
         lines.extend(status_lines);
         spans.push((0, start, lines.len() - start));
 
