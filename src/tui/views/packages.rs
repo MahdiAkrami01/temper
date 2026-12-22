@@ -153,7 +153,7 @@ fn render_updates(frame: &mut Frame, area: Rect, app: &mut App) {
         ("[k] Curated", "k"),
         ("[A] Auto", "A"),
     ];
-    if app.env.os_family == "rhel" {
+    if app.env.supports_epel() {
         actions.push(("[E] EPEL", "E"));
     }
     render_action_bar(frame, chunks[4], app, &actions);
@@ -308,7 +308,7 @@ fn render_installed(frame: &mut Frame, area: Rect, app: &mut App) {
         ("[k] Curated", "k"),
         ("[A] Auto", "A"),
     ];
-    if app.env.os_family == "rhel" {
+    if app.env.supports_epel() {
         actions.push(("[E] EPEL", "E"));
     }
     render_action_bar(frame, chunks[5], app, &actions);

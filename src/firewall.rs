@@ -266,18 +266,97 @@ pub fn find_same_rule(fresh: &[Rule], stale: &Rule) -> Option<Rule> {
         .cloned()
 }
 
-pub fn available() -> bool {
-    have("ufw") || have("firewall-cmd")
-}
-
-pub fn backend_label() -> &'static str {
-    if have("ufw") {
-        "ufw"
-    } else if have("firewall-cmd") {
+/// Pick the active firewall backend first; when neither is active, fall back
+/// to the platform preference and then to whichever frontend is installed.
+pub fn select_backend(
+    ufw_present: bool,
+    ufw_active: bool,
+    fw_present: bool,
+    fw_active: bool,
+    prefer_ufw: bool,
+) -> &'static str {
+    let ufw_active = ufw_present && ufw_active;
+    let fw_active = fw_present && fw_active;
+    if ufw_active && fw_active {
+        return if prefer_ufw { "ufw" } else { "firewalld" };
+    }
+    if ufw_active {
+        return "ufw";
+    }
+    if fw_active {
+        return "firewalld";
+    }
+    if prefer_ufw {
+        if ufw_present {
+            "ufw"
+        } else if fw_present {
+            "firewalld"
+        } else {
+            "none"
+        }
+    } else if fw_present {
         "firewalld"
+    } else if ufw_present {
+        "ufw"
     } else {
         "none"
     }
+}
+
+fn ufw_active() -> bool {
+    if !have("ufw") {
+        return false;
+    }
+    Command::new("ufw")
+        .arg("status")
+        .stderr(std::process::Stdio::null())
+        .output()
+        .map(|o| {
+            String::from_utf8_lossy(&o.stdout)
+                .lines()
+                .next()
+                .map(|l| l.trim().starts_with("Status: active"))
+                .unwrap_or(false)
+        })
+        .unwrap_or(false)
+}
+
+fn firewalld_active() -> bool {
+    if !have("firewall-cmd") {
+        return false;
+    }
+    Command::new("firewall-cmd")
+        .arg("--state")
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false)
+}
+
+fn prefer_ufw() -> bool {
+    crate::sys::EnvInfo::detect().os_family == "debian"
+}
+
+/// The backend currently in use, detected active-first.
+pub fn backend() -> &'static str {
+    let ufw_present = have("ufw");
+    let fw_present = have("firewall-cmd");
+    select_backend(
+        ufw_present,
+        ufw_present && ufw_active(),
+        fw_present,
+        fw_present && firewalld_active(),
+        prefer_ufw(),
+    )
+}
+
+pub fn available() -> bool {
+    backend() != "none"
+}
+
+pub fn backend_label() -> &'static str {
+    backend()
 }
 
 fn firewall_cmd(args: &[&str]) -> Result<String> {
@@ -382,33 +461,33 @@ pub fn manage_note() -> Option<&'static str> {
 }
 
 pub fn status_text() -> String {
-    if have("ufw") {
-        return run(&["status"]).unwrap_or_else(|e| format!("(ufw unavailable: {})", e));
+    match backend() {
+        "ufw" => run(&["status"]).unwrap_or_else(|e| format!("(ufw unavailable: {})", e)),
+        "firewalld" => {
+            let state = Command::new("firewall-cmd")
+                .arg("--state")
+                .output()
+                .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+                .unwrap_or_default();
+            firewalld_status(&state)
+        }
+        _ => "(no supported firewall frontend found)".to_string(),
     }
-    if have("firewall-cmd") {
-        let state = Command::new("firewall-cmd")
-            .arg("--state")
-            .output()
-            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
-            .unwrap_or_default();
-        return firewalld_status(&state);
-    }
-    "(no supported firewall frontend found)".to_string()
 }
 
 pub fn rules() -> Vec<Rule> {
-    if have("ufw") {
-        return run(&["status", "numbered"])
+    match backend() {
+        "ufw" => run(&["status", "numbered"])
             .map(|t| parse_numbered(&t))
-            .unwrap_or_default();
+            .unwrap_or_default(),
+        "firewalld" => {
+            let ports = firewall_cmd(&["--list-ports"]).unwrap_or_default();
+            let services = firewall_cmd(&["--list-services"]).unwrap_or_default();
+            let rich = firewall_cmd(&["--list-rich-rules"]).unwrap_or_default();
+            parse_firewalld(&ports, &services, &rich)
+        }
+        _ => Vec::new(),
     }
-    if have("firewall-cmd") {
-        let ports = firewall_cmd(&["--list-ports"]).unwrap_or_default();
-        let services = firewall_cmd(&["--list-services"]).unwrap_or_default();
-        let rich = firewall_cmd(&["--list-rich-rules"]).unwrap_or_default();
-        return parse_firewalld(&ports, &services, &rich);
-    }
-    Vec::new()
 }
 
 pub fn is_active() -> bool {
@@ -429,7 +508,7 @@ pub fn add_rule(ctx: &mut Ctx, port: &str, proto: &str, from: Option<&str>) -> R
             return Err(anyhow!("'{}' is not a valid source address", from));
         }
     }
-    let result: Result<()> = if have("ufw") {
+    let result: Result<()> = if backend() == "ufw" {
         let ports = normalize_ufw_ports(port);
         let mut args: Vec<String> = vec!["allow".into()];
         if let Some(from) = from.map(str::trim).filter(|f| !f.is_empty()) {
@@ -452,7 +531,7 @@ pub fn add_rule(ctx: &mut Ctx, port: &str, proto: &str, from: Option<&str>) -> R
             &format!("Allow {} {}/{}", from.unwrap_or("any"), port, proto),
             &full,
         )
-    } else if have("firewall-cmd") {
+    } else if backend() == "firewalld" {
         let mut args: Vec<String> = vec!["firewall-cmd".into(), "--permanent".into()];
         if let Some(from) = from.map(str::trim).filter(|f| !f.is_empty()) {
             for spec in firewalld_port_specs(port, proto) {
@@ -611,7 +690,7 @@ pub fn apply_rule_spec(ctx: &mut Ctx, spec: &RuleSpec) -> Result<()> {
             .map(|f| format!(" from {}", f))
             .unwrap_or_default()
     );
-    let result: Result<()> = if have("ufw") {
+    let result: Result<()> = if backend() == "ufw" {
         let ports = normalize_ufw_ports(&spec.port);
         let mut argv: Vec<String> = vec!["ufw".into(), spec.action.word().into()];
         if let Some(from) = &spec.from {
@@ -629,7 +708,7 @@ pub fn apply_rule_spec(ctx: &mut Ctx, spec: &RuleSpec) -> Result<()> {
             argv.push(format!("{}/{}", ports, spec.proto));
         }
         ctx.run_cmd(&format!("Firewall: {}", target), &argv)
-    } else if have("firewall-cmd") {
+    } else if backend() == "firewalld" {
         if spec.action == FwAction::Allow && spec.from.is_none() {
             let mut argv: Vec<String> = vec!["firewall-cmd".into(), "--permanent".into()];
             for port_spec in firewalld_port_specs(&spec.port, &spec.proto) {
@@ -684,7 +763,7 @@ pub fn enable_ufw_commands(ssh_port: &str) -> Vec<Vec<String>> {
 /// Enable/disable the active firewall. UFW is pre-allowed for SSH before the
 /// enable so a single keystroke can never lock the operator out.
 pub fn set_firewall_enabled(ctx: &mut Ctx, enable: bool, ssh_port: &str) -> Result<()> {
-    let result: Result<()> = if have("ufw") {
+    let result: Result<()> = if backend() == "ufw" {
         if enable {
             let mut res = Ok(());
             for argv in enable_ufw_commands(ssh_port) {
@@ -703,7 +782,7 @@ pub fn set_firewall_enabled(ctx: &mut Ctx, enable: bool, ssh_port: &str) -> Resu
         } else {
             ctx.run_cmd("Disable UFW", &["ufw", "disable"])
         }
-    } else if have("firewall-cmd") {
+    } else if backend() == "firewalld" {
         if enable {
             ctx.run_cmd(
                 "Enable and start firewalld",
@@ -741,12 +820,12 @@ pub fn set_default_incoming(ctx: &mut Ctx, policy: &str) -> Result<()> {
     if !matches!(policy.as_str(), "deny" | "reject") {
         return Err(anyhow!("policy must be deny or reject"));
     }
-    let result: Result<()> = if have("ufw") {
+    let result: Result<()> = if backend() == "ufw" {
         ctx.run_cmd(
             &format!("Set UFW default incoming {}", policy),
             &["ufw", "default", &policy, "incoming"],
         )
-    } else if have("firewall-cmd") {
+    } else if backend() == "firewalld" {
         let zone = Command::new("firewall-cmd")
             .arg("--get-default-zone")
             .output()
@@ -785,12 +864,12 @@ pub fn unban_ip(ctx: &mut Ctx, ip: &str) -> Result<()> {
     if !valid_ip(&ip) {
         return Err(anyhow!("'{}' is not a valid IP address", ip));
     }
-    let result: Result<()> = if have("ufw") {
+    let result: Result<()> = if backend() == "ufw" {
         ctx.run_cmd(
             &format!("Unban {}", ip),
             &["ufw", "delete", "deny", "from", &ip],
         )
-    } else if have("firewall-cmd") {
+    } else if backend() == "firewalld" {
         let rich = firewalld_ban_rule(&ip)?;
         ctx.run_cmd(
             &format!("Unban {} in firewalld", ip),
@@ -904,12 +983,12 @@ pub fn delete_rule(ctx: &mut Ctx, rule: &Rule) -> Result<()> {
 
 pub fn ban_ip(ctx: &mut Ctx, ip: &str) -> Result<()> {
     guard_ban(ip, crate::sys::current_ssh_client_ip().as_deref())?;
-    let result: Result<()> = if have("ufw") {
+    let result: Result<()> = if backend() == "ufw" {
         ctx.run_cmd(
             &format!("Ban {}", ip),
             &["ufw", "insert", "1", "deny", "from", ip],
         )
-    } else if have("firewall-cmd") {
+    } else if backend() == "firewalld" {
         let rich = firewalld_ban_rule(ip)?;
         ctx.run_cmd(
             &format!("Ban {} in firewalld", ip),
@@ -940,6 +1019,18 @@ pub fn ban_ip(ctx: &mut Ctx, ip: &str) -> Result<()> {
     result
 }
 
+/// Firewalld rich-rule argv that drops a port on both IPv4 and IPv6.
+fn firewalld_block_port_args(port: u16, proto: &str) -> Vec<String> {
+    let mut argv: Vec<String> = vec!["firewall-cmd".to_string(), "--permanent".to_string()];
+    for family in ["ipv4", "ipv6"] {
+        argv.push(format!(
+            "--add-rich-rule=rule family=\"{}\" port port=\"{}\" protocol=\"{}\" drop",
+            family, port, proto
+        ));
+    }
+    argv
+}
+
 pub fn block_port(ctx: &mut Ctx, port: u16, proto: &str) -> Result<()> {
     let ssh = ctx.ssh_port_effective.trim();
     if !ssh.is_empty() && port.to_string() == ssh {
@@ -948,28 +1039,18 @@ pub fn block_port(ctx: &mut Ctx, port: u16, proto: &str) -> Result<()> {
             port
         ));
     }
-    let result: Result<()> = if have("ufw") {
+    let result: Result<()> = if backend() == "ufw" {
         ctx.run_cmd(
             &format!("Block {}/{}", port, proto),
             &["ufw", "deny", &format!("{}/{}", port, proto)],
         )
-    } else if have("firewall-cmd") {
-        let rich = format!(
-            "rule family=\"ipv4\" port port=\"{}\" protocol=\"{}\" drop",
-            port, proto
-        );
-        ctx.run_cmd(
-            &format!("Block {}/{} in firewalld", port, proto),
-            &[
-                "firewall-cmd",
-                "--permanent",
-                &format!("--add-rich-rule={}", rich),
-            ],
-        )
-        .and_then(|_| {
-            ctx.run_cmd("Reload firewalld", &["firewall-cmd", "--reload"])
-                .map(|_| ())
-        })
+    } else if backend() == "firewalld" {
+        let argv = firewalld_block_port_args(port, proto);
+        ctx.run_cmd(&format!("Block {}/{} in firewalld", port, proto), &argv)
+            .and_then(|_| {
+                ctx.run_cmd("Reload firewalld", &["firewall-cmd", "--reload"])
+                    .map(|_| ())
+            })
     } else {
         Err(anyhow!("no supported firewall frontend found"))
     };
@@ -993,10 +1074,20 @@ pub fn ping_disabled() -> bool {
         .unwrap_or(false)
 }
 
+/// Whether firewalld is the live active backend (not merely installed).
+pub fn firewalld_running() -> bool {
+    firewalld_active()
+}
+
 pub fn ipv6_enabled() -> bool {
     std::fs::read_to_string("/proc/sys/net/ipv6/conf/all/disable_ipv6")
         .map(|t| t.trim() != "1")
         .unwrap_or(false)
+}
+
+/// Persistent sysctl drop-in for disabling ICMP echo replies on IPv4 and IPv6.
+fn ping_disabled_sysctl_content() -> &'static str {
+    "net.ipv4.icmp_echo_ignore_all=1\nnet.ipv6.icmp.echo_ignore_all=1\n"
 }
 
 pub fn set_ping_disabled(ctx: &mut Ctx, disable: bool) -> Result<()> {
@@ -1004,15 +1095,15 @@ pub fn set_ping_disabled(ctx: &mut Ctx, disable: bool) -> Result<()> {
     let value = if disable { "1" } else { "0" };
     let result = (|| -> Result<()> {
         if disable {
-            ctx.write_config_file(path, 0o644, "net.ipv4.icmp_echo_ignore_all=1\n");
+            ctx.write_config_file(path, 0o644, ping_disabled_sysctl_content());
         } else {
             ctx.remove_file(path);
         }
         ctx.run_cmd(
             if disable {
-                "Disable ICMP echo replies"
+                "Disable IPv4 ICMP echo replies"
             } else {
-                "Enable ICMP echo replies"
+                "Enable IPv4 ICMP echo replies"
             },
             &[
                 "sysctl",
@@ -1020,7 +1111,19 @@ pub fn set_ping_disabled(ctx: &mut Ctx, disable: bool) -> Result<()> {
                 &format!("net.ipv4.icmp_echo_ignore_all={}", value),
             ],
         )?;
-        if have("firewall-cmd") {
+        let _ = ctx.run_cmd(
+            if disable {
+                "Disable IPv6 ICMP echo replies"
+            } else {
+                "Enable IPv6 ICMP echo replies"
+            },
+            &[
+                "sysctl",
+                "-w",
+                &format!("net.ipv6.icmp.echo_ignore_all={}", value),
+            ],
+        );
+        if backend() == "firewalld" && firewalld_active() {
             let arg = if disable {
                 "--add-icmp-block=echo-request"
             } else {
@@ -1069,7 +1172,16 @@ pub fn docker_guard_status() -> String {
 /// Install and enable a firewall backend (ufw on Debian/Ubuntu, firewalld on
 /// the RHEL family), protecting the SSH port before it is enabled.
 pub fn install_firewall(ctx: &mut Ctx, ssh_port: &str) -> Result<String> {
-    if ctx.env.pkg_mgr == "apt" {
+    let ufw_present = have("ufw");
+    let fw_present = have("firewall-cmd");
+    let target = select_backend(
+        ufw_present,
+        ufw_present && ufw_active(),
+        fw_present,
+        fw_present && firewalld_active(),
+        ctx.env.os_family == "debian",
+    );
+    if target == "ufw" || (target == "none" && ctx.env.os_family == "debian") {
         crate::sys::pkg::pm_install(ctx, &["ufw".to_string()])?;
         for args in enable_ufw_commands(ssh_port) {
             ctx.run_cmd("Enable ufw", &args)?;
@@ -1335,5 +1447,67 @@ Status: active
             "rule family=\"ipv6\" source address=\"2001:db8::1\" drop"
         );
         assert!(firewalld_ban_rule("not-an-ip").is_err());
+    }
+
+    #[test]
+    fn backend_selection_prefers_active_then_platform_preference() {
+        // An active firewalld beats an installed but inactive ufw, even on Debian.
+        assert_eq!(select_backend(true, false, true, true, true), "firewalld");
+        // An active ufw beats an installed but inactive firewalld, even on RHEL.
+        assert_eq!(select_backend(true, true, true, false, false), "ufw");
+        // Both active: the platform preference breaks the tie.
+        assert_eq!(select_backend(true, true, true, true, true), "ufw");
+        assert_eq!(select_backend(true, true, true, true, false), "firewalld");
+        // Neither active: preference, then whichever frontend is present.
+        assert_eq!(select_backend(true, false, true, false, true), "ufw");
+        assert_eq!(select_backend(true, false, true, false, false), "firewalld");
+        assert_eq!(select_backend(false, false, true, false, true), "firewalld");
+        assert_eq!(select_backend(true, false, false, false, false), "ufw");
+        assert_eq!(select_backend(false, false, false, false, true), "none");
+        // Active flags never count when the binary is absent.
+        assert_eq!(select_backend(false, true, false, false, true), "none");
+        assert_eq!(select_backend(false, false, false, true, false), "none");
+    }
+
+    #[test]
+    fn firewalld_block_port_adds_ipv4_and_ipv6_rich_rules() {
+        let argv = firewalld_block_port_args(8080, "tcp");
+        assert_eq!(argv.len(), 4);
+        assert_eq!(argv[0], "firewall-cmd");
+        assert_eq!(argv[1], "--permanent");
+        assert!(argv[2].starts_with("--add-rich-rule="));
+        assert!(argv[2].contains("family=\"ipv4\""), "{}", argv[2]);
+        assert!(argv[2].contains("port=\"8080\""), "{}", argv[2]);
+        assert!(argv[2].contains("protocol=\"tcp\""), "{}", argv[2]);
+        assert!(argv[2].ends_with("drop"), "{}", argv[2]);
+        assert!(argv[3].contains("family=\"ipv6\""), "{}", argv[3]);
+        assert!(argv[3].contains("port=\"8080\""), "{}", argv[3]);
+        assert!(argv[3].contains("protocol=\"tcp\""), "{}", argv[3]);
+        assert!(argv[3].ends_with("drop"), "{}", argv[3]);
+    }
+
+    #[test]
+    fn ping_sysctl_persists_and_applies_both_families() {
+        assert_eq!(
+            ping_disabled_sysctl_content(),
+            "net.ipv4.icmp_echo_ignore_all=1\nnet.ipv6.icmp.echo_ignore_all=1\n"
+        );
+        let mut ctx = Ctx::new(crate::config::Settings::default(), false, true, false);
+        set_ping_disabled(&mut ctx, true).expect("dry-run ping disable should succeed");
+        let log =
+            std::fs::read_to_string(ctx.log_file_path().expect("dry-run context has a log file"))
+                .unwrap_or_default();
+        assert!(
+            log.contains("[dry-run] would write /etc/sysctl.d/99-temper-icmp.conf"),
+            "{log}"
+        );
+        assert!(
+            log.contains("sysctl -w net.ipv4.icmp_echo_ignore_all=1"),
+            "{log}"
+        );
+        assert!(
+            log.contains("sysctl -w net.ipv6.icmp.echo_ignore_all=1"),
+            "{log}"
+        );
     }
 }

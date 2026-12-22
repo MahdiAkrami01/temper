@@ -35,11 +35,16 @@ pub fn zram_size_valid(input: &str) -> bool {
         return true;
     }
     let compact: String = s.chars().filter(|c| !c.is_whitespace()).collect();
+    let positive_divisor = |n: &str| {
+        !n.is_empty()
+            && n.chars().all(|c| c.is_ascii_digit())
+            && n.parse::<u64>().map(|v| v > 0).unwrap_or(false)
+    };
     if compact == "ram" {
         return true;
     }
     if let Some(rest) = compact.strip_prefix("ram/") {
-        return !rest.is_empty() && rest.chars().all(|c| c.is_ascii_digit());
+        return positive_divisor(rest);
     }
     if let Some(inner) = compact
         .strip_prefix("min(")
@@ -49,7 +54,7 @@ pub fn zram_size_valid(input: &str) -> bool {
             let left_ok = left == "ram"
                 || left
                     .strip_prefix("ram/")
-                    .map(|n| !n.is_empty() && n.chars().all(|c| c.is_ascii_digit()))
+                    .map(positive_divisor)
                     .unwrap_or(false);
             let right_ok = !right.is_empty() && right.chars().all(|c| c.is_ascii_digit());
             return left_ok && right_ok;
@@ -295,17 +300,17 @@ fn install_zram_tools(ctx: &mut Ctx) -> bool {
     Path::new("/etc/default/zramswap").exists()
 }
 
+fn zram_tools_config(algo: &str, spec: &str, ram_mb: u64, priority: &str) -> String {
+    let size_mb = zram_size_mb(spec, ram_mb);
+    format!(
+        "# Managed by temper - zram-tools configuration\nALGO={}\nSIZE={}\nPRIORITY={}\n",
+        algo, size_mb, priority
+    )
+}
+
 fn setup_zram_tools(ctx: &mut Ctx, algo: &str) -> Result<()> {
     let spec = ctx.settings.zram_size.clone();
-    let size_content = if spec.chars().all(|c| c.is_ascii_digit()) && !spec.is_empty() {
-        format!("SIZE={}", spec)
-    } else {
-        "PERCENT=50".to_string()
-    };
-    let content = format!(
-        "# Managed by temper - zram-tools configuration\nALGO={}\n{}\nPRIORITY={}\n",
-        algo, size_content, ctx.settings.zram_priority
-    );
+    let content = zram_tools_config(algo, &spec, ram_total_mb(), &ctx.settings.zram_priority);
     ctx.write_config_file("/etc/default/zramswap", 0o644, &content);
     let changed = ctx.write_changed;
     if !ctx.is_systemd() {
@@ -841,6 +846,23 @@ mod tests {
         assert!(zram_size_valid("ram / 3"));
         assert!(!zram_size_valid("min(ram / 2)"));
         assert!(!zram_size_valid("bogus"));
+        // A zero divisor must be rejected and must never divide by zero.
+        assert!(!zram_size_valid("ram / 0"));
+        assert!(!zram_size_valid("ram/0"));
+        assert!(!zram_size_valid("min(ram / 0, 4096)"));
+        assert!(zram_size_mb("ram / 0", 8192) >= 16);
+        assert!(zram_size_mb("min(ram / 0, 4096)", 8192) >= 16);
+    }
+
+    #[test]
+    fn zram_tools_config_writes_computed_size_not_percent() {
+        let content = zram_tools_config("zstd", "ram / 4", 8192, "100");
+        assert!(content.contains("ALGO=zstd\n"), "{content}");
+        assert!(content.contains("SIZE=2048\n"), "{content}");
+        assert!(content.contains("PRIORITY=100\n"), "{content}");
+        assert!(!content.contains("PERCENT=50"), "{content}");
+        let capped = zram_tools_config("lz4", "min(ram / 2, 4096)", 16384, "10");
+        assert!(capped.contains("SIZE=4096\n"), "{capped}");
     }
 
     #[test]

@@ -639,74 +639,78 @@ fn collect_rows(settings: &Settings, info: &SystemInfo) -> Vec<HealthRow> {
     }
 
     // Firewall
-    if have("ufw") {
-        let full = capture("ufw", &["status"]).unwrap_or_default();
-        let line = full
-            .lines()
-            .next()
-            .map(|s| s.trim().to_string())
-            .unwrap_or_default();
-        if line == "Status: active" {
-            let rules: Vec<String> = full
+    match crate::firewall::backend() {
+        "ufw" => {
+            let full = capture("ufw", &["status"]).unwrap_or_default();
+            let line = full
                 .lines()
-                .skip(1)
-                .map(str::trim)
-                .filter(|l| !l.is_empty() && l.contains("ALLOW"))
-                .map(|l| l.split_whitespace().collect::<Vec<_>>().join(" "))
-                .collect();
-            let detail = if rules.is_empty() {
-                "active | no allow rules reported".to_string()
-            } else {
-                format!(
-                    "active | {}",
-                    rules.iter().take(8).cloned().collect::<Vec<_>>().join("; ")
-                )
-            };
-            rows.push(HealthRow {
-                status: Status::Ok,
-                check: "Firewall (ufw)".into(),
-                detail,
-            });
-        } else {
-            rows.push(HealthRow {
-                status: Status::Warn,
-                check: "Firewall (ufw)".into(),
-                detail: if line.is_empty() {
-                    "status unavailable".into()
+                .next()
+                .map(|s| s.trim().to_string())
+                .unwrap_or_default();
+            if line == "Status: active" {
+                let rules: Vec<String> = full
+                    .lines()
+                    .skip(1)
+                    .map(str::trim)
+                    .filter(|l| !l.is_empty() && l.contains("ALLOW"))
+                    .map(|l| l.split_whitespace().collect::<Vec<_>>().join(" "))
+                    .collect();
+                let detail = if rules.is_empty() {
+                    "active | no allow rules reported".to_string()
                 } else {
-                    line
-                },
+                    format!(
+                        "active | {}",
+                        rules.iter().take(8).cloned().collect::<Vec<_>>().join("; ")
+                    )
+                };
+                rows.push(HealthRow {
+                    status: Status::Ok,
+                    check: "Firewall (ufw)".into(),
+                    detail,
+                });
+            } else {
+                rows.push(HealthRow {
+                    status: Status::Warn,
+                    check: "Firewall (ufw)".into(),
+                    detail: if line.is_empty() {
+                        "status unavailable".into()
+                    } else {
+                        line
+                    },
+                });
+            }
+        }
+        "firewalld" => {
+            let running = Command::new("firewall-cmd")
+                .arg("--state")
+                .output()
+                .map(|o| o.status.success())
+                .unwrap_or(false);
+            if running {
+                let ports = capture("firewall-cmd", &["--list-ports"])
+                    .map(|p| p.replace('\n', " "))
+                    .filter(|p| !p.trim().is_empty())
+                    .unwrap_or_else(|| "none".into());
+                rows.push(HealthRow {
+                    status: Status::Ok,
+                    check: "Firewall (firewalld)".into(),
+                    detail: format!("running | open ports: {}", ports.trim()),
+                });
+            } else {
+                rows.push(HealthRow {
+                    status: Status::Warn,
+                    check: "Firewall (firewalld)".into(),
+                    detail: "firewalld is not running".into(),
+                });
+            }
+        }
+        _ => {
+            rows.push(HealthRow {
+                status: Status::Skip,
+                check: "Firewall".into(),
+                detail: "no firewall tool installed".into(),
             });
         }
-    } else if have("firewall-cmd") {
-        let running = Command::new("firewall-cmd")
-            .arg("--state")
-            .output()
-            .map(|o| o.status.success())
-            .unwrap_or(false);
-        if running {
-            let ports = capture("firewall-cmd", &["--list-ports"])
-                .map(|p| p.replace('\n', " "))
-                .filter(|p| !p.trim().is_empty())
-                .unwrap_or_else(|| "none".into());
-            rows.push(HealthRow {
-                status: Status::Ok,
-                check: "Firewall (firewalld)".into(),
-                detail: format!("running | open ports: {}", ports.trim()),
-            });
-        } else {
-            rows.push(HealthRow {
-                status: Status::Warn,
-                check: "Firewall (firewalld)".into(),
-                detail: "firewalld is not running".into(),
-            });
-        }
-    } else {
-        rows.push(HealthRow {
-            status: Status::Skip,
-            check: "Firewall".into(),
-            detail: "no firewall tool installed".into(),
-        });
     }
 
     // fail2ban

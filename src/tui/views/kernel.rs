@@ -105,7 +105,9 @@ fn render_sysctl(frame: &mut Frame, area: Rect, app: &mut App) {
     let chunks = Layout::vertical([
         Constraint::Length(filter_h),
         Constraint::Length(1),
+        Constraint::Length(1),
         Constraint::Min(0),
+        Constraint::Length(1),
         Constraint::Length(detail_h),
         Constraint::Length(msg_h),
         Constraint::Length(1),
@@ -114,22 +116,39 @@ fn render_sysctl(frame: &mut Frame, area: Rect, app: &mut App) {
     if filter_h > 0 {
         frame.render_widget(Paragraph::new(filter_lines).style(theme::base()), chunks[0]);
     }
-    let tuned_status = if app.kernel.sysctl_active_tuned.trim().is_empty() {
-        "none".to_string()
+    let tuned_active = !app.kernel.sysctl_active_tuned.trim().is_empty()
+        && !app
+            .kernel
+            .sysctl_active_tuned
+            .trim()
+            .eq_ignore_ascii_case("none");
+    let mut status_spans = vec![
+        Span::styled("Drop-in: ", theme::muted()),
+        Span::styled(crate::kernel::SYSCTL_FILE, theme::accent()),
+        Span::styled(" | ", theme::muted()),
+    ];
+    if tuned_active {
+        status_spans.push(Span::styled(
+            format!(
+                "tuned: {} ({} sysctl keys)",
+                app.kernel.sysctl_active_tuned.trim(),
+                app.kernel.sysctl_tuned_count
+            ),
+            theme::warn(),
+        ));
     } else {
-        app.kernel.sysctl_active_tuned.trim().to_string()
-    };
-    let status = format!(
-        "Drop-in: {} | tuned: {} ({} sysctl keys)",
-        crate::kernel::SYSCTL_FILE,
-        tuned_status,
-        app.kernel.sysctl_tuned_count
-    );
+        status_spans.push(Span::styled("tuned: none", theme::muted()));
+    }
     frame.render_widget(
-        Paragraph::new(Line::from(Span::styled(status, theme::muted()))).style(theme::base()),
+        Paragraph::new(Line::from(status_spans)).style(theme::base()),
         chunks[1],
     );
-    let body = chunks[2];
+    frame.render_widget(
+        Paragraph::new(crate::tui::widgets::table_divider(chunks[2].width as usize))
+            .style(theme::base()),
+        Rect::new(chunks[2].x, chunks[2].y, chunks[2].width, 1),
+    );
+    let body = chunks[3];
     if rows.is_empty() {
         app.hitmap.add_scroll(body, ScrollArea::KernelSysctl);
         app.scroll_max.insert(ScrollArea::KernelSysctl, 0);
@@ -145,11 +164,11 @@ fn render_sysctl(frame: &mut Frame, area: Rect, app: &mut App) {
         frame.render_widget(Paragraph::new(line).style(theme::base()), body);
     } else {
         let columns: Vec<(&'static str, usize)> = vec![
-            ("KEY", 34),
-            ("LIVE", 12),
-            ("PERSISTED", 14),
+            ("KEY", 32),
+            ("LIVE", 10),
+            ("PERSISTED", 10),
             ("REC", 10),
-            ("OWNER", 22),
+            ("OWNER", 18),
         ];
         let cells: Vec<Vec<(String, ratatui::style::Style)>> = rows
             .iter()
@@ -164,10 +183,20 @@ fn render_sysctl(frame: &mut Frame, area: Rect, app: &mut App) {
                 } else {
                     row.recommended.clone()
                 };
-                let owner = if row.tuned_owner.trim().is_empty() {
-                    "-".to_string()
+                let has_persisted = !row.persisted.trim().is_empty();
+                let (owner, owner_style) = if !row.tuned_owner.trim().is_empty() {
+                    (
+                        format!("tuned:{}", row.tuned_owner.trim()),
+                        if row.has_tuned_conflict() {
+                            theme::warn()
+                        } else {
+                            theme::accent()
+                        },
+                    )
+                } else if has_persisted {
+                    ("temper".to_string(), theme::ok())
                 } else {
-                    row.tuned_owner.clone()
+                    ("kernel".to_string(), theme::muted())
                 };
                 let live_style = if !row.recommended.trim().is_empty()
                     && row
@@ -184,10 +213,10 @@ fn render_sysctl(frame: &mut Frame, area: Rect, app: &mut App) {
                     (row.value.clone(), live_style),
                     (
                         persisted,
-                        if row.persisted.trim().is_empty() {
-                            theme::muted()
-                        } else {
+                        if has_persisted {
                             theme::base()
+                        } else {
+                            theme::muted()
                         },
                     ),
                     (
@@ -198,16 +227,7 @@ fn render_sysctl(frame: &mut Frame, area: Rect, app: &mut App) {
                             theme::ok()
                         },
                     ),
-                    (
-                        owner,
-                        if row.tuned_owner.trim().is_empty() {
-                            theme::muted()
-                        } else if row.has_tuned_conflict() {
-                            theme::warn()
-                        } else {
-                            theme::accent()
-                        },
-                    ),
+                    (owner, owner_style),
                 ]
             })
             .collect();
@@ -227,15 +247,20 @@ fn render_sysctl(frame: &mut Frame, area: Rect, app: &mut App) {
             app.kernel.sysctl_last_selected = Some(selected);
         }
     }
+    frame.render_widget(
+        Paragraph::new(crate::tui::widgets::table_divider(chunks[4].width as usize))
+            .style(theme::base()),
+        Rect::new(chunks[4].x, chunks[4].y, chunks[4].width, 1),
+    );
     if detail_h > 0 {
-        frame.render_widget(Paragraph::new(detail_lines).style(theme::base()), chunks[3]);
+        frame.render_widget(Paragraph::new(detail_lines).style(theme::base()), chunks[5]);
     }
     if msg_h > 0 {
-        frame.render_widget(Paragraph::new(msg_lines).style(theme::base()), chunks[4]);
+        frame.render_widget(Paragraph::new(msg_lines).style(theme::base()), chunks[6]);
     }
     render_action_bar(
         frame,
-        chunks[5],
+        chunks[7],
         app,
         &[
             ("[/] Filter", "/"),

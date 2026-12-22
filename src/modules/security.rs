@@ -47,12 +47,7 @@ fn summary_state(v: &str) -> &'static str {
     }
 }
 
-fn firewall_install_tool(ctx: &mut Ctx) -> Result<()> {
-    let pkg = if ctx.env.os_family == "debian" {
-        "ufw"
-    } else {
-        "firewalld"
-    };
+fn firewall_install_tool(ctx: &mut Ctx, pkg: &str) -> Result<()> {
     if pkg_is_installed(ctx, pkg) {
         return Ok(());
     }
@@ -193,12 +188,14 @@ fn firewall_configure(ctx: &mut Ctx) -> Result<()> {
             return Err(e);
         }
     };
+    let detected = crate::firewall::backend();
+    let use_ufw = match detected {
+        "ufw" => true,
+        "firewalld" => false,
+        _ => ctx.env.os_family == "debian",
+    };
+    let tool = if use_ufw { "ufw" } else { "firewalld" };
     if ctx.dry_run {
-        let tool = if ctx.env.os_family == "debian" {
-            "ufw"
-        } else {
-            "firewalld"
-        };
         ctx.log.info(&format!(
             "[dry-run] would install/configure {}: default deny incoming, allow outgoing, allow SSH {}/tcp + extra ports ({}), then enable",
             tool,
@@ -211,7 +208,7 @@ fn firewall_configure(ctx: &mut Ctx) -> Result<()> {
         ));
         return Ok(());
     }
-    let was_active = if ctx.env.os_family == "debian" {
+    let was_active = if use_ufw {
         Command::new("ufw")
             .arg("status")
             .output()
@@ -232,12 +229,13 @@ fn firewall_configure(ctx: &mut Ctx) -> Result<()> {
             .map(|s| s.success())
             .unwrap_or(false)
     };
-    firewall_install_tool(ctx)?;
-    if ctx.env.os_family == "debian" {
+    firewall_install_tool(ctx, tool)?;
+    if use_ufw {
         firewall_configure_ufw(ctx, &ports)?;
     } else {
         firewall_configure_firewalld(ctx, &ports)?;
     }
+    ctx.record_meta("firewall_backend", tool);
     if !was_active {
         ctx.record_meta("firewall_enabled_by_temper", "1");
     }
@@ -363,7 +361,7 @@ fn fail2ban_install(ctx: &mut Ctx) -> Result<()> {
     if pm_install(ctx, &["fail2ban".to_string()]).is_ok() {
         return Ok(());
     }
-    if ctx.env.os_family == "rhel" && is_truthy(&ctx.settings.epel_on_rhel) {
+    if ctx.env.supports_epel() && is_truthy(&ctx.settings.epel_on_rhel) {
         ctx.log
             .info("fail2ban is not in the base RedHat repositories; installing EPEL and retrying");
         if pm_install(ctx, &["epel-release".to_string()]).is_ok()
@@ -636,7 +634,55 @@ fn systemd_unit_listed(unit: &str) -> bool {
         .unwrap_or(false)
 }
 
-/// Validate a `HH:MM` unattended-reboot time without byte slicing.
+/// Pure DNF5 version detection from `dnf --version` output.
+pub fn is_dnf5_version(text: &str) -> bool {
+    text.to_ascii_lowercase().contains("dnf5")
+}
+
+/// Package that provides dnf-automatic on the detected DNF generation.
+fn dnf_automatic_package(dnf5: bool) -> &'static str {
+    if dnf5 {
+        "dnf5-plugin-automatic"
+    } else {
+        "dnf-automatic"
+    }
+}
+
+/// Pick the first installed dnf-automatic systemd timer in preference order.
+fn select_dnf_automatic_timer(unit_exists: impl Fn(&str) -> bool) -> Option<&'static str> {
+    ["dnf5-automatic.timer", "dnf-automatic.timer"]
+        .into_iter()
+        .find(|unit| unit_exists(unit))
+}
+
+/// Derivatives ship their security pocket under `${distro_id}:${codename}-security`.
+fn unattended_extra_origin(os_id: &str) -> &'static str {
+    match os_id {
+        "mint" | "linuxmint" | "pop" | "kali" | "raspbian" | "devuan" => {
+            "    \"${distro_id}:${distro_codename}-security\";\n"
+        }
+        _ => "",
+    }
+}
+
+fn dnf_is_v5() -> bool {
+    if have("dnf5") {
+        return true;
+    }
+    Command::new("dnf")
+        .arg("--version")
+        .output()
+        .map(|o| {
+            let combined = format!(
+                "{}{}",
+                String::from_utf8_lossy(&o.stdout),
+                String::from_utf8_lossy(&o.stderr)
+            );
+            is_dnf5_version(&combined)
+        })
+        .unwrap_or(false)
+}
+
 pub fn valid_reboot_time(value: &str) -> bool {
     value
         .split_once(':')
@@ -693,9 +739,10 @@ pub fn unattended_upgrades_configure(ctx: &mut Ctx) -> Result<()> {
             0o644,
             "APT::Periodic::Update-Package-Lists \"1\";\nAPT::Periodic::Unattended-Upgrade \"1\";\nAPT::Periodic::AutocleanInterval \"7\";\n",
         );
+        let extra_origin = unattended_extra_origin(&ctx.env.os_id);
         let content = format!(
-            "// Managed by temper - security-only unattended upgrades\nUnattended-Upgrade::Origins-Pattern {{\n    \"origin=Debian,codename=${{distro_codename}},label=Debian-Security\";\n    \"origin=Debian,codename=${{distro_codename}}-security,label=Debian-Security\";\n    \"origin=Ubuntu,archive=${{distro_codename}}-security\";\n    \"origin=Ubuntu,archive=${{distro_codename}}-security,label=Ubuntu\";\n    \"origin=UbuntuESM,suite=${{distro_codename}}-infra-security\";\n    \"origin=UbuntuESM,suite=${{distro_codename}}-apps-security\";\n}};\nUnattended-Upgrade::Automatic-Reboot \"{}\";\nUnattended-Upgrade::Automatic-Reboot-Time \"{}\";\nUnattended-Upgrade::Remove-Unused-Kernel-Packages \"true\";\nUnattended-Upgrade::Remove-Unused-Dependencies \"true\";\n",
-            auto_reboot, rt
+            "// Managed by temper - security-only unattended upgrades\nUnattended-Upgrade::Origins-Pattern {{\n    \"origin=Debian,codename=${{distro_codename}},label=Debian-Security\";\n    \"origin=Debian,codename=${{distro_codename}}-security,label=Debian-Security\";\n    \"origin=Ubuntu,archive=${{distro_codename}}-security\";\n    \"origin=Ubuntu,archive=${{distro_codename}}-security,label=Ubuntu\";\n    \"origin=UbuntuESM,suite=${{distro_codename}}-infra-security\";\n    \"origin=UbuntuESM,suite=${{distro_codename}}-apps-security\";\n{}}};\nUnattended-Upgrade::Automatic-Reboot \"{}\";\nUnattended-Upgrade::Automatic-Reboot-Time \"{}\";\nUnattended-Upgrade::Remove-Unused-Kernel-Packages \"true\";\nUnattended-Upgrade::Remove-Unused-Dependencies \"true\";\n",
+            extra_origin, auto_reboot, rt
         );
         ctx.write_config_file(
             "/etc/apt/apt.conf.d/52-temper-unattended-upgrades",
@@ -722,16 +769,35 @@ pub fn unattended_upgrades_configure(ctx: &mut Ctx) -> Result<()> {
         } else {
             "never"
         };
+        let dnf5 = dnf_is_v5();
         if ctx.dry_run {
+            let pkg = dnf_automatic_package(dnf5);
             ctx.log.info(&format!(
-                "[dry-run] would install dnf-automatic, write /etc/dnf/automatic.conf (upgrade_type=security, apply_updates=yes, reboot={}) and enable dnf-automatic.timer",
-                reboot_policy
+                "[dry-run] would install {} (falling back to dnf-automatic if unavailable), write /etc/dnf/automatic.conf (upgrade_type=security, apply_updates=yes, reboot={}) and enable dnf5-automatic.timer or dnf-automatic.timer",
+                pkg, reboot_policy
             ));
             return Ok(());
         }
-        if !pkg_is_installed(ctx, "dnf-automatic") {
+        let pkg = dnf_automatic_package(dnf5);
+        if dnf5 {
+            if !pkg_is_installed(ctx, pkg) {
+                pm_refresh_once(ctx)?;
+                if pm_install(ctx, &[pkg.to_string()]).is_err() {
+                    ctx.log.warn(
+                        "Could not install dnf5-plugin-automatic; falling back to dnf-automatic",
+                    );
+                    let fallback = dnf_automatic_package(false);
+                    if !pkg_is_installed(ctx, fallback)
+                        && pm_install(ctx, &[fallback.to_string()]).is_err()
+                    {
+                        ctx.log.error("Could not install dnf-automatic");
+                        return Err(anyhow::anyhow!("dnf-automatic install failed"));
+                    }
+                }
+            }
+        } else if !pkg_is_installed(ctx, pkg) {
             pm_refresh_once(ctx)?;
-            if pm_install(ctx, &["dnf-automatic".to_string()]).is_err() {
+            if pm_install(ctx, &[pkg.to_string()]).is_err() {
                 ctx.log.error("Could not install dnf-automatic");
                 return Err(anyhow::anyhow!("dnf-automatic install failed"));
             }
@@ -741,11 +807,13 @@ pub fn unattended_upgrades_configure(ctx: &mut Ctx) -> Result<()> {
             reboot_policy
         );
         ctx.write_config_file("/etc/dnf/automatic.conf", 0o644, &content);
-        if ctx.is_systemd() && systemd_unit_listed("dnf-automatic.timer") {
-            let _ = ctx.run_cmd(
-                "Enable and start dnf-automatic.timer",
-                &["systemctl", "enable", "--now", "dnf-automatic.timer"],
-            );
+        if ctx.is_systemd() {
+            if let Some(unit) = select_dnf_automatic_timer(systemd_unit_listed) {
+                let _ = ctx.run_cmd(
+                    &format!("Enable and start {}", unit),
+                    &["systemctl", "enable", "--now", unit],
+                );
+            }
         }
         ctx.log.ok(&format!(
             "dnf-automatic security updates configured (reboot: {})",
@@ -859,6 +927,10 @@ pub fn uninstall(ctx: &mut Ctx, _purge_packages: bool) -> Result<()> {
         .and_then(|e| e.meta.get("firewall_enabled_by_temper").cloned())
         .map(|v| is_truthy(&v))
         .unwrap_or(false);
+    let configured_backend = ctx
+        .manifest_entry("security")
+        .and_then(|e| e.meta.get("firewall_backend").cloned())
+        .unwrap_or_else(|| crate::firewall::backend().to_string());
     crate::uninstall::apply_manifest_revert(ctx, "security");
     for path in [
         "/etc/fail2ban/jail.d/99-temper.local",
@@ -900,14 +972,19 @@ pub fn uninstall(ctx: &mut Ctx, _purge_packages: bool) -> Result<()> {
         }
     }
     if firewall_enabled_by_temper {
-        if have("ufw") {
-            let _ = ctx.run_cmd("Disable UFW firewall", &["ufw", "disable"]);
-        }
-        if have("firewall-cmd") && ctx.is_systemd() {
-            let _ = ctx.run_cmd(
-                "Stop and disable firewalld",
-                &["systemctl", "disable", "--now", "firewalld"],
-            );
+        match configured_backend.as_str() {
+            "ufw" => {
+                if have("ufw") {
+                    let _ = ctx.run_cmd("Disable UFW firewall", &["ufw", "disable"]);
+                }
+            }
+            "firewalld" if have("firewall-cmd") && ctx.is_systemd() => {
+                let _ = ctx.run_cmd(
+                    "Stop and disable firewalld",
+                    &["systemctl", "disable", "--now", "firewalld"],
+                );
+            }
+            _ => {}
         }
     } else {
         ctx.log
@@ -1039,5 +1116,45 @@ mod tests {
             !log.contains("[dry-run] would write /usr/local/sbin/temper-docker-firewall.sh"),
             "{log}"
         );
+    }
+
+    #[test]
+    fn dnf5_version_detection_and_automatic_updates_selection() {
+        assert!(is_dnf5_version("dnf5 version 5.2.10.0\n"));
+        assert!(is_dnf5_version("DNF5 5.0\n"));
+        assert!(!is_dnf5_version("dnf version 4.21.1\n"));
+        assert!(!is_dnf5_version(""));
+
+        assert_eq!(dnf_automatic_package(true), "dnf5-plugin-automatic");
+        assert_eq!(dnf_automatic_package(false), "dnf-automatic");
+        assert_eq!(
+            select_dnf_automatic_timer(|u| u == "dnf5-automatic.timer"),
+            Some("dnf5-automatic.timer")
+        );
+        assert_eq!(
+            select_dnf_automatic_timer(|u| u == "dnf-automatic.timer"),
+            Some("dnf-automatic.timer")
+        );
+        assert_eq!(
+            select_dnf_automatic_timer(|u| {
+                u == "dnf5-automatic.timer" || u == "dnf-automatic.timer"
+            }),
+            Some("dnf5-automatic.timer")
+        );
+        assert_eq!(select_dnf_automatic_timer(|_| false), None);
+    }
+
+    #[test]
+    fn unattended_origin_includes_derivative_security_pocket() {
+        for id in ["mint", "pop", "kali", "raspbian", "devuan"] {
+            let line = unattended_extra_origin(id);
+            assert!(
+                line.contains("${distro_id}:${distro_codename}-security"),
+                "{id}: {line}"
+            );
+        }
+        for id in ["debian", "ubuntu", "rhel", ""] {
+            assert_eq!(unattended_extra_origin(id), "", "{id}");
+        }
     }
 }

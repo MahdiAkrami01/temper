@@ -6052,8 +6052,14 @@ impl App {
                 GuidedJob::ContainerApply => crate::modules::containers::run(&mut ctx)
                     .map(|_| "Container runtime settings applied".to_string()),
                 GuidedJob::EnableEpel => {
-                    crate::sys::pkg::pm_install(&mut ctx, &["epel-release".to_string()])
-                        .map(|_| "EPEL enabled".to_string())
+                    if !ctx.env.supports_epel() {
+                        Err(anyhow::anyhow!(
+                            "EPEL is not applicable on this distribution"
+                        ))
+                    } else {
+                        crate::sys::pkg::pm_install(&mut ctx, &["epel-release".to_string()])
+                            .map(|_| "EPEL enabled".to_string())
+                    }
                 }
                 GuidedJob::AutoUpdates => {
                     crate::modules::security::unattended_upgrades_configure(&mut ctx)
@@ -6466,7 +6472,7 @@ impl App {
                         }
                     }
                     KeyCode::Char('A') => self.open_auto_updates_modal(),
-                    KeyCode::Char('E') if self.env.os_family == "rhel" => {
+                    KeyCode::Char('E') if self.env.supports_epel() => {
                         self.overlay = Some(Overlay::Confirm(ConfirmModal {
                             title: "Enable EPEL".into(),
                             lines: vec![
@@ -6589,7 +6595,7 @@ impl App {
                         }
                     }
                     KeyCode::Char('A') => self.open_auto_updates_modal(),
-                    KeyCode::Char('E') if self.env.os_family == "rhel" => {
+                    KeyCode::Char('E') if self.env.supports_epel() => {
                         self.overlay = Some(Overlay::Confirm(ConfirmModal {
                             title: "Enable EPEL".into(),
                             lines: vec![
@@ -6812,6 +6818,18 @@ impl App {
             .as_ref()
             .map(|snapshot| snapshot.tuned_available.clone())
             .unwrap_or_default();
+        if available.is_empty() {
+            available = [
+                "virtual-guest",
+                "throughput-performance",
+                "balanced",
+                "powersave",
+                "network-latency",
+            ]
+            .iter()
+            .map(|profile| (*profile).to_string())
+            .collect();
+        }
         if !current.trim().is_empty()
             && !available
                 .iter()
@@ -7032,11 +7050,16 @@ impl App {
                             if row.has_tuned_conflict() {
                                 prompt.push_str(" | conflict: tuned also sets this key");
                             }
-                            if !prompt.is_empty() {
-                                prompt.push_str(". ");
+                            if !row.desc.trim().is_empty() {
+                                prompt.push_str(" -> 99-temper-kernel.conf");
+                            } else {
+                                if !prompt.is_empty() {
+                                    prompt.push_str(". ");
+                                }
+                                prompt.push_str(
+                                    "New value (applied live with sysctl -w and persisted).",
+                                );
                             }
-                            prompt
-                                .push_str("New value (applied live with sysctl -w and persisted).");
                             let target = format!("sysctl-edit:{}", row.key);
                             let suffix = row.key.rsplit('.').next().unwrap_or(row.key.as_str());
                             let plain = |values: &[&str]| -> Vec<(String, String, String)> {

@@ -256,7 +256,7 @@ pub fn unban_ip(ctx: &mut Ctx, jail: &str, ip: &str) -> Result<()> {
 /// Install fail2ban (EPEL first on the RHEL family), seed a baseline drop-in
 /// and enable its service. Honors `--dry-run`.
 pub fn install_fail2ban(ctx: &mut Ctx) -> Result<String> {
-    if ctx.env.pkg_mgr == "dnf" && !crate::sys::pkg::pkg_is_installed(ctx, "epel-release") {
+    if ctx.env.supports_epel() && !crate::sys::pkg::pkg_is_installed(ctx, "epel-release") {
         let _ = crate::sys::pkg::pm_install(ctx, &["epel-release".to_string()]);
     }
     crate::sys::pkg::pm_install(ctx, &["fail2ban".to_string()])?;
@@ -390,8 +390,43 @@ pub fn parse_config(text: &str) -> Fail2banConfig {
     cfg
 }
 
+/// Merge parsed layers in fail2ban precedence order (later wins).
+pub fn parse_config_merged(texts: &[String]) -> Fail2banConfig {
+    let mut cfg = Fail2banConfig::default();
+    for text in texts {
+        let layer = parse_config(text);
+        if !layer.backend.is_empty() {
+            cfg.backend = layer.backend;
+        }
+        if !layer.banaction.is_empty() {
+            cfg.banaction = layer.banaction;
+        }
+        if !layer.bantime.is_empty() {
+            cfg.bantime = layer.bantime;
+        }
+        if !layer.findtime.is_empty() {
+            cfg.findtime = layer.findtime;
+        }
+        if !layer.maxretry.is_empty() {
+            cfg.maxretry = layer.maxretry;
+        }
+        if !layer.ignoreip.is_empty() {
+            cfg.ignoreip = layer.ignoreip;
+        }
+    }
+    cfg
+}
+
 pub fn read_config() -> Fail2banConfig {
-    parse_config(&std::fs::read_to_string(TEMPER_JAIL).unwrap_or_default())
+    let texts: Vec<String> = [
+        "/etc/fail2ban/jail.conf",
+        "/etc/fail2ban/jail.local",
+        TEMPER_JAIL,
+    ]
+    .iter()
+    .filter_map(|p| std::fs::read_to_string(p).ok())
+    .collect();
+    parse_config_merged(&texts)
 }
 
 /// Update the managed keys in the `[DEFAULT]` section, preserving every other
@@ -496,6 +531,27 @@ mod tests {
         assert_eq!(out.matches("bantime = 24h").count(), 2);
         assert!(has_increment(&out));
         assert_eq!(current_bantime(&out).as_deref(), Some("24h"));
+    }
+
+    #[test]
+    fn config_layers_merge_jail_conf_local_then_temper_last_wins() {
+        let base = "[DEFAULT]\nbackend = auto\nbanaction = iptables-multiport\nbantime = 10m\nfindtime = 5m\nmaxretry = 3\nignoreip = 127.0.0.1\n";
+        let local = "[DEFAULT]\nbantime = 1h\nignoreip = 10.0.0.5\n";
+        let temper = "[DEFAULT]\nbantime = 24h\nmaxretry = 5\n";
+        let merged =
+            parse_config_merged(&[base.to_string(), local.to_string(), temper.to_string()]);
+        assert_eq!(merged.backend, "auto");
+        assert_eq!(merged.banaction, "iptables-multiport");
+        assert_eq!(merged.bantime, "24h");
+        assert_eq!(merged.findtime, "5m");
+        assert_eq!(merged.maxretry, "5");
+        // A later layer without ignoreip must not clear the earlier value.
+        assert_eq!(merged.ignoreip, "10.0.0.5");
+        // A local drop-in stays represented when it is the last layer.
+        let local_wins = parse_config_merged(&[base.to_string(), local.to_string()]);
+        assert_eq!(local_wins.bantime, "1h");
+        assert_eq!(local_wins.maxretry, "3");
+        assert_eq!(parse_config_merged(&[]), Fail2banConfig::default());
     }
 
     #[test]

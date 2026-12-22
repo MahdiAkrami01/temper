@@ -3727,7 +3727,14 @@ mod tests {
         let text = frame_text(&mut app, 160, 30);
         assert!(text.contains("[k] Curated"), "{text}");
         assert!(text.contains("[A] Auto"), "{text}");
+        // Fedora never gets the EPEL action; RHEL-family non-Fedora does.
         app.env.os_family = "rhel".into();
+        app.env.os_id = "fedora".into();
+        app.env.os_pretty_name = "Fedora 45".into();
+        let text = frame_text(&mut app, 160, 30);
+        assert!(!text.contains("[E] EPEL"), "{text}");
+        app.env.os_id = "rocky".into();
+        app.env.os_pretty_name = "Rocky Linux 9".into();
         let text = frame_text(&mut app, 160, 30);
         assert!(text.contains("[E] EPEL"), "{text}");
     }
@@ -4969,8 +4976,264 @@ mod tests {
                     "{}",
                     modal.prompt
                 );
+                assert!(
+                    modal.prompt.ends_with(" -> 99-temper-kernel.conf"),
+                    "{}",
+                    modal.prompt
+                );
+                assert!(
+                    !modal.prompt.contains("New value (applied live"),
+                    "{}",
+                    modal.prompt
+                );
             }
             other => panic!("expected sysctl input modal, got {other:?}"),
+        }
+        app.overlay = None;
+
+        // Without a description the prompt keeps the explicit verbose help text.
+        app.kernel.sysctl[1].desc.clear();
+        app.kernel.sysctl_selected = 1;
+        app.kernel.sysctl_last_selected = None;
+        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        match &app.overlay {
+            Some(app::Overlay::Input(modal)) => {
+                assert!(
+                    modal
+                        .prompt
+                        .ends_with("New value (applied live with sysctl -w and persisted)."),
+                    "{}",
+                    modal.prompt
+                );
+                assert!(
+                    !modal.prompt.contains(" -> 99-temper-kernel.conf"),
+                    "{}",
+                    modal.prompt
+                );
+            }
+            other => panic!("expected sysctl input modal, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn kernel_sysctl_strip_colors_dividers_and_owner_cells_are_semantic() {
+        let mut app = test_app();
+        app.switch_section(app::Section::Kernel);
+        app.kernel_sub = 0;
+        app.kernel.sysctl_loaded = true;
+        app.kernel.sysctl_active_tuned = "throughput-performance".into();
+        app.kernel.sysctl_tuned_count = 2;
+        app.kernel.sysctl = vec![
+            crate::kernel::SysctlRow {
+                key: "vm.swappiness".into(),
+                value: "10".into(),
+                persisted: "60".into(),
+                default_val: "60".into(),
+                recommended: "10".into(),
+                desc: "Conflict key".into(),
+                tuned_owner: "balanced".into(),
+            },
+            crate::kernel::SysctlRow {
+                key: "net.core.somaxconn".into(),
+                value: "4096".into(),
+                persisted: String::new(),
+                default_val: "4096".into(),
+                recommended: "4096".into(),
+                desc: "Tuned-only key".into(),
+                tuned_owner: "balanced".into(),
+            },
+            crate::kernel::SysctlRow {
+                key: "net.ipv4.ip_forward".into(),
+                value: "1".into(),
+                persisted: "1".into(),
+                default_val: "0".into(),
+                recommended: "1".into(),
+                desc: "Temper key".into(),
+                tuned_owner: String::new(),
+            },
+            crate::kernel::SysctlRow {
+                key: "fs.file-max".into(),
+                value: "10".into(),
+                persisted: String::new(),
+                default_val: "10".into(),
+                recommended: String::new(),
+                desc: "Kernel default key".into(),
+                tuned_owner: String::new(),
+            },
+            crate::kernel::SysctlRow {
+                key: "dummy.key".into(),
+                value: "1".into(),
+                persisted: String::new(),
+                default_val: String::new(),
+                recommended: String::new(),
+                desc: "Dummy detail for divider".into(),
+                tuned_owner: String::new(),
+            },
+        ];
+        // Select the trailing row so the semantic rows keep their own cell colors.
+        app.kernel.sysctl_selected = 4;
+        app.kernel.sysctl_last_selected = None;
+        app.kernel.sysctl_scroll = 0;
+
+        let lines = frame_lines(&mut app, 130, 34);
+        let text = lines.join("\n");
+        let status_y = lines
+            .iter()
+            .position(|l| l.contains("Drop-in: /etc/sysctl.d/99-temper-kernel.conf"))
+            .unwrap();
+        assert!(lines[status_y + 1].contains('─'), "{text}");
+        assert!(
+            lines[status_y].contains("tuned: throughput-performance (2 sysctl keys)"),
+            "{text}"
+        );
+        let header_y = lines
+            .iter()
+            .position(|l| l.contains("OWNER") && l.contains("PERSISTED"))
+            .unwrap();
+        assert!(lines[header_y + 1].contains('─'), "{text}");
+        let detail_y = lines
+            .iter()
+            .position(|l| l.contains("Dummy detail for divider"))
+            .unwrap();
+        assert!(detail_y > 0 && lines[detail_y - 1].contains('─'), "{text}");
+        assert!(text.contains("tuned:balanced"), "{text}");
+        assert!(text.contains("temper"), "{text}");
+        assert!(text.contains("kernel"), "{text}");
+        assert!(!text.contains('…'), "{text}");
+
+        let (buffer, text) = frame_cells(&mut app, 130, 34);
+        use crate::tui::theme;
+        assert_eq!(fg_at(&buffer, &text, "Drop-in:"), theme::MUTED);
+        assert_eq!(
+            fg_at(&buffer, &text, "/etc/sysctl.d/99-temper-kernel.conf"),
+            theme::ACCENT
+        );
+        assert_eq!(
+            fg_at(
+                &buffer,
+                &text,
+                "tuned: throughput-performance (2 sysctl keys)"
+            ),
+            theme::WARN
+        );
+        // Conflict tuned owner: warn. Non-conflict tuned owner: accent.
+        assert_eq!(
+            fg_after(&buffer, &text, "vm.swappiness", "tuned:balanced"),
+            theme::WARN
+        );
+        assert_eq!(
+            fg_after(&buffer, &text, "net.core.somaxconn", "tuned:balanced"),
+            theme::ACCENT
+        );
+        // temper-persisted row: ok. kernel-only row: muted.
+        assert_eq!(
+            fg_after(&buffer, &text, "net.ipv4.ip_forward", "temper"),
+            theme::OK
+        );
+        assert_eq!(
+            fg_after(&buffer, &text, "fs.file-max", "kernel"),
+            theme::MUTED
+        );
+
+        // Inactive tuned renders muted "tuned: none" without a key count.
+        app.kernel.sysctl_active_tuned = "none".into();
+        let (buffer, text) = frame_cells(&mut app, 130, 34);
+        assert!(text.contains("tuned: none"), "{text}");
+        assert!(!text.contains("(2 sysctl keys)"), "{text}");
+        assert_eq!(fg_at(&buffer, &text, "tuned: none"), theme::MUTED);
+    }
+
+    #[test]
+    fn kernel_tuned_choice_uses_fallback_profiles_and_prepends_current() {
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+        let mut app = test_app();
+        app.switch_section(app::Section::Kernel);
+        app.kernel_sub = 2;
+        app.kernel.limits_loaded = true;
+        app.kernel.limits = Some(crate::kernel::LimitsSnapshot {
+            tuned: "Current active profile: latency-performance".into(),
+            tuned_installed: true,
+            tuned_service_active: true,
+            tuned_available: Vec::new(),
+            ..Default::default()
+        });
+        app.kernel.limits_selected = 1;
+        app.kernel.limits_last_selected = None;
+        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        match &app.overlay {
+            Some(app::Overlay::Choice(modal)) => {
+                let values: Vec<&str> = modal.options.iter().map(|o| o.0.as_str()).collect();
+                assert_eq!(
+                    values,
+                    vec![
+                        "latency-performance",
+                        "virtual-guest",
+                        "throughput-performance",
+                        "balanced",
+                        "powersave",
+                        "network-latency",
+                    ]
+                );
+                assert_eq!(modal.options[modal.selected].0, "latency-performance");
+            }
+            other => panic!("expected tuned profile choice, got {other:?}"),
+        }
+
+        // A current profile already in the fallback list is not duplicated.
+        app.overlay = None;
+        app.kernel.limits = Some(crate::kernel::LimitsSnapshot {
+            tuned: "Current active profile: balanced".into(),
+            tuned_installed: true,
+            tuned_service_active: true,
+            tuned_available: Vec::new(),
+            ..Default::default()
+        });
+        app.kernel.limits_selected = 1;
+        app.kernel.limits_last_selected = None;
+        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        match &app.overlay {
+            Some(app::Overlay::Choice(modal)) => {
+                let values: Vec<&str> = modal.options.iter().map(|o| o.0.as_str()).collect();
+                assert_eq!(
+                    values,
+                    vec![
+                        "virtual-guest",
+                        "throughput-performance",
+                        "balanced",
+                        "powersave",
+                        "network-latency",
+                    ]
+                );
+                assert_eq!(modal.options[modal.selected].0, "balanced");
+            }
+            other => panic!("expected tuned profile choice, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn packages_epel_action_is_hidden_on_fedora_and_shown_on_rhel_clones() {
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+        let mut app = test_app();
+        app.switch_section(app::Section::Packages);
+        app.set_active_sub(0);
+        app.env.os_family = "rhel".into();
+        app.env.os_id = "fedora".into();
+        app.env.os_pretty_name = "Fedora 45".into();
+        let text = frame_text(&mut app, 160, 30);
+        assert!(!text.contains("[E] EPEL"), "{text}");
+        app.handle_key(KeyEvent::new(KeyCode::Char('E'), KeyModifiers::NONE));
+        assert!(app.overlay.is_none(), "{:?}", app.overlay);
+
+        app.env.os_id = "rocky".into();
+        app.env.os_pretty_name = "Rocky Linux 9".into();
+        let text = frame_text(&mut app, 160, 30);
+        assert!(text.contains("[E] EPEL"), "{text}");
+        app.handle_key(KeyEvent::new(KeyCode::Char('E'), KeyModifiers::NONE));
+        match &app.overlay {
+            Some(app::Overlay::Confirm(modal)) => {
+                assert!(matches!(modal.action, app::ConfirmAction::EnableEpel));
+            }
+            other => panic!("expected EPEL confirmation, got {other:?}"),
         }
     }
 

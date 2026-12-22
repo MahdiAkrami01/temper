@@ -61,6 +61,24 @@ pub fn module_labels() -> BTreeMap<&'static str, &'static str> {
     m
 }
 
+/// True when a systemd unit file exists on disk in a standard unit path.
+pub fn systemd_unit_file_exists(unit: &str) -> bool {
+    unit_file_exists_in(
+        unit,
+        &[
+            "/usr/lib/systemd/system",
+            "/lib/systemd/system",
+            "/etc/systemd/system",
+            "/run/systemd/system",
+        ],
+    )
+}
+
+fn unit_file_exists_in(unit: &str, dirs: &[&str]) -> bool {
+    dirs.iter()
+        .any(|dir| std::path::Path::new(dir).join(unit).exists())
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct EnvInfo {
     pub os_id: String,
@@ -218,6 +236,16 @@ impl EnvInfo {
             }
         }
         e
+    }
+
+    pub fn is_fedora(&self) -> bool {
+        self.os_id.eq_ignore_ascii_case("fedora")
+    }
+
+    /// EPEL is meaningful on the RHEL family except Fedora, which ships its
+    /// own repositories and does not use EPEL.
+    pub fn supports_epel(&self) -> bool {
+        self.os_family == "rhel" && !self.is_fedora()
     }
 
     pub fn virt_label(&self) -> String {
@@ -1451,6 +1479,47 @@ mod tests {
         assert_eq!(normalize_ip("[2001:db8::1]"), "2001:db8::1");
         assert_eq!(normalize_ip("::1"), "::1");
         assert_eq!(normalize_ip("not-an-ip"), "not-an-ip");
+    }
+
+    #[test]
+    fn fedora_detection_and_epel_support() {
+        let mut env = EnvInfo {
+            os_id: "fedora".into(),
+            os_family: "rhel".into(),
+            ..Default::default()
+        };
+        assert!(env.is_fedora());
+        assert!(!env.supports_epel());
+        env.os_id = "rocky".into();
+        assert!(!env.is_fedora());
+        assert!(env.supports_epel());
+        env.os_id = "debian".into();
+        env.os_family = "debian".into();
+        assert!(!env.supports_epel());
+        env.os_id = "Fedora".into();
+        env.os_family = "rhel".into();
+        assert!(env.is_fedora());
+        assert!(!env.supports_epel());
+    }
+
+    #[test]
+    fn systemd_unit_file_lookup_checks_standard_dirs() {
+        let dir = std::env::temp_dir().join(format!("temper-unit-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let unit = "temper-sample.service";
+        assert!(!unit_file_exists_in(unit, &[dir.to_str().unwrap()]));
+        fs::write(dir.join(unit), "[Unit]\n").unwrap();
+        assert!(unit_file_exists_in(unit, &[dir.to_str().unwrap()]));
+        assert!(unit_file_exists_in(
+            unit,
+            &["/nonexistent", dir.to_str().unwrap()]
+        ));
+        assert!(!unit_file_exists_in(
+            "other.service",
+            &[dir.to_str().unwrap()]
+        ));
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

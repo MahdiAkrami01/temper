@@ -515,6 +515,12 @@ fn any_authorized_keys(admin_user: &str) -> bool {
     false
 }
 
+const SSH_ACTIVE_UNITS: [&str; 4] = ["ssh.service", "sshd.service", "ssh.socket", "sshd.socket"];
+
+fn ssh_active<F: FnMut(&str) -> bool>(mut is_active: F) -> bool {
+    SSH_ACTIVE_UNITS.into_iter().any(&mut is_active)
+}
+
 /// Gather effective SSH configuration plus top-strip status. Runs
 /// subprocesses: call it on a worker thread.
 pub fn collect_ssh_config(admin_user: &str) -> SshConfigLoad {
@@ -533,7 +539,7 @@ pub fn collect_ssh_config(admin_user: &str) -> SshConfigLoad {
     } else {
         crate::modules::ssh::sshd_supports_penalty_exempt(&bin)
     };
-    let active = ["ssh.service", "sshd.service"].iter().any(|unit| {
+    let active = ssh_active(|unit| {
         capture_cmd("systemctl", &["is-active", unit])
             .map(|s| s.trim() == "active")
             .unwrap_or(false)
@@ -660,6 +666,79 @@ fn preopen_firewall_port(ctx: &mut Ctx, port: &str) {
     }
 }
 
+fn semanage_port_has_ssh_port_t(output: &str, port: &str) -> bool {
+    output.lines().any(|line| {
+        let cols: Vec<&str> = line.split_whitespace().collect();
+        cols.len() >= 3
+            && cols[0] == "ssh_port_t"
+            && cols[1] == "tcp"
+            && cols[2..].join(" ").split(',').any(|p| p.trim() == port)
+    })
+}
+
+fn label_selinux_ssh_port(ctx: &mut Ctx, port: &str) {
+    let enforcing = have("getenforce")
+        && Command::new("getenforce")
+            .output()
+            .map(|o| String::from_utf8_lossy(&o.stdout).trim() == "Enforcing")
+            .unwrap_or(false);
+    if !enforcing {
+        return;
+    }
+    if !have("semanage") {
+        ctx.log.warn(&format!(
+            "SELinux is enforcing but semanage is unavailable; sshd may fail to bind port {}",
+            port
+        ));
+        return;
+    }
+    let listed = Command::new("semanage")
+        .args(["port", "-l"])
+        .stderr(std::process::Stdio::null())
+        .output()
+        .map(|o| semanage_port_has_ssh_port_t(&String::from_utf8_lossy(&o.stdout), port))
+        .unwrap_or(false);
+    if listed {
+        ctx.log.debug(&format!(
+            "SELinux ssh_port_t already includes TCP port {}",
+            port
+        ));
+        return;
+    }
+    let added = ctx.run_cmd(
+        &format!("Label TCP port {} as ssh_port_t (SELinux)", port),
+        &[
+            "semanage",
+            "port",
+            "-a",
+            "-t",
+            "ssh_port_t",
+            "-p",
+            "tcp",
+            port,
+        ],
+    );
+    if added.is_err() {
+        let modified = ctx.run_cmd(
+            &format!("Update SELinux ssh_port_t to include TCP port {}", port),
+            &[
+                "semanage",
+                "port",
+                "-m",
+                "-t",
+                "ssh_port_t",
+                "-p",
+                "tcp",
+                port,
+            ],
+        );
+        if modified.is_err() {
+            ctx.log
+                .warn(&format!("Could not label TCP port {} as ssh_port_t", port));
+        }
+    }
+}
+
 fn record_audit(ok: bool, detail: String) {
     audit::append("ssh", "apply", "sshd_config", ok, detail);
 }
@@ -710,6 +789,9 @@ pub fn apply_ssh_config(
         }
     }
     preopen_firewall_port(ctx, &port);
+    if !ctx.dry_run && port != old_port {
+        label_selinux_ssh_port(ctx, &port);
+    }
     if ctx.dry_run {
         record_audit(true, "dry-run".into());
         return Ok(format!(
@@ -961,5 +1043,50 @@ allowgroups None
         assert!(cfg.cycle(2));
         assert_eq!(cfg.password_authentication, "yes");
         assert!(!cfg.cycle(0));
+    }
+
+    #[test]
+    fn active_ssh_detection_checks_service_and_socket_units() {
+        let mut checked = Vec::new();
+        assert!(!ssh_active(|unit| {
+            checked.push(unit.to_string());
+            false
+        }));
+        assert_eq!(
+            checked,
+            vec![
+                "ssh.service".to_string(),
+                "sshd.service".to_string(),
+                "ssh.socket".to_string(),
+                "sshd.socket".to_string(),
+            ]
+        );
+        for unit in ["ssh.service", "sshd.service", "ssh.socket", "sshd.socket"] {
+            assert!(ssh_active(|candidate| candidate == unit), "{unit}");
+        }
+        assert!(!ssh_active(|candidate| candidate == "telnet.socket"));
+    }
+
+    #[test]
+    fn selinux_semanage_listing_detects_existing_ssh_port_t() {
+        let listing = "SELinux Port Type              Proto    Port Number\n\
+                       ssh_port_t                     tcp      22\n\
+                       ssh_port_t                     tcp      2222, 2200\n\
+                       http_port_t                    tcp      80\n";
+        assert!(semanage_port_has_ssh_port_t(listing, "22"));
+        assert!(semanage_port_has_ssh_port_t(listing, "2200"));
+        assert!(semanage_port_has_ssh_port_t(listing, "2222"));
+        assert!(!semanage_port_has_ssh_port_t(listing, "2223"));
+        assert!(!semanage_port_has_ssh_port_t("", "22"));
+        // socket-activated SSH config apply remains a safe dry-run without SELinux calls.
+        let mut ctx = Ctx::new(crate::config::Settings::default(), false, true, false);
+        let cfg = SshConfig {
+            port: "2222".into(),
+            ..Default::default()
+        };
+        assert!(apply_ssh_config(&mut ctx, &cfg, true, true).is_ok());
+        let log =
+            std::fs::read_to_string(ctx.log_file_path().expect("dry-run log")).unwrap_or_default();
+        assert!(!log.contains("semanage"), "{log}");
     }
 }

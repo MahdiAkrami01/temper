@@ -256,8 +256,44 @@ fn failed_systemd_units() -> usize {
 }
 
 fn reboot_required() -> bool {
-    std::path::Path::new("/var/run/reboot-required").exists()
+    if std::path::Path::new("/var/run/reboot-required").exists()
         || std::path::Path::new("/run/reboot-required").exists()
+    {
+        return true;
+    }
+    let env = crate::sys::EnvInfo::detect();
+    if env.os_family == "rhel" {
+        if needs_restarting_exit_reboots(
+            Command::new("needs-restarting")
+                .arg("-r")
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status()
+                .ok()
+                .and_then(|s| s.code()),
+        ) {
+            return true;
+        }
+        if have("dnf")
+            && needs_restarting_exit_reboots(
+                Command::new("dnf")
+                    .args(["needs-restarting", "-r"])
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null())
+                    .status()
+                    .ok()
+                    .and_then(|s| s.code()),
+            )
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// `needs-restarting -r` exits 1 when a reboot is recommended.
+fn needs_restarting_exit_reboots(code: Option<i32>) -> bool {
+    code == Some(1)
 }
 
 impl SystemDashboard {
@@ -776,5 +812,18 @@ pub fn render(frame: &mut Frame, area: Rect, app: &mut App) {
         0 => render_overview(frame, area, app),
         1 => super::health::render(frame, area, app),
         _ => super::triage::render(frame, area, app),
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn needs_restarting_exit_code_one_requests_reboot() {
+        assert!(needs_restarting_exit_reboots(Some(1)));
+        assert!(!needs_restarting_exit_reboots(Some(0)));
+        assert!(!needs_restarting_exit_reboots(Some(2)));
+        assert!(!needs_restarting_exit_reboots(Some(-1)));
+        assert!(!needs_restarting_exit_reboots(None));
     }
 }

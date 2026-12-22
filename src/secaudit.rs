@@ -407,7 +407,7 @@ pub fn run_audit(settings: &Settings) -> SecurityAuditReport {
                 )
             }
         },
-        if !fw_active && have("firewall-cmd") && !have("ufw") {
+        if !fw_active && crate::firewall::backend() == "firewalld" {
             Some(FixAction::EnableService {
                 unit: "firewalld".into(),
             })

@@ -16,13 +16,7 @@ pub fn proxy_is_active() -> bool {
         return true;
     }
     if let Ok(text) = fs::read_to_string("/etc/dnf/dnf.conf") {
-        if text.lines().any(|l| {
-            let t = l.trim_start();
-            t.starts_with("proxy") && t.contains('=') && {
-                let key = t.split('=').next().unwrap_or("").trim();
-                key == "proxy"
-            }
-        }) {
+        if parse_dnf_proxy(&text).is_some() {
             return true;
         }
     }
@@ -499,6 +493,22 @@ fn write_proxychains(ctx: &mut Ctx) -> Result<()> {
     Ok(())
 }
 
+fn proxy_restart_units<F: Fn(&str) -> bool>(is_active: F) -> Vec<&'static str> {
+    ["docker", "podman.socket"]
+        .into_iter()
+        .filter(|unit| is_active(unit))
+        .collect()
+}
+
+fn restart_proxy_consumers(ctx: &mut Ctx, units: &[&str]) {
+    for unit in units {
+        let _ = ctx.run_cmd(
+            &format!("Restart {} to apply proxy removal", unit),
+            &["systemctl", "restart", unit],
+        );
+    }
+}
+
 pub fn proxy_remove_all(ctx: &mut Ctx) -> Result<()> {
     ctx.remove_file("/etc/apt/apt.conf.d/99proxy");
     let saved_url = ctx.settings.proxy_url.clone();
@@ -513,6 +523,8 @@ pub fn proxy_remove_all(ctx: &mut Ctx) -> Result<()> {
             "Reload systemd manager configuration",
             &["systemctl", "daemon-reload"],
         );
+        let units = proxy_restart_units(|unit| ctx.service_active(unit));
+        restart_proxy_consumers(ctx, &units);
     }
     for pc in ["/etc/proxychains4.conf", "/etc/proxychains.conf"] {
         if let Ok(text) = fs::read_to_string(pc) {
@@ -767,6 +779,52 @@ mod tests {
             .as_deref(),
             Some("socks5://10.0.0.1:1080")
         );
+        // dnf.conf detection ignores comments, empty values and other sections.
+        assert_eq!(
+            parse_dnf_proxy("[main]\n# proxy=http://old:8080\nproxy = http://dnf-proxy:8080\n")
+                .as_deref(),
+            Some("http://dnf-proxy:8080")
+        );
+        assert_eq!(parse_dnf_proxy("[main]\nproxy = \n"), None);
+        assert_eq!(parse_dnf_proxy("[main]\nproxy_username=foo\n"), None);
+        assert_eq!(
+            parse_dnf_proxy("[other]\nproxy=http://elsewhere:8080\n"),
+            None
+        );
+        assert_eq!(parse_dnf_proxy("# [main]\n# proxy=http://x:1\n"), None);
+    }
+
+    #[test]
+    fn proxy_remove_all_restarts_only_active_consumers_and_honors_dry_run() {
+        assert_eq!(proxy_restart_units(|unit| unit == "docker"), vec!["docker"]);
+        assert_eq!(
+            proxy_restart_units(|unit| unit == "podman.socket"),
+            vec!["podman.socket"]
+        );
+        assert_eq!(
+            proxy_restart_units(|_| true),
+            vec!["docker", "podman.socket"]
+        );
+        assert!(proxy_restart_units(|_| false).is_empty());
+
+        let mut ctx = Ctx::new(crate::config::Settings::default(), false, true, false);
+        restart_proxy_consumers(&mut ctx, &["docker", "podman.socket"]);
+        let log =
+            std::fs::read_to_string(ctx.log_file_path().expect("dry-run log")).unwrap_or_default();
+        assert!(
+            log.contains(
+                "would run (Restart docker to apply proxy removal): systemctl restart docker"
+            ),
+            "{log}"
+        );
+        assert!(
+            log.contains(
+                "would run (Restart podman.socket to apply proxy removal): systemctl restart podman.socket"
+            ),
+            "{log}"
+        );
+        // The whole removal path is safe under --dry-run.
+        assert!(proxy_remove_all(&mut ctx).is_ok());
     }
 
     #[test]

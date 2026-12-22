@@ -16,6 +16,8 @@ use std::process::Command;
 
 pub const RESOLVED_CONF: &str = "/etc/systemd/resolved.conf";
 pub const RESOLVED_DROPIN_DIR: &str = "/etc/systemd/resolved.conf.d";
+pub const RESOLVED_VENDOR_DROPIN_DIR: &str = "/usr/lib/systemd/resolved.conf.d";
+pub const RESOLVED_RUN_DROPIN_DIR: &str = "/run/systemd/resolved.conf.d";
 pub const TEMPER_DROPIN: &str = "/etc/systemd/resolved.conf.d/99-temper-dns.conf";
 
 /// Every supported `[Resolve]` directive.
@@ -247,6 +249,7 @@ impl ResolvedConfig {
         }
     }
 
+    #[cfg(test)]
     pub fn parse(text: &str) -> Self {
         let mut cfg = Self::default();
         cfg.parse_into(text);
@@ -254,6 +257,7 @@ impl ResolvedConfig {
     }
 
     /// Merge the main config plus sorted drop-ins (later overrides earlier).
+    #[cfg(test)]
     pub fn parse_merged(base: &str, dropins: &[String]) -> Self {
         let mut cfg = Self::parse(base);
         for text in dropins {
@@ -262,23 +266,48 @@ impl ResolvedConfig {
         cfg
     }
 
-    /// Read `/etc/systemd/resolved.conf` and its sorted drop-ins.
+    /// Read resolved configuration in systemd's precedence order:
+    /// vendor drop-ins, runtime drop-ins, `/etc/systemd/resolved.conf`, then
+    /// administrator drop-ins (later overrides earlier).
+    pub fn load_from(vendor_dir: &str, run_dir: &str, main_conf: &str, etc_dir: &str) -> Self {
+        fn dir_texts(dir: &str) -> Vec<String> {
+            let mut files: Vec<_> = fs::read_dir(dir)
+                .map(|rd| {
+                    rd.flatten()
+                        .map(|e| e.path())
+                        .filter(|p| p.extension().and_then(|e| e.to_str()) == Some("conf"))
+                        .collect()
+                })
+                .unwrap_or_default();
+            files.sort();
+            files
+                .iter()
+                .filter_map(|p| fs::read_to_string(p).ok())
+                .collect()
+        }
+        let mut cfg = Self::default();
+        for text in dir_texts(vendor_dir) {
+            cfg.parse_into(&text);
+        }
+        for text in dir_texts(run_dir) {
+            cfg.parse_into(&text);
+        }
+        if let Ok(text) = fs::read_to_string(main_conf) {
+            cfg.parse_into(&text);
+        }
+        for text in dir_texts(etc_dir) {
+            cfg.parse_into(&text);
+        }
+        cfg
+    }
+
     pub fn load() -> Self {
-        let base = fs::read_to_string(RESOLVED_CONF).unwrap_or_default();
-        let mut files: Vec<_> = fs::read_dir(RESOLVED_DROPIN_DIR)
-            .map(|rd| {
-                rd.flatten()
-                    .map(|e| e.path())
-                    .filter(|p| p.extension().and_then(|e| e.to_str()) == Some("conf"))
-                    .collect()
-            })
-            .unwrap_or_default();
-        files.sort();
-        let dropins: Vec<String> = files
-            .iter()
-            .filter_map(|p| fs::read_to_string(p).ok())
-            .collect();
-        Self::parse_merged(&base, &dropins)
+        Self::load_from(
+            RESOLVED_VENDOR_DROPIN_DIR,
+            RESOLVED_RUN_DROPIN_DIR,
+            RESOLVED_CONF,
+            RESOLVED_DROPIN_DIR,
+        )
     }
 
     /// Render temper's managed drop-in. Empty values fall back to defaults.
@@ -988,11 +1017,23 @@ fn audit_mode(ctx: &Ctx, action: &str, detail: &str) {
 }
 
 /// Switch between systemd-resolved and a plain `/etc/resolv.conf`.
+fn resolved_package_needed(
+    resolvectl_present: bool,
+    resolved_binary_present: bool,
+    unit_file_present: bool,
+) -> bool {
+    !resolvectl_present && !resolved_binary_present && !unit_file_present
+}
+
 pub fn switch_dns_mode(ctx: &mut Ctx, target: DnsMode, remove_resolved: bool) -> Result<String> {
     let resolv = Path::new("/etc/resolv.conf");
     match target {
         DnsMode::SystemdResolved => {
-            if !have("resolvectl") && !Path::new("/usr/lib/systemd/systemd-resolved").exists() {
+            if resolved_package_needed(
+                have("resolvectl"),
+                Path::new("/usr/lib/systemd/systemd-resolved").exists(),
+                crate::sys::systemd_unit_file_exists("systemd-resolved.service"),
+            ) {
                 crate::sys::pkg::pm_install(ctx, &["systemd-resolved".to_string()])?;
             }
             ctx.run_cmd(
@@ -1353,5 +1394,92 @@ Transactions
         assert_eq!(conf.domain, "lab.local");
         assert_eq!(conf.options, vec!["edns0", "trust-ad"]);
         assert_eq!(ResolvConf::parse(&conf.render()), conf);
+    }
+
+    fn unique_tmp(label: &str) -> std::path::PathBuf {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        std::env::temp_dir().join(format!(
+            "temper-dns-{}-{}-{}",
+            label,
+            std::process::id(),
+            nanos
+        ))
+    }
+
+    #[test]
+    fn resolved_load_precedence_vendor_run_main_etc_and_sorted_dropins() {
+        let dir = unique_tmp("precedence");
+        let vendor = dir.join("vendor");
+        let run = dir.join("run");
+        let etc = dir.join("etc");
+        std::fs::create_dir_all(&vendor).unwrap();
+        std::fs::create_dir_all(&run).unwrap();
+        std::fs::create_dir_all(&etc).unwrap();
+        let main = dir.join("resolved.conf");
+        std::fs::write(&main, "[Resolve]\nDNS=3.3.3.3\nDNSSEC=yes\n").unwrap();
+
+        // vendor drop-in sets directives that later layers do not override.
+        std::fs::write(
+            vendor.join("10-vendor.conf"),
+            "[Resolve]\nCache=no\nDomains=vendor.example\n",
+        )
+        .unwrap();
+        // runtime drop-in overrides vendor.
+        std::fs::write(run.join("20-run.conf"), "[Resolve]\nCache=yes\n").unwrap();
+        // etc drop-ins override main and are sorted; non-.conf files are ignored.
+        std::fs::write(etc.join("10-a.conf"), "[Resolve]\nDNS=4.4.4.4\n").unwrap();
+        std::fs::write(
+            etc.join("90-z.conf"),
+            "[Resolve]\nDNS=5.5.5.5\nFallbackDNS=8.8.8.8\n",
+        )
+        .unwrap();
+        std::fs::write(etc.join("99-ignored.txt"), "[Resolve]\nDNS=6.6.6.6\n").unwrap();
+
+        let cfg = ResolvedConfig::load_from(
+            vendor.to_str().unwrap(),
+            run.to_str().unwrap(),
+            main.to_str().unwrap(),
+            etc.to_str().unwrap(),
+        );
+        assert_eq!(cfg.dns, "5.5.5.5");
+        assert_eq!(cfg.fallback_dns, "8.8.8.8");
+        assert_eq!(cfg.cache, "yes");
+        assert_eq!(cfg.domains, "vendor.example");
+        assert_eq!(cfg.dnssec, "yes");
+
+        // main overrides run when no etc drop-in sets the same key.
+        std::fs::remove_dir_all(&etc).unwrap();
+        std::fs::create_dir_all(&etc).unwrap();
+        let cfg = ResolvedConfig::load_from(
+            vendor.to_str().unwrap(),
+            run.to_str().unwrap(),
+            main.to_str().unwrap(),
+            etc.to_str().unwrap(),
+        );
+        assert_eq!(cfg.dns, "3.3.3.3");
+        assert_eq!(cfg.cache, "yes");
+
+        // Missing directories and main config degrade to defaults.
+        let missing = ResolvedConfig::load_from(
+            dir.join("no-vendor").to_str().unwrap(),
+            dir.join("no-run").to_str().unwrap(),
+            dir.join("no-main.conf").to_str().unwrap(),
+            dir.join("no-etc").to_str().unwrap(),
+        );
+        assert_eq!(missing, ResolvedConfig::default());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn resolved_package_is_skipped_when_service_unit_exists() {
+        assert!(resolved_package_needed(false, false, false));
+        assert!(!resolved_package_needed(true, false, false));
+        assert!(!resolved_package_needed(false, true, false));
+        // Unit file present (e.g. split systemd-resolved packaging) skips install.
+        assert!(!resolved_package_needed(false, false, true));
+        assert!(!resolved_package_needed(false, true, true));
     }
 }

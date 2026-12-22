@@ -771,7 +771,7 @@ pub fn certbot_delete(ctx: &mut Ctx, cert_name: &str) -> Result<String> {
 
 /// Install certbot (EPEL first on the RHEL family). Honors `--dry-run`.
 pub fn install_certbot(ctx: &mut Ctx) -> Result<String> {
-    if ctx.env.pkg_mgr == "dnf" && !crate::sys::pkg::pkg_is_installed(ctx, "epel-release") {
+    if ctx.env.supports_epel() && !crate::sys::pkg::pkg_is_installed(ctx, "epel-release") {
         let _ = crate::sys::pkg::pm_install(ctx, &["epel-release".to_string()]);
     }
     crate::sys::pkg::pm_install(ctx, &["certbot".to_string()])?;
