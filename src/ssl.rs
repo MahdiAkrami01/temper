@@ -662,15 +662,24 @@ pub fn letsencrypt_cert_name(source: &str) -> Option<String> {
     None
 }
 
+/// Detect whether either certbot renewal timer unit is active.
+fn certbot_timer_active_with(is_active: impl Fn(&str) -> bool) -> bool {
+    ["certbot.timer", "certbot-renew.timer"]
+        .into_iter()
+        .any(is_active)
+}
+
 /// Detect certbot and its renewal timer. Runs subprocesses: call on a worker.
 pub fn collect_certbot_status() -> CertbotStatus {
     let installed = have("certbot");
     let timer_active = installed
-        && Command::new("systemctl")
-            .args(["is-active", "certbot.timer"])
-            .output()
-            .map(|o| String::from_utf8_lossy(&o.stdout).trim() == "active")
-            .unwrap_or(false);
+        && certbot_timer_active_with(|unit| {
+            Command::new("systemctl")
+                .args(["is-active", unit])
+                .output()
+                .map(|o| String::from_utf8_lossy(&o.stdout).trim() == "active")
+                .unwrap_or(false)
+        });
     CertbotStatus {
         installed,
         timer_active,
@@ -925,6 +934,16 @@ sYEfNX+MEoKpm/Kmcl4A8XHDKcloqPHN5wOi4SYd/lzQ860q6VCxlIo=
         assert!(valid_cert_name("example.com-0001"));
         assert!(!valid_cert_name("-bad"));
         assert!(!valid_cert_name("../x"));
+    }
+
+    #[test]
+    fn certbot_timer_active_with_matches_both_timers() {
+        assert!(certbot_timer_active_with(|unit| unit == "certbot.timer"));
+        assert!(certbot_timer_active_with(
+            |unit| unit == "certbot-renew.timer"
+        ));
+        assert!(!certbot_timer_active_with(|_| false));
+        assert!(!certbot_timer_active_with(|unit| unit == "other.timer"));
     }
 
     #[test]

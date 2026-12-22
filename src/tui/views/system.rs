@@ -186,41 +186,44 @@ fn ssh_info() -> (String, String, String) {
 }
 
 fn firewall_info() -> (bool, String, usize) {
-    if have("ufw") {
-        if let Some(out) = capture("ufw", &["status"]) {
-            let first = out.lines().next().unwrap_or("").trim();
-            let active = first.eq_ignore_ascii_case("Status: active");
-            let rules = out
-                .lines()
-                .skip(1)
-                .map(str::trim)
-                .filter(|l| {
-                    let u = l.to_ascii_uppercase();
-                    u.contains("ALLOW")
-                        || u.contains("DENY")
-                        || u.contains("REJECT")
-                        || u.contains("LIMIT")
-                })
-                .count();
-            return (active, "ufw".into(), rules);
-        }
-    }
-    if have("firewall-cmd") {
-        let active = capture("firewall-cmd", &["--state"]).as_deref() == Some("running");
-        let rules = if active {
-            let mut count = 0usize;
-            for arg in ["--list-ports", "--list-services"] {
-                if let Some(out) = capture("firewall-cmd", &[arg]) {
-                    count += out.split_whitespace().count();
-                }
+    match crate::firewall::backend() {
+        "ufw" => {
+            if let Some(out) = capture("ufw", &["status"]) {
+                let first = out.lines().next().unwrap_or("").trim();
+                let active = first.eq_ignore_ascii_case("Status: active");
+                let rules = out
+                    .lines()
+                    .skip(1)
+                    .map(str::trim)
+                    .filter(|l| {
+                        let u = l.to_ascii_uppercase();
+                        u.contains("ALLOW")
+                            || u.contains("DENY")
+                            || u.contains("REJECT")
+                            || u.contains("LIMIT")
+                    })
+                    .count();
+                return (active, "ufw".into(), rules);
             }
-            count
-        } else {
-            0
-        };
-        return (active, "firewalld".into(), rules);
+            (false, "ufw".into(), 0)
+        }
+        "firewalld" => {
+            let active = capture("firewall-cmd", &["--state"]).as_deref() == Some("running");
+            let rules = if active {
+                let mut count = 0usize;
+                for arg in ["--list-ports", "--list-services"] {
+                    if let Some(out) = capture("firewall-cmd", &[arg]) {
+                        count += out.split_whitespace().count();
+                    }
+                }
+                count
+            } else {
+                0
+            };
+            (active, "firewalld".into(), rules)
+        }
+        _ => (false, "not installed".into(), 0),
     }
-    (false, "not installed".into(), 0)
 }
 
 fn fail2ban_state() -> String {

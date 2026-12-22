@@ -357,13 +357,14 @@ impl Fail2banConfig {
 
 pub fn parse_config(text: &str) -> Fail2banConfig {
     let mut cfg = Fail2banConfig::default();
+    let mut in_default = true;
     for raw in text.lines() {
         let line = raw.trim();
-        if line.is_empty()
-            || line.starts_with('#')
-            || line.starts_with(';')
-            || line.starts_with('[')
-        {
+        if line.starts_with('[') && line.ends_with(']') {
+            in_default = line.eq_ignore_ascii_case("[DEFAULT]");
+            continue;
+        }
+        if line.is_empty() || line.starts_with('#') || line.starts_with(';') || !in_default {
             continue;
         }
         let Some((key, value)) = line.split_once('=') else {
@@ -552,6 +553,32 @@ mod tests {
         assert_eq!(local_wins.bantime, "1h");
         assert_eq!(local_wins.maxretry, "3");
         assert_eq!(parse_config_merged(&[]), Fail2banConfig::default());
+    }
+
+    #[test]
+    fn parse_config_only_reads_default_section_and_ignores_jail_overrides() {
+        let base = "[DEFAULT]\nbackend = systemd\nbanaction = nftables-multiport\nbantime = 10m\nfindtime = 5m\nmaxretry = 3\nignoreip = 127.0.0.1\n\n[recidive]\nbantime = 1w\nfindtime = 1d\nmaxretry = 10\nignoreip = 192.0.2.1\nbackend = polling\nbanaction = iptables\n\n[sshd]\nenabled = true\nbantime = 2h\n";
+        let parsed = parse_config(base);
+        assert_eq!(parsed.backend, "systemd");
+        assert_eq!(parsed.banaction, "nftables-multiport");
+        assert_eq!(parsed.bantime, "10m");
+        assert_eq!(parsed.findtime, "5m");
+        assert_eq!(parsed.maxretry, "3");
+        assert_eq!(parsed.ignoreip, "127.0.0.1");
+
+        let local = "[recidive]\nbantime = 3w\nfindtime = 2d\nmaxretry = 20\n";
+        let hidden_default = "[default]\nbantime = 4h\n\n[custom]\nbantime = 9h\n";
+        let merged = parse_config_merged(&[
+            base.to_string(),
+            local.to_string(),
+            hidden_default.to_string(),
+        ]);
+        assert_eq!(merged.backend, "systemd");
+        assert_eq!(merged.banaction, "nftables-multiport");
+        assert_eq!(merged.bantime, "4h");
+        assert_eq!(merged.findtime, "5m");
+        assert_eq!(merged.maxretry, "3");
+        assert_eq!(merged.ignoreip, "127.0.0.1");
     }
 
     #[test]

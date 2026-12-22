@@ -303,6 +303,27 @@ fn service_installed(unit: &str) -> bool {
         .unwrap_or(false)
 }
 
+fn auto_updates_active_with(is_active: impl Fn(&str) -> bool) -> bool {
+    [
+        "unattended-upgrades",
+        "dnf5-automatic.timer",
+        "dnf-automatic.timer",
+        "dnf-automatic-install.timer",
+    ]
+    .into_iter()
+    .any(is_active)
+}
+
+fn auto_updates_fix_unit(installed: impl Fn(&str) -> bool) -> Option<&'static str> {
+    if installed("dnf5-automatic.timer") {
+        Some("dnf5-automatic.timer")
+    } else if installed("dnf-automatic.timer") {
+        Some("dnf-automatic.timer")
+    } else {
+        None
+    }
+}
+
 pub fn duplicate_uid0(passwd: &str) -> Vec<String> {
     crate::users::parse_passwd(passwd)
         .into_iter()
@@ -440,9 +461,7 @@ pub fn run_audit(settings: &Settings) -> SecurityAuditReport {
         },
     ));
 
-    let auto = service_active("unattended-upgrades")
-        || service_active("dnf-automatic.timer")
-        || service_active("dnf-automatic-install.timer");
+    let auto = auto_updates_active_with(service_active);
     checks.push(check(
         "auto-updates",
         "Updates",
@@ -459,9 +478,9 @@ pub fn run_audit(settings: &Settings) -> SecurityAuditReport {
             "no unattended-upgrades / dnf-automatic timer is active — recommended: enable automatic security updates"
                 .into()
         },
-        if !auto && service_installed("dnf-automatic.timer") {
-            Some(FixAction::EnableService {
-                unit: "dnf-automatic.timer".into(),
+        if !auto {
+            auto_updates_fix_unit(service_installed).map(|unit| FixAction::EnableService {
+                unit: unit.into(),
             })
         } else {
             None
@@ -853,6 +872,32 @@ mod tests {
         fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
         assert_eq!(perm_issue(&dir, 0o700), None);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn dnf5_automatic_timer_is_recognized_for_status_and_fix_selection() {
+        assert!(auto_updates_active_with(
+            |unit| unit == "dnf5-automatic.timer"
+        ));
+        assert!(auto_updates_active_with(
+            |unit| unit == "unattended-upgrades"
+        ));
+        assert!(!auto_updates_active_with(|_| false));
+        assert_eq!(
+            auto_updates_fix_unit(|unit| unit == "dnf5-automatic.timer"),
+            Some("dnf5-automatic.timer")
+        );
+        assert_eq!(
+            auto_updates_fix_unit(
+                |unit| unit == "dnf5-automatic.timer" || unit == "dnf-automatic.timer"
+            ),
+            Some("dnf5-automatic.timer")
+        );
+        assert_eq!(
+            auto_updates_fix_unit(|unit| unit == "dnf-automatic.timer"),
+            Some("dnf-automatic.timer")
+        );
+        assert_eq!(auto_updates_fix_unit(|_| false), None);
     }
 
     #[test]

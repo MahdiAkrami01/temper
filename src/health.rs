@@ -823,18 +823,8 @@ fn collect_rows(settings: &Settings, info: &SystemInfo) -> Vec<HealthRow> {
         });
     }
 
-    // Reboot required
-    let mut reboot = Path::new("/var/run/reboot-required").exists();
-    if have("needs-restarting") {
-        let ok = Command::new("needs-restarting")
-            .arg("-r")
-            .output()
-            .map(|o| o.status.success())
-            .unwrap_or(true);
-        if !ok {
-            reboot = true;
-        }
-    }
+    // Reboot required (parity with Dashboard reboot detection)
+    let reboot = reboot_required_for(&info.family);
     if reboot {
         rows.push(HealthRow {
             status: Status::Warn,
@@ -907,9 +897,55 @@ pub fn render_text(report: &HealthReport, color: bool) -> String {
     out
 }
 
+/// `needs-restarting -r` exits 1 when a reboot is recommended.
+fn needs_restarting_exit_reboots(code: Option<i32>) -> bool {
+    code == Some(1)
+}
+
+fn command_exit_code(program: &str, args: &[&str]) -> Option<i32> {
+    Command::new(program)
+        .args(args)
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .ok()
+        .and_then(|s| s.code())
+}
+
+fn reboot_required_with(
+    family: &str,
+    marker_exists: impl Fn(&str) -> bool,
+    needs_restarting: impl Fn() -> Option<i32>,
+    dnf_available: bool,
+    dnf_needs_restarting: impl Fn() -> Option<i32>,
+) -> bool {
+    if marker_exists("/var/run/reboot-required") || marker_exists("/run/reboot-required") {
+        return true;
+    }
+    if family == "rhel" {
+        if needs_restarting_exit_reboots(needs_restarting()) {
+            return true;
+        }
+        if dnf_available && needs_restarting_exit_reboots(dnf_needs_restarting()) {
+            return true;
+        }
+    }
+    false
+}
+
+fn reboot_required_for(family: &str) -> bool {
+    reboot_required_with(
+        family,
+        |path| Path::new(path).exists(),
+        || command_exit_code("needs-restarting", &["-r"]),
+        have("dnf"),
+        || command_exit_code("dnf", &["needs-restarting", "-r"]),
+    )
+}
+
 #[allow(dead_code)]
 pub fn has_reboot_required() -> bool {
-    Path::new("/var/run/reboot-required").exists()
+    reboot_required_for(&EnvInfo::detect().os_family)
 }
 
 #[cfg(test)]
@@ -921,5 +957,14 @@ mod tests {
         assert_eq!(zram_size_mib(0, Some(8_589_934_592)), 8192);
         assert_eq!(zram_size_mib(512, Some(8_589_934_592)), 512);
         assert_eq!(zram_size_mib(0, None), 0);
+    }
+
+    #[test]
+    fn needs_restarting_exit_code_one_only_means_reboot_required() {
+        assert!(needs_restarting_exit_reboots(Some(1)));
+        assert!(!needs_restarting_exit_reboots(Some(0)));
+        assert!(!needs_restarting_exit_reboots(Some(2)));
+        assert!(!needs_restarting_exit_reboots(Some(127)));
+        assert!(!needs_restarting_exit_reboots(None));
     }
 }
