@@ -44,7 +44,7 @@ fn build_lines(app: &App, width: usize) -> Vec<Line<'static>> {
         ("Idle", report.cpu.idle, report.cpu.idle),
     ] {
         let mut spans = meter_spans(pct, 12, utf8, level_style(level));
-        spans.push(Span::styled(format!(" {:.1}%", value), theme::muted()));
+        spans.push(Span::styled(format!(" {:>5.1}%", value), theme::muted()));
         lines.extend(styled_value_lines(label, spans, width, false));
     }
     for note in &report.cpu_notes {

@@ -1306,7 +1306,7 @@ mod tests {
         assert!(text.contains("[a] Apply Safely"), "{text}");
         assert!(text.contains("2222"), "{text}");
         assert!(!text.contains("● unsaved changes"), "{text}");
-        assert!(!text.contains('…'), "{text}");
+        assert!(!text.replace("Refreshing…", "").contains('…'), "{text}");
         app.ssh_view.draft.port = "2200".into();
         let text = frame_text(&mut app, 110, 30);
         assert!(text.contains("● unsaved changes"), "{text}");
@@ -1325,7 +1325,7 @@ mod tests {
         let text = frame_text(&mut app, 110, 30);
         assert!(text.contains("SSH Logins (1)"), "{text}");
         assert!(text.contains("203.0.113.4"), "{text}");
-        assert!(!text.contains('…'), "{text}");
+        assert!(!text.replace("Refreshing…", "").contains('…'), "{text}");
     }
 
     #[test]
@@ -3704,9 +3704,12 @@ mod tests {
         let text = frame_text(&mut app, 120, 30);
         assert!(text.contains("tuned is not installed"), "{text}");
         assert!(text.contains("[I] Install tuned"), "{text}");
-        for needle in ["[b] Toggle BBR", "[j] Journald limits", "[l] File limits"] {
+        for needle in ["[Enter] Edit/Toggle", "[r] Refresh"] {
             assert!(text.contains(needle), "{needle}: {text}");
         }
+        assert!(!text.contains("[b] Toggle BBR"), "{text}");
+        assert!(!text.contains("[j] Journald limits"), "{text}");
+        assert!(!text.contains("[l] File limits"), "{text}");
 
         app.switch_section(app::Section::Storage);
         app.set_active_sub(2);
@@ -4603,6 +4606,584 @@ mod tests {
             "scroll {} exceeds max {}",
             app.containers.runtime_scroll,
             max
+        );
+    }
+    #[test]
+    fn toast_expiry_and_tagged_refresh_completion_lifecycle() {
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+        use std::time::{Duration, Instant};
+        let mut app = test_app();
+        app.switch_section(app::Section::Interfaces);
+        app.interfaces_sub = 1;
+
+        // Direct expiry clears the live toast on the next background poll.
+        app.set_status("expired toast", app::StatusKind::Info);
+        if let Some(msg) = app.status.as_mut() {
+            msg.expires_at = Instant::now()
+                .checked_sub(Duration::from_secs(1))
+                .unwrap_or_else(Instant::now);
+        }
+        app.poll_background();
+        assert!(app.status.is_none(), "{:?}", app.status);
+
+        // Busy tagged refresh replaces the toast with "already in progress";
+        // the receiver completing turns that same tag into "Refreshed".
+        let (tx, rx) = std::sync::mpsc::channel::<Vec<crate::netcfg::RouteRow>>();
+        app.network.routes_rx = Some(rx);
+        app.handle_key(KeyEvent::new(KeyCode::Char('r'), KeyModifiers::NONE));
+        assert_eq!(
+            app.status.as_ref().map(|s| s.text.as_str()),
+            Some("Refresh already in progress…")
+        );
+        tx.send(Vec::new()).unwrap();
+        app.poll_background();
+        let done = app.status.as_ref().expect("refreshed toast");
+        assert_eq!(done.text, "Refreshed");
+        assert_eq!(done.kind, app::StatusKind::Ok);
+        assert_eq!(done.tag, Some("routes"));
+
+        // A disconnected receiver clears the matching tagged toast.
+        let (tx2, rx2) = std::sync::mpsc::channel::<Vec<crate::netcfg::RouteRow>>();
+        app.network.routes_rx = Some(rx2);
+        app.set_status_tagged(
+            "Refresh already in progress…",
+            app::StatusKind::Info,
+            "routes",
+        );
+        drop(tx2);
+        app.poll_background();
+        assert!(app.status.is_none(), "{:?}", app.status);
+
+        // Silent background loads with no matching tag never emit a toast.
+        app.status = None;
+        let (tx3, rx3) = std::sync::mpsc::channel::<Vec<crate::netcfg::RouteRow>>();
+        app.network.routes_rx = Some(rx3);
+        tx3.send(Vec::new()).unwrap();
+        app.poll_background();
+        assert!(app.status.is_none(), "{:?}", app.status);
+    }
+
+    #[test]
+    fn proxy_unified_row_navigation_and_activation() {
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+        let mut app = test_app();
+        app.switch_section(app::Section::Proxy);
+        app.settings.proxy_enabled = "0".into();
+        app.settings.proxy_url = "http://user:supersecret@10.0.0.9:8080".into();
+        app.proxy_view.detected = "http://user:detectedsecret@10.0.0.1:3128".into();
+        app.proxy_view.selected = 0;
+        app.proxy_view.last_selected = None;
+
+        let text = frame_text(&mut app, 120, 32);
+        assert!(text.contains("OFF"), "{text}");
+        assert!(!text.contains("supersecret"), "{text}");
+        assert!(!text.contains("detectedsecret"), "{text}");
+        assert!(!text.contains("ON ("), "{text}");
+        for needle in [
+            "[Enter] Edit/Toggle",
+            "[o] Apply ON",
+            "[f] Remove OFF",
+            "[r] Refresh",
+        ] {
+            assert!(text.contains(needle), "{needle}: {text}");
+        }
+
+        // Row navigation covers all nine rows with arrows and j/k.
+        for _ in 0..8 {
+            app.handle_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
+        }
+        assert_eq!(app.proxy_view.selected, 8);
+        app.handle_key(KeyEvent::new(KeyCode::Up, KeyModifiers::NONE));
+        assert_eq!(app.proxy_view.selected, 7);
+        app.handle_key(KeyEvent::new(KeyCode::Char('k'), KeyModifiers::NONE));
+        assert_eq!(app.proxy_view.selected, 6);
+        app.handle_key(KeyEvent::new(KeyCode::Home, KeyModifiers::NONE));
+        assert_eq!(app.proxy_view.selected, 0);
+        app.handle_key(KeyEvent::new(KeyCode::Char('j'), KeyModifiers::NONE));
+        assert_eq!(app.proxy_view.selected, 1);
+        app.handle_key(KeyEvent::new(KeyCode::End, KeyModifiers::NONE));
+        assert_eq!(app.proxy_view.selected, 8);
+
+        // Status row toggles proxy ON/OFF.
+        app.proxy_view.selected = 0;
+        app.settings.proxy_enabled = "0".into();
+        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert_eq!(app.settings.proxy_enabled, "1");
+        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert_eq!(app.settings.proxy_enabled, "0");
+
+        // Proxy URL row opens a masked input modal.
+        app.proxy_view.selected = 1;
+        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        match &app.overlay {
+            Some(app::Overlay::Input(modal)) => {
+                assert!(modal.masked);
+                assert_eq!(modal.key, "proxy_url");
+            }
+            other => panic!("expected masked proxy URL input, got {other:?}"),
+        }
+        app.overlay = None;
+
+        // Scope Enter opens the persistent/session choice modal; Space toggles.
+        app.proxy_view.selected = 2;
+        app.settings.proxy_scope = "persistent".into();
+        app.handle_key(KeyEvent::new(KeyCode::Char(' '), KeyModifiers::NONE));
+        assert_eq!(app.settings.proxy_scope, "session");
+        assert!(app.overlay.is_none());
+        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        match &app.overlay {
+            Some(app::Overlay::Choice(modal)) => {
+                assert_eq!(modal.target_key, "proxy_scope");
+                assert!(!modal.allow_custom);
+                assert_eq!(modal.options.len(), 2);
+            }
+            other => panic!("expected proxy scope choice, got {other:?}"),
+        }
+        app.overlay = None;
+
+        // no_proxy row opens its input modal.
+        app.proxy_view.selected = 3;
+        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        match &app.overlay {
+            Some(app::Overlay::Input(modal)) => assert_eq!(modal.key, "no_proxy"),
+            other => panic!("expected no_proxy input, got {other:?}"),
+        }
+        app.overlay = None;
+
+        // Target rows 4..=8 toggle their checkboxes.
+        for (offset, (key, _, _)) in app::PROXY_TARGET_KEYS.iter().enumerate() {
+            app.settings.set(key, "0");
+            app.proxy_view.selected = 4 + offset;
+            app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+            assert_eq!(app.settings.get(key), "1", "{key}");
+            app.handle_key(KeyEvent::new(KeyCode::Char(' '), KeyModifiers::NONE));
+            assert_eq!(app.settings.get(key), "0", "{key}");
+        }
+
+        // OFF plus a detected URL renders the sanitized detected URL muted.
+        app.settings.proxy_enabled = "0".into();
+        app.settings.proxy_url.clear();
+        app.proxy_view.detected = "http://user:detectedsecret@10.0.0.1:3128".into();
+        let text = frame_text(&mut app, 120, 32);
+        assert!(text.contains("detected: http://10.0.0.1:3128"), "{text}");
+        assert!(!text.contains("detectedsecret"), "{text}");
+        assert!(!text.contains("ON ("), "{text}");
+    }
+
+    #[test]
+    fn kernel_limits_unified_rows_activate_bbr_tuned_journald_and_nofile() {
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+        let limits = |tuned: &str, bbr: bool| crate::kernel::LimitsSnapshot {
+            tuned: tuned.into(),
+            bbr_active: bbr,
+            osrelease: "6.8.0-test".into(),
+            cmdline: "quiet".into(),
+            limits: vec![("* soft nofile".into(), "65535".into())],
+        };
+        let mut app = test_app();
+        app.switch_section(app::Section::Kernel);
+        app.kernel_sub = 2;
+        app.kernel.limits = Some(limits(
+            "Current active profile: throughput-performance",
+            false,
+        ));
+        app.kernel.limits_selected = 0;
+        app.kernel.limits_last_selected = None;
+
+        let text = frame_text(&mut app, 120, 32);
+        assert!(text.contains("throughput-performance"), "{text}");
+        assert!(!text.contains("Current active profile:"), "{text}");
+        assert!(text.contains("[Enter] Edit/Toggle"), "{text}");
+        assert!(!text.contains("[I] Install tuned"), "{text}");
+        assert!(text.contains("[r] Refresh"), "{text}");
+
+        // Arrow and j/k selection on the four rows.
+        app.handle_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
+        assert_eq!(app.kernel.limits_selected, 1);
+        app.handle_key(KeyEvent::new(KeyCode::Char('j'), KeyModifiers::NONE));
+        assert_eq!(app.kernel.limits_selected, 2);
+        app.handle_key(KeyEvent::new(KeyCode::Char('k'), KeyModifiers::NONE));
+        assert_eq!(app.kernel.limits_selected, 1);
+        app.handle_key(KeyEvent::new(KeyCode::Up, KeyModifiers::NONE));
+        assert_eq!(app.kernel.limits_selected, 0);
+
+        // Row 0 toggles BBR (off -> on).
+        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert!(app.kernel.action_rx.is_some());
+        assert_eq!(app.kernel.message.as_deref(), Some("Running kernel action"));
+
+        // Row 1 opens tuned choice with the active profile pre-selected,
+        // stripping the "Current active profile:" prefix.
+        app.overlay = None;
+        app.kernel.limits_selected = 1;
+        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        match &app.overlay {
+            Some(app::Overlay::Choice(modal)) => {
+                assert_eq!(modal.target_key, "kernel-tuned-profile");
+                assert_eq!(modal.options[modal.selected].0, "throughput-performance");
+                assert_eq!(
+                    modal.custom_input.as_ref().map(|i| i.value().to_string()),
+                    Some("throughput-performance".into())
+                );
+                assert!(modal.options.iter().all(|(_, l, d)| {
+                    !l.contains("Current active profile") && !d.contains("Current active profile")
+                }));
+            }
+            other => panic!("expected tuned profile choice, got {other:?}"),
+        }
+        app.overlay = None;
+
+        // Row 2 opens Journald choice; row 3 opens NOFILE choice.
+        app.kernel.limits_selected = 2;
+        app.handle_key(KeyEvent::new(KeyCode::Char(' '), KeyModifiers::NONE));
+        match &app.overlay {
+            Some(app::Overlay::Choice(modal)) => {
+                assert_eq!(modal.target_key, "kernel-journald");
+            }
+            other => panic!("expected journald choice, got {other:?}"),
+        }
+        app.overlay = None;
+        app.kernel.limits_selected = 3;
+        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        match &app.overlay {
+            Some(app::Overlay::Choice(modal)) => {
+                assert_eq!(modal.target_key, "kernel-nofile");
+            }
+            other => panic!("expected nofile choice, got {other:?}"),
+        }
+        app.overlay = None;
+
+        // A missing tuned installation opens the install confirmation from row 1.
+        app.kernel.limits = Some(limits("tuned-adm not installed", false));
+        app.kernel.limits_selected = 1;
+        app.kernel.limits_last_selected = None;
+        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        match &app.overlay {
+            Some(app::Overlay::Confirm(modal)) => {
+                assert!(matches!(modal.action, app::ConfirmAction::TunedInstall));
+            }
+            other => panic!("expected tuned install confirmation, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn containers_runtime_down_autoscrolls_and_space_activates() {
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+        let mut app = test_app();
+        app.switch_section(app::Section::Containers);
+        app.containers_sub = 3;
+        app.containers.runtime_rx = None;
+        app.containers.action_rx = None;
+        let mut docker_settings: Vec<(String, String)> = (0..20)
+            .map(|i| (format!("Setting {i}"), format!("value {i}")))
+            .collect();
+        docker_settings.push(("Log driver".into(), "json-file".into()));
+        app.containers.runtime = Some(crate::containers::RuntimeSnapshot {
+            docker: crate::containers::ContainerRuntime {
+                name: "Docker".into(),
+                installed: true,
+                version: "Docker version 27.3.1".into(),
+                service: "active".into(),
+                settings: docker_settings,
+            },
+            podman: crate::containers::ContainerRuntime {
+                name: "Podman".into(),
+                ..Default::default()
+            },
+            compose: vec![("docker compose".into(), "2.29.7".into())],
+            network: vec![(
+                "Docker registry mirrors".into(),
+                "https://mirror.example.com".into(),
+            )],
+            disk: vec!["Images 12 4 1.2GB 800MB".into()],
+        });
+        app.containers.runtime_selected = 0;
+        app.containers.runtime_last_selected = None;
+        app.containers.runtime_scroll = 0;
+        let initial = frame_text(&mut app, 120, 18);
+        assert!(initial.contains("Editable settings"), "{initial}");
+
+        // Manual PageDown scroll is preserved by the next frame.
+        app.containers.runtime_scroll = 0;
+        app.containers.runtime_last_selected = Some(0);
+        let _ = frame_text(&mut app, 120, 18);
+        assert_eq!(app.containers.runtime_scroll, 0);
+        app.handle_key(KeyEvent::new(KeyCode::PageDown, KeyModifiers::NONE));
+        assert_eq!(app.containers.runtime_scroll, 10);
+        let _ = frame_text(&mut app, 120, 18);
+        assert_eq!(app.containers.runtime_scroll, 10);
+
+        // Reset to the top without changing selection, then Down auto-scrolls
+        // so the selected editable setting (and its section heading) appears.
+        app.containers.runtime_scroll = 0;
+        app.containers.runtime_selected = 0;
+        app.containers.runtime_last_selected = Some(0);
+        let _ = frame_text(&mut app, 120, 18);
+        assert_eq!(app.containers.runtime_scroll, 0);
+        app.handle_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
+        assert_eq!(app.containers.runtime_selected, 1);
+        assert_eq!(app.containers.runtime_last_selected, None);
+        let after = frame_text(&mut app, 120, 18);
+        assert!(after.contains("Editable settings"), "{after}");
+        assert!(app.containers.runtime_scroll > 0);
+
+        // Space activates the selected runtime setting without breaking PgDn.
+        app.containers.runtime_selected = 2;
+        app.containers.runtime_last_selected = Some(2);
+        let before = app.settings.get("podman_unprivileged_ports").to_string();
+        app.handle_key(KeyEvent::new(KeyCode::Char(' '), KeyModifiers::NONE));
+        let after_toggle = app.settings.get("podman_unprivileged_ports").to_string();
+        assert_ne!(before, after_toggle);
+        app.containers.runtime_scroll = 0;
+        app.handle_key(KeyEvent::new(KeyCode::PageDown, KeyModifiers::NONE));
+        assert_eq!(app.containers.runtime_scroll, 10);
+        let _ = frame_text(&mut app, 120, 18);
+        assert_eq!(app.containers.runtime_scroll, 10);
+    }
+
+    #[test]
+    fn select_modal_autoscroll_pins_footer_and_choice_omits_duplicate_descs() {
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+        let mut app = test_app();
+        app.switch_section(app::Section::Setup);
+        let meta = crate::tui::meta::setting_meta_by_key("timezone").expect("timezone meta");
+        let options_len = match meta.kind {
+            crate::tui::meta::SettingKind::SelectOrCustom(options) => options.len(),
+            other => panic!("timezone must be SelectOrCustom, got {other:?}"),
+        };
+        app.overlay = Some(app::Overlay::Select(app::SelectModal {
+            title: "Timezone".into(),
+            meta,
+            selected: options_len,
+            scroll: 0,
+        }));
+        let lines = frame_lines(&mut app, 100, 16);
+        let text = lines.join("\n");
+        assert!(text.contains("+ Custom value"), "{text}");
+        assert!(text.contains("[Enter] Select"), "{text}");
+        assert!(text.contains("[Esc] Cancel"), "{text}");
+        assert!(text.contains("Env:"), "{text}");
+        assert!(!text.contains("Use UTC"), "{text}");
+        let scroll = match &app.overlay {
+            Some(app::Overlay::Select(modal)) => modal.scroll,
+            other => panic!("select modal missing: {other:?}"),
+        };
+        assert!(scroll > 0, "select modal did not auto-scroll");
+        // The pinned footer stayed clickable while the body scrolled.
+        let footer_y = lines
+            .iter()
+            .position(|line| line.contains("[Enter] Select"))
+            .unwrap();
+        let footer_x = char_pos(&lines[footer_y], "[Enter] Select");
+        assert_eq!(
+            app.hitmap.hit(footer_x as u16, footer_y as u16),
+            Some(&crate::tui::hitmap::HitAction::FooterKey("Enter".into()))
+        );
+
+        // Choice modal: duplicate/empty descriptions render no extra lines,
+        // and selected rows highlight full width.
+        let choice = app::ChoiceModal {
+            title: "Clean options".into(),
+            prompt: "Choose".into(),
+            options: vec![
+                ("alpha".into(), "alpha".into(), "alpha".into()),
+                ("beta".into(), "beta".into(), String::new()),
+                (
+                    "gamma".into(),
+                    "gamma".into(),
+                    "Gamma has a useful description".into(),
+                ),
+            ],
+            allow_custom: false,
+            custom_input: None,
+            selected: 0,
+            scroll: 0,
+            target_key: "clean".into(),
+        };
+        app.overlay = Some(app::Overlay::Choice(choice));
+        let (buffer, text) = frame_cells(&mut app, 100, 20);
+        assert_eq!(text.matches("alpha").count(), 1, "{text}");
+        assert_eq!(text.matches("beta").count(), 1, "{text}");
+        assert!(text.contains("Gamma has a useful description"), "{text}");
+        let lines = frame_lines(&mut app, 100, 20);
+        let row = lines
+            .iter()
+            .position(|line| line.contains("alpha"))
+            .expect("alpha row");
+        let line = &lines[row];
+        let sel_x = char_pos(line, "alpha");
+        let cells = &buffer.content()[row * 100..(row + 1) * 100];
+        let highlighted: Vec<usize> = cells
+            .iter()
+            .enumerate()
+            .filter(|(_, c)| c.bg == crate::tui::theme::SELECT_BG)
+            .map(|(i, _)| i)
+            .collect();
+        assert!(
+            highlighted.contains(&sel_x),
+            "selected label not highlighted: {line}"
+        );
+        assert!(
+            highlighted.len() >= 60,
+            "selected row not full width ({} highlighted cells): {line}",
+            highlighted.len()
+        );
+        let first = *highlighted.first().unwrap();
+        let last = *highlighted.last().unwrap();
+        assert_eq!(last - first + 1, highlighted.len(), "{line}");
+
+        // Closed sysctl choices are enforced by the modal path.
+        app.overlay = None;
+        app.switch_section(app::Section::Kernel);
+        app.kernel_sub = 0;
+        app.kernel.sysctl_loaded = true;
+        app.kernel.sysctl = vec![crate::kernel::SysctlRow {
+            key: "net.ipv4.tcp_syncookies".into(),
+            value: "1".into(),
+            persisted: "1".into(),
+        }];
+        app.kernel.sysctl_selected = 0;
+        app.kernel.sysctl_last_selected = None;
+        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        match &app.overlay {
+            Some(app::Overlay::Choice(modal)) => {
+                assert_eq!(modal.target_key, "sysctl-edit:net.ipv4.tcp_syncookies");
+                assert!(!modal.allow_custom);
+                assert!(modal.options.iter().any(|(_, label, desc)| label == "1"
+                    && desc == "Protect against SYN floods (recommended)"));
+            }
+            other => panic!("expected closed sysctl choice, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn dashboard_wide_resources_align_percent_suffixes_on_base_surface() {
+        let mut app = test_app();
+        app.switch_section(app::Section::Dashboard);
+        app.system_state.dashboard = Some(crate::tui::views::system::SystemDashboard {
+            os: "Ubuntu 24.04".into(),
+            family: "debian".into(),
+            pkg_mgr: "apt".into(),
+            kernel: "6.8.0".into(),
+            arch: "x86_64".into(),
+            cpu: "Test CPU".into(),
+            cores: 4,
+            virt: "kvm".into(),
+            hostname: "srv".into(),
+            uptime: "1h 0m".into(),
+            load: "0.1 / 0.1 / 0.1".into(),
+            timezone: "UTC".into(),
+            ntp: "synchronized".into(),
+            swap_detail: "none".into(),
+            primary_ip: "192.0.2.10".into(),
+            firewall_active: true,
+            firewall_backend: "ufw".into(),
+            firewall_rules_count: 3,
+            ssh_port: "22".into(),
+            ssh_password_auth: "no".into(),
+            ssh_root_login: "no".into(),
+            fail2ban_state: "active".into(),
+            failed_units: 0,
+            reboot_required: false,
+        });
+        let (buffer, text) = frame_cells(&mut app, 150, 40);
+        let lines: Vec<String> = text
+            .chars()
+            .collect::<Vec<_>>()
+            .chunks(150)
+            .map(|c| c.iter().collect())
+            .collect();
+        let res_row = lines
+            .iter()
+            .position(|line| line.contains("Resources"))
+            .expect("resources card");
+        let gauge_rows: Vec<usize> = lines
+            .iter()
+            .enumerate()
+            .skip(res_row)
+            .filter(|(_, line)| line.contains('[') && line.contains(']'))
+            .take(3)
+            .map(|(i, _)| i)
+            .collect();
+        assert_eq!(gauge_rows.len(), 3, "{text}");
+        let mut pct_cols = Vec::new();
+        for &row in &gauge_rows {
+            let line = &lines[row];
+            if let Some(byte) = line.find('%') {
+                let col = line[..byte].chars().count();
+                pct_cols.push(col);
+                let cell = &buffer.content()[row * 150 + col];
+                assert_eq!(cell.bg, crate::tui::theme::BG, "row {row}: {line}");
+                assert!(
+                    matches!(
+                        cell.fg,
+                        crate::tui::theme::ACCENT
+                            | crate::tui::theme::OK
+                            | crate::tui::theme::WARN
+                            | crate::tui::theme::ERR
+                    ),
+                    "row {row}: {line}"
+                );
+                let inner = line.find(']').unwrap();
+                let bar_cell = &buffer.content()[row * 150 + inner];
+                assert_eq!(bar_cell.bg, crate::tui::theme::BG, "row {row}: {line}");
+            } else {
+                // Unconfigured swap: a muted, fixed 5-char placeholder.
+                assert!(line.contains("   --"), "row {row}: {line}");
+            }
+            let end = line.find(']').expect("meter end");
+            let cell = &buffer.content()[row * 150 + end];
+            assert_eq!(cell.bg, crate::tui::theme::BG, "row {row}: {line}");
+        }
+        if pct_cols.len() >= 2 {
+            assert!(
+                pct_cols.iter().all(|c| *c == pct_cols[0]),
+                "percent suffixes misaligned: {:?}",
+                pct_cols
+            );
+        }
+    }
+
+    #[test]
+    fn triage_cpu_pressure_percentages_share_columns() {
+        let mut app = test_app();
+        app.switch_section(app::Section::Diagnostics);
+        app.diagnostics_sub = 1;
+        app.triage.rx = None;
+        app.triage.report = Some(crate::triage::TriageReport {
+            cpu: crate::triage::CpuSample {
+                user: 1.5,
+                system: 98.5,
+                iowait: 12.0,
+                steal: 0.0,
+                idle: 2.0,
+            },
+            cpu_level: Some(crate::triage::Level::Crit),
+            cpu_notes: Vec::new(),
+            inodes: Vec::new(),
+            oom: Vec::new(),
+            tcp: std::collections::BTreeMap::new(),
+            tcp_notes: Vec::new(),
+            collected: "now".into(),
+        });
+        let lines = frame_lines(&mut app, 120, 30);
+        let user = lines
+            .iter()
+            .find(|line| line.contains("User") && line.contains("1.5%"))
+            .unwrap_or_else(|| panic!("user cpu row missing: {lines:?}"));
+        let system = lines
+            .iter()
+            .find(|line| line.contains("System") && line.contains("98.5%"))
+            .unwrap_or_else(|| panic!("system cpu row missing: {lines:?}"));
+        assert_eq!(
+            char_pos(user, "%"),
+            char_pos(system, "%"),
+            "percent columns differ:\n{user}\n{system}"
+        );
+        assert_eq!(
+            char_pos(user, "["),
+            char_pos(system, "["),
+            "meter bars differ:\n{user}\n{system}"
         );
     }
 }

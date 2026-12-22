@@ -485,6 +485,20 @@ fn render_runtime(frame: &mut Frame, area: Rect, app: &mut App) {
         .insert(ScrollArea::ContainersRuntime, max_scroll);
     app.hitmap
         .add_scroll(content_rect, ScrollArea::ContainersRuntime);
+    let selected = app
+        .containers
+        .runtime_selected
+        .min(crate::tui::app::RUNTIME_SETTINGS.len().saturating_sub(1));
+    if !setting_lines.is_empty() && app.containers.runtime_last_selected != Some(selected) {
+        if let Some(line_idx) = setting_lines.get(selected).copied() {
+            if line_idx < app.containers.runtime_scroll {
+                app.containers.runtime_scroll = line_idx;
+            } else if line_idx + 1 > app.containers.runtime_scroll + view {
+                app.containers.runtime_scroll = (line_idx + 1).saturating_sub(view).min(max_scroll);
+            }
+        }
+        app.containers.runtime_last_selected = Some(selected);
+    }
     app.containers.runtime_scroll = app.containers.runtime_scroll.min(max_scroll);
     let offset = app.containers.runtime_scroll;
     let visible_end = offset.saturating_add(content_rect.height as usize);

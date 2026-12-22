@@ -79,7 +79,10 @@ pub fn render(frame: &mut Frame, area: Rect, app: &mut App) {
     ));
     let mut header = vec![Line::from(score_line)];
     if let Some(message) = &app.secaudit.message {
-        header.push(Line::from(Span::styled(message.clone(), theme::muted())));
+        header.push(Line::from(Span::styled(
+            message.clone(),
+            theme::message_style(message),
+        )));
     }
     let header_h = header.len() as u16;
     frame.render_widget(

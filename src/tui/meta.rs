@@ -314,25 +314,25 @@ const COMPOSE_SOURCE_OPTS: &[EnumOption] = &[
 
 const TIMEZONE_OPTS: &[EnumOption] = &[
     opt("", "[keep current]", "Keep the current value."),
-    opt("UTC", "UTC", "UTC"),
-    opt("Asia/Tehran", "Asia/Tehran", "Asia/Tehran"),
-    opt("Europe/Berlin", "Europe/Berlin", "Europe/Berlin"),
-    opt("Europe/London", "Europe/London", "Europe/London"),
-    opt("America/New_York", "America/New_York", "America/New_York"),
+    opt("UTC", "UTC", ""),
+    opt("Asia/Tehran", "Asia/Tehran", ""),
+    opt("Europe/Berlin", "Europe/Berlin", ""),
+    opt("Europe/London", "Europe/London", ""),
+    opt("America/New_York", "America/New_York", ""),
     opt(
         "America/Los_Angeles",
         "America/Los_Angeles",
         "America/Los_Angeles",
     ),
-    opt("Asia/Dubai", "Asia/Dubai", "Asia/Dubai"),
-    opt("Asia/Singapore", "Asia/Singapore", "Asia/Singapore"),
+    opt("Asia/Dubai", "Asia/Dubai", ""),
+    opt("Asia/Singapore", "Asia/Singapore", ""),
 ];
 const LOCALE_OPTS: &[EnumOption] = &[
     opt("", "[keep current]", "Keep the current value."),
-    opt("en_US.UTF-8", "en_US.UTF-8", "en_US.UTF-8"),
-    opt("C.UTF-8", "C.UTF-8", "C.UTF-8"),
-    opt("en_GB.UTF-8", "en_GB.UTF-8", "en_GB.UTF-8"),
-    opt("de_DE.UTF-8", "de_DE.UTF-8", "de_DE.UTF-8"),
+    opt("en_US.UTF-8", "en_US.UTF-8", ""),
+    opt("C.UTF-8", "C.UTF-8", ""),
+    opt("en_GB.UTF-8", "en_GB.UTF-8", ""),
+    opt("de_DE.UTF-8", "de_DE.UTF-8", ""),
 ];
 const ZRAM_SIZE_OPTS: &[EnumOption] = &[
     opt(
@@ -340,246 +340,236 @@ const ZRAM_SIZE_OPTS: &[EnumOption] = &[
         "min(ram / 2, 4096)",
         "min(ram / 2, 4096)",
     ),
-    opt("ram / 2", "ram / 2", "ram / 2"),
-    opt("ram / 4", "ram / 4", "ram / 4"),
-    opt("ram", "ram", "ram"),
-    opt("2048", "2048", "2048"),
-    opt("4096", "4096", "4096"),
-    opt("8192", "8192", "8192"),
+    opt("ram / 2", "ram / 2", ""),
+    opt("ram / 4", "ram / 4", ""),
+    opt("ram", "ram", ""),
+    opt("2048", "2048", ""),
+    opt("4096", "4096", ""),
+    opt("8192", "8192", ""),
 ];
 const ZRAM_PRIORITY_OPTS: &[EnumOption] = &[
-    opt("100", "100", "100"),
-    opt("200", "200", "200"),
-    opt("50", "50", "50"),
+    opt("100", "100", ""),
+    opt("200", "200", ""),
+    opt("50", "50", ""),
 ];
 const SWAPFILE_SIZE_OPTS: &[EnumOption] = &[
-    opt("1G", "1G", "1G"),
-    opt("2G", "2G", "2G"),
-    opt("4G", "4G", "4G"),
-    opt("8G", "8G", "8G"),
-    opt("512M", "512M", "512M"),
+    opt("1G", "1G", ""),
+    opt("2G", "2G", ""),
+    opt("4G", "4G", ""),
+    opt("8G", "8G", ""),
+    opt("512M", "512M", ""),
 ];
-const SWAPFILE_PRIORITY_OPTS: &[EnumOption] = &[
-    opt("10", "10", "10"),
-    opt("0", "0", "0"),
-    opt("-2", "-2", "-2"),
-];
+const SWAPFILE_PRIORITY_OPTS: &[EnumOption] =
+    &[opt("10", "10", ""), opt("0", "0", ""), opt("-2", "-2", "")];
 const SOMAXCONN_OPTS: &[EnumOption] = &[
-    opt("4096", "4096", "4096"),
-    opt("8192", "8192", "8192"),
-    opt("16384", "16384", "16384"),
-    opt("32768", "32768", "32768"),
-    opt("65535", "65535", "65535"),
+    opt("4096", "4096", ""),
+    opt("8192", "8192", ""),
+    opt("16384", "16384", ""),
+    opt("32768", "32768", ""),
+    opt("65535", "65535", ""),
 ];
 const NETDEV_MAX_BACKLOG_OPTS: &[EnumOption] = &[
-    opt("16384", "16384", "16384"),
-    opt("4096", "4096", "4096"),
-    opt("32768", "32768", "32768"),
-    opt("65535", "65535", "65535"),
+    opt("16384", "16384", ""),
+    opt("4096", "4096", ""),
+    opt("32768", "32768", ""),
+    opt("65535", "65535", ""),
 ];
 const TCP_MAX_SYN_BACKLOG_OPTS: &[EnumOption] = &[
-    opt("8192", "8192", "8192"),
-    opt("4096", "4096", "4096"),
-    opt("16384", "16384", "16384"),
-    opt("32768", "32768", "32768"),
+    opt("8192", "8192", ""),
+    opt("4096", "4096", ""),
+    opt("16384", "16384", ""),
+    opt("32768", "32768", ""),
 ];
 const INOTIFY_WATCHES_OPTS: &[EnumOption] = &[
-    opt("524288", "524288", "524288"),
-    opt("262144", "262144", "262144"),
-    opt("1048576", "1048576", "1048576"),
+    opt("524288", "524288", ""),
+    opt("262144", "262144", ""),
+    opt("1048576", "1048576", ""),
 ];
 const INOTIFY_INSTANCES_OPTS: &[EnumOption] = &[
-    opt("1024", "1024", "1024"),
-    opt("512", "512", "512"),
-    opt("2048", "2048", "2048"),
-    opt("4096", "4096", "4096"),
+    opt("1024", "1024", ""),
+    opt("512", "512", ""),
+    opt("2048", "2048", ""),
+    opt("4096", "4096", ""),
 ];
 const FILE_MAX_OPTS: &[EnumOption] = &[
-    opt("2097152", "2097152", "2097152"),
-    opt("1048576", "1048576", "1048576"),
-    opt("4194304", "4194304", "4194304"),
+    opt("2097152", "2097152", ""),
+    opt("1048576", "1048576", ""),
+    opt("4194304", "4194304", ""),
 ];
 const SWAPPINESS_ZRAM_OPTS: &[EnumOption] = &[
-    opt("100", "100", "100"),
-    opt("150", "150", "150"),
-    opt("180", "180", "180"),
-    opt("60", "60", "60"),
+    opt("100", "100", ""),
+    opt("150", "150", ""),
+    opt("180", "180", ""),
+    opt("60", "60", ""),
 ];
 const SWAPPINESS_DISK_OPTS: &[EnumOption] = &[
-    opt("10", "10", "10"),
-    opt("1", "1", "1"),
-    opt("20", "20", "20"),
-    opt("60", "60", "60"),
+    opt("10", "10", ""),
+    opt("1", "1", ""),
+    opt("20", "20", ""),
+    opt("60", "60", ""),
 ];
 const VFS_CACHE_PRESSURE_OPTS: &[EnumOption] = &[
-    opt("50", "50", "50"),
-    opt("100", "100", "100"),
-    opt("25", "25", "25"),
+    opt("50", "50", ""),
+    opt("100", "100", ""),
+    opt("25", "25", ""),
 ];
-const DIRTY_BACKGROUND_RATIO_OPTS: &[EnumOption] = &[
-    opt("5", "5", "5"),
-    opt("3", "3", "3"),
-    opt("10", "10", "10"),
-];
+const DIRTY_BACKGROUND_RATIO_OPTS: &[EnumOption] =
+    &[opt("5", "5", ""), opt("3", "3", ""), opt("10", "10", "")];
 const DIRTY_RATIO_OPTS: &[EnumOption] = &[
-    opt("15", "15", "15"),
-    opt("10", "10", "10"),
-    opt("20", "20", "20"),
+    opt("15", "15", ""),
+    opt("10", "10", ""),
+    opt("20", "20", ""),
 ];
 const JOURNALD_SYSTEM_MAX_USE_OPTS: &[EnumOption] = &[
-    opt("200M", "200M", "200M"),
-    opt("500M", "500M", "500M"),
-    opt("1G", "1G", "1G"),
-    opt("2G", "2G", "2G"),
-    opt("100M", "100M", "100M"),
+    opt("200M", "200M", ""),
+    opt("500M", "500M", ""),
+    opt("1G", "1G", ""),
+    opt("2G", "2G", ""),
+    opt("100M", "100M", ""),
 ];
 const JOURNALD_RUNTIME_MAX_USE_OPTS: &[EnumOption] = &[
-    opt("64M", "64M", "64M"),
-    opt("128M", "128M", "128M"),
-    opt("256M", "256M", "256M"),
-    opt("32M", "32M", "32M"),
+    opt("64M", "64M", ""),
+    opt("128M", "128M", ""),
+    opt("256M", "256M", ""),
+    opt("32M", "32M", ""),
 ];
 const JOURNALD_MAX_RETENTION_OPTS: &[EnumOption] = &[
-    opt("2week", "2week", "2week"),
-    opt("1month", "1month", "1month"),
-    opt("90d", "90d", "90d"),
-    opt("7d", "7d", "7d"),
+    opt("2week", "2week", ""),
+    opt("1month", "1month", ""),
+    opt("90d", "90d", ""),
+    opt("7d", "7d", ""),
 ];
 const JOURNALD_RATE_LIMIT_INTERVAL_OPTS: &[EnumOption] = &[
-    opt("30s", "30s", "30s"),
-    opt("10s", "10s", "10s"),
-    opt("60s", "60s", "60s"),
-    opt("0", "0", "0"),
+    opt("30s", "30s", ""),
+    opt("10s", "10s", ""),
+    opt("60s", "60s", ""),
+    opt("0", "0", ""),
 ];
 const JOURNALD_RATE_LIMIT_BURST_OPTS: &[EnumOption] = &[
-    opt("10000", "10000", "10000"),
-    opt("5000", "5000", "5000"),
-    opt("20000", "20000", "20000"),
-    opt("0", "0", "0"),
+    opt("10000", "10000", ""),
+    opt("5000", "5000", ""),
+    opt("20000", "20000", ""),
+    opt("0", "0", ""),
 ];
 const STOP_TIMEOUT_OPTS: &[EnumOption] = &[
-    opt("15s", "15s", "15s"),
-    opt("10s", "10s", "10s"),
-    opt("30s", "30s", "30s"),
-    opt("60s", "60s", "60s"),
+    opt("15s", "15s", ""),
+    opt("10s", "10s", ""),
+    opt("30s", "30s", ""),
+    opt("60s", "60s", ""),
 ];
 const SYSTEM_NOFILE_OPTS: &[EnumOption] = &[
-    opt("65535", "65535", "65535"),
-    opt("131072", "131072", "131072"),
-    opt("262144", "262144", "262144"),
-    opt("524288", "524288", "524288"),
-    opt("1048576", "1048576", "1048576"),
+    opt("65535", "65535", ""),
+    opt("131072", "131072", ""),
+    opt("262144", "262144", ""),
+    opt("524288", "524288", ""),
+    opt("1048576", "1048576", ""),
 ];
 const USER_NOFILE_OPTS: &[EnumOption] = &[
-    opt("65535", "65535", "65535"),
-    opt("131072", "131072", "131072"),
-    opt("262144", "262144", "262144"),
-    opt("524288", "524288", "524288"),
-    opt("1048576", "1048576", "1048576"),
+    opt("65535", "65535", ""),
+    opt("131072", "131072", ""),
+    opt("262144", "262144", ""),
+    opt("524288", "524288", ""),
+    opt("1048576", "1048576", ""),
 ];
 const LIMITS_NOFILE_OPTS: &[EnumOption] = &[
-    opt("65535", "65535", "65535"),
-    opt("131072", "131072", "131072"),
-    opt("262144", "262144", "262144"),
-    opt("524288", "524288", "524288"),
-    opt("1048576", "1048576", "1048576"),
+    opt("65535", "65535", ""),
+    opt("131072", "131072", ""),
+    opt("262144", "262144", ""),
+    opt("524288", "524288", ""),
+    opt("1048576", "1048576", ""),
 ];
 const SUDO_GROUP_OPTS: &[EnumOption] = &[
-    opt("auto", "auto", "auto"),
-    opt("sudo", "sudo", "sudo"),
-    opt("wheel", "wheel", "wheel"),
+    opt("auto", "auto", ""),
+    opt("sudo", "sudo", ""),
+    opt("wheel", "wheel", ""),
 ];
 const SSH_PORT_OPTS: &[EnumOption] = &[
-    opt("22", "22", "22"),
-    opt("2222", "2222", "2222"),
-    opt("2200", "2200", "2200"),
-    opt("22022", "22022", "22022"),
+    opt("22", "22", ""),
+    opt("2222", "2222", ""),
+    opt("2200", "2200", ""),
+    opt("22022", "22022", ""),
 ];
 const SSH_MAX_AUTH_TRIES_OPTS: &[EnumOption] = &[
-    opt("3", "3", "3"),
-    opt("4", "4", "4"),
-    opt("5", "5", "5"),
-    opt("6", "6", "6"),
+    opt("3", "3", ""),
+    opt("4", "4", ""),
+    opt("5", "5", ""),
+    opt("6", "6", ""),
 ];
 const SSH_LOGIN_GRACE_TIME_OPTS: &[EnumOption] = &[
-    opt("30", "30", "30"),
-    opt("60", "60", "60"),
-    opt("120", "120", "120"),
+    opt("30", "30", ""),
+    opt("60", "60", ""),
+    opt("120", "120", ""),
 ];
 const SSH_CLIENT_ALIVE_INTERVAL_OPTS: &[EnumOption] = &[
-    opt("300", "300", "300"),
-    opt("60", "60", "60"),
-    opt("120", "120", "120"),
-    opt("0", "0", "0"),
+    opt("300", "300", ""),
+    opt("60", "60", ""),
+    opt("120", "120", ""),
+    opt("0", "0", ""),
 ];
 const SSH_CLIENT_ALIVE_COUNT_MAX_OPTS: &[EnumOption] =
-    &[opt("2", "2", "2"), opt("3", "3", "3"), opt("5", "5", "5")];
+    &[opt("2", "2", ""), opt("3", "3", ""), opt("5", "5", "")];
 const SSH_ROLLBACK_TIMEOUT_OPTS: &[EnumOption] = &[
-    opt("120", "120", "120"),
-    opt("60", "60", "60"),
-    opt("180", "180", "180"),
-    opt("300", "300", "300"),
+    opt("120", "120", ""),
+    opt("60", "60", ""),
+    opt("180", "180", ""),
+    opt("300", "300", ""),
 ];
-const SSH_PENALTY_EXEMPT_OPTS: &[EnumOption] =
-    &[opt("auto", "auto", "auto"), opt("none", "none", "none")];
+const SSH_PENALTY_EXEMPT_OPTS: &[EnumOption] = &[opt("auto", "auto", ""), opt("none", "none", "")];
 const FAIL2BAN_BANTIME_OPTS: &[EnumOption] = &[
-    opt("1h", "1h", "1h"),
-    opt("30m", "30m", "30m"),
-    opt("6h", "6h", "6h"),
-    opt("24h", "24h", "24h"),
-    opt("1w", "1w", "1w"),
+    opt("1h", "1h", ""),
+    opt("30m", "30m", ""),
+    opt("6h", "6h", ""),
+    opt("24h", "24h", ""),
+    opt("1w", "1w", ""),
 ];
 const FAIL2BAN_FINDTIME_OPTS: &[EnumOption] = &[
-    opt("10m", "10m", "10m"),
-    opt("5m", "5m", "5m"),
-    opt("15m", "15m", "15m"),
-    opt("30m", "30m", "30m"),
-    opt("1h", "1h", "1h"),
+    opt("10m", "10m", ""),
+    opt("5m", "5m", ""),
+    opt("15m", "15m", ""),
+    opt("30m", "30m", ""),
+    opt("1h", "1h", ""),
 ];
 const FAIL2BAN_MAXRETRY_OPTS: &[EnumOption] = &[
-    opt("5", "5", "5"),
-    opt("3", "3", "3"),
-    opt("4", "4", "4"),
-    opt("6", "6", "6"),
-    opt("10", "10", "10"),
+    opt("5", "5", ""),
+    opt("3", "3", ""),
+    opt("4", "4", ""),
+    opt("6", "6", ""),
+    opt("10", "10", ""),
 ];
 const UNATTENDED_REBOOT_TIME_OPTS: &[EnumOption] = &[
-    opt("02:00", "02:00", "02:00"),
-    opt("03:00", "03:00", "03:00"),
-    opt("03:30", "03:30", "03:30"),
-    opt("04:00", "04:00", "04:00"),
-    opt("05:00", "05:00", "05:00"),
+    opt("02:00", "02:00", ""),
+    opt("03:00", "03:00", ""),
+    opt("03:30", "03:30", ""),
+    opt("04:00", "04:00", ""),
+    opt("05:00", "05:00", ""),
 ];
 const DOCKER_LOG_MAX_SIZE_OPTS: &[EnumOption] = &[
-    opt("10m", "10m", "10m"),
-    opt("20m", "20m", "20m"),
-    opt("50m", "50m", "50m"),
-    opt("100m", "100m", "100m"),
+    opt("10m", "10m", ""),
+    opt("20m", "20m", ""),
+    opt("50m", "50m", ""),
+    opt("100m", "100m", ""),
 ];
-const DOCKER_LOG_MAX_FILE_OPTS: &[EnumOption] = &[
-    opt("3", "3", "3"),
-    opt("5", "5", "5"),
-    opt("10", "10", "10"),
-];
+const DOCKER_LOG_MAX_FILE_OPTS: &[EnumOption] =
+    &[opt("3", "3", ""), opt("5", "5", ""), opt("10", "10", "")];
 const REGISTRY_MIRROR_OPTS: &[EnumOption] = &[
-    opt("", "[none]", "[none]"),
+    opt("", "[none]", ""),
     opt(
         "docker.arvancloud.ir",
         "docker.arvancloud.ir",
         "docker.arvancloud.ir",
     ),
-    opt("focker.ir", "focker.ir", "focker.ir"),
-    opt("mirror.gcr.io", "mirror.gcr.io", "mirror.gcr.io"),
+    opt("focker.ir", "focker.ir", ""),
+    opt("mirror.gcr.io", "mirror.gcr.io", ""),
 ];
-const COMPOSE_VERSION_OPTS: &[EnumOption] = &[opt("latest", "latest", "latest")];
+const COMPOSE_VERSION_OPTS: &[EnumOption] = &[opt("latest", "latest", "")];
 const TCP_FASTOPEN_OPTS: &[EnumOption] = &[
-    opt("3", "3", "3"),
-    opt("1", "1", "1"),
-    opt("2", "2", "2"),
-    opt("0", "0", "0"),
+    opt("3", "3", ""),
+    opt("1", "1", ""),
+    opt("2", "2", ""),
+    opt("0", "0", ""),
 ];
-const TCP_TW_REUSE_OPTS: &[EnumOption] = &[opt("1", "1", "1"), opt("0", "0", "0")];
-const RP_FILTER_OPTS: &[EnumOption] = &[opt("2", "2", "2"), opt("1", "1", "1"), opt("0", "0", "0")];
+const TCP_TW_REUSE_OPTS: &[EnumOption] = &[opt("1", "1", ""), opt("0", "0", "")];
+const RP_FILTER_OPTS: &[EnumOption] = &[opt("2", "2", ""), opt("1", "1", ""), opt("0", "0", "")];
 
 const ONLY_PERSISTENT: &[&str] = &["persistent"];
 const ONLY_ON: &[&str] = &["1", "true", "yes", "on"];

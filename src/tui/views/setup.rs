@@ -601,7 +601,7 @@ pub fn render(frame: &mut Frame, area: Rect, app: &mut App) {
     app.ensure_visible_module();
     app.clamp_tree_selection();
     let rows = Layout::vertical([Constraint::Min(0), Constraint::Length(1)]).split(area);
-    let left_w = if rows[0].width < 90 { 24 } else { 28 };
+    let left_w = if rows[0].width < 90 { 26 } else { 28 };
     let chunks = Layout::horizontal([Constraint::Length(left_w), Constraint::Min(0)])
         .spacing(1)
         .split(rows[0]);

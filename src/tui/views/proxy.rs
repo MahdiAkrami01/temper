@@ -1,11 +1,13 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
 use crate::config::is_truthy;
+use crate::sys::parse_proxy_url;
 use crate::tui::app::{App, PROXY_TARGET_KEYS};
 use crate::tui::hitmap::{HitAction, ScrollArea};
 use crate::tui::theme;
 use crate::tui::widgets::{
-    draw_scrollbar, padded_inner, split_scrollbar, styled_value_lines, wrap_text,
+    draw_scrollbar, pad_to_width, padded_inner, render_action_bar, split_scrollbar,
+    styled_value_lines, wrap_text,
 };
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::text::{Line, Span};
@@ -29,6 +31,43 @@ fn redact(url: &str) -> String {
     url.to_string()
 }
 
+fn sanitized_url(url: &str) -> String {
+    if url.trim().is_empty() {
+        return String::new();
+    }
+    match parse_proxy_url(url) {
+        Ok(parts) => parts.url_noauth,
+        Err(()) => redact(url),
+    }
+}
+
+fn selection_offset(
+    spans: &[(usize, usize, usize)],
+    selected: usize,
+    scroll: usize,
+    view_rows: usize,
+    max_scroll: usize,
+) -> usize {
+    let mut s = scroll;
+    if let Some((_, sel_start, sel_h)) = spans.iter().find(|(idx, _, _)| *idx == selected) {
+        if *sel_start < s {
+            s = *sel_start;
+        } else if *sel_start + *sel_h > s + view_rows {
+            s = (*sel_start + *sel_h).saturating_sub(view_rows);
+        }
+    }
+    s.min(max_scroll)
+}
+
+fn selected_target_line(spans: Vec<Span<'static>>, width: usize, selected: bool) -> Line<'static> {
+    if selected {
+        let text: String = spans.iter().map(|s| s.content.as_ref()).collect();
+        Line::from(Span::styled(pad_to_width(&text, width), theme::selected()))
+    } else {
+        Line::from(spans)
+    }
+}
+
 pub fn render(frame: &mut Frame, area: Rect, app: &mut App) {
     let block = Block::default()
         .borders(Borders::ALL)
@@ -43,36 +82,76 @@ pub fn render(frame: &mut Frame, area: Rect, app: &mut App) {
     let chunks = Layout::vertical([Constraint::Min(0), Constraint::Length(1)]).split(inner);
     let body = chunks[0];
     let view_h = body.height as usize;
-    let build = |width: usize| -> (Vec<Line<'static>>, Vec<(usize, usize)>) {
-        let on = is_truthy(&app.settings.proxy_enabled);
+    let selected = app.proxy_view.selected.min(8);
+    let build = |width: usize| -> (Vec<Line<'static>>, Vec<(usize, usize, usize)>) {
         let mut lines: Vec<Line> = Vec::new();
-        let detected = redact(&app.proxy_view.detected);
-        let detected_text = if app.proxy_view.detected.is_empty() {
+        let mut spans: Vec<(usize, usize, usize)> = Vec::new();
+        let on = is_truthy(&app.settings.proxy_enabled);
+        let detected_raw = app.proxy_view.detected.as_str();
+        let detected = sanitized_url(detected_raw);
+        let detected_text = if detected.is_empty() {
             "none".to_string()
         } else {
             detected
         };
-        lines.extend(styled_value_lines(
-            "Status",
-            vec![
-                Span::styled(
-                    if on { "ON" } else { "OFF" }.to_string(),
-                    if on { theme::ok() } else { theme::muted() },
-                ),
-                Span::styled(format!("  (detected: {})", detected_text), theme::muted()),
-            ],
-            width,
-            false,
-        ));
+
+        let start = lines.len();
+        let status_spans = vec![
+            Span::styled(
+                if on { "ON" } else { "OFF" }.to_string(),
+                if on { theme::ok() } else { theme::muted() },
+            ),
+            Span::styled(format!("  (detected: {})", detected_text), theme::muted()),
+        ];
+        let status_lines = {
+            let plain = styled_value_lines("Status", status_spans.clone(), width, false);
+            if selected == 0 {
+                if plain.len() == 1 {
+                    plain
+                        .into_iter()
+                        .map(|line| {
+                            let spans: Vec<Span<'static>> = line
+                                .spans
+                                .into_iter()
+                                .map(|mut span| {
+                                    span.style.bg = Some(theme::SELECT_BG);
+                                    span
+                                })
+                                .collect();
+                            Line::from(spans)
+                        })
+                        .collect()
+                } else {
+                    styled_value_lines("Status", status_spans, width, true)
+                }
+            } else {
+                plain
+            }
+        };
+        lines.extend(status_lines);
+        spans.push((0, start, lines.len() - start));
+
+        let saved = app.settings.proxy_url.trim();
+        let (url_text, url_style) = if !saved.is_empty() {
+            (sanitized_url(saved), theme::base())
+        } else if !detected_raw.trim().is_empty() {
+            (
+                format!("detected: {}", sanitized_url(detected_raw)),
+                theme::muted(),
+            )
+        } else {
+            ("(not set)".to_string(), theme::muted())
+        };
+        let start = lines.len();
         lines.extend(styled_value_lines(
             "Proxy URL",
-            vec![Span::styled(
-                crate::modules::proxy::proxy_badge_text(&app.settings),
-                theme::base(),
-            )],
+            vec![Span::styled(url_text, url_style)],
             width,
-            false,
+            selected == 1,
         ));
+        spans.push((1, start, lines.len() - start));
+
+        let start = lines.len();
         lines.extend(styled_value_lines(
             "Scope",
             vec![Span::styled(
@@ -80,26 +159,30 @@ pub fn render(frame: &mut Frame, area: Rect, app: &mut App) {
                 theme::accent(),
             )],
             width,
-            false,
+            selected == 2,
         ));
+        spans.push((2, start, lines.len() - start));
+
+        let start = lines.len();
         lines.extend(styled_value_lines(
             "no_proxy",
             vec![Span::styled(app.settings.no_proxy.clone(), theme::base())],
             width,
-            false,
+            selected == 3,
         ));
+        spans.push((3, start, lines.len() - start));
+
         lines.push(Line::from(""));
         lines.push(Line::from(Span::styled("Targets", theme::accent())));
-        let mut target_rows: Vec<(usize, usize)> = Vec::new();
         for (idx, (key, label, _)) in PROXY_TARGET_KEYS.iter().enumerate() {
+            let row_idx = 4 + idx;
             let on_target = is_truthy(app.settings.get(key));
             let mark = if on_target {
                 app.glyphs.box_checked()
             } else {
                 app.glyphs.box_unchecked()
             };
-            target_rows.push((idx, lines.len()));
-            lines.push(Line::from(vec![
+            let row_spans = vec![
                 Span::styled(
                     mark.to_string(),
                     if on_target {
@@ -111,7 +194,10 @@ pub fn render(frame: &mut Frame, area: Rect, app: &mut App) {
                 Span::styled(format!(" {}  (", label), theme::base()),
                 Span::styled((*key).to_string(), theme::muted()),
                 Span::styled(")", theme::base()),
-            ]));
+            ];
+            let start = lines.len();
+            lines.push(selected_target_line(row_spans, width, selected == row_idx));
+            spans.push((row_idx, start, 1));
         }
         if let Some(msg) = &app.proxy_view.message {
             lines.push(Line::from(""));
@@ -119,29 +205,41 @@ pub fn render(frame: &mut Frame, area: Rect, app: &mut App) {
                 lines.push(Line::from(Span::styled(part, theme::warn())));
             }
         }
-        (lines, target_rows)
+        (lines, spans)
     };
-    let (mut lines, mut target_rows) = build(body.width as usize);
+    let (mut lines, mut spans) = build(body.width as usize);
     let (mut content_rect, mut track) = split_scrollbar(body, lines.len(), view_h);
     if track.is_some() && content_rect.width > 0 {
-        (lines, target_rows) = build(content_rect.width as usize);
+        (lines, spans) = build(content_rect.width as usize);
         (content_rect, track) = split_scrollbar(body, lines.len(), view_h);
     }
     let max_scroll = lines.len().saturating_sub(view_h);
     app.scroll_max.insert(ScrollArea::ToolsBody, max_scroll);
     app.hitmap.add_scroll(content_rect, ScrollArea::ToolsBody);
+    if app.proxy_view.last_selected != Some(selected) {
+        app.proxy_view.scroll = selection_offset(
+            &spans,
+            selected,
+            app.proxy_view.scroll,
+            view_h.max(1),
+            max_scroll,
+        );
+        app.proxy_view.last_selected = Some(selected);
+    }
     app.proxy_view.scroll = app.proxy_view.scroll.min(max_scroll);
     let start = app.proxy_view.scroll;
-    for (idx, row) in &target_rows {
-        if *row >= start && *row < start + view_h {
+    for (idx, row, h) in &spans {
+        let from = (*row).max(start);
+        let to = (*row + *h).min(start + view_h);
+        if from < to {
             app.hitmap.add(
                 Rect::new(
                     content_rect.x,
-                    content_rect.y + (*row - start) as u16,
+                    content_rect.y + (from - start) as u16,
                     content_rect.width,
-                    1,
+                    (to - from) as u16,
                 ),
-                HitAction::ProxyTarget(*idx),
+                HitAction::ProxyRow(*idx),
             );
         }
     }
@@ -151,29 +249,16 @@ pub fn render(frame: &mut Frame, area: Rect, app: &mut App) {
     if let Some(track) = track {
         draw_scrollbar(frame, track, app.glyphs, start, total, view_h);
     }
-    let bar = "[o] Proxy ON  [f] Proxy OFF  [u] URL  [n] no_proxy  [t] Targets  [s] Scope";
-    let mut x = 0u16;
-    for (label, key) in [
-        ("[o] Proxy ON", "o"),
-        ("[f] Proxy OFF", "f"),
-        ("[u] URL", "u"),
-        ("[n] no_proxy", "n"),
-        ("[t] Targets", "t"),
-        ("[s] Scope", "s"),
-    ] {
-        let w = crate::tui::widgets::display_width(label) as u16;
-        if x + w > chunks[1].width {
-            break;
-        }
-        app.hitmap.add(
-            Rect::new(chunks[1].x + x, chunks[1].y, w, 1),
-            HitAction::FooterKey(key.to_string()),
-        );
-        x += w + 2;
-    }
-    frame.render_widget(
-        Paragraph::new(Line::from(Span::styled(bar, theme::accent()))).style(theme::base()),
+    render_action_bar(
+        frame,
         chunks[1],
+        app,
+        &[
+            ("[Enter] Edit/Toggle", "Enter"),
+            ("[o] Apply ON", "o"),
+            ("[f] Remove OFF", "f"),
+            ("[r] Refresh", "r"),
+        ],
     );
 }
 

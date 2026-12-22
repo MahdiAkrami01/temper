@@ -433,6 +433,16 @@ pub enum StatusKind {
 pub struct StatusMsg {
     pub text: String,
     pub kind: StatusKind,
+    pub expires_at: Instant,
+    pub tag: Option<&'static str>,
+}
+
+fn status_ttl(kind: StatusKind) -> std::time::Duration {
+    match kind {
+        StatusKind::Info | StatusKind::Ok => std::time::Duration::from_secs(4),
+        StatusKind::Warn => std::time::Duration::from_secs(6),
+        StatusKind::Error => std::time::Duration::from_secs(8),
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -577,19 +587,12 @@ fn simple_choice_modal(
             } else {
                 (*v).to_string()
             };
-            (*v).to_string()
-                .pipe(|value| (value, label.clone(), format!("Use {}", label)))
+            let value = (*v).to_string();
+            (value, label, String::new())
         })
         .collect();
     make_choice_modal(title, prompt, target_key, current, options, allow_custom)
 }
-
-trait Pipe: Sized {
-    fn pipe<R>(self, f: impl FnOnce(Self) -> R) -> R {
-        f(self)
-    }
-}
-impl<T> Pipe for T {}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PickerAction {
@@ -1529,6 +1532,7 @@ pub struct ContainersState {
     pub image_action_rx: Option<Receiver<Result<String, String>>>,
     pub runtime: Option<crate::containers::RuntimeSnapshot>,
     pub runtime_selected: usize,
+    pub runtime_last_selected: Option<usize>,
     pub runtime_rx: Option<Receiver<crate::containers::RuntimeSnapshot>>,
     pub runtime_scroll: usize,
 }
@@ -1974,6 +1978,8 @@ pub struct DnsHostsState {
 pub struct ProxyState {
     pub detected: String,
     pub scroll: usize,
+    pub selected: usize,
+    pub last_selected: Option<usize>,
     pub message: Option<String>,
 }
 
@@ -2075,6 +2081,8 @@ pub struct KernelState {
     pub limits: Option<crate::kernel::LimitsSnapshot>,
     pub limits_rx: Option<Receiver<crate::kernel::LimitsSnapshot>>,
     pub limits_loaded: bool,
+    pub limits_selected: usize,
+    pub limits_last_selected: Option<usize>,
     pub limits_scroll: usize,
     pub filter: TextInput,
     pub filter_editing: bool,
@@ -2548,19 +2556,77 @@ impl App {
 
     /// Manual refresh is single-flight: dropping a live Receiver does not
     /// stop its worker, so a second press would only spawn a duplicate job.
-    fn refresh_single(&mut self, busy: bool, refresh: fn(&mut Self)) {
+    fn refresh_single(&mut self, tag: &'static str, busy: bool, refresh: fn(&mut Self)) {
         if busy {
-            self.set_status("Refresh already in progress…", StatusKind::Info);
+            self.set_status_tagged("Refresh already in progress…", StatusKind::Info, tag);
         } else {
+            self.set_status_tagged("Refreshing…", StatusKind::Info, tag);
             refresh(self);
         }
     }
 
-    pub fn set_status(&mut self, text: impl Into<String>, kind: StatusKind) {
+    fn set_status_with_ttl(
+        &mut self,
+        text: String,
+        kind: StatusKind,
+        ttl: std::time::Duration,
+        tag: Option<&'static str>,
+    ) {
         self.status = Some(StatusMsg {
-            text: text.into(),
+            text,
             kind,
+            expires_at: Instant::now() + ttl,
+            tag,
         });
+    }
+
+    pub fn set_status(&mut self, text: impl Into<String>, kind: StatusKind) {
+        let ttl = status_ttl(kind);
+        self.set_status_with_ttl(text.into(), kind, ttl, None);
+    }
+
+    pub fn set_status_tagged(
+        &mut self,
+        text: impl Into<String>,
+        kind: StatusKind,
+        tag: &'static str,
+    ) {
+        let ttl = status_ttl(kind);
+        self.set_status_with_ttl(text.into(), kind, ttl, Some(tag));
+    }
+
+    /// Complete a tagged progress toast. Only a matching live tag is replaced,
+    /// so silent background loads (with no matching tag) stay silent.
+    pub fn finish_status_tag(
+        &mut self,
+        tag: &'static str,
+        done_text: impl Into<String>,
+        kind: StatusKind,
+    ) {
+        if self.status.as_ref().is_some_and(|msg| msg.tag == Some(tag)) {
+            self.set_status_with_ttl(
+                done_text.into(),
+                kind,
+                std::time::Duration::from_secs(3),
+                Some(tag),
+            );
+        }
+    }
+
+    pub fn clear_status_tag(&mut self, tag: &'static str) {
+        if self.status.as_ref().is_some_and(|msg| msg.tag == Some(tag)) {
+            self.status = None;
+        }
+    }
+
+    pub fn poll_status(&mut self) {
+        if self
+            .status
+            .as_ref()
+            .is_some_and(|msg| Instant::now() >= msg.expires_at)
+        {
+            self.status = None;
+        }
     }
 
     pub fn selected_modules(&self) -> Vec<String> {
@@ -2660,6 +2726,7 @@ impl App {
     }
 
     pub fn set_active_sub(&mut self, idx: usize) {
+        self.clear_transient_view_messages();
         match self.section {
             Section::Diagnostics => {
                 self.diagnostics_sub = idx;
@@ -2852,7 +2919,7 @@ impl App {
                 KeyCode::PageDown => self.health.scroll = self.health.scroll.saturating_add(10),
                 KeyCode::Home => self.health.scroll = 0,
                 KeyCode::Char('r') => {
-                    self.refresh_single(self.health_rx.is_some(), Self::refresh_health);
+                    self.refresh_single("health", self.health_rx.is_some(), Self::refresh_health);
                 }
                 _ => {}
             },
@@ -2863,7 +2930,7 @@ impl App {
                 KeyCode::PageDown => self.triage.scroll = self.triage.scroll.saturating_add(10),
                 KeyCode::Home => self.triage.scroll = 0,
                 KeyCode::Char('r') => {
-                    self.refresh_single(self.triage.rx.is_some(), Self::refresh_triage);
+                    self.refresh_single("triage", self.triage.rx.is_some(), Self::refresh_triage);
                 }
                 _ => {}
             },
@@ -2876,7 +2943,7 @@ impl App {
                 }
                 KeyCode::Home => self.tools.vps.scroll = 0,
                 KeyCode::Char('r') => {
-                    self.refresh_single(self.tools.vps.rx.is_some(), Self::refresh_vps);
+                    self.refresh_single("vps", self.tools.vps.rx.is_some(), Self::refresh_vps);
                 }
                 _ => {}
             },
@@ -2928,7 +2995,11 @@ impl App {
                     );
                 }
                 KeyCode::Char('r') => {
-                    self.refresh_single(self.storage.rx.is_some(), Self::refresh_storage);
+                    self.refresh_single(
+                        "storage",
+                        self.storage.rx.is_some(),
+                        Self::refresh_storage,
+                    );
                 }
                 _ => {}
             },
@@ -3042,7 +3113,11 @@ impl App {
                         }));
                     }
                     KeyCode::Char('r') => {
-                        self.refresh_single(self.storage.rx.is_some(), Self::refresh_storage);
+                        self.refresh_single(
+                            "storage",
+                            self.storage.rx.is_some(),
+                            Self::refresh_storage,
+                        );
                     }
                     _ => {}
                 }
@@ -3099,14 +3174,14 @@ impl App {
                         );
                         self.overlay = Some(Overlay::Choice(simple_choice_modal(
                             "Configure ZRAM",
-                            "'off', 'on', or '<size> | <algorithm> | <priority> (e.g. 25% | lz4 | 100)'.",
+                            "'off', 'on', or '<size> | <algorithm> | <priority> (e.g. ram / 2 | zstd | 100)'.",
                             "zram-config",
                             &spec,
                             &[
                                 "min(ram / 2, 4096) | zstd | 100",
-                                "25% | lz4 | 100",
-                                "50% | zstd | 100",
-                                "50% | lz4 | 100",
+                                "ram / 4 | lz4 | 100",
+                                "ram / 2 | zstd | 100",
+                                "ram / 2 | lz4 | 100",
                                 "off",
                             ],
                             true,
@@ -3164,7 +3239,11 @@ impl App {
                         }
                     }
                     KeyCode::Char('r') => {
-                        self.refresh_single(self.storage.rx.is_some(), Self::refresh_storage);
+                        self.refresh_single(
+                            "storage",
+                            self.storage.rx.is_some(),
+                            Self::refresh_storage,
+                        );
                     }
                     _ => {}
                 }
@@ -3307,7 +3386,11 @@ impl App {
                         }
                     }
                     KeyCode::Char('r') => {
-                        self.refresh_single(self.network.rx.is_some(), Self::refresh_network);
+                        self.refresh_single(
+                            "network",
+                            self.network.rx.is_some(),
+                            Self::refresh_network,
+                        );
                     }
                     _ => {}
                 }
@@ -3380,7 +3463,11 @@ impl App {
                         }));
                     }
                     KeyCode::Char('r') => {
-                        self.refresh_single(self.network.routes_rx.is_some(), Self::refresh_routes);
+                        self.refresh_single(
+                            "routes",
+                            self.network.routes_rx.is_some(),
+                            Self::refresh_routes,
+                        );
                     }
                     _ => {}
                 }
@@ -3417,7 +3504,11 @@ impl App {
                         }));
                     }
                     KeyCode::Char('r') => {
-                        self.refresh_single(self.network.arp_rx.is_some(), Self::refresh_arp);
+                        self.refresh_single(
+                            "arp",
+                            self.network.arp_rx.is_some(),
+                            Self::refresh_arp,
+                        );
                     }
                     _ => {}
                 }
@@ -3712,12 +3803,122 @@ impl App {
         }
     }
 
+    fn open_proxy_url_input(&mut self) {
+        let url = self.settings.proxy_url.clone();
+        self.overlay = Some(Overlay::Input(InputModal {
+            title: "Proxy URL".into(),
+            prompt: "http://, https://, socks5:// or socks5h:// (optional user:pass@).".into(),
+            input: TextInput::new(url),
+            masked: true,
+            multiline: false,
+            key: "proxy_url".into(),
+            env: Some("TEMPER_PROXY_URL".into()),
+            default: None,
+            hint: None,
+        }));
+    }
+
+    fn open_proxy_noproxy_input(&mut self) {
+        let value = self.settings.no_proxy.clone();
+        self.overlay = Some(Overlay::Input(InputModal {
+            title: "no_proxy".into(),
+            prompt: "Comma separated hosts and CIDRs that bypass the proxy.".into(),
+            input: TextInput::new(value),
+            masked: false,
+            multiline: false,
+            key: "no_proxy".into(),
+            env: Some("TEMPER_NO_PROXY".into()),
+            default: None,
+            hint: None,
+        }));
+    }
+
+    fn open_proxy_scope_choice(&mut self) {
+        let current = self.settings.proxy_scope.clone();
+        let options = vec![
+            (
+                "persistent".to_string(),
+                "persistent".to_string(),
+                String::new(),
+            ),
+            ("session".to_string(), "session".to_string(), String::new()),
+        ];
+        self.overlay = Some(Overlay::Choice(make_choice_modal(
+            "Proxy scope",
+            "Apply the proxy persistently or only for this session.",
+            "proxy_scope",
+            &current,
+            options,
+            false,
+        )));
+    }
+
+    fn toggle_proxy_scope(&mut self) {
+        self.settings.proxy_scope = if self.settings.proxy_scope == "persistent" {
+            "session".into()
+        } else {
+            "persistent".into()
+        };
+        self.set_status(
+            format!("Proxy scope: {}", self.settings.proxy_scope),
+            StatusKind::Info,
+        );
+    }
+
+    fn activate_proxy_row(&mut self, idx: usize, space: bool) {
+        match idx {
+            0 => {
+                let enabled = is_truthy(&self.settings.proxy_enabled);
+                self.proxy_quick_action(!enabled);
+                self.refresh_proxy_view();
+            }
+            1 => self.open_proxy_url_input(),
+            2 => {
+                if space {
+                    self.toggle_proxy_scope();
+                } else {
+                    self.open_proxy_scope_choice();
+                }
+            }
+            3 => self.open_proxy_noproxy_input(),
+            4..=8 => {
+                let target = idx - 4;
+                if let Some((key, _, _)) = PROXY_TARGET_KEYS.get(target) {
+                    let next = if is_truthy(self.settings.get(key)) {
+                        "0"
+                    } else {
+                        "1"
+                    };
+                    self.settings.set(key, next);
+                }
+            }
+            _ => {}
+        }
+    }
+
     fn key_proxy(&mut self, key: KeyEvent) {
+        self.proxy_view.selected = self.proxy_view.selected.min(8);
         match key.code {
-            KeyCode::Up => self.proxy_view.scroll = self.proxy_view.scroll.saturating_sub(1),
-            KeyCode::Down => self.proxy_view.scroll = self.proxy_view.scroll.saturating_add(1),
+            KeyCode::Up | KeyCode::Char('k') => {
+                self.proxy_view.selected = self.proxy_view.selected.saturating_sub(1);
+                self.proxy_view.last_selected = None;
+            }
+            KeyCode::Down | KeyCode::Char('j') => {
+                self.proxy_view.selected = (self.proxy_view.selected + 1).min(8);
+                self.proxy_view.last_selected = None;
+            }
+            KeyCode::Home => {
+                self.proxy_view.selected = 0;
+                self.proxy_view.last_selected = None;
+            }
+            KeyCode::End => {
+                self.proxy_view.selected = 8;
+                self.proxy_view.last_selected = None;
+            }
             KeyCode::PageUp => self.proxy_view.scroll = self.proxy_view.scroll.saturating_sub(10),
             KeyCode::PageDown => self.proxy_view.scroll = self.proxy_view.scroll.saturating_add(10),
+            KeyCode::Enter => self.activate_proxy_row(self.proxy_view.selected, false),
+            KeyCode::Char(' ') => self.activate_proxy_row(self.proxy_view.selected, true),
             KeyCode::Char('o') => {
                 self.proxy_quick_action(true);
                 self.refresh_proxy_view();
@@ -3726,47 +3927,10 @@ impl App {
                 self.proxy_quick_action(false);
                 self.refresh_proxy_view();
             }
-            KeyCode::Char('u') => {
-                let url = self.settings.proxy_url.clone();
-                self.overlay = Some(Overlay::Input(InputModal {
-                    title: "Proxy URL".into(),
-                    prompt: "http://, https://, socks5:// or socks5h:// (optional user:pass@)."
-                        .into(),
-                    input: TextInput::new(url),
-                    masked: true,
-                    multiline: false,
-                    key: "proxy_url".into(),
-                    env: Some("TEMPER_PROXY_URL".into()),
-                    default: None,
-                    hint: None,
-                }));
-            }
-            KeyCode::Char('n') => {
-                let value = self.settings.no_proxy.clone();
-                self.overlay = Some(Overlay::Input(InputModal {
-                    title: "no_proxy".into(),
-                    prompt: "Comma separated hosts and CIDRs that bypass the proxy.".into(),
-                    input: TextInput::new(value),
-                    masked: false,
-                    multiline: false,
-                    key: "no_proxy".into(),
-                    env: Some("TEMPER_NO_PROXY".into()),
-                    default: None,
-                    hint: None,
-                }));
-            }
+            KeyCode::Char('u') => self.open_proxy_url_input(),
+            KeyCode::Char('n') => self.open_proxy_noproxy_input(),
             KeyCode::Char('t') => self.open_checklist(ChecklistKind::ProxyTargets),
-            KeyCode::Char('s') => {
-                self.settings.proxy_scope = if self.settings.proxy_scope == "persistent" {
-                    "session".into()
-                } else {
-                    "persistent".into()
-                };
-                self.set_status(
-                    format!("Proxy scope: {}", self.settings.proxy_scope),
-                    StatusKind::Info,
-                );
-            }
+            KeyCode::Char('s') => self.toggle_proxy_scope(),
             KeyCode::Char('r') => self.refresh_proxy_view(),
             _ => {}
         }
@@ -4787,7 +4951,11 @@ impl App {
                 }));
             }
             KeyCode::Char('r') => {
-                self.refresh_single(self.containers.images_rx.is_some(), Self::refresh_images);
+                self.refresh_single(
+                    "images",
+                    self.containers.images_rx.is_some(),
+                    Self::refresh_images,
+                );
             }
             _ => {}
         }
@@ -5192,7 +5360,11 @@ impl App {
                     self.open_fail2ban_unban();
                 }
                 KeyCode::Char('r') => {
-                    self.refresh_single(self.fail2ban.rx.is_some(), Self::refresh_fail2ban);
+                    self.refresh_single(
+                        "fail2ban",
+                        self.fail2ban.rx.is_some(),
+                        Self::refresh_fail2ban,
+                    );
                 }
                 _ => {}
             },
@@ -5222,7 +5394,11 @@ impl App {
                     self.fail2ban.focus = Fail2banFocus::Jails
                 }
                 KeyCode::Char('r') => {
-                    self.refresh_single(self.fail2ban.rx.is_some(), Self::refresh_fail2ban);
+                    self.refresh_single(
+                        "fail2ban",
+                        self.fail2ban.rx.is_some(),
+                        Self::refresh_fail2ban,
+                    );
                 }
                 _ => {}
             },
@@ -5400,7 +5576,7 @@ impl App {
             KeyCode::Char('r') => {
                 self.ssh_view.test_rx = None;
                 self.ssh_view.message = Some("Refreshing SSH configuration".into());
-                self.refresh_single(self.ssh_view.rx.is_some(), Self::refresh_ssh_config);
+                self.refresh_single("ssh", self.ssh_view.rx.is_some(), Self::refresh_ssh_config);
             }
             _ => {}
         }
@@ -5446,8 +5622,7 @@ impl App {
                 self.ssh_view.login_last_selected = None;
             }
             KeyCode::Char('r') => {
-                self.refresh_single(self.network.rx.is_some(), Self::refresh_network);
-                self.set_status("Refreshing SSH logins", StatusKind::Info);
+                self.refresh_single("network", self.network.rx.is_some(), Self::refresh_network);
             }
             _ => {}
         }
@@ -5502,10 +5677,12 @@ impl App {
                 KeyCode::Up => {
                     self.containers.runtime_selected =
                         self.containers.runtime_selected.saturating_sub(1);
+                    self.containers.runtime_last_selected = None;
                 }
                 KeyCode::Down => {
                     self.containers.runtime_selected = (self.containers.runtime_selected + 1)
                         .min(RUNTIME_SETTINGS.len().saturating_sub(1));
+                    self.containers.runtime_last_selected = None;
                 }
                 KeyCode::PageUp => {
                     self.containers.runtime_scroll =
@@ -5515,11 +5692,12 @@ impl App {
                 KeyCode::Home => self.containers.runtime_scroll = 0,
                 KeyCode::Char('r') => {
                     self.refresh_single(
+                        "runtime",
                         self.containers.runtime_rx.is_some(),
                         Self::refresh_runtime,
                     );
                 }
-                KeyCode::Enter | KeyCode::Char('e') => {
+                KeyCode::Enter | KeyCode::Char('e') | KeyCode::Char(' ') => {
                     let idx = self
                         .containers
                         .runtime_selected
@@ -5647,7 +5825,11 @@ impl App {
             }
             KeyCode::Char('l') => self.spawn_container_logs(self.containers.selected),
             KeyCode::Char('r') => {
-                self.refresh_single(self.containers.rx.is_some(), Self::refresh_containers);
+                self.refresh_single(
+                    "containers",
+                    self.containers.rx.is_some(),
+                    Self::refresh_containers,
+                );
             }
             _ => {}
         }
@@ -5894,37 +6076,59 @@ impl App {
     fn refresh_after_guided(&mut self) {
         match self.section {
             Section::Fail2ban => {
-                self.refresh_single(self.fail2ban.rx.is_some(), Self::refresh_fail2ban);
+                self.refresh_single(
+                    "fail2ban",
+                    self.fail2ban.rx.is_some(),
+                    Self::refresh_fail2ban,
+                );
             }
             Section::Firewall => {
-                self.refresh_single(self.network.rx.is_some(), Self::refresh_network);
+                self.refresh_single("network", self.network.rx.is_some(), Self::refresh_network);
             }
             Section::Certs => {
-                self.refresh_single(self.ssl_view.rx.is_some(), Self::refresh_ssl);
+                self.refresh_single("ssl", self.ssl_view.rx.is_some(), Self::refresh_ssl);
             }
             Section::Vpn => {
-                self.refresh_single(self.vpn.rx.is_some(), Self::refresh_vpn);
+                self.refresh_single("vpn", self.vpn.rx.is_some(), Self::refresh_vpn);
             }
             Section::Kernel => {
-                self.refresh_single(self.kernel.limits_rx.is_some(), Self::refresh_kernel_limits);
+                self.refresh_single(
+                    "kernel_limits",
+                    self.kernel.limits_rx.is_some(),
+                    Self::refresh_kernel_limits,
+                );
             }
             Section::Storage => {
-                self.refresh_single(self.storage.rx.is_some(), Self::refresh_storage);
+                self.refresh_single("storage", self.storage.rx.is_some(), Self::refresh_storage);
             }
             Section::Packages => {
                 self.refresh_single(
+                    "pkg_updates",
                     self.packages.updates_rx.is_some(),
                     Self::refresh_packages_updates,
                 );
                 self.refresh_single(
+                    "pkg_repos",
                     self.packages.repos_rx.is_some(),
                     Self::refresh_packages_repos,
                 );
             }
             Section::Containers => {
-                self.refresh_single(self.containers.rx.is_some(), Self::refresh_containers);
-                self.refresh_single(self.containers.runtime_rx.is_some(), Self::refresh_runtime);
-                self.refresh_single(self.containers.images_rx.is_some(), Self::refresh_images);
+                self.refresh_single(
+                    "containers",
+                    self.containers.rx.is_some(),
+                    Self::refresh_containers,
+                );
+                self.refresh_single(
+                    "runtime",
+                    self.containers.runtime_rx.is_some(),
+                    Self::refresh_runtime,
+                );
+                self.refresh_single(
+                    "images",
+                    self.containers.images_rx.is_some(),
+                    Self::refresh_images,
+                );
             }
             _ => {}
         }
@@ -6407,6 +6611,7 @@ impl App {
                     }
                     KeyCode::Char('r') => {
                         self.refresh_single(
+                            "pkg_installed",
                             self.packages.installed_rx.is_some(),
                             Self::refresh_packages_installed,
                         );
@@ -6555,6 +6760,7 @@ impl App {
                     }
                     KeyCode::Char('r') => {
                         self.refresh_single(
+                            "pkg_repos",
                             self.packages.repos_rx.is_some(),
                             Self::refresh_packages_repos,
                         );
@@ -6562,6 +6768,112 @@ impl App {
                     _ => {}
                 }
             }
+        }
+    }
+
+    fn kernel_tuned_missing(&self) -> bool {
+        let Some(snapshot) = self.kernel.limits.as_ref() else {
+            return true;
+        };
+        let tuned = snapshot.tuned.trim();
+        tuned.is_empty()
+            || tuned.to_ascii_lowercase().contains("not installed")
+            || tuned.eq_ignore_ascii_case("none")
+    }
+
+    fn kernel_active_tuned_profile(&self) -> String {
+        let raw = self
+            .kernel
+            .limits
+            .as_ref()
+            .map(|l| l.tuned.as_str())
+            .unwrap_or("")
+            .trim();
+        if raw
+            .to_ascii_lowercase()
+            .starts_with("current active profile")
+        {
+            if let Some((_, rest)) = raw.split_once(':') {
+                return rest.trim().to_string();
+            }
+        }
+        raw.to_string()
+    }
+
+    fn open_kernel_tuned_profile_choice(&mut self, confirm_if_missing: bool) {
+        if confirm_if_missing && self.kernel_tuned_missing() {
+            self.overlay = Some(Overlay::Confirm(ConfirmModal {
+                title: "Install tuned".into(),
+                lines: vec![
+                    "Install tuned and enable its service?".to_string(),
+                    "Honors --dry-run and is recorded in the audit trail.".to_string(),
+                ],
+                action: ConfirmAction::TunedInstall,
+                scroll: 0,
+            }));
+            return;
+        }
+        let current = self.kernel_active_tuned_profile();
+        self.overlay = Some(Overlay::Choice(simple_choice_modal(
+            "Tuned profile",
+            "Profile name to activate (e.g. throughput-performance).",
+            "kernel-tuned-profile",
+            &current,
+            &[
+                "virtual-guest",
+                "throughput-performance",
+                "balanced",
+                "latency-performance",
+                "network-throughput",
+                "powersave",
+            ],
+            true,
+        )));
+    }
+
+    fn open_kernel_journald_choice(&mut self) {
+        self.overlay = Some(Overlay::Choice(simple_choice_modal(
+            "Journald limits",
+            "SystemMaxUse | MaxRetentionSec (e.g. 200M | 2weeks).",
+            "kernel-journald",
+            "200M | 2weeks",
+            &[
+                "100M | 1week",
+                "200M | 2weeks",
+                "500M | 1month",
+                "1G | 1month",
+                "2G | 3months",
+            ],
+            true,
+        )));
+    }
+
+    fn open_kernel_nofile_choice(&mut self) {
+        self.overlay = Some(Overlay::Choice(simple_choice_modal(
+            "File limits",
+            "DefaultLimitNOFILE value (e.g. 65535).",
+            "kernel-nofile",
+            "65535",
+            &["65535", "131072", "262144", "524288", "1048576"],
+            true,
+        )));
+    }
+
+    fn activate_kernel_limit_row(&mut self, idx: usize) {
+        match idx {
+            0 => {
+                let bbr_on = self
+                    .kernel
+                    .limits
+                    .as_ref()
+                    .map(|l| l.bbr_active)
+                    .unwrap_or(false);
+                self.spawn_kernel_action(KernelAction::ToggleBbr(!bbr_on));
+            }
+            1 => self.open_kernel_tuned_profile_choice(true),
+            2 => self.open_kernel_journald_choice(),
+            3 => self.open_kernel_nofile_choice(),
+            _ => {}
         }
     }
 
@@ -6649,20 +6961,81 @@ impl App {
                             let prompt = "New value (applied live with sysctl -w and persisted).";
                             let target = format!("sysctl-edit:{}", row.key);
                             let suffix = row.key.rsplit('.').next().unwrap_or(row.key.as_str());
-                            let choices: Option<&[&str]> = match suffix {
-                                "tcp_congestion_control" => Some(&["bbr", "cubic", "reno", "htcp"]),
-                                "default_qdisc" => Some(&["fq", "fq_codel", "cake", "pfifo_fast"]),
-                                "tcp_fastopen" => Some(&["3", "1", "2", "0"]),
-                                "tcp_tw_reuse" => Some(&["1", "0"]),
-                                "tcp_syncookies" => Some(&["1", "0"]),
-                                "ip_forward" => Some(&["1", "0"]),
-                                "rp_filter" => Some(&["2", "1", "0"]),
-                                "swappiness" => Some(&["100", "60", "10", "20", "180"]),
+                            let plain = |values: &[&str]| -> Vec<(String, String, String)> {
+                                values
+                                    .iter()
+                                    .map(|v| ((*v).to_string(), (*v).to_string(), String::new()))
+                                    .collect()
+                            };
+                            let closed =
+                                |entries: &[(&str, &str, &str)]| -> Vec<(String, String, String)> {
+                                    entries
+                                        .iter()
+                                        .map(|(v, l, d)| {
+                                            ((*v).to_string(), (*l).to_string(), (*d).to_string())
+                                        })
+                                        .collect()
+                                };
+                            type ChoiceSpec = (Vec<(String, String, String)>, bool);
+                            let choices: Option<ChoiceSpec> = match suffix {
+                                "tcp_congestion_control" => {
+                                    Some((plain(&["bbr", "cubic", "reno", "htcp"]), true))
+                                }
+                                "default_qdisc" => {
+                                    Some((plain(&["fq", "fq_codel", "cake", "pfifo_fast"]), true))
+                                }
+                                "tcp_fastopen" => Some((
+                                    closed(&[
+                                        ("3", "3", "Client + server (recommended)"),
+                                        ("1", "1", "Client only"),
+                                        ("2", "2", "Server only"),
+                                        ("0", "0", "Disabled"),
+                                    ]),
+                                    false,
+                                )),
+                                "tcp_tw_reuse" => Some((
+                                    closed(&[
+                                        ("2", "2", "Loopback only (Linux 4.12+ default)"),
+                                        ("1", "1", "Enabled for all connections"),
+                                        ("0", "0", "Disabled"),
+                                    ]),
+                                    false,
+                                )),
+                                "tcp_syncookies" => Some((
+                                    closed(&[
+                                        ("1", "1", "Protect against SYN floods (recommended)"),
+                                        ("0", "0", "Disabled"),
+                                    ]),
+                                    false,
+                                )),
+                                "ip_forward" => Some((
+                                    closed(&[
+                                        ("1", "1", "Forward packets (required for VPN/containers)"),
+                                        ("0", "0", "Disabled (default for standalone host)"),
+                                    ]),
+                                    false,
+                                )),
+                                "rp_filter" => Some((
+                                    closed(&[
+                                        ("2", "2", "Loose reverse-path filter (recommended)"),
+                                        ("1", "1", "Strict reverse-path filter"),
+                                        ("0", "0", "Disabled"),
+                                    ]),
+                                    false,
+                                )),
+                                "swappiness" => {
+                                    Some((plain(&["100", "60", "10", "20", "180"]), true))
+                                }
                                 _ => None,
                             };
-                            if let Some(values) = choices {
-                                self.overlay = Some(Overlay::Choice(simple_choice_modal(
-                                    &title, prompt, &target, &row.value, values, true,
+                            if let Some((options, allow_custom)) = choices {
+                                self.overlay = Some(Overlay::Choice(make_choice_modal(
+                                    &title,
+                                    prompt,
+                                    &target,
+                                    &row.value,
+                                    options,
+                                    allow_custom,
                                 )));
                             } else {
                                 self.overlay = Some(Overlay::Input(InputModal {
@@ -6694,6 +7067,7 @@ impl App {
                     }
                     KeyCode::Char('r') => {
                         self.refresh_single(
+                            "kernel_sysctl",
                             self.kernel.sysctl_rx.is_some(),
                             Self::refresh_kernel_sysctl,
                         );
@@ -6768,6 +7142,7 @@ impl App {
                     }
                     KeyCode::Char('r') => {
                         self.refresh_single(
+                            "kernel_modules",
                             self.kernel.modules_rx.is_some(),
                             Self::refresh_kernel_modules,
                         );
@@ -6775,117 +7150,75 @@ impl App {
                     _ => {}
                 }
             }
-            _ => match key.code {
-                KeyCode::Char('I') => {
-                    self.overlay = Some(Overlay::Confirm(ConfirmModal {
-                        title: "Install tuned".into(),
-                        lines: vec![
-                            "Install tuned and enable its service?".to_string(),
-                            "Honors --dry-run and is recorded in the audit trail.".to_string(),
-                        ],
-                        action: ConfirmAction::TunedInstall,
-                        scroll: 0,
-                    }));
+            _ => {
+                self.kernel.limits_selected = self.kernel.limits_selected.min(3);
+                match key.code {
+                    KeyCode::Char('I') => {
+                        self.overlay = Some(Overlay::Confirm(ConfirmModal {
+                            title: "Install tuned".into(),
+                            lines: vec![
+                                "Install tuned and enable its service?".to_string(),
+                                "Honors --dry-run and is recorded in the audit trail.".to_string(),
+                            ],
+                            action: ConfirmAction::TunedInstall,
+                            scroll: 0,
+                        }));
+                    }
+                    KeyCode::Char('p') => self.open_kernel_tuned_profile_choice(false),
+                    KeyCode::Char('b') => {
+                        let bbr_on = self
+                            .kernel
+                            .limits
+                            .as_ref()
+                            .map(|l| l.bbr_active)
+                            .unwrap_or(false);
+                        self.spawn_kernel_action(KernelAction::ToggleBbr(!bbr_on));
+                    }
+                    KeyCode::Char('J') => self.open_kernel_journald_choice(),
+                    KeyCode::Char('l') => self.open_kernel_nofile_choice(),
+                    KeyCode::Up | KeyCode::Char('k') => {
+                        self.kernel.limits_selected = self.kernel.limits_selected.saturating_sub(1);
+                        self.kernel.limits_last_selected = None;
+                    }
+                    KeyCode::Down | KeyCode::Char('j') => {
+                        self.kernel.limits_selected = (self.kernel.limits_selected + 1).min(3);
+                        self.kernel.limits_last_selected = None;
+                    }
+                    KeyCode::Enter | KeyCode::Char(' ') => {
+                        self.activate_kernel_limit_row(self.kernel.limits_selected);
+                    }
+                    KeyCode::PageUp => {
+                        self.kernel.limits_scroll = self.scroll_clamped(
+                            self.kernel.limits_scroll,
+                            -10,
+                            ScrollArea::KernelLimits,
+                        );
+                    }
+                    KeyCode::PageDown => {
+                        self.kernel.limits_scroll = self.scroll_clamped(
+                            self.kernel.limits_scroll,
+                            10,
+                            ScrollArea::KernelLimits,
+                        );
+                    }
+                    KeyCode::Home => self.kernel.limits_scroll = 0,
+                    KeyCode::End => {
+                        self.kernel.limits_scroll = self.scroll_clamped(
+                            self.kernel.limits_scroll,
+                            100_000,
+                            ScrollArea::KernelLimits,
+                        );
+                    }
+                    KeyCode::Char('r') => {
+                        self.refresh_single(
+                            "kernel_limits",
+                            self.kernel.limits_rx.is_some(),
+                            Self::refresh_kernel_limits,
+                        );
+                    }
+                    _ => {}
                 }
-                KeyCode::Char('p') => {
-                    let current = self
-                        .kernel
-                        .limits
-                        .as_ref()
-                        .map(|l| l.tuned.clone())
-                        .unwrap_or_default();
-                    self.overlay = Some(Overlay::Choice(simple_choice_modal(
-                        "Tuned profile",
-                        "Profile name to activate (e.g. throughput-performance).",
-                        "kernel-tuned-profile",
-                        &current,
-                        &[
-                            "virtual-guest",
-                            "throughput-performance",
-                            "balanced",
-                            "latency-performance",
-                            "network-throughput",
-                            "powersave",
-                        ],
-                        true,
-                    )));
-                }
-                KeyCode::Char('b') => {
-                    let bbr_on = self
-                        .kernel
-                        .limits
-                        .as_ref()
-                        .map(|l| l.bbr_active)
-                        .unwrap_or(false);
-                    self.spawn_kernel_action(KernelAction::ToggleBbr(!bbr_on));
-                }
-                KeyCode::Char('j') => {
-                    self.overlay = Some(Overlay::Choice(simple_choice_modal(
-                        "Journald limits",
-                        "SystemMaxUse | MaxRetentionSec (e.g. 200M | 2weeks).",
-                        "kernel-journald",
-                        "200M | 2weeks",
-                        &[
-                            "100M | 1week",
-                            "200M | 2weeks",
-                            "500M | 1month",
-                            "1G | 1month",
-                            "2G | 3months",
-                        ],
-                        true,
-                    )));
-                }
-                KeyCode::Char('l') => {
-                    self.overlay = Some(Overlay::Choice(simple_choice_modal(
-                        "File limits",
-                        "DefaultLimitNOFILE value (e.g. 65535).",
-                        "kernel-nofile",
-                        "65535",
-                        &["65535", "131072", "262144", "524288", "1048576"],
-                        true,
-                    )));
-                }
-                KeyCode::Up => {
-                    self.kernel.limits_scroll = self.scroll_clamped(
-                        self.kernel.limits_scroll,
-                        -1,
-                        ScrollArea::KernelLimits,
-                    );
-                }
-                KeyCode::Down => {
-                    self.kernel.limits_scroll =
-                        self.scroll_clamped(self.kernel.limits_scroll, 1, ScrollArea::KernelLimits);
-                }
-                KeyCode::PageUp => {
-                    self.kernel.limits_scroll = self.scroll_clamped(
-                        self.kernel.limits_scroll,
-                        -10,
-                        ScrollArea::KernelLimits,
-                    );
-                }
-                KeyCode::PageDown => {
-                    self.kernel.limits_scroll = self.scroll_clamped(
-                        self.kernel.limits_scroll,
-                        10,
-                        ScrollArea::KernelLimits,
-                    );
-                }
-                KeyCode::Home => self.kernel.limits_scroll = 0,
-                KeyCode::End => {
-                    self.kernel.limits_scroll = self.scroll_clamped(
-                        self.kernel.limits_scroll,
-                        100_000,
-                        ScrollArea::KernelLimits,
-                    );
-                }
-                KeyCode::Char('r') => {
-                    self.refresh_single(
-                        self.kernel.limits_rx.is_some(),
-                        Self::refresh_kernel_limits,
-                    );
-                }
-                _ => {}
-            },
+            }
         }
     }
 
@@ -7619,7 +7952,7 @@ impl App {
                     }
                 }
                 KeyCode::Char('r') => {
-                    self.refresh_single(self.vpn.rx.is_some(), Self::refresh_vpn);
+                    self.refresh_single("vpn", self.vpn.rx.is_some(), Self::refresh_vpn);
                 }
                 _ => {}
             }
@@ -7627,7 +7960,7 @@ impl App {
         }
         if self.vpn_sub == 2 {
             if key.code == KeyCode::Char('r') {
-                self.refresh_single(self.vpn.rx.is_some(), Self::refresh_vpn);
+                self.refresh_single("vpn", self.vpn.rx.is_some(), Self::refresh_vpn);
             }
             return;
         }
@@ -7701,7 +8034,7 @@ impl App {
             }
             KeyCode::Char('g') if !wg_missing => self.spawn_wg_genkey(),
             KeyCode::Char('r') => {
-                self.refresh_single(self.vpn.rx.is_some(), Self::refresh_vpn);
+                self.refresh_single("vpn", self.vpn.rx.is_some(), Self::refresh_vpn);
             }
             _ => {}
         }
@@ -7731,7 +8064,11 @@ impl App {
             KeyCode::End => self.secaudit.selected = len.saturating_sub(1),
             KeyCode::Char('f') => self.open_sec_audit_fix(),
             KeyCode::Char('r') => {
-                self.refresh_single(self.secaudit.rx.is_some(), Self::refresh_sec_audit);
+                self.refresh_single(
+                    "secaudit",
+                    self.secaudit.rx.is_some(),
+                    Self::refresh_sec_audit,
+                );
             }
             _ => {}
         }
@@ -7856,7 +8193,7 @@ impl App {
                 }
             }
             KeyCode::Char('r') => {
-                self.refresh_single(self.ssl_view.rx.is_some(), Self::refresh_ssl);
+                self.refresh_single("ssl", self.ssl_view.rx.is_some(), Self::refresh_ssl);
             }
             _ => {}
         }
@@ -8228,7 +8565,11 @@ impl App {
                 self.set_status(format!("Save failed: {}", e), StatusKind::Error);
             }
         }
-        self.refresh_single(self.tools.cron.managed_rx.is_some(), Self::refresh_cron);
+        self.refresh_single(
+            "cron",
+            self.tools.cron.managed_rx.is_some(),
+            Self::refresh_cron,
+        );
     }
 
     fn toggle_cron_job(&mut self) {
@@ -8256,7 +8597,11 @@ impl App {
                 self.set_status(format!("Toggle failed: {}", e), StatusKind::Error);
             }
         }
-        self.refresh_single(self.tools.cron.managed_rx.is_some(), Self::refresh_cron);
+        self.refresh_single(
+            "cron",
+            self.tools.cron.managed_rx.is_some(),
+            Self::refresh_cron,
+        );
     }
 
     fn delete_cron_job(&mut self, slug: &str) {
@@ -8271,7 +8616,11 @@ impl App {
                 self.set_status(format!("Delete failed: {}", e), StatusKind::Error);
             }
         }
-        self.refresh_single(self.tools.cron.managed_rx.is_some(), Self::refresh_cron);
+        self.refresh_single(
+            "cron",
+            self.tools.cron.managed_rx.is_some(),
+            Self::refresh_cron,
+        );
     }
 
     fn run_cron_selected(&mut self) {
@@ -8387,19 +8736,25 @@ impl App {
     }
 
     pub fn poll_background(&mut self) {
+        self.poll_status();
         if let Some(rx) = &self.health_rx {
             match rx.try_recv() {
                 Ok(report) => {
+                    self.finish_status_tag("health", "Refreshed", StatusKind::Ok);
                     self.health.report = Some(report);
                     self.health_rx = None;
                 }
-                Err(TryRecvError::Disconnected) => self.health_rx = None,
+                Err(TryRecvError::Disconnected) => {
+                    self.clear_status_tag("health");
+                    self.health_rx = None
+                }
                 Err(TryRecvError::Empty) => {}
             }
         }
         if let Some(rx) = &self.stacks.rx {
             match rx.try_recv() {
                 Ok(stacks) => {
+                    self.finish_status_tag("stacks", "Refreshed", StatusKind::Ok);
                     self.stacks.stacks = stacks;
                     self.stacks.selected = self
                         .stacks
@@ -8407,7 +8762,10 @@ impl App {
                         .min(self.stacks.stacks.len().saturating_sub(1));
                     self.stacks.rx = None;
                 }
-                Err(TryRecvError::Disconnected) => self.stacks.rx = None,
+                Err(TryRecvError::Disconnected) => {
+                    self.clear_status_tag("stacks");
+                    self.stacks.rx = None
+                }
                 Err(TryRecvError::Empty) => {}
             }
         }
@@ -8427,17 +8785,28 @@ impl App {
                 Ok(text) => {
                     if self.stacks.pending_logs {
                         self.stacks.logs = Some(text);
+                        self.set_status("Stack logs loaded", StatusKind::Ok);
                     } else {
-                        self.stacks.message = Some(text);
-                        self.refresh_single(self.stacks.rx.is_some(), Self::refresh_stacks);
+                        self.stacks.message = Some(text.clone());
+                        self.set_status(text, StatusKind::Ok);
+                        self.refresh_single(
+                            "stacks",
+                            self.stacks.rx.is_some(),
+                            Self::refresh_stacks,
+                        );
                     }
                 }
-                Err(e) => self.stacks.message = Some(format!("Stack action failed: {}", e)),
+                Err(e) => {
+                    let msg = format!("Stack action failed: {}", e);
+                    self.stacks.message = Some(msg.clone());
+                    self.set_status(msg, StatusKind::Error);
+                }
             }
         }
         if let Some(rx) = &self.fail2ban.rx {
             match rx.try_recv() {
                 Ok(snapshot) => {
+                    self.finish_status_tag("fail2ban", "Refreshed", StatusKind::Ok);
                     self.fail2ban.snapshot = Some(snapshot);
                     let jails = self
                         .fail2ban
@@ -8449,7 +8818,10 @@ impl App {
                     self.fail2ban.ip_selected = 0;
                     self.fail2ban.rx = None;
                 }
-                Err(TryRecvError::Disconnected) => self.fail2ban.rx = None,
+                Err(TryRecvError::Disconnected) => {
+                    self.clear_status_tag("fail2ban");
+                    self.fail2ban.rx = None
+                }
                 Err(TryRecvError::Empty) => {}
             }
         }
@@ -8465,16 +8837,24 @@ impl App {
             }
         }
         if let Some(res) = fail2ban_done {
-            self.fail2ban.message = Some(match res {
-                Ok(()) => "fail2ban action applied".into(),
-                Err(e) => format!("fail2ban action failed: {}", e),
-            });
+            match res {
+                Ok(()) => {
+                    self.fail2ban.message = Some("fail2ban action applied".into());
+                    self.set_status("fail2ban action applied", StatusKind::Ok);
+                }
+                Err(e) => {
+                    let msg = format!("fail2ban action failed: {}", e);
+                    self.fail2ban.message = Some(msg.clone());
+                    self.set_status(msg, StatusKind::Error);
+                }
+            }
             self.fail2ban.rx = None;
             self.refresh_fail2ban();
         }
         if let Some(rx) = &self.containers.rx {
             match rx.try_recv() {
                 Ok(rows) => {
+                    self.finish_status_tag("containers", "Refreshed", StatusKind::Ok);
                     self.containers.rows = rows;
                     self.containers.selected = self
                         .containers
@@ -8482,7 +8862,10 @@ impl App {
                         .min(self.containers.rows.len().saturating_sub(1));
                     self.containers.rx = None;
                 }
-                Err(TryRecvError::Disconnected) => self.containers.rx = None,
+                Err(TryRecvError::Disconnected) => {
+                    self.clear_status_tag("containers");
+                    self.containers.rx = None
+                }
                 Err(TryRecvError::Empty) => {}
             }
         }
@@ -8503,18 +8886,29 @@ impl App {
                     if self.containers.pending_logs {
                         self.containers.logs = Some(text);
                         self.containers.logs_scroll = 0;
+                        self.set_status("Container logs loaded", StatusKind::Ok);
                     } else {
-                        self.containers.message = Some(text);
-                        self.refresh_single(self.containers.rx.is_some(), Self::refresh_containers);
+                        self.containers.message = Some(text.clone());
+                        self.set_status(text, StatusKind::Ok);
+                        self.refresh_single(
+                            "containers",
+                            self.containers.rx.is_some(),
+                            Self::refresh_containers,
+                        );
                     }
                 }
-                Err(e) => self.containers.message = Some(format!("Container action failed: {}", e)),
+                Err(e) => {
+                    let msg = format!("Container action failed: {}", e);
+                    self.containers.message = Some(msg.clone());
+                    self.set_status(msg, StatusKind::Error);
+                }
             }
             self.containers.pending_logs = false;
         }
         if let Some(rx) = &self.containers.images_rx {
             match rx.try_recv() {
                 Ok(rows) => {
+                    self.finish_status_tag("images", "Refreshed", StatusKind::Ok);
                     self.containers.images = rows;
                     self.containers.images_loaded = true;
                     self.containers.images_rx = None;
@@ -8523,7 +8917,10 @@ impl App {
                         .image_selected
                         .min(self.containers.images.len().saturating_sub(1));
                 }
-                Err(TryRecvError::Disconnected) => self.containers.images_rx = None,
+                Err(TryRecvError::Disconnected) => {
+                    self.clear_status_tag("images");
+                    self.containers.images_rx = None
+                }
                 Err(TryRecvError::Empty) => {}
             }
         }
@@ -8556,16 +8953,21 @@ impl App {
         if let Some(rx) = &self.containers.runtime_rx {
             match rx.try_recv() {
                 Ok(snapshot) => {
+                    self.finish_status_tag("runtime", "Refreshed", StatusKind::Ok);
                     self.containers.runtime = Some(snapshot);
                     self.containers.runtime_rx = None;
                 }
-                Err(TryRecvError::Disconnected) => self.containers.runtime_rx = None,
+                Err(TryRecvError::Disconnected) => {
+                    self.clear_status_tag("runtime");
+                    self.containers.runtime_rx = None
+                }
                 Err(TryRecvError::Empty) => {}
             }
         }
         if let Some(rx) = &self.ssh_view.rx {
             match rx.try_recv() {
                 Ok(load) => {
+                    self.finish_status_tag("ssh", "Refreshed", StatusKind::Ok);
                     self.ssh_view.draft = load.config.clone();
                     self.ssh_view.loaded = load.config.clone();
                     self.ssh_view.load = Some(load);
@@ -8576,7 +8978,10 @@ impl App {
                     self.ssh_view.apply_force = false;
                     self.ssh_view.rx = None;
                 }
-                Err(TryRecvError::Disconnected) => self.ssh_view.rx = None,
+                Err(TryRecvError::Disconnected) => {
+                    self.clear_status_tag("ssh");
+                    self.ssh_view.rx = None
+                }
                 Err(TryRecvError::Empty) => {}
             }
         }
@@ -8621,7 +9026,11 @@ impl App {
                     self.ssh_view.message = Some(msg.clone());
                     self.set_status(msg, StatusKind::Ok);
                     self.ssh_view.loaded = self.ssh_view.draft.clone();
-                    self.refresh_single(self.ssh_view.rx.is_some(), Self::refresh_ssh_config);
+                    self.refresh_single(
+                        "ssh",
+                        self.ssh_view.rx.is_some(),
+                        Self::refresh_ssh_config,
+                    );
                     if !self.dry_run && modules::ssh::guard_active() {
                         let deadline = modules::ssh::guard_deadline_epoch()
                             .unwrap_or_else(|| epoch_now().saturating_add(120));
@@ -8648,13 +9057,18 @@ impl App {
                 Err(e) => {
                     self.ssh_view.message = Some(format!("Apply failed: {}", e));
                     self.set_status(format!("Apply failed: {}", e), StatusKind::Error);
-                    self.refresh_single(self.ssh_view.rx.is_some(), Self::refresh_ssh_config);
+                    self.refresh_single(
+                        "ssh",
+                        self.ssh_view.rx.is_some(),
+                        Self::refresh_ssh_config,
+                    );
                 }
             }
         }
         if let Some(rx) = &self.network.routes_rx {
             match rx.try_recv() {
                 Ok(rows) => {
+                    self.finish_status_tag("routes", "Refreshed", StatusKind::Ok);
                     self.network.routes = rows;
                     self.network.routes_rx = None;
                     self.network.route_selected = self
@@ -8662,13 +9076,17 @@ impl App {
                         .route_selected
                         .min(self.network.routes.len().saturating_sub(1));
                 }
-                Err(TryRecvError::Disconnected) => self.network.routes_rx = None,
+                Err(TryRecvError::Disconnected) => {
+                    self.clear_status_tag("routes");
+                    self.network.routes_rx = None
+                }
                 Err(TryRecvError::Empty) => {}
             }
         }
         if let Some(rx) = &self.network.arp_rx {
             match rx.try_recv() {
                 Ok(rows) => {
+                    self.finish_status_tag("arp", "Refreshed", StatusKind::Ok);
                     self.network.arp = rows;
                     self.network.arp_rx = None;
                     self.network.arp_selected = self
@@ -8676,7 +9094,10 @@ impl App {
                         .arp_selected
                         .min(self.network.arp.len().saturating_sub(1));
                 }
-                Err(TryRecvError::Disconnected) => self.network.arp_rx = None,
+                Err(TryRecvError::Disconnected) => {
+                    self.clear_status_tag("arp");
+                    self.network.arp_rx = None
+                }
                 Err(TryRecvError::Empty) => {}
             }
         }
@@ -8696,9 +9117,17 @@ impl App {
                 Ok(msg) => {
                     self.network.message = Some(msg.clone());
                     self.set_status(msg, StatusKind::Ok);
-                    self.refresh_single(self.network.rx.is_some(), Self::refresh_network);
-                    self.refresh_single(self.network.routes_rx.is_some(), Self::refresh_routes);
-                    self.refresh_single(self.network.arp_rx.is_some(), Self::refresh_arp);
+                    self.refresh_single(
+                        "network",
+                        self.network.rx.is_some(),
+                        Self::refresh_network,
+                    );
+                    self.refresh_single(
+                        "routes",
+                        self.network.routes_rx.is_some(),
+                        Self::refresh_routes,
+                    );
+                    self.refresh_single("arp", self.network.arp_rx.is_some(), Self::refresh_arp);
                 }
                 Err(e) => {
                     self.network.message = Some(format!("Network action failed: {}", e));
@@ -8709,6 +9138,7 @@ impl App {
         if let Some(rx) = &self.packages.updates_rx {
             match rx.try_recv() {
                 Ok(rows) => {
+                    self.finish_status_tag("pkg_updates", "Refreshed", StatusKind::Ok);
                     self.packages.updates = rows;
                     self.packages.updates_loaded = true;
                     self.packages.updates_rx = None;
@@ -8717,29 +9147,40 @@ impl App {
                         .update_selected
                         .min(self.packages.updates.len().saturating_sub(1));
                 }
-                Err(TryRecvError::Disconnected) => self.packages.updates_rx = None,
+                Err(TryRecvError::Disconnected) => {
+                    self.clear_status_tag("pkg_updates");
+                    self.packages.updates_rx = None
+                }
                 Err(TryRecvError::Empty) => {}
             }
         }
         if let Some(rx) = &self.packages.installed_rx {
             match rx.try_recv() {
                 Ok(rows) => {
+                    self.finish_status_tag("pkg_installed", "Refreshed", StatusKind::Ok);
                     self.packages.installed = rows;
                     self.packages.installed_loaded = true;
                     self.packages.installed_rx = None;
                 }
-                Err(TryRecvError::Disconnected) => self.packages.installed_rx = None,
+                Err(TryRecvError::Disconnected) => {
+                    self.clear_status_tag("pkg_installed");
+                    self.packages.installed_rx = None
+                }
                 Err(TryRecvError::Empty) => {}
             }
         }
         if let Some(rx) = &self.packages.repos_rx {
             match rx.try_recv() {
                 Ok(rows) => {
+                    self.finish_status_tag("pkg_repos", "Refreshed", StatusKind::Ok);
                     self.packages.repos = rows;
                     self.packages.repos_loaded = true;
                     self.packages.repos_rx = None;
                 }
-                Err(TryRecvError::Disconnected) => self.packages.repos_rx = None,
+                Err(TryRecvError::Disconnected) => {
+                    self.clear_status_tag("pkg_repos");
+                    self.packages.repos_rx = None
+                }
                 Err(TryRecvError::Empty) => {}
             }
         }
@@ -8805,6 +9246,7 @@ impl App {
         if let Some(rx) = &self.kernel.sysctl_rx {
             match rx.try_recv() {
                 Ok(rows) => {
+                    self.finish_status_tag("kernel_sysctl", "Refreshed", StatusKind::Ok);
                     self.kernel.sysctl = rows;
                     self.kernel.sysctl_loaded = true;
                     self.kernel.sysctl_rx = None;
@@ -8813,13 +9255,17 @@ impl App {
                         .sysctl_selected
                         .min(self.kernel.sysctl.len().saturating_sub(1));
                 }
-                Err(TryRecvError::Disconnected) => self.kernel.sysctl_rx = None,
+                Err(TryRecvError::Disconnected) => {
+                    self.clear_status_tag("kernel_sysctl");
+                    self.kernel.sysctl_rx = None
+                }
                 Err(TryRecvError::Empty) => {}
             }
         }
         if let Some(rx) = &self.kernel.modules_rx {
             match rx.try_recv() {
                 Ok(rows) => {
+                    self.finish_status_tag("kernel_modules", "Refreshed", StatusKind::Ok);
                     self.kernel.modules = rows;
                     self.kernel.modules_loaded = true;
                     self.kernel.modules_rx = None;
@@ -8828,18 +9274,25 @@ impl App {
                         .modules_selected
                         .min(self.kernel.modules.len().saturating_sub(1));
                 }
-                Err(TryRecvError::Disconnected) => self.kernel.modules_rx = None,
+                Err(TryRecvError::Disconnected) => {
+                    self.clear_status_tag("kernel_modules");
+                    self.kernel.modules_rx = None
+                }
                 Err(TryRecvError::Empty) => {}
             }
         }
         if let Some(rx) = &self.kernel.limits_rx {
             match rx.try_recv() {
                 Ok(snapshot) => {
+                    self.finish_status_tag("kernel_limits", "Refreshed", StatusKind::Ok);
                     self.kernel.limits = Some(snapshot);
                     self.kernel.limits_loaded = true;
                     self.kernel.limits_rx = None;
                 }
-                Err(TryRecvError::Disconnected) => self.kernel.limits_rx = None,
+                Err(TryRecvError::Disconnected) => {
+                    self.clear_status_tag("kernel_limits");
+                    self.kernel.limits_rx = None
+                }
                 Err(TryRecvError::Empty) => {}
             }
         }
@@ -8879,10 +9332,14 @@ impl App {
         if let Some(rx) = &self.storage.rx {
             match rx.try_recv() {
                 Ok(snapshot) => {
+                    self.finish_status_tag("storage", "Refreshed", StatusKind::Ok);
                     storage_loaded = Some(snapshot);
                     self.storage.rx = None;
                 }
-                Err(TryRecvError::Disconnected) => self.storage.rx = None,
+                Err(TryRecvError::Disconnected) => {
+                    self.clear_status_tag("storage");
+                    self.storage.rx = None
+                }
                 Err(TryRecvError::Empty) => {}
             }
         }
@@ -8932,6 +9389,7 @@ impl App {
         if let Some(rx) = &self.dns_hosts.rx {
             match rx.try_recv() {
                 Ok(loaded) => {
+                    self.finish_status_tag("dns_hosts", "Refreshed", StatusKind::Ok);
                     let snap = loaded.snapshot;
                     self.dns_hosts.backend = snap.backend.clone();
                     self.dns_hosts.dns_servers = snap.all_upstreams();
@@ -8949,7 +9407,10 @@ impl App {
                     }
                     self.dns_hosts.rx = None;
                 }
-                Err(TryRecvError::Disconnected) => self.dns_hosts.rx = None,
+                Err(TryRecvError::Disconnected) => {
+                    self.clear_status_tag("dns_hosts");
+                    self.dns_hosts.rx = None
+                }
                 Err(TryRecvError::Empty) => {}
             }
         }
@@ -8975,11 +9436,16 @@ impl App {
                     self.set_status(format!("DNS mode switch failed: {}", e), StatusKind::Error);
                 }
             }
-            self.refresh_single(self.dns_hosts.rx.is_some(), Self::refresh_dns_hosts);
+            self.refresh_single(
+                "dns_hosts",
+                self.dns_hosts.rx.is_some(),
+                Self::refresh_dns_hosts,
+            );
         }
         if let Some(rx) = &self.users.rx {
             match rx.try_recv() {
                 Ok(accounts) => {
+                    self.finish_status_tag("users", "Refreshed", StatusKind::Ok);
                     self.users.accounts = accounts;
                     self.users.selected = self
                         .users
@@ -8987,43 +9453,59 @@ impl App {
                         .min(self.users.accounts.len().saturating_sub(1));
                     self.users.rx = None;
                 }
-                Err(TryRecvError::Disconnected) => self.users.rx = None,
+                Err(TryRecvError::Disconnected) => {
+                    self.clear_status_tag("users");
+                    self.users.rx = None
+                }
                 Err(TryRecvError::Empty) => {}
             }
         }
         if let Some(rx) = &self.system_state.dashboard_rx {
             match rx.try_recv() {
                 Ok(dash) => {
+                    self.finish_status_tag("dashboard", "Refreshed", StatusKind::Ok);
                     self.system_state.dashboard = Some(dash);
                     self.system_state.dashboard_rx = None;
                 }
-                Err(TryRecvError::Disconnected) => self.system_state.dashboard_rx = None,
+                Err(TryRecvError::Disconnected) => {
+                    self.clear_status_tag("dashboard");
+                    self.system_state.dashboard_rx = None
+                }
                 Err(TryRecvError::Empty) => {}
             }
         }
         if let Some(rx) = &self.services.rx {
             match rx.try_recv() {
                 Ok(rows) => {
+                    self.finish_status_tag("services", "Refreshed", StatusKind::Ok);
                     self.services.rows = rows;
                     self.services.rx = None;
                 }
-                Err(TryRecvError::Disconnected) => self.services.rx = None,
+                Err(TryRecvError::Disconnected) => {
+                    self.clear_status_tag("services");
+                    self.services.rx = None
+                }
                 Err(TryRecvError::Empty) => {}
             }
         }
         if let Some(rx) = &self.network.rx {
             match rx.try_recv() {
                 Ok(snap) => {
+                    self.finish_status_tag("network", "Refreshed", StatusKind::Ok);
                     self.network.snapshot = Some(snap);
                     self.network.rx = None;
                 }
-                Err(TryRecvError::Disconnected) => self.network.rx = None,
+                Err(TryRecvError::Disconnected) => {
+                    self.clear_status_tag("network");
+                    self.network.rx = None
+                }
                 Err(TryRecvError::Empty) => {}
             }
         }
         if let Some(rx) = &self.logs.sources_rx {
             match rx.try_recv() {
                 Ok(sources) => {
+                    self.finish_status_tag("logs_sources", "Refreshed", StatusKind::Ok);
                     let current = self.logs.sources.get(self.logs.source_idx).cloned();
                     self.logs.sources = sources;
                     self.logs.source_idx = match current.as_ref() {
@@ -9045,13 +9527,17 @@ impl App {
                         self.refresh_logs();
                     }
                 }
-                Err(TryRecvError::Disconnected) => self.logs.sources_rx = None,
+                Err(TryRecvError::Disconnected) => {
+                    self.clear_status_tag("logs_sources");
+                    self.logs.sources_rx = None
+                }
                 Err(TryRecvError::Empty) => {}
             }
         }
         if let Some(rx) = &self.logs.rx {
             match rx.try_recv() {
                 Ok((gen, lines)) => {
+                    self.finish_status_tag("logs", "Refreshed", StatusKind::Ok);
                     self.logs.rx = None;
                     if gen == self.logs.load_gen {
                         self.logs.lines = lines;
@@ -9061,7 +9547,10 @@ impl App {
                         self.refresh_logs();
                     }
                 }
-                Err(TryRecvError::Disconnected) => self.logs.rx = None,
+                Err(TryRecvError::Disconnected) => {
+                    self.clear_status_tag("logs");
+                    self.logs.rx = None
+                }
                 Err(TryRecvError::Empty) => {}
             }
         }
@@ -9103,20 +9592,28 @@ impl App {
         if let Some(rx) = &self.triage.rx {
             match rx.try_recv() {
                 Ok(report) => {
+                    self.finish_status_tag("triage", "Refreshed", StatusKind::Ok);
                     self.triage.report = Some(report);
                     self.triage.rx = None;
                 }
-                Err(TryRecvError::Disconnected) => self.triage.rx = None,
+                Err(TryRecvError::Disconnected) => {
+                    self.clear_status_tag("triage");
+                    self.triage.rx = None
+                }
                 Err(TryRecvError::Empty) => {}
             }
         }
         if let Some(rx) = &self.secaudit.rx {
             match rx.try_recv() {
                 Ok(report) => {
+                    self.finish_status_tag("secaudit", "Refreshed", StatusKind::Ok);
                     self.secaudit.report = Some(report);
                     self.secaudit.rx = None;
                 }
-                Err(TryRecvError::Disconnected) => self.secaudit.rx = None,
+                Err(TryRecvError::Disconnected) => {
+                    self.clear_status_tag("secaudit");
+                    self.secaudit.rx = None
+                }
                 Err(TryRecvError::Empty) => {}
             }
         }
@@ -9146,7 +9643,7 @@ impl App {
                 Ok(msg) => {
                     self.ssl_view.message = Some(msg.clone());
                     self.set_status(msg, StatusKind::Ok);
-                    self.refresh_single(self.ssl_view.rx.is_some(), Self::refresh_ssl);
+                    self.refresh_single("ssl", self.ssl_view.rx.is_some(), Self::refresh_ssl);
                 }
                 Err(e) => {
                     self.ssl_view.message = Some(format!("Certificate action failed: {}", e));
@@ -9160,6 +9657,7 @@ impl App {
         if let Some(rx) = &self.ssl_view.rx {
             match rx.try_recv() {
                 Ok(certs) => {
+                    self.finish_status_tag("ssl", "Refreshed", StatusKind::Ok);
                     self.ssl_view.certs = certs;
                     self.ssl_view.rx = None;
                     self.ssl_view.selected = self
@@ -9167,7 +9665,10 @@ impl App {
                         .selected
                         .min(self.ssl_view.certs.len().saturating_sub(1));
                 }
-                Err(TryRecvError::Disconnected) => self.ssl_view.rx = None,
+                Err(TryRecvError::Disconnected) => {
+                    self.clear_status_tag("ssl");
+                    self.ssl_view.rx = None
+                }
                 Err(TryRecvError::Empty) => {}
             }
         }
@@ -9186,6 +9687,7 @@ impl App {
             match res {
                 Ok(cert) => {
                     self.ssl_view.message = Some(format!("Probed {}", cert.source));
+                    self.set_status(format!("Probed {}", cert.source), StatusKind::Ok);
                     if let Some(existing) = self
                         .ssl_view
                         .certs
@@ -9198,18 +9700,26 @@ impl App {
                     }
                     self.ssl_view.certs.sort_by_key(|c| c.days_left);
                 }
-                Err(e) => self.ssl_view.message = Some(format!("Probe failed: {}", e)),
+                Err(e) => {
+                    let msg = format!("Probe failed: {}", e);
+                    self.ssl_view.message = Some(msg.clone());
+                    self.set_status(msg, StatusKind::Error);
+                }
             }
         }
         if let Some(rx) = &self.vpn.rx {
             match rx.try_recv() {
                 Ok(snapshot) => {
+                    self.finish_status_tag("vpn", "Refreshed", StatusKind::Ok);
                     self.vpn.snapshot = Some(snapshot);
                     self.vpn.rx = None;
                     let len = self.vpn_peer_rows().len();
                     self.vpn.selected_peer = self.vpn.selected_peer.min(len.saturating_sub(1));
                 }
-                Err(TryRecvError::Disconnected) => self.vpn.rx = None,
+                Err(TryRecvError::Disconnected) => {
+                    self.clear_status_tag("vpn");
+                    self.vpn.rx = None
+                }
                 Err(TryRecvError::Empty) => {}
             }
         }
@@ -9229,7 +9739,7 @@ impl App {
                 Ok(msg) => {
                     self.vpn.message = Some(msg.clone());
                     self.set_status(msg, StatusKind::Ok);
-                    self.refresh_single(self.vpn.rx.is_some(), Self::refresh_vpn);
+                    self.refresh_single("vpn", self.vpn.rx.is_some(), Self::refresh_vpn);
                 }
                 Err(e) => {
                     self.vpn.message = Some(format!("VPN action failed: {}", e));
@@ -9329,30 +9839,39 @@ impl App {
         if let Some(rx) = &self.tools.cleanup.rx {
             match rx.try_recv() {
                 Ok(plan) => {
+                    self.finish_status_tag("cleanup", "Refreshed", StatusKind::Ok);
                     self.tools.cleanup.plan = Some(plan);
                     self.tools.cleanup.rx = None;
                     self.tools.cleanup.cursor = 0;
                     self.tools.cleanup.scroll = 0;
                     self.tools.cleanup.last_cursor = usize::MAX;
                 }
-                Err(TryRecvError::Disconnected) => self.tools.cleanup.rx = None,
+                Err(TryRecvError::Disconnected) => {
+                    self.clear_status_tag("cleanup");
+                    self.tools.cleanup.rx = None
+                }
                 Err(TryRecvError::Empty) => {}
             }
         }
         if let Some(rx) = &self.tools.cron.rx {
             match rx.try_recv() {
                 Ok(entries) => {
+                    self.finish_status_tag("cron_entries", "Refreshed", StatusKind::Ok);
                     self.tools.cron.entries = entries;
                     self.tools.cron.loaded = true;
                     self.tools.cron.rx = None;
                 }
-                Err(TryRecvError::Disconnected) => self.tools.cron.rx = None,
+                Err(TryRecvError::Disconnected) => {
+                    self.clear_status_tag("cron_entries");
+                    self.tools.cron.rx = None
+                }
                 Err(TryRecvError::Empty) => {}
             }
         }
         if let Some(rx) = &self.tools.cron.managed_rx {
             match rx.try_recv() {
                 Ok(jobs) => {
+                    self.finish_status_tag("cron", "Refreshed", StatusKind::Ok);
                     self.tools.cron.managed = jobs;
                     self.tools.cron.managed_rx = None;
                     self.tools.cron.selected = self
@@ -9361,13 +9880,17 @@ impl App {
                         .selected
                         .min(self.tools.cron.managed.len().saturating_sub(1));
                 }
-                Err(TryRecvError::Disconnected) => self.tools.cron.managed_rx = None,
+                Err(TryRecvError::Disconnected) => {
+                    self.clear_status_tag("cron");
+                    self.tools.cron.managed_rx = None
+                }
                 Err(TryRecvError::Empty) => {}
             }
         }
         if let Some(rx) = &self.tools.cron.timers_rx {
             match rx.try_recv() {
                 Ok(rows) => {
+                    self.finish_status_tag("cron_timers", "Refreshed", StatusKind::Ok);
                     self.tools.cron.timers = rows;
                     self.tools.cron.timers_loaded = true;
                     self.tools.cron.timers_rx = None;
@@ -9377,7 +9900,10 @@ impl App {
                         .timer_selected
                         .min(self.tools.cron.timers.len().saturating_sub(1));
                 }
-                Err(TryRecvError::Disconnected) => self.tools.cron.timers_rx = None,
+                Err(TryRecvError::Disconnected) => {
+                    self.clear_status_tag("cron_timers");
+                    self.tools.cron.timers_rx = None
+                }
                 Err(TryRecvError::Empty) => {}
             }
         }
@@ -9398,7 +9924,11 @@ impl App {
                     self.tools.cron.message = Some(msg.clone());
                     self.set_status(msg, StatusKind::Ok);
                     self.tools.cron.rx = None;
-                    self.refresh_single(self.tools.cron.managed_rx.is_some(), Self::refresh_cron);
+                    self.refresh_single(
+                        "cron",
+                        self.tools.cron.managed_rx.is_some(),
+                        Self::refresh_cron,
+                    );
                     if self.cron_sub == 1 {
                         self.tools.cron.timers_rx = None;
                         self.tools.cron.timers_loaded = false;
@@ -9414,10 +9944,14 @@ impl App {
         if let Some(rx) = &self.tools.vps.rx {
             match rx.try_recv() {
                 Ok(info) => {
+                    self.finish_status_tag("vps", "Refreshed", StatusKind::Ok);
                     self.tools.vps.info = Some(info);
                     self.tools.vps.rx = None;
                 }
-                Err(TryRecvError::Disconnected) => self.tools.vps.rx = None,
+                Err(TryRecvError::Disconnected) => {
+                    self.clear_status_tag("vps");
+                    self.tools.vps.rx = None
+                }
                 Err(TryRecvError::Empty) => {}
             }
         }
@@ -9443,7 +9977,11 @@ impl App {
             match res {
                 Ok(()) => {
                     self.set_status(format!("{} ok", label), StatusKind::Ok);
-                    self.refresh_single(self.services.rx.is_some(), Self::refresh_services);
+                    self.refresh_single(
+                        "services",
+                        self.services.rx.is_some(),
+                        Self::refresh_services,
+                    );
                 }
                 Err(e) => {
                     self.set_status(format!("{} failed: {}", label, e), StatusKind::Error);
@@ -9660,7 +10198,30 @@ impl App {
         self.status = None;
     }
 
+    fn clear_transient_view_messages(&mut self) {
+        self.services.message = None;
+        self.network.message = None;
+        self.users.message = None;
+        self.stacks.message = None;
+        self.fail2ban.message = None;
+        self.containers.message = None;
+        self.secaudit.message = None;
+        self.ssl_view.message = None;
+        self.vpn.message = None;
+        self.storage.message = None;
+        self.dns_hosts.message = None;
+        self.proxy_view.message = None;
+        self.sync_view.message = None;
+        self.packages.message = None;
+        self.kernel.message = None;
+        self.tools.cron.message = None;
+        self.ssh_view.message = None;
+        self.tools.cleanup.message = None;
+        self.tools.update.message.clear();
+    }
+
     pub fn switch_section(&mut self, section: Section) {
+        self.clear_transient_view_messages();
         if self.section == Section::Logs && section != Section::Logs {
             self.stop_live_follow();
         }
@@ -9760,7 +10321,7 @@ impl App {
             Section::Ssh => {
                 self.ssh_sub = 0;
                 self.ssh_view.scroll = 0;
-                self.refresh_single(self.ssh_view.rx.is_some(), Self::refresh_ssh_config);
+                self.refresh_single("ssh", self.ssh_view.rx.is_some(), Self::refresh_ssh_config);
             }
             Section::Users => self.open_tool(ToolKind::Users),
             Section::Certs => self.open_tool(ToolKind::Ssl),
@@ -11188,6 +11749,7 @@ impl App {
                     | HitAction::PkgRepoRow(_)
                     | HitAction::SysctlRow(_)
                     | HitAction::KernelModuleRow(_)
+                    | HitAction::KernelLimitRow(_)
                     | HitAction::MountRow(_)
                     | HitAction::SwapRow(_)
                     | HitAction::IfaceRow(_)
@@ -11204,7 +11766,7 @@ impl App {
                     | HitAction::SubView(_)
                     | HitAction::DnsHostRow(_)
                     | HitAction::DnsFieldRow(_)
-                    | HitAction::ProxyTarget(_)
+                    | HitAction::ProxyRow(_)
                     | HitAction::PackageRow(_)
                     | HitAction::PackageAddCustom
                     | HitAction::ChecklistRow(_)
@@ -11306,14 +11868,11 @@ impl App {
                     self.activate_dns_mode_option(selected);
                 }
             }
-            HitAction::ProxyTarget(idx) => {
-                if let Some((key, _, _)) = PROXY_TARGET_KEYS.get(idx) {
-                    let next = if is_truthy(self.settings.get(key)) {
-                        "0"
-                    } else {
-                        "1"
-                    };
-                    self.settings.set(key, next);
+            HitAction::ProxyRow(idx) => {
+                if idx <= 8 {
+                    self.proxy_view.selected = idx;
+                    self.proxy_view.last_selected = None;
+                    self.activate_proxy_row(idx, false);
                 }
             }
             HitAction::SslRow(idx) => {
@@ -11357,6 +11916,7 @@ impl App {
                 let len = RUNTIME_SETTINGS.len();
                 if len > 0 {
                     self.containers.runtime_selected = idx.min(len - 1);
+                    self.containers.runtime_last_selected = None;
                 }
             }
             HitAction::Fail2banConfigRow(idx) => {
@@ -11447,6 +12007,13 @@ impl App {
                 if idx < self.module_rows().len() {
                     self.kernel.modules_selected = idx;
                     self.kernel.modules_last_selected = None;
+                }
+            }
+            HitAction::KernelLimitRow(idx) => {
+                if idx <= 3 {
+                    self.kernel.limits_selected = idx;
+                    self.kernel.limits_last_selected = None;
+                    self.activate_kernel_limit_row(idx);
                 }
             }
             HitAction::MountRow(idx) => {
@@ -11810,12 +12377,6 @@ impl App {
                         self.overlay = None;
                     }
                     Some(Err(meta)) => {
-                        self.overlay = Some(Overlay::Select(SelectModal {
-                            title: format!("{} — {}", meta.module, meta.label),
-                            meta,
-                            selected: 0,
-                            scroll: 0,
-                        }));
                         self.open_setting_input(meta);
                     }
                     None => {}
@@ -11883,72 +12444,102 @@ impl App {
             Command::Refresh => match self.active_tab {
                 Tab::System if self.section == Section::Diagnostics => match self.diagnostics_sub {
                     0 => {
-                        self.refresh_single(self.health_rx.is_some(), Self::refresh_health);
+                        self.refresh_single(
+                            "health",
+                            self.health_rx.is_some(),
+                            Self::refresh_health,
+                        );
                     }
                     1 => {
-                        self.refresh_single(self.triage.rx.is_some(), Self::refresh_triage);
+                        self.refresh_single(
+                            "triage",
+                            self.triage.rx.is_some(),
+                            Self::refresh_triage,
+                        );
                     }
                     _ => {
-                        self.refresh_single(self.tools.vps.rx.is_some(), Self::refresh_vps);
+                        self.refresh_single("vps", self.tools.vps.rx.is_some(), Self::refresh_vps);
                     }
                 },
                 Tab::System => self.refresh_system_force(),
                 Tab::Services => {
-                    self.refresh_single(self.services.rx.is_some(), Self::refresh_services);
+                    self.refresh_single(
+                        "services",
+                        self.services.rx.is_some(),
+                        Self::refresh_services,
+                    );
                 }
                 Tab::Network => {
                     if self.section == Section::Ssh {
                         if self.ssh_sub == 0 {
                             self.refresh_single(
+                                "ssh",
                                 self.ssh_view.rx.is_some(),
                                 Self::refresh_ssh_config,
                             );
                         } else {
-                            self.refresh_single(self.network.rx.is_some(), Self::refresh_network);
+                            self.refresh_single(
+                                "network",
+                                self.network.rx.is_some(),
+                                Self::refresh_network,
+                            );
                         }
                     } else if self.section == Section::Interfaces {
                         match self.interfaces_sub {
                             0 => {
                                 self.refresh_single(
+                                    "network",
                                     self.network.rx.is_some(),
                                     Self::refresh_network,
                                 );
                             }
                             1 => {
                                 self.refresh_single(
+                                    "routes",
                                     self.network.routes_rx.is_some(),
                                     Self::refresh_routes,
                                 );
                             }
                             _ => {
                                 self.refresh_single(
+                                    "arp",
                                     self.network.arp_rx.is_some(),
                                     Self::refresh_arp,
                                 );
                             }
                         }
                     } else {
-                        self.refresh_single(self.network.rx.is_some(), Self::refresh_network);
+                        self.refresh_single(
+                            "network",
+                            self.network.rx.is_some(),
+                            Self::refresh_network,
+                        );
                     }
                 }
                 Tab::Logs => {
-                    self.refresh_single(self.logs.rx.is_some(), Self::refresh_logs);
+                    self.refresh_single("logs", self.logs.rx.is_some(), Self::refresh_logs);
                 }
                 Tab::Tools => match self.tools.active {
                     Some(ToolKind::Cleanup) => {
-                        self.refresh_single(self.tools.cleanup.rx.is_some(), Self::refresh_cleanup);
+                        self.refresh_single(
+                            "cleanup",
+                            self.tools.cleanup.rx.is_some(),
+                            Self::refresh_cleanup,
+                        );
                     }
                     Some(ToolKind::Vps) => {
-                        self.refresh_single(self.tools.vps.rx.is_some(), Self::refresh_vps);
+                        self.refresh_single("vps", self.tools.vps.rx.is_some(), Self::refresh_vps);
                     }
                     Some(ToolKind::Cron) => {
                         if self.cron_sub == 1 {
                             self.refresh_single(
+                                "cron_timers",
                                 self.tools.cron.timers_rx.is_some(),
                                 Self::refresh_timers,
                             );
                         } else {
                             self.refresh_single(
+                                "cron",
                                 self.tools.cron.rx.is_some()
                                     || self.tools.cron.managed_rx.is_some(),
                                 Self::refresh_cron,
@@ -11957,58 +12548,73 @@ impl App {
                     }
                     Some(ToolKind::Quick) => self.refresh_quick_values(),
                     Some(ToolKind::Users) => {
-                        self.refresh_single(self.users.rx.is_some(), Self::refresh_users);
+                        self.refresh_single("users", self.users.rx.is_some(), Self::refresh_users);
                     }
                     Some(ToolKind::Stacks) => {
                         if self.section == Section::Containers {
                             match self.containers_sub {
                                 0 => {
                                     self.refresh_single(
+                                        "stacks",
                                         self.stacks.rx.is_some(),
                                         Self::refresh_stacks,
                                     );
                                 }
                                 1 => {
                                     self.refresh_single(
+                                        "containers",
                                         self.containers.rx.is_some(),
                                         Self::refresh_containers,
                                     );
                                 }
                                 2 => {
                                     self.refresh_single(
+                                        "images",
                                         self.containers.images_rx.is_some(),
                                         Self::refresh_images,
                                     );
                                 }
                                 _ => {
                                     self.refresh_single(
+                                        "runtime",
                                         self.containers.runtime_rx.is_some(),
                                         Self::refresh_runtime,
                                     );
                                 }
                             }
                         } else {
-                            self.refresh_single(self.stacks.rx.is_some(), Self::refresh_stacks);
+                            self.refresh_single(
+                                "stacks",
+                                self.stacks.rx.is_some(),
+                                Self::refresh_stacks,
+                            );
                         }
                     }
                     Some(ToolKind::Fail2ban) => {
-                        self.refresh_single(self.fail2ban.rx.is_some(), Self::refresh_fail2ban);
+                        self.refresh_single(
+                            "fail2ban",
+                            self.fail2ban.rx.is_some(),
+                            Self::refresh_fail2ban,
+                        );
                     }
                     Some(ToolKind::Packages) => match self.packages_sub {
                         0 => {
                             self.refresh_single(
+                                "pkg_updates",
                                 self.packages.updates_rx.is_some(),
                                 Self::refresh_packages_updates,
                             );
                         }
                         1 => {
                             self.refresh_single(
+                                "pkg_installed",
                                 self.packages.installed_rx.is_some(),
                                 Self::refresh_packages_installed,
                             );
                         }
                         _ => {
                             self.refresh_single(
+                                "pkg_repos",
                                 self.packages.repos_rx.is_some(),
                                 Self::refresh_packages_repos,
                             );
@@ -12017,18 +12623,21 @@ impl App {
                     Some(ToolKind::Kernel) => match self.kernel_sub {
                         0 => {
                             self.refresh_single(
+                                "kernel_sysctl",
                                 self.kernel.sysctl_rx.is_some(),
                                 Self::refresh_kernel_sysctl,
                             );
                         }
                         1 => {
                             self.refresh_single(
+                                "kernel_modules",
                                 self.kernel.modules_rx.is_some(),
                                 Self::refresh_kernel_modules,
                             );
                         }
                         _ => {
                             self.refresh_single(
+                                "kernel_limits",
                                 self.kernel.limits_rx.is_some(),
                                 Self::refresh_kernel_limits,
                             );
@@ -12037,11 +12646,16 @@ impl App {
                     Some(ToolKind::Storage) => {
                         if self.storage_sub == 3 {
                             self.refresh_single(
+                                "cleanup",
                                 self.tools.cleanup.rx.is_some(),
                                 Self::refresh_cleanup,
                             );
                         } else {
-                            self.refresh_single(self.storage.rx.is_some(), Self::refresh_storage);
+                            self.refresh_single(
+                                "storage",
+                                self.storage.rx.is_some(),
+                                Self::refresh_storage,
+                            );
                         }
                     }
                     Some(ToolKind::DnsHosts) => self.refresh_dns_hosts(),
@@ -12054,13 +12668,17 @@ impl App {
                         }
                     }
                     Some(ToolKind::Vpn) => {
-                        self.refresh_single(self.vpn.rx.is_some(), Self::refresh_vpn);
+                        self.refresh_single("vpn", self.vpn.rx.is_some(), Self::refresh_vpn);
                     }
                     Some(ToolKind::SecurityAudit) => {
-                        self.refresh_single(self.secaudit.rx.is_some(), Self::refresh_sec_audit);
+                        self.refresh_single(
+                            "secaudit",
+                            self.secaudit.rx.is_some(),
+                            Self::refresh_sec_audit,
+                        );
                     }
                     Some(ToolKind::Ssl) => {
-                        self.refresh_single(self.ssl_view.rx.is_some(), Self::refresh_ssl);
+                        self.refresh_single("ssl", self.ssl_view.rx.is_some(), Self::refresh_ssl);
                     }
                     Some(ToolKind::Revert) => self.refresh_revert_state(),
                     Some(ToolKind::Config) => self.refresh_config_view(),
@@ -12558,6 +13176,7 @@ impl App {
                                         );
                                         self.network.snapshot = None;
                                         self.refresh_single(
+                                            "network",
                                             self.network.rx.is_some(),
                                             Self::refresh_network,
                                         );
@@ -12595,6 +13214,7 @@ impl App {
                                 self.set_status(format!("Unbanned {}", raw), StatusKind::Ok);
                                 self.network.snapshot = None;
                                 self.refresh_single(
+                                    "network",
                                     self.network.rx.is_some(),
                                     Self::refresh_network,
                                 );
@@ -13543,6 +14163,7 @@ impl App {
                         Ok(()) => {
                             self.secaudit.message = Some(format!("Applied: {}", fix.label()));
                             self.refresh_single(
+                                "secaudit",
                                 self.secaudit.rx.is_some(),
                                 Self::refresh_sec_audit,
                             );
@@ -13564,7 +14185,11 @@ impl App {
                                 StatusKind::Ok,
                             );
                             self.network.snapshot = None;
-                            self.refresh_single(self.network.rx.is_some(), Self::refresh_network);
+                            self.refresh_single(
+                                "network",
+                                self.network.rx.is_some(),
+                                Self::refresh_network,
+                            );
                         }
                         Err(e) => {
                             self.set_status(format!("Delete failed: {}", e), StatusKind::Error)
@@ -13591,7 +14216,11 @@ impl App {
                             StatusKind::Ok,
                         );
                         self.network.snapshot = None;
-                        self.refresh_single(self.network.rx.is_some(), Self::refresh_network);
+                        self.refresh_single(
+                            "network",
+                            self.network.rx.is_some(),
+                            Self::refresh_network,
+                        );
                     }
                     Err(e) => {
                         self.set_status(format!("ICMP change failed: {}", e), StatusKind::Error)
@@ -13685,7 +14314,7 @@ impl App {
                     }
                 }
                 self.network.snapshot = None;
-                self.refresh_single(self.network.rx.is_some(), Self::refresh_network);
+                self.refresh_single("network", self.network.rx.is_some(), Self::refresh_network);
             }
             ConfirmAction::FirewallPolicy { policy } => {
                 let mut ctx = self.make_action_ctx();
@@ -13699,7 +14328,7 @@ impl App {
                     }
                 }
                 self.network.snapshot = None;
-                self.refresh_single(self.network.rx.is_some(), Self::refresh_network);
+                self.refresh_single("network", self.network.rx.is_some(), Self::refresh_network);
             }
             ConfirmAction::CertbotRenew => {
                 self.spawn_certbot_action(CertbotAction::Renew);
@@ -13861,7 +14490,11 @@ impl App {
                         ),
                     }
                     self.network.snapshot = None;
-                    self.refresh_single(self.network.rx.is_some(), Self::refresh_network);
+                    self.refresh_single(
+                        "network",
+                        self.network.rx.is_some(),
+                        Self::refresh_network,
+                    );
                 }
             }
             ConfirmAction::ApplyImport => {
@@ -13877,8 +14510,9 @@ impl App {
                     };
                     self.sync_view.message = Some(format!("Imported {}", name));
                     self.set_status(format!("Imported {}", name), StatusKind::Ok);
-                    self.refresh_single(self.health_rx.is_some(), Self::refresh_health);
+                    self.refresh_single("health", self.health_rx.is_some(), Self::refresh_health);
                     self.refresh_single(
+                        "dashboard",
                         self.system_state.dashboard_rx.is_some(),
                         Self::refresh_dashboard,
                     );
@@ -14054,7 +14688,6 @@ impl App {
         match key.code {
             KeyCode::Char('r') => {
                 self.refresh_system_force();
-                self.set_status("System metrics refreshed", StatusKind::Ok);
             }
             KeyCode::Up => self.scroll_system(-1),
             KeyCode::Down => self.scroll_system(1),
@@ -14090,15 +14723,16 @@ impl App {
         match self.system_state.subview {
             0 => {
                 self.refresh_single(
+                    "dashboard",
                     self.system_state.dashboard_rx.is_some(),
                     Self::refresh_dashboard,
                 );
             }
             1 => {
-                self.refresh_single(self.health_rx.is_some(), Self::refresh_health);
+                self.refresh_single("health", self.health_rx.is_some(), Self::refresh_health);
             }
             _ => {
-                self.refresh_single(self.triage.rx.is_some(), Self::refresh_triage);
+                self.refresh_single("triage", self.triage.rx.is_some(), Self::refresh_triage);
             }
         }
     }
@@ -14261,8 +14895,11 @@ impl App {
             }
             KeyCode::Char('n') => self.open_service_wizard(),
             KeyCode::Char('r') => {
-                self.refresh_single(self.services.rx.is_some(), Self::refresh_services);
-                self.set_status("Refreshing services…", StatusKind::Info);
+                self.refresh_single(
+                    "services",
+                    self.services.rx.is_some(),
+                    Self::refresh_services,
+                );
             }
             KeyCode::Char('q') | KeyCode::Esc => {
                 self.should_quit = true;
@@ -14535,7 +15172,11 @@ impl App {
                         Ok(()) => {
                             self.set_status("Container port guard restarted", StatusKind::Ok);
                             self.network.snapshot = None;
-                            self.refresh_single(self.network.rx.is_some(), Self::refresh_network);
+                            self.refresh_single(
+                                "network",
+                                self.network.rx.is_some(),
+                                Self::refresh_network,
+                            );
                         }
                         Err(e) => self.set_status(
                             format!("Could not restart the guard: {}", e),
@@ -14565,8 +15206,7 @@ impl App {
                 self.network.last_selected = usize::MAX;
             }
             KeyCode::Char('r') => {
-                self.refresh_single(self.network.rx.is_some(), Self::refresh_network);
-                self.set_status("Refreshing network data…", StatusKind::Info);
+                self.refresh_single("network", self.network.rx.is_some(), Self::refresh_network);
             }
             _ => {}
         }
@@ -14595,7 +15235,7 @@ impl App {
                     StatusKind::Ok,
                 );
                 self.network.snapshot = None;
-                self.refresh_single(self.network.rx.is_some(), Self::refresh_network);
+                self.refresh_single("network", self.network.rx.is_some(), Self::refresh_network);
             }
             Err(e) => self.set_status(format!("{} failed: {}", verb, e), StatusKind::Error),
         }
@@ -14925,7 +15565,7 @@ impl App {
             Ok(()) => {
                 self.set_status(format!("Banned {}", ip), StatusKind::Ok);
                 self.network.snapshot = None;
-                self.refresh_single(self.network.rx.is_some(), Self::refresh_network);
+                self.refresh_single("network", self.network.rx.is_some(), Self::refresh_network);
             }
             Err(e) => self.set_status(format!("Ban failed: {}", e), StatusKind::Error),
         }
@@ -14978,7 +15618,6 @@ impl App {
                 }
                 KeyCode::Char('r') => {
                     self.refresh_log_sources();
-                    self.set_status("Refreshing log sources…", StatusKind::Info);
                 }
                 _ => {}
             },
@@ -15076,7 +15715,11 @@ impl App {
                 self.tools.cleanup.cursor = 0;
                 self.tools.cleanup.scroll = 0;
                 self.tools.cleanup.last_cursor = usize::MAX;
-                self.refresh_single(self.tools.cleanup.rx.is_some(), Self::refresh_cleanup);
+                self.refresh_single(
+                    "cleanup",
+                    self.tools.cleanup.rx.is_some(),
+                    Self::refresh_cleanup,
+                );
             }
             ToolKind::Vps => {
                 self.tools.vps.scroll = 0;
@@ -15199,7 +15842,6 @@ impl App {
             }
             KeyCode::Char('r') => {
                 self.refresh_quick_values();
-                self.set_status("Host & time values refreshed", StatusKind::Info);
             }
             _ => {}
         }
@@ -15294,7 +15936,7 @@ impl App {
         match crate::quick::sync_now(&mut ctx) {
             Ok(()) => {
                 self.set_status("Clock sync triggered", StatusKind::Ok);
-                self.refresh_single(self.health_rx.is_some(), Self::refresh_health);
+                self.refresh_single("health", self.health_rx.is_some(), Self::refresh_health);
             }
             Err(e) => self.set_status(format!("Clock sync failed: {}", e), StatusKind::Error),
         }
@@ -15359,8 +16001,9 @@ impl App {
         match result {
             Ok(()) => {
                 self.set_status(format!("Updated {}", field), StatusKind::Ok);
-                self.refresh_single(self.health_rx.is_some(), Self::refresh_health);
+                self.refresh_single("health", self.health_rx.is_some(), Self::refresh_health);
                 self.refresh_single(
+                    "dashboard",
                     self.system_state.dashboard_rx.is_some(),
                     Self::refresh_dashboard,
                 );
@@ -15479,6 +16122,7 @@ impl App {
             }
             KeyCode::Char('r') => {
                 self.refresh_single(
+                    "cron",
                     self.tools.cron.rx.is_some() || self.tools.cron.managed_rx.is_some(),
                     Self::refresh_cron,
                 );
@@ -15585,7 +16229,11 @@ impl App {
                 self.spawn_timer_action(row.activates, "start".into());
             }
             KeyCode::Char('r') => {
-                self.refresh_single(self.tools.cron.timers_rx.is_some(), Self::refresh_timers);
+                self.refresh_single(
+                    "cron_timers",
+                    self.tools.cron.timers_rx.is_some(),
+                    Self::refresh_timers,
+                );
             }
             _ => {}
         }
@@ -15627,7 +16275,11 @@ impl App {
                 }
             }
             KeyCode::Char('r') => {
-                self.refresh_single(self.tools.cleanup.rx.is_some(), Self::refresh_cleanup);
+                self.refresh_single(
+                    "cleanup",
+                    self.tools.cleanup.rx.is_some(),
+                    Self::refresh_cleanup,
+                );
             }
             KeyCode::Enter => {
                 let Some(plan) = self.tools.cleanup.plan.as_ref() else {
@@ -15682,7 +16334,11 @@ impl App {
                 };
                 self.tools.cleanup.message = Some(msg.clone());
                 self.set_status(msg, StatusKind::Ok);
-                self.refresh_single(self.tools.cleanup.rx.is_some(), Self::refresh_cleanup);
+                self.refresh_single(
+                    "cleanup",
+                    self.tools.cleanup.rx.is_some(),
+                    Self::refresh_cleanup,
+                );
             }
             Err(e) => {
                 self.tools.cleanup.message = Some(format!("Cleanup failed: {}", e));
@@ -15699,8 +16355,7 @@ impl App {
             KeyCode::PageDown => self.tools.vps.scroll = self.tools.vps.scroll.saturating_add(10),
             KeyCode::Home => self.tools.vps.scroll = 0,
             KeyCode::Char('r') => {
-                self.refresh_single(self.tools.vps.rx.is_some(), Self::refresh_vps);
-                self.set_status("Refreshing VPS diagnostics…", StatusKind::Info);
+                self.refresh_single("vps", self.tools.vps.rx.is_some(), Self::refresh_vps);
             }
             _ => {}
         }
@@ -15747,7 +16402,6 @@ impl App {
                 self.tools.audit.records = crate::audit::read(500);
                 self.tools.audit.selected = 0;
                 self.tools.audit.scroll = 0;
-                self.set_status("Audit trail refreshed", StatusKind::Ok);
             }
             _ => {}
         }

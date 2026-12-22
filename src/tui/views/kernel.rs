@@ -345,16 +345,35 @@ fn render_modules(frame: &mut Frame, area: Rect, app: &mut App) {
     );
 }
 
-fn limits_lines(app: &App, width: usize) -> Vec<Line<'static>> {
+fn tuned_missing_text(tuned: &str) -> bool {
+    tuned.trim().is_empty()
+        || tuned.to_ascii_lowercase().contains("not installed")
+        || tuned.eq_ignore_ascii_case("none")
+}
+
+fn tuned_profile_display(tuned: &str) -> String {
+    let trimmed = tuned.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.starts_with("current active profile") {
+        if let Some((_, rest)) = trimmed.split_once(':') {
+            return rest.trim().to_string();
+        }
+    }
+    trimmed.to_string()
+}
+
+fn limits_lines(app: &App, width: usize) -> (Vec<Line<'static>>, Vec<(usize, usize, usize)>) {
     let mut lines: Vec<Line> = Vec::new();
+    let mut spans: Vec<(usize, usize, usize)> = Vec::new();
     let Some(snapshot) = app.kernel.limits.as_ref() else {
         lines.push(if app.kernel.limits_rx.is_some() {
             loading_line(app, "Reading limits and tuned profile")
         } else {
             Line::from(Span::styled("No limits loaded.", theme::muted()))
         });
-        return lines;
+        return (lines, spans);
     };
+    let selected = app.kernel.limits_selected.min(3);
     lines.push(Line::from(Span::styled("Kernel", theme::accent())));
     let osrelease = if snapshot.osrelease.is_empty() {
         "unknown"
@@ -368,7 +387,18 @@ fn limits_lines(app: &App, width: usize) -> Vec<Line<'static>> {
         snapshot.cmdline.as_str()
     };
     lines.extend(value_lines("Kernel cmdline", cmdline, width));
-    lines.extend(value_lines(
+    lines.push(Line::from(""));
+    lines.push(Line::from(Span::styled("Tuning", theme::accent())));
+    let selected_lines =
+        |label: &str, value: &str, width: usize, selected: bool| -> Vec<Line<'static>> {
+            if selected {
+                crate::tui::widgets::value_lines_selected(label, value, width)
+            } else {
+                value_lines(label, value, width)
+            }
+        };
+    let start = lines.len();
+    lines.extend(selected_lines(
         "TCP Congestion",
         if snapshot.bbr_active {
             "bbr"
@@ -376,24 +406,46 @@ fn limits_lines(app: &App, width: usize) -> Vec<Line<'static>> {
             "cubic / system default"
         },
         width,
+        selected == 0,
     ));
-    lines.push(Line::from(""));
-    lines.push(Line::from(Span::styled("Tuned", theme::accent())));
-    let tuned_missing = snapshot.tuned.trim().is_empty()
-        || snapshot
-            .tuned
-            .to_ascii_lowercase()
-            .contains("not installed")
-        || snapshot.tuned.eq_ignore_ascii_case("none");
-    if tuned_missing {
+    spans.push((0, start, lines.len() - start));
+    let missing = tuned_missing_text(&snapshot.tuned);
+    let tuned_value = if missing {
+        "not installed".to_string()
+    } else {
+        tuned_profile_display(&snapshot.tuned)
+    };
+    let start = lines.len();
+    lines.extend(selected_lines(
+        "Tuned profile",
+        &tuned_value,
+        width,
+        selected == 1,
+    ));
+    spans.push((1, start, lines.len() - start));
+    let start = lines.len();
+    lines.extend(selected_lines(
+        "Journald limits",
+        "SystemMaxUse / MaxRetentionSec",
+        width,
+        selected == 2,
+    ));
+    spans.push((2, start, lines.len() - start));
+    let start = lines.len();
+    lines.extend(selected_lines(
+        "File limits",
+        "DefaultLimitNOFILE",
+        width,
+        selected == 3,
+    ));
+    spans.push((3, start, lines.len() - start));
+    if missing {
         for part in crate::tui::widgets::wrap_text(
-            "tuned is not installed. Press [I] to install it for profile-based tuning.",
+            "tuned is not installed. Press [I] or activate this row to install it for profile-based tuning.",
             width.max(1),
         ) {
             lines.push(Line::from(Span::styled(part, theme::warn())));
         }
-    } else {
-        lines.extend(value_lines("Active profile", &snapshot.tuned, width));
     }
     lines.push(Line::from(""));
     lines.push(Line::from(Span::styled("Limits", theme::accent())));
@@ -407,7 +459,7 @@ fn limits_lines(app: &App, width: usize) -> Vec<Line<'static>> {
             lines.extend(value_lines(label, value, width));
         }
     }
-    lines
+    (lines, spans)
 }
 
 fn render_limits(frame: &mut Frame, area: Rect, app: &mut App) {
@@ -429,22 +481,51 @@ fn render_limits(frame: &mut Frame, area: Rect, app: &mut App) {
     .split(inner);
     let body = chunks[0];
     let view_rows = body.height as usize;
-    let mut lines = limits_lines(app, width);
+    let (mut lines, mut spans) = limits_lines(app, width);
     let mut content_rect = body;
     let mut track: Option<Rect> = None;
     if lines.len() > view_rows && body.width > 2 {
         let (cr, t) = split_scrollbar(body, lines.len(), view_rows);
         content_rect = cr;
         track = t;
-        lines = limits_lines(app, content_rect.width as usize);
+        let reflowed = limits_lines(app, content_rect.width as usize);
+        lines = reflowed.0;
+        spans = reflowed.1;
     }
     let total = lines.len();
     let max_scroll = total.saturating_sub(view_rows);
+    app.kernel.limits_selected = app.kernel.limits_selected.min(3);
+    let selected = app.kernel.limits_selected;
+    if !spans.is_empty() && app.kernel.limits_last_selected != Some(selected) {
+        app.kernel.limits_scroll = selection_offset(
+            &spans,
+            selected,
+            app.kernel.limits_scroll,
+            view_rows.max(1),
+            max_scroll,
+        );
+        app.kernel.limits_last_selected = Some(selected);
+    }
     app.kernel.limits_scroll = app.kernel.limits_scroll.min(max_scroll);
     let offset = app.kernel.limits_scroll;
     app.scroll_max.insert(ScrollArea::KernelLimits, max_scroll);
     app.hitmap
         .add_scroll(content_rect, ScrollArea::KernelLimits);
+    for (idx, entry_start, h) in &spans {
+        let from = (*entry_start).max(offset);
+        let to = (*entry_start + *h).min(offset + view_rows);
+        if from < to {
+            app.hitmap.add(
+                Rect::new(
+                    content_rect.x,
+                    content_rect.y + (from - offset) as u16,
+                    content_rect.width,
+                    (to - from) as u16,
+                ),
+                HitAction::KernelLimitRow(*idx),
+            );
+        }
+    }
     let shown: Vec<Line> = lines.into_iter().skip(offset).take(view_rows).collect();
     frame.render_widget(Paragraph::new(shown).style(theme::base()), content_rect);
     if let Some(track) = track {
@@ -457,20 +538,12 @@ fn render_limits(frame: &mut Frame, area: Rect, app: &mut App) {
         .kernel
         .limits
         .as_ref()
-        .map(|l| {
-            l.tuned.trim().is_empty()
-                || l.tuned.to_ascii_lowercase().contains("not installed")
-                || l.tuned.eq_ignore_ascii_case("none")
-        })
+        .map(|l| tuned_missing_text(&l.tuned))
         .unwrap_or(false);
-    let mut actions: Vec<(&str, &str)> = if tuned_missing {
-        vec![("[I] Install tuned", "I")]
-    } else {
-        vec![("[p] Tuned profile", "p")]
-    };
-    actions.push(("[b] Toggle BBR", "b"));
-    actions.push(("[j] Journald limits", "j"));
-    actions.push(("[l] File limits", "l"));
+    let mut actions: Vec<(&str, &str)> = vec![("[Enter] Edit/Toggle", "Enter")];
+    if tuned_missing {
+        actions.push(("[I] Install tuned", "I"));
+    }
     actions.push(("[r] Refresh", "r"));
     render_action_bar(frame, chunks[2], app, &actions);
 }

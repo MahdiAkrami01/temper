@@ -677,7 +677,7 @@ fn render_overview(frame: &mut Frame, area: Rect, app: &mut App) {
     let mem_pct = live.ram_pct;
     let swap_pct = live.swap_pct;
     let disk_pct = live.disk_pct;
-    let meter_w = (res_inner.width as usize).saturating_sub(2).max(1);
+    let meter_w = (res_inner.width as usize).saturating_sub(7).max(1);
     let utf8 = app.glyphs.utf8;
     let rows = Layout::vertical([
         Constraint::Length(1), // RAM label
@@ -701,9 +701,10 @@ fn render_overview(frame: &mut Frame, area: Rect, app: &mut App) {
     } else {
         theme::ACCENT
     });
+    let mut mem_spans = meter_spans(mem_pct, meter_w, utf8, mem_style);
+    mem_spans.push(Span::styled(format!(" {:>3.0}%", mem_pct), mem_style));
     frame.render_widget(
-        Paragraph::new(Line::from(meter_spans(mem_pct, meter_w, utf8, mem_style)))
-            .style(theme::panel()),
+        Paragraph::new(Line::from(mem_spans)).style(theme::base()),
         rows[1],
     );
     let swap_title = live.swap_title();
@@ -724,9 +725,14 @@ fn render_overview(frame: &mut Frame, area: Rect, app: &mut App) {
     } else {
         theme::OK
     });
+    let mut swap_spans = meter_spans(swap_pct, meter_w, utf8, swap_style);
+    if live.swap_configured() {
+        swap_spans.push(Span::styled(format!(" {:>3.0}%", swap_pct), swap_style));
+    } else {
+        swap_spans.push(Span::styled("   --", theme::muted()));
+    }
     frame.render_widget(
-        Paragraph::new(Line::from(meter_spans(swap_pct, meter_w, utf8, swap_style)))
-            .style(theme::panel()),
+        Paragraph::new(Line::from(swap_spans)).style(theme::base()),
         rows[4],
     );
     let disk_title = live.disk_title();
@@ -739,9 +745,10 @@ fn render_overview(frame: &mut Frame, area: Rect, app: &mut App) {
     } else {
         theme::ACCENT
     });
+    let mut disk_spans = meter_spans(disk_pct, meter_w, utf8, disk_style);
+    disk_spans.push(Span::styled(format!(" {:>3.0}%", disk_pct), disk_style));
     frame.render_widget(
-        Paragraph::new(Line::from(meter_spans(disk_pct, meter_w, utf8, disk_style)))
-            .style(theme::panel()),
+        Paragraph::new(Line::from(disk_spans)).style(theme::base()),
         rows[7],
     );
 

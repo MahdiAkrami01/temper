@@ -1425,6 +1425,11 @@ fn render_input(frame: &mut Frame, area: Rect, app: &mut App, modal: &crate::tui
     );
 }
 
+fn option_desc_visible(label: &str, desc: &str) -> bool {
+    let desc = desc.trim();
+    !desc.is_empty() && !desc.eq_ignore_ascii_case(label.trim())
+}
+
 fn render_select(
     frame: &mut Frame,
     area: Rect,
@@ -1444,10 +1449,10 @@ fn render_select(
         .clamp(area.width.min(52), area.width.min(84));
     let inner_w = width.saturating_sub(4).max(1) as usize;
     let glyphs = app.glyphs;
-    let build_lines = |w: usize| -> (Vec<Line<'static>>, Vec<(usize, usize, usize)>, usize) {
+    let build_lines = |w: usize| -> (Vec<Line<'static>>, Vec<(usize, usize, usize)>) {
         let w = w.max(1);
         let mut lines: Vec<Line> = Vec::new();
-        for wrapped in wrap_text(modal.meta.desc, w) {
+        for wrapped in wrap_text(modal.meta.desc, w.saturating_sub(1).max(1)) {
             lines.push(Line::from(Span::styled(
                 format!(" {}", wrapped),
                 theme::muted(),
@@ -1474,8 +1479,17 @@ fn render_select(
             } else {
                 theme::base()
             };
+            let text = if selected {
+                pad_to_width(&text, w)
+            } else {
+                text
+            };
             lines.push(Line::from(Span::styled(text, style)));
-            let desc_lines = wrap_text(opt.desc, w.saturating_sub(4).max(1));
+            let desc_lines = if option_desc_visible(opt.label, opt.desc) {
+                wrap_text(opt.desc, w.saturating_sub(4).max(1))
+            } else {
+                Vec::new()
+            };
             for wrapped in &desc_lines {
                 lines.push(Line::from(Span::styled(
                     format!("    {}", wrapped),
@@ -1507,10 +1521,13 @@ fn render_select(
             } else {
                 theme::base()
             };
-            lines.push(Line::from(Span::styled(
-                format!("{} {}", radio, label),
-                style,
-            )));
+            let text = format!("{} {}", radio, label);
+            let text = if selected {
+                pad_to_width(&text, w)
+            } else {
+                text
+            };
+            lines.push(Line::from(Span::styled(text, style)));
             let desc_lines = wrap_text("Enter a custom value", w.saturating_sub(4).max(1));
             for wrapped in &desc_lines {
                 lines.push(Line::from(Span::styled(
@@ -1520,35 +1537,51 @@ fn render_select(
             }
             option_rows.push((idx, line_idx, 1 + desc_lines.len()));
         }
-        lines.push(Line::from(""));
-        lines.push(Line::from(Span::styled(
-            format!("Env: {}  •  Default: {}", modal.meta.env, default),
-            theme::muted(),
-        )));
-        let hint = "[Enter] Select    [Esc] Cancel";
-        let hint_idx = lines.len();
-        lines.push(Line::from(Span::styled(hint, theme::dim())));
-        (lines, option_rows, hint_idx)
+        (lines, option_rows)
     };
-    let (mut lines, mut option_rows, mut hint_idx) = build_lines(inner_w);
+    let (mut lines, mut option_rows) = build_lines(inner_w);
     let hint = "[Enter] Select    [Esc] Cancel";
-    let height = ((lines.len() as u16) + 2).max(10).min(area.height.max(1));
+    let height = ((lines.len() as u16) + 4).max(10).min(area.height.max(1));
     let modal_rect = centered_rect(area, width.min(area.width), height);
     let inner = draw_modal_block(frame, modal_rect, &modal.title, theme::border_focus(), app);
-    let visible = inner.height as usize;
-    let (mut content_rect, mut track) = split_scrollbar(inner, lines.len(), visible);
+    let sections = Layout::vertical([Constraint::Min(0), Constraint::Length(2)]).split(inner);
+    let content = sections[0];
+    let footer = sections[1];
+    let visible = content.height as usize;
+    let (mut content_rect, mut track) = split_scrollbar(content, lines.len(), visible);
     if track.is_some() && content_rect.width > 0 {
-        (lines, option_rows, hint_idx) = build_lines(content_rect.width as usize);
-        (content_rect, track) = split_scrollbar(inner, lines.len(), visible);
+        (lines, option_rows) = build_lines(content_rect.width as usize);
+        (content_rect, track) = split_scrollbar(content, lines.len(), visible);
     }
     let max_scroll = lines.len().saturating_sub(visible);
     app.scroll_max.insert(ScrollArea::Modal, max_scroll);
     app.scroll_max.insert(ScrollArea::SelectList, max_scroll);
-    let scroll = modal.scroll.min(max_scroll);
+    let selected_span = option_rows
+        .iter()
+        .find(|(idx, _, _)| *idx == modal.selected)
+        .map(|(_, line_idx, count)| (*line_idx, *count));
+    let mut scroll = modal.scroll.min(max_scroll);
+    if let Some((line_idx, count)) = selected_span {
+        if line_idx < scroll {
+            scroll = line_idx;
+        } else if line_idx + count > scroll + visible {
+            scroll = (line_idx + count).saturating_sub(visible).min(max_scroll);
+        }
+    }
+    if scroll != modal.scroll {
+        if let Some(Overlay::Select(m)) = app.overlay.as_mut() {
+            m.scroll = scroll;
+        }
+    }
+    let env_line = Line::from(Span::styled(
+        format!("Env: {}  •  Default: {}", modal.meta.env, default),
+        theme::muted(),
+    ));
+    let hint_line = Line::from(Span::styled(hint, theme::dim()));
     register_hint_buttons(
         app,
-        inner,
-        hint_idx.saturating_sub(scroll),
+        footer,
+        1,
         hint,
         &[("[Enter] Select", "Enter"), ("[Esc] Cancel", "Esc")],
     );
@@ -1570,10 +1603,12 @@ fn render_select(
         }
     }
     frame.render_widget(
-        Paragraph::new(on_panel_lines(shown))
-            .style(theme::panel())
-            .wrap(Wrap { trim: false }),
+        Paragraph::new(on_panel_lines(shown)).style(theme::panel()),
         content_rect,
+    );
+    frame.render_widget(
+        Paragraph::new(on_panel_lines(vec![env_line, hint_line])).style(theme::panel()),
+        footer,
     );
     if let Some(track) = track {
         draw_panel_scrollbar(
@@ -1604,10 +1639,10 @@ fn render_choice(
         .as_ref()
         .map(|i| i.value().to_string())
         .unwrap_or_default();
-    let build_lines = |w: usize| -> (Vec<Line<'static>>, Vec<(usize, usize, usize)>, usize) {
+    let build_lines = |w: usize| -> (Vec<Line<'static>>, Vec<(usize, usize, usize)>) {
         let w = w.max(1);
         let mut lines: Vec<Line> = Vec::new();
-        for wrapped in wrap_text(&modal.prompt, w) {
+        for wrapped in wrap_text(&modal.prompt, w.saturating_sub(1).max(1)) {
             lines.push(Line::from(Span::styled(
                 format!(" {}", wrapped),
                 theme::muted(),
@@ -1628,11 +1663,18 @@ fn render_choice(
             } else {
                 theme::base()
             };
-            lines.push(Line::from(Span::styled(
-                format!("{} {}", radio, label),
-                style,
-            )));
-            let desc_lines = wrap_text(desc, w.saturating_sub(4).max(1));
+            let text = format!("{} {}", radio, label);
+            let text = if selected {
+                pad_to_width(&text, w)
+            } else {
+                text
+            };
+            lines.push(Line::from(Span::styled(text, style)));
+            let desc_lines = if option_desc_visible(label, desc) {
+                wrap_text(desc, w.saturating_sub(4).max(1))
+            } else {
+                Vec::new()
+            };
             for wrapped in &desc_lines {
                 lines.push(Line::from(Span::styled(
                     format!("    {}", wrapped),
@@ -1664,10 +1706,13 @@ fn render_choice(
             } else {
                 theme::base()
             };
-            lines.push(Line::from(Span::styled(
-                format!("{} {}", radio, label),
-                style,
-            )));
+            let text = format!("{} {}", radio, label);
+            let text = if selected {
+                pad_to_width(&text, w)
+            } else {
+                text
+            };
+            lines.push(Line::from(Span::styled(text, style)));
             let desc_lines = wrap_text("Enter a custom value", w.saturating_sub(4).max(1));
             for wrapped in &desc_lines {
                 lines.push(Line::from(Span::styled(
@@ -1677,27 +1722,25 @@ fn render_choice(
             }
             option_rows.push((idx, line_idx, 1 + desc_lines.len()));
         }
-        lines.push(Line::from(""));
-        let hint = "[Enter] Select    [Esc] Cancel";
-        let hint_idx = lines.len();
-        lines.push(Line::from(Span::styled(hint, theme::dim())));
-        (lines, option_rows, hint_idx)
+        (lines, option_rows)
     };
-    let (mut lines, mut option_rows, mut hint_idx) = build_lines(inner_w);
+    let (mut lines, mut option_rows) = build_lines(inner_w);
     let hint = "[Enter] Select    [Esc] Cancel";
-    let height = ((lines.len() as u16) + 2).max(10).min(area.height.max(1));
+    let height = ((lines.len() as u16) + 3).max(10).min(area.height.max(1));
     let modal_rect = centered_rect(area, width.min(area.width), height);
     let inner = draw_modal_block(frame, modal_rect, &modal.title, theme::border_focus(), app);
-    let visible = inner.height as usize;
-    let (mut content_rect, mut track) = split_scrollbar(inner, lines.len(), visible);
+    let sections = Layout::vertical([Constraint::Min(0), Constraint::Length(1)]).split(inner);
+    let content = sections[0];
+    let footer = sections[1];
+    let visible = content.height as usize;
+    let (mut content_rect, mut track) = split_scrollbar(content, lines.len(), visible);
     if track.is_some() && content_rect.width > 0 {
-        (lines, option_rows, hint_idx) = build_lines(content_rect.width as usize);
-        (content_rect, track) = split_scrollbar(inner, lines.len(), visible);
+        (lines, option_rows) = build_lines(content_rect.width as usize);
+        (content_rect, track) = split_scrollbar(content, lines.len(), visible);
     }
     let max_scroll = lines.len().saturating_sub(visible);
     app.scroll_max.insert(ScrollArea::Modal, max_scroll);
     app.scroll_max.insert(ScrollArea::ChoiceList, max_scroll);
-    // Keep the selected option in view.
     let selected_span = option_rows
         .iter()
         .find(|(idx, _, _)| *idx == modal.selected)
@@ -1715,10 +1758,11 @@ fn render_choice(
             m.scroll = scroll;
         }
     }
+    let hint_line = Line::from(Span::styled(hint, theme::dim()));
     register_hint_buttons(
         app,
-        inner,
-        hint_idx.saturating_sub(scroll),
+        footer,
+        0,
         hint,
         &[("[Enter] Select", "Enter"), ("[Esc] Cancel", "Esc")],
     );
@@ -1740,10 +1784,12 @@ fn render_choice(
         }
     }
     frame.render_widget(
-        Paragraph::new(on_panel_lines(shown))
-            .style(theme::panel())
-            .wrap(Wrap { trim: false }),
+        Paragraph::new(on_panel_lines(shown)).style(theme::panel()),
         content_rect,
+    );
+    frame.render_widget(
+        Paragraph::new(on_panel_lines(vec![hint_line])).style(theme::panel()),
+        footer,
     );
     if let Some(track) = track {
         draw_panel_scrollbar(
