@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
 use crate::config::{is_truthy, Settings};
+use crate::containers::{discover_rootless_podman_users, RootlessPodmanUser};
 use crate::sys::pkg::{pkg_is_installed, pm_install, pm_refresh_once};
 use crate::sys::{escape_dq, parse_proxy_url, sh_single_quote, valid_port, valid_proxy_url, Ctx};
 use anyhow::Result;
@@ -399,6 +400,74 @@ fn write_docker(ctx: &mut Ctx) -> Result<()> {
     Ok(())
 }
 
+pub fn rootless_podman_socket_restart_argv(user: &str) -> Vec<String> {
+    vec![
+        "systemctl".into(),
+        "--user".into(),
+        "-M".into(),
+        format!("{}@", user.trim()),
+        "restart".into(),
+        "podman.socket".into(),
+    ]
+}
+
+fn containers_conf_sets_engine_env(home: &Path) -> bool {
+    let path = home.join(".config/containers/containers.conf");
+    let Ok(text) = fs::read_to_string(path) else {
+        return false;
+    };
+    let mut section = String::new();
+    for raw in text.lines() {
+        let line = raw.split('#').next().unwrap_or("").trim();
+        if line.is_empty() {
+            continue;
+        }
+        if line.starts_with('[') && line.ends_with(']') {
+            section = line
+                .trim_matches(|c| c == '[' || c == ']')
+                .trim()
+                .to_string();
+            continue;
+        }
+        if section == "engine" {
+            if let Some(eq) = line.find('=') {
+                if line[..eq].trim() == "env" {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+fn warn_rootless_engine_env_overrides(ctx: &mut Ctx, users: &[RootlessPodmanUser]) {
+    for user in users {
+        if containers_conf_sets_engine_env(Path::new(&user.home)) {
+            ctx.log.warn(&format!(
+                "WARN: rootless user '{}' ~/.config/containers/containers.conf sets [engine] env and can override /etc/containers/containers.conf.d/99-temper-proxy.conf",
+                user.name
+            ));
+        }
+    }
+}
+
+pub fn restart_rootless_podman_sockets(ctx: &mut Ctx, users: &[RootlessPodmanUser], reason: &str) {
+    for user in users {
+        if !user.socket_active {
+            continue;
+        }
+        let argv = rootless_podman_socket_restart_argv(&user.name);
+        let refs: Vec<&str> = argv.iter().map(String::as_str).collect();
+        let _ = ctx.run_cmd(
+            &format!(
+                "Restart rootless podman.socket for {} {}",
+                user.name, reason
+            ),
+            &refs,
+        );
+    }
+}
+
 fn write_podman(ctx: &mut Ctx) -> Result<()> {
     let path = "/etc/containers/containers.conf.d/99-temper-proxy.conf";
     let content = podman_proxy_content(&ctx.settings);
@@ -411,11 +480,16 @@ fn write_podman(ctx: &mut Ctx) -> Result<()> {
             &content,
         );
     }
+    let users = discover_rootless_podman_users(&ctx.target_user().name);
+    warn_rootless_engine_env_overrides(ctx, &users);
     if ctx.is_systemd() && ctx.service_active("podman.socket") {
         let _ = ctx.run_cmd(
             "Restart podman.socket to apply proxy environment",
             &["systemctl", "restart", "podman.socket"],
         );
+    }
+    if ctx.is_systemd() {
+        restart_rootless_podman_sockets(ctx, &users, "to apply proxy environment");
     }
     Ok(())
 }
@@ -548,6 +622,8 @@ pub fn proxy_remove_all(ctx: &mut Ctx) -> Result<()> {
             ctx.remove_file(&user_path);
         }
     }
+    let rootless_users = discover_rootless_podman_users(&ctx.target_user().name);
+    warn_rootless_engine_env_overrides(ctx, &rootless_users);
     if ctx.is_systemd() {
         let _ = ctx.run_cmd(
             "Reload systemd manager configuration",
@@ -555,6 +631,7 @@ pub fn proxy_remove_all(ctx: &mut Ctx) -> Result<()> {
         );
         let units = proxy_restart_units(|unit| ctx.service_active(unit));
         restart_proxy_consumers(ctx, &units);
+        restart_rootless_podman_sockets(ctx, &rootless_users, "to apply proxy removal");
     }
     for pc in ["/etc/proxychains4.conf", "/etc/proxychains.conf"] {
         if let Ok(text) = fs::read_to_string(pc) {
@@ -941,5 +1018,54 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn rootless_podman_socket_restart_argv_honors_dry_run() {
+        assert_eq!(
+            rootless_podman_socket_restart_argv("mahdi"),
+            vec![
+                "systemctl".to_string(),
+                "--user".to_string(),
+                "-M".to_string(),
+                "mahdi@".to_string(),
+                "restart".to_string(),
+                "podman.socket".to_string(),
+            ]
+        );
+        let mut ctx = Ctx::new(crate::config::Settings::default(), false, true, false);
+        let users = vec![
+            RootlessPodmanUser {
+                name: "mahdi".into(),
+                uid: 1000,
+                gid: 1000,
+                home: "/home/mahdi".into(),
+                socket_path: "/run/user/1000/podman/podman.sock".into(),
+                socket_active: true,
+                linger: true,
+                has_user_config: false,
+            },
+            RootlessPodmanUser {
+                name: "idle".into(),
+                uid: 1001,
+                gid: 1001,
+                home: "/home/idle".into(),
+                socket_path: "/run/user/1001/podman/podman.sock".into(),
+                socket_active: false,
+                linger: false,
+                has_user_config: false,
+            },
+        ];
+        restart_rootless_podman_sockets(&mut ctx, &users, "to apply proxy environment");
+        let log =
+            std::fs::read_to_string(ctx.log_file_path().expect("dry-run log")).unwrap_or_default();
+        assert!(
+            log.contains("would run (Restart rootless podman.socket for mahdi to apply proxy environment): systemctl --user -M mahdi@ restart podman.socket"),
+            "{log}"
+        );
+        assert!(
+            !log.contains("Restart rootless podman.socket for idle"),
+            "{log}"
+        );
     }
 }

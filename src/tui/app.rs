@@ -997,55 +997,128 @@ pub enum ConfirmAction {
     ServiceAction,
     SyncIncludeSecrets,
     ApplyImport,
-    UserLock { idx: usize, lock: bool, force: bool },
-    UserDelete { idx: usize },
-    UserKeyRemove { account_idx: usize, key_idx: usize },
+    UserLock {
+        idx: usize,
+        lock: bool,
+        force: bool,
+    },
+    UserDelete {
+        idx: usize,
+    },
+    UserKeyRemove {
+        account_idx: usize,
+        key_idx: usize,
+    },
     PortAllow,
     PortBlock,
     PortRemoveRule,
     PortKill,
-    StackDown { idx: usize },
+    StackDown {
+        idx: usize,
+    },
     TogglePing,
-    FirewallDeleteRule { idx: usize },
-    SecAuditFix { idx: usize },
-    HostsDelete { line_idx: usize },
-    Fail2banUnban { jail: String, ip: String },
-    ContainerStop { idx: usize },
-    TimerAction { unit: String, verb: String },
-    CronDelete { slug: String },
+    FirewallDeleteRule {
+        idx: usize,
+    },
+    SecAuditFix {
+        idx: usize,
+    },
+    HostsDelete {
+        line_idx: usize,
+    },
+    Fail2banUnban {
+        jail: String,
+        ip: String,
+    },
+    ContainerStop {
+        idx: usize,
+    },
+    TimerAction {
+        unit: String,
+        verb: String,
+    },
+    CronDelete {
+        slug: String,
+    },
     SshApplyForce,
     PackagesUpgradeAll,
-    PackagesRemove { name: String },
-    StorageMount { target: String },
-    StorageUmount { target: String },
-    SwapToggle { path: String, enable: bool },
+    PackagesRemove {
+        name: String,
+    },
+    StorageMount {
+        target: String,
+    },
+    StorageUmount {
+        target: String,
+    },
+    SwapToggle {
+        path: String,
+        enable: bool,
+    },
     HostReboot,
     HostPoweroff,
     BackupEtcConfigs,
     InstallBinary,
-    RepoToggle { idx: usize, enable: bool },
-    RepoRemove { idx: usize },
+    RepoToggle {
+        idx: usize,
+        enable: bool,
+    },
+    RepoRemove {
+        idx: usize,
+    },
     Fail2banInstall,
     Fail2banStart,
     FirewallInstall,
     CertbotInstall,
     WireguardInstall,
     TunedInstall,
-    ContainerRuntimeInstall { runtime: String },
+    ContainerRuntimeInstall {
+        runtime: String,
+    },
     EnableEpel,
-    IfaceToggle { iface: String, up: bool },
-    RouteDelete { raw: String, dest: String },
+    IfaceToggle {
+        iface: String,
+        up: bool,
+    },
+    RouteDelete {
+        raw: String,
+        dest: String,
+    },
     ArpFlush,
-    FirewallToggle { enable: bool },
-    FirewallPolicy { policy: String },
+    FirewallToggle {
+        enable: bool,
+    },
+    FirewallPolicy {
+        policy: String,
+    },
     CertbotRenew,
-    CertbotDelete { name: String },
-    WgPeerRemove { iface: String, pubkey: String },
-    WgIfaceToggle { iface: String, up: bool },
-    WgIfaceDelete { iface: String },
-    WgIfaceBoot { iface: String, enable: bool },
-    ImageRemove { runtime: String, id: String },
-    ImagePrune { runtime: String },
+    CertbotDelete {
+        name: String,
+    },
+    WgPeerRemove {
+        iface: String,
+        pubkey: String,
+    },
+    WgIfaceToggle {
+        iface: String,
+        up: bool,
+    },
+    WgIfaceDelete {
+        iface: String,
+    },
+    WgIfaceBoot {
+        iface: String,
+        enable: bool,
+    },
+    ImageRemove {
+        runtime: String,
+        owner: String,
+        id: String,
+    },
+    ImagePrune {
+        runtime: String,
+        owner: String,
+    },
     Noop,
 }
 
@@ -1118,9 +1191,18 @@ enum StorageAction {
 
 #[derive(Debug, Clone)]
 enum ImageAction {
-    Pull { runtime: String, reference: String },
-    Remove { row: crate::containers::ImageRow },
-    Prune { runtime: String },
+    Pull {
+        runtime: String,
+        reference: String,
+        owner: String,
+    },
+    Remove {
+        row: crate::containers::ImageRow,
+    },
+    Prune {
+        runtime: String,
+        owner: String,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -1153,7 +1235,9 @@ enum GuidedJob {
     WireguardInstall,
     TunedInstall,
     ContainerRuntime(String),
-    ContainerApply,
+    ContainerApply {
+        scope: crate::containers::PodmanConfigScope,
+    },
     EnableEpel,
     AutoUpdates,
     Zram {
@@ -1174,7 +1258,7 @@ impl GuidedJob {
             GuidedJob::WireguardInstall => "Installing WireGuard",
             GuidedJob::TunedInstall => "Installing tuned",
             GuidedJob::ContainerRuntime(_) => "Installing container runtime",
-            GuidedJob::ContainerApply => "Applying container runtime settings",
+            GuidedJob::ContainerApply { .. } => "Applying container runtime settings",
             GuidedJob::EnableEpel => "Enabling EPEL",
             GuidedJob::AutoUpdates => "Applying automatic update policy",
             GuidedJob::Zram { .. } => "Applying ZRAM configuration",
@@ -1505,6 +1589,7 @@ pub struct Fail2banState {
 
 /// Settings edited from `Containers > Runtime`.
 pub const RUNTIME_SETTINGS: &[(&str, &str)] = &[
+    ("podman_config_scope", "Podman config scope"),
     ("registry_mirror", "Registry mirror"),
     ("registry_mirror_insecure", "Insecure mirror"),
     ("podman_unprivileged_ports", "Podman unprivileged ports"),
@@ -1536,6 +1621,7 @@ pub struct ContainersState {
     pub runtime_last_selected: Option<usize>,
     pub runtime_rx: Option<Receiver<crate::containers::RuntimeSnapshot>>,
     pub runtime_scroll: usize,
+    pub podman_scope: Option<crate::containers::PodmanConfigScope>,
 }
 
 #[derive(Debug, Default)]
@@ -4834,14 +4920,16 @@ impl App {
         self.containers.image_action_rx = Some(rx);
         std::thread::spawn(move || {
             let res = match action {
-                ImageAction::Pull { runtime, reference } => {
-                    crate::containers::pull_image(&mut ctx, &runtime, &reference, &admin)
-                }
+                ImageAction::Pull {
+                    runtime,
+                    reference,
+                    owner,
+                } => crate::containers::pull_image(&mut ctx, &runtime, &reference, &owner),
                 ImageAction::Remove { row } => {
                     crate::containers::remove_image(&mut ctx, &row, &admin)
                 }
-                ImageAction::Prune { runtime } => {
-                    crate::containers::prune_dangling_images(&mut ctx, &runtime, &admin)
+                ImageAction::Prune { runtime, owner } => {
+                    crate::containers::prune_dangling_images(&mut ctx, &runtime, &owner)
                 }
             }
             .map_err(|e| e.to_string());
@@ -4924,6 +5012,7 @@ impl App {
                         ],
                         action: ConfirmAction::ImageRemove {
                             runtime: row.runtime,
+                            owner: row.owner,
                             id: row.id,
                         },
                         scroll: 0,
@@ -4931,23 +5020,25 @@ impl App {
                 }
             }
             KeyCode::Char('P') => {
-                let runtime = rows
-                    .get(self.containers.image_selected)
-                    .map(|r| r.runtime.clone())
-                    .unwrap_or_else(|| {
-                        if crate::sys::cmd::have("docker") {
-                            "docker".to_string()
-                        } else {
-                            "podman".to_string()
-                        }
-                    });
+                let selected_row = rows.get(self.containers.image_selected);
+                let runtime = selected_row.map(|r| r.runtime.clone()).unwrap_or_else(|| {
+                    if crate::sys::cmd::have("docker") {
+                        "docker".to_string()
+                    } else {
+                        "podman".to_string()
+                    }
+                });
+                let owner = selected_row
+                    .map(|r| r.owner.clone())
+                    .filter(|owner| !owner.trim().is_empty())
+                    .unwrap_or_else(|| self.resolved_target_user.name.clone());
                 self.overlay = Some(Overlay::Confirm(ConfirmModal {
                     title: format!("Prune dangling images ({})", runtime),
                     lines: vec![
                         "Remove DANGLING images only (`image prune -f`).".to_string(),
                         "Tagged images and volumes are never touched.".to_string(),
                     ],
-                    action: ConfirmAction::ImagePrune { runtime },
+                    action: ConfirmAction::ImagePrune { runtime, owner },
                     scroll: 0,
                 }));
             }
@@ -5706,7 +5797,18 @@ impl App {
                     if let Some((key, label)) = RUNTIME_SETTINGS.get(idx) {
                         let key = *key;
                         let label = *label;
-                        if matches!(
+                        if key == "podman_config_scope" {
+                            let options = self.podman_config_scope_options();
+                            let current = self.effective_podman_config_scope().choice_value();
+                            self.overlay = Some(Overlay::Choice(make_choice_modal(
+                                "Podman config scope",
+                                "Choose whether Podman drop-ins apply system-wide or for one rootless user.",
+                                "podman-config-scope",
+                                &current,
+                                options,
+                                false,
+                            )));
+                        } else if matches!(
                             key,
                             "registry_mirror_insecure" | "podman_unprivileged_ports"
                         ) {
@@ -5757,7 +5859,10 @@ impl App {
                         }
                     }
                 }
-                KeyCode::Char('a') => self.spawn_guided(GuidedJob::ContainerApply),
+                KeyCode::Char('a') => {
+                    let scope = self.effective_podman_config_scope();
+                    self.spawn_guided(GuidedJob::ContainerApply { scope });
+                }
                 _ => {}
             },
         }
@@ -6039,8 +6144,10 @@ impl App {
                     crate::modules::containers::run(&mut ctx)
                         .map(|_| "Container runtime installed".to_string())
                 }
-                GuidedJob::ContainerApply => crate::modules::containers::run(&mut ctx)
-                    .map(|_| "Container runtime settings applied".to_string()),
+                GuidedJob::ContainerApply { scope } => {
+                    crate::modules::containers::run_with_scope(&mut ctx, Some(scope))
+                        .map(|_| "Container runtime settings applied".to_string())
+                }
                 GuidedJob::EnableEpel => {
                     if !ctx.env.supports_epel() {
                         Err(anyhow::anyhow!(
@@ -10667,6 +10774,54 @@ impl App {
 
     pub fn refresh_target_user(&mut self) {
         self.resolved_target_user = crate::sys::TargetUser::resolve(&self.settings.admin_user);
+        let target = &self.resolved_target_user;
+        self.containers.podman_scope = if !target.is_root
+            && target.exists
+            && !target.name.trim().is_empty()
+            && crate::containers::has_containers_user_config(&target.home)
+        {
+            Some(crate::containers::PodmanConfigScope::User(
+                target.name.clone(),
+            ))
+        } else {
+            None
+        };
+    }
+
+    pub fn effective_podman_config_scope(&self) -> crate::containers::PodmanConfigScope {
+        self.containers
+            .podman_scope
+            .clone()
+            .unwrap_or(crate::containers::PodmanConfigScope::System)
+    }
+
+    fn podman_config_scope_options(&self) -> Vec<(String, String, String)> {
+        let mut options = vec![(
+            "system".to_string(),
+            "System (/etc/containers)".to_string(),
+            "Write /etc/containers drop-ins; rootless user overrides are reported as warnings"
+                .to_string(),
+        )];
+        let mut names: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+        if !self.resolved_target_user.is_root
+            && self.resolved_target_user.exists
+            && !self.resolved_target_user.name.trim().is_empty()
+        {
+            names.insert(self.resolved_target_user.name.clone());
+        }
+        if let Some(runtime) = &self.containers.runtime {
+            for user in &runtime.rootless_users {
+                names.insert(user.name.clone());
+            }
+        }
+        for name in names {
+            options.push((
+                format!("user:{}", name),
+                format!("User: {} (~/.config/containers)", name),
+                format!("Write ~/.config/containers drop-ins for {}", name),
+            ));
+        }
+        options
     }
 
     fn refresh_target_user_if_changed(&mut self, previous_admin_user: &str) {
@@ -13086,7 +13241,18 @@ impl App {
                             self.containers.message = Some(msg.clone());
                             self.set_status(msg, StatusKind::Error);
                         } else {
-                            self.spawn_image_action(ImageAction::Pull { runtime, reference });
+                            let owner = self
+                                .containers
+                                .images
+                                .get(self.containers.image_selected)
+                                .map(|r| r.owner.clone())
+                                .filter(|owner| !owner.trim().is_empty())
+                                .unwrap_or_else(|| self.resolved_target_user.name.clone());
+                            self.spawn_image_action(ImageAction::Pull {
+                                runtime,
+                                reference,
+                                owner,
+                            });
                         }
                     } else if modal.key == "certbot-issue" {
                         match crate::ssl::parse_issue_input(&raw) {
@@ -13484,6 +13650,17 @@ impl App {
                         }
                     } else if modal.key == "target_user" {
                         self.commit_target_user(&raw);
+                    } else if modal.key == "podman-config-scope" {
+                        self.containers.podman_scope =
+                            crate::containers::PodmanConfigScope::from_choice_value(&raw);
+                        self.containers.runtime_last_selected = None;
+                        self.set_status(
+                            format!(
+                                "Podman config scope: {}",
+                                self.effective_podman_config_scope().label()
+                            ),
+                            StatusKind::Info,
+                        );
                     } else {
                         let key = modal.key.clone();
                         self.settings.set(&key, raw);
@@ -14573,19 +14750,19 @@ impl App {
             ConfirmAction::WgIfaceBoot { iface, enable } => {
                 self.spawn_wg_toggle_boot(iface, enable);
             }
-            ConfirmAction::ImageRemove { runtime, id } => {
+            ConfirmAction::ImageRemove { runtime, owner, id } => {
                 if let Some(row) = self
                     .containers
                     .images
                     .iter()
-                    .find(|r| r.id == id && r.runtime == runtime)
+                    .find(|r| r.id == id && r.runtime == runtime && r.owner == owner)
                     .cloned()
                 {
                     self.spawn_image_action(ImageAction::Remove { row });
                 }
             }
-            ConfirmAction::ImagePrune { runtime } => {
-                self.spawn_image_action(ImageAction::Prune { runtime });
+            ConfirmAction::ImagePrune { runtime, owner } => {
+                self.spawn_image_action(ImageAction::Prune { runtime, owner });
             }
             ConfirmAction::Noop => {}
             ConfirmAction::Fail2banInstall => self.spawn_guided(GuidedJob::Fail2banInstall),

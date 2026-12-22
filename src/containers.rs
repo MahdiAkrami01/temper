@@ -9,6 +9,7 @@ use crate::sys::cmd::have;
 use crate::sys::Ctx;
 use anyhow::Result;
 use serde_json::Value;
+use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -16,9 +17,307 @@ use std::process::Command;
 /// `ps --format` template shared by Docker and Podman.
 pub const PS_FORMAT: &str = "{{.ID}}\t{{.Names}}\t{{.Image}}\t{{.State}}\t{{.Status}}\t{{.Ports}}";
 
+pub const SYSTEM_PODMAN_DROPIN: &str = "/etc/containers/containers.conf.d/99-temper-podman.conf";
+pub const SYSTEM_REGISTRIES_DROPIN: &str =
+    "/etc/containers/registries.conf.d/99-temper-mirror.conf";
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RootlessPodmanUser {
+    pub name: String,
+    pub uid: u32,
+    pub gid: u32,
+    pub home: String,
+    pub socket_path: String,
+    pub socket_active: bool,
+    pub linger: bool,
+    pub has_user_config: bool,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub enum PodmanConfigScope {
+    #[default]
+    System,
+    User(String),
+}
+
+impl PodmanConfigScope {
+    pub fn label(&self) -> String {
+        match self {
+            PodmanConfigScope::System => "System (/etc/containers)".into(),
+            PodmanConfigScope::User(name) => {
+                format!("User: {} (~/.config/containers)", name)
+            }
+        }
+    }
+
+    pub fn choice_value(&self) -> String {
+        match self {
+            PodmanConfigScope::System => "system".into(),
+            PodmanConfigScope::User(name) => format!("user:{}", name),
+        }
+    }
+
+    pub fn from_choice_value(raw: &str) -> Option<Self> {
+        let raw = raw.trim();
+        if raw == "system" {
+            Some(PodmanConfigScope::System)
+        } else {
+            raw.strip_prefix("user:")
+                .map(str::trim)
+                .filter(|name| !name.is_empty())
+                .map(|name| PodmanConfigScope::User(name.to_string()))
+        }
+    }
+
+    pub fn containers_dropin(&self, home: &Path) -> PathBuf {
+        match self {
+            PodmanConfigScope::System => PathBuf::from(SYSTEM_PODMAN_DROPIN),
+            PodmanConfigScope::User(_) => {
+                home.join(".config/containers/containers.conf.d/99-temper-podman.conf")
+            }
+        }
+    }
+
+    pub fn registries_dropin(&self, home: &Path) -> PathBuf {
+        match self {
+            PodmanConfigScope::System => PathBuf::from(SYSTEM_REGISTRIES_DROPIN),
+            PodmanConfigScope::User(_) => {
+                home.join(".config/containers/registries.conf.d/99-temper-mirror.conf")
+            }
+        }
+    }
+}
+
+/// True when `<home>/.config/containers/` carries any file that Podman will
+/// merge over `/etc/containers/`.
+pub fn has_containers_user_config(home: &Path) -> bool {
+    !containers_user_config_files(home).is_empty()
+}
+
+pub fn containers_user_config_files(home: &Path) -> Vec<PathBuf> {
+    let dir = home.join(".config/containers");
+    let mut files = Vec::new();
+    for rel in [
+        "containers.conf",
+        "registries.conf",
+        "registries.conf.d",
+        "containers.conf.d",
+    ] {
+        let path = dir.join(rel);
+        if rel.ends_with(".d") {
+            if let Ok(rd) = fs::read_dir(&path) {
+                let mut entries: Vec<PathBuf> = rd
+                    .flatten()
+                    .map(|e| e.path())
+                    .filter(|p| p.extension().map(|x| x == "conf").unwrap_or(false))
+                    .collect();
+                entries.sort();
+                files.extend(entries);
+            }
+        } else if path.is_file() {
+            files.push(path);
+        }
+    }
+    files
+}
+
+pub fn rootless_override_conflicts(users: &[RootlessPodmanUser]) -> Vec<String> {
+    users
+        .iter()
+        .filter(|u| u.has_user_config)
+        .map(|u| u.name.clone())
+        .collect()
+}
+
+pub fn default_podman_config_scope(target: &crate::sys::TargetUser) -> PodmanConfigScope {
+    if !target.is_root
+        && target.exists
+        && !target.name.trim().is_empty()
+        && has_containers_user_config(&target.home)
+    {
+        PodmanConfigScope::User(target.name.clone())
+    } else {
+        PodmanConfigScope::System
+    }
+}
+
+fn is_root() -> bool {
+    unsafe { libc::geteuid() == 0 }
+}
+
+pub fn rootless_podman_user_from(
+    entry: &crate::users::PasswdEntry,
+    home: &Path,
+    socket_path: &Path,
+    linger_dir: &Path,
+    active_unit: bool,
+) -> Option<RootlessPodmanUser> {
+    if entry.uid == 0 || entry.name == "root" {
+        return None;
+    }
+    let socket_exists = socket_path.exists();
+    let storage = home.join(".local/share/containers/storage").exists();
+    let config = home.join(".config/containers").exists();
+    if !(socket_exists || storage || config || active_unit) {
+        return None;
+    }
+    Some(RootlessPodmanUser {
+        name: entry.name.clone(),
+        uid: entry.uid,
+        gid: entry.gid,
+        home: home.to_string_lossy().to_string(),
+        socket_path: socket_path.to_string_lossy().to_string(),
+        socket_active: socket_exists || active_unit,
+        linger: linger_dir.join(&entry.name).exists(),
+        has_user_config: has_containers_user_config(home),
+    })
+}
+
+fn systemctl_user_socket_active(user: &str) -> bool {
+    if !have("systemctl") {
+        return false;
+    }
+    Command::new("systemctl")
+        .args([
+            "--user",
+            "-M",
+            &format!("{}@", user),
+            "is-active",
+            "--quiet",
+            "podman.socket",
+        ])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false)
+}
+
+pub fn discover_rootless_podman_users(hint_user: &str) -> Vec<RootlessPodmanUser> {
+    let passwd = fs::read_to_string("/etc/passwd").unwrap_or_default();
+    let sudo_users = crate::users::detected_sudo_users();
+    let candidates =
+        crate::users::rootless_candidate_accounts(hint_user, &passwd, &sudo_users, &|home| {
+            Path::new(home).is_dir()
+        });
+    let linger_dir = Path::new("/var/lib/systemd/linger");
+    let mut out = Vec::new();
+    for entry in candidates {
+        let home = if entry.home.trim().is_empty() {
+            PathBuf::from(format!("/home/{}", entry.name))
+        } else {
+            PathBuf::from(&entry.home)
+        };
+        let socket_path = PathBuf::from(format!("/run/user/{}/podman/podman.sock", entry.uid));
+        let active_unit = systemctl_user_socket_active(&entry.name);
+        if let Some(user) =
+            rootless_podman_user_from(&entry, &home, &socket_path, linger_dir, active_unit)
+        {
+            out.push(user);
+        }
+    }
+    out.sort_by(|a, b| a.uid.cmp(&b.uid).then(a.name.cmp(&b.name)));
+    out
+}
+
+pub fn rootless_user_for_name(name: &str) -> Option<RootlessPodmanUser> {
+    let name = name.trim();
+    if name.is_empty() || name == "root" {
+        return None;
+    }
+    let passwd = fs::read_to_string("/etc/passwd").unwrap_or_default();
+    let entry = crate::users::parse_passwd(&passwd)
+        .into_iter()
+        .find(|e| e.name == name && e.uid != 0)?;
+    let home = if entry.home.trim().is_empty() {
+        PathBuf::from(format!("/home/{}", entry.name))
+    } else {
+        PathBuf::from(&entry.home)
+    };
+    let socket_path = PathBuf::from(format!("/run/user/{}/podman/podman.sock", entry.uid));
+    Some(RootlessPodmanUser {
+        name: entry.name.clone(),
+        uid: entry.uid,
+        gid: entry.gid,
+        home: home.to_string_lossy().to_string(),
+        socket_path: socket_path.to_string_lossy().to_string(),
+        socket_active: socket_path.exists(),
+        linger: Path::new("/var/lib/systemd/linger")
+            .join(&entry.name)
+            .exists(),
+        has_user_config: has_containers_user_config(&home),
+    })
+}
+
+fn rootless_env_vars(user: &RootlessPodmanUser) -> Vec<(String, String)> {
+    let mut vars = vec![
+        ("HOME".to_string(), user.home.clone()),
+        ("USER".to_string(), user.name.clone()),
+        (
+            "XDG_RUNTIME_DIR".to_string(),
+            format!("/run/user/{}", user.uid),
+        ),
+        (
+            "DBUS_SESSION_BUS_ADDRESS".to_string(),
+            format!("unix:path=/run/user/{}/bus", user.uid),
+        ),
+    ];
+    if Path::new(&user.socket_path).exists() {
+        vars.push((
+            "DOCKER_HOST".to_string(),
+            format!("unix://{}", user.socket_path),
+        ));
+    }
+    vars
+}
+
+/// Argv form of a rootless command, suitable for `Ctx::run_cmd` (dry-run and
+/// logging aware).
+pub fn rootless_argv(user: &RootlessPodmanUser, program: &str, args: &[&str]) -> Vec<String> {
+    let mut argv: Vec<String> = Vec::new();
+    if is_root() && user.name != "root" && have("runuser") {
+        argv.extend([
+            "runuser".into(),
+            "-u".into(),
+            user.name.clone(),
+            "--".into(),
+            "env".into(),
+        ]);
+    } else {
+        argv.push("env".into());
+    }
+    for (key, value) in rootless_env_vars(user) {
+        argv.push(format!("{}={}", key, value));
+    }
+    argv.push(program.to_string());
+    argv.extend(args.iter().map(|a| (*a).to_string()));
+    argv
+}
+
+pub fn rootless_command(user: &RootlessPodmanUser, program: &str, args: &[&str]) -> Command {
+    let vars = rootless_env_vars(user);
+    if is_root() && user.name != "root" && have("runuser") {
+        let mut cmd = Command::new("runuser");
+        cmd.args(["-u", &user.name, "--", "env"]);
+        for (key, value) in vars {
+            cmd.arg(format!("{}={}", key, value));
+        }
+        cmd.arg(program).args(args);
+        cmd
+    } else {
+        let mut cmd = Command::new(program);
+        for (key, value) in vars {
+            cmd.env(key, value);
+        }
+        cmd.args(args);
+        cmd
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ContainerRow {
     pub runtime: String,
+    pub owner: String,
     pub id: String,
     pub name: String,
     pub image: String,
@@ -45,6 +344,10 @@ impl ContainerRow {
 /// Parse one runtime's `ps -a --format` output. Columns are tab separated;
 /// the ports column may itself contain spaces (and is kept whole).
 pub fn parse_ps_output(runtime: &str, text: &str) -> Vec<ContainerRow> {
+    parse_ps_output_owned(runtime, text, "root")
+}
+
+pub fn parse_ps_output_owned(runtime: &str, text: &str, owner: &str) -> Vec<ContainerRow> {
     let mut rows = Vec::new();
     for line in text.lines() {
         let line = line.trim_end_matches('\r');
@@ -57,6 +360,7 @@ pub fn parse_ps_output(runtime: &str, text: &str) -> Vec<ContainerRow> {
         }
         rows.push(ContainerRow {
             runtime: runtime.to_string(),
+            owner: owner.to_string(),
             id: parts[0].trim().to_string(),
             name: parts[1].trim().to_string(),
             image: parts[2].trim().to_string(),
@@ -68,10 +372,6 @@ pub fn parse_ps_output(runtime: &str, text: &str) -> Vec<ContainerRow> {
     rows
 }
 
-fn is_root() -> bool {
-    unsafe { libc::geteuid() == 0 }
-}
-
 /// True when `docker --version` output comes from the Podman Docker shim
 /// (`podman-docker`), which emulates the Docker CLI on top of Podman.
 pub fn is_podman_docker_shim(version_output: &str) -> bool {
@@ -79,50 +379,97 @@ pub fn is_podman_docker_shim(version_output: &str) -> bool {
     lower.contains("podman")
 }
 
-/// Base argv for a runtime. Rootless Podman belongs to the admin user, so
+pub fn docker_is_podman_shim() -> bool {
+    if !have("docker") {
+        return false;
+    }
+    Command::new("docker")
+        .arg("--version")
+        .output()
+        .ok()
+        .map(|o| is_podman_docker_shim(&String::from_utf8_lossy(&o.stdout)))
+        .unwrap_or(false)
+}
+
+/// Base argv for a runtime under a specific owner. Rootless Podman runs with
+/// the owner's full environment; rootful Docker/Podman runs directly.
+pub fn runtime_argv_for_owner(runtime: &str, owner: &str) -> Vec<String> {
+    runtime_argv(runtime, owner)
+}
+
+/// Base argv for a runtime. Rootless Podman belongs to the owner account, so
 /// when temper runs as root it drops to that account for every command.
 pub fn runtime_argv(runtime: &str, target_user: &str) -> Vec<String> {
-    let user = target_user.trim();
-    if runtime == "podman" && !user.is_empty() && is_root() && have("runuser") {
-        vec![
-            "runuser".into(),
-            "-u".into(),
-            user.to_string(),
-            "--".into(),
-            "podman".into(),
-        ]
-    } else {
-        vec![runtime.to_string()]
+    let owner = target_user.trim();
+    if runtime == "podman" && !owner.is_empty() && owner != "root" {
+        if let Some(user) = rootless_user_for_name(owner) {
+            return rootless_argv(&user, "podman", &[]);
+        }
     }
+    vec![runtime.to_string()]
 }
 
-fn runtime_command(runtime: &str, target_user: &str) -> Command {
-    let argv = runtime_argv(runtime, target_user);
-    let mut cmd = Command::new(&argv[0]);
-    cmd.args(&argv[1..]);
-    cmd
-}
-
-/// Query every installed runtime. Runs subprocesses: call it on a worker.
+/// Query rootful Docker (unless it is the podman-docker shim), rootful Podman
+/// and every discovered rootless Podman user. Runs subprocesses: worker thread.
 pub fn collect_containers(target_user: &str) -> Vec<ContainerRow> {
     let mut rows = Vec::new();
-    for runtime in ["docker", "podman"] {
-        if !have(runtime) {
-            continue;
-        }
-        let out = runtime_command(runtime, target_user)
+    let shim = docker_is_podman_shim();
+    if have("docker") && !shim {
+        if let Ok(out) = Command::new("docker")
             .args(["ps", "-a", "--format", PS_FORMAT])
-            .output();
-        if let Ok(out) = out {
+            .output()
+        {
             if out.status.success() {
                 rows.extend(parse_ps_output(
-                    runtime,
+                    "docker",
                     &String::from_utf8_lossy(&out.stdout),
                 ));
             }
         }
     }
-    rows.sort_by(|a, b| a.runtime.cmp(&b.runtime).then(a.name.cmp(&b.name)));
+    if have("podman") {
+        if let Ok(out) = Command::new("podman")
+            .args(["ps", "-a", "--format", PS_FORMAT])
+            .output()
+        {
+            if out.status.success() {
+                rows.extend(parse_ps_output(
+                    "podman",
+                    &String::from_utf8_lossy(&out.stdout),
+                ));
+            }
+        }
+    }
+    for user in discover_rootless_podman_users(target_user) {
+        let out = rootless_command(&user, "podman", &["ps", "-a", "--format", PS_FORMAT]).output();
+        if let Ok(out) = out {
+            if out.status.success() {
+                rows.extend(parse_ps_output_owned(
+                    "podman",
+                    &String::from_utf8_lossy(&out.stdout),
+                    &user.name,
+                ));
+            }
+        }
+    }
+    let mut seen = BTreeSet::new();
+    rows.retain(|row| {
+        seen.insert((
+            row.runtime.clone(),
+            row.owner.clone(),
+            if row.id.is_empty() {
+                row.name.clone()
+            } else {
+                row.id.clone()
+            },
+        ))
+    });
+    rows.sort_by(|a, b| {
+        a.runtime
+            .cmp(&b.runtime)
+            .then(a.owner.cmp(&b.owner))
+            .then(a.name.cmp(&b.name))
+    });
     rows
 }
 
@@ -173,9 +520,14 @@ pub fn run_action(
     ctx: &mut Ctx,
     row: &ContainerRow,
     action: ContainerAction,
-    target_user: &str,
+    _target_user: &str,
 ) -> Result<String> {
-    let mut argv = runtime_argv(&row.runtime, target_user);
+    let owner = if row.owner.trim().is_empty() {
+        "root"
+    } else {
+        row.owner.trim()
+    };
+    let mut argv = runtime_argv_for_owner(&row.runtime, owner);
     argv.push(action.verb().to_string());
     argv.push(row.id.clone());
     let result = ctx
@@ -185,8 +537,13 @@ pub fn run_action(
     Ok(format!("{}: {} ok", row.name, action.label()))
 }
 
-pub fn capture_logs(ctx: &mut Ctx, row: &ContainerRow, target_user: &str) -> Result<String> {
-    let mut argv = runtime_argv(&row.runtime, target_user);
+pub fn capture_logs(ctx: &mut Ctx, row: &ContainerRow, _target_user: &str) -> Result<String> {
+    let owner = if row.owner.trim().is_empty() {
+        "root"
+    } else {
+        row.owner.trim()
+    };
+    let mut argv = runtime_argv_for_owner(&row.runtime, owner);
     argv.extend(["logs".into(), "--tail".into(), "200".into(), row.id.clone()]);
     if ctx.dry_run {
         let text = format!("[dry-run] would run {}", argv.join(" "));
@@ -214,6 +571,7 @@ pub fn capture_logs(ctx: &mut Ctx, row: &ContainerRow, target_user: &str) -> Res
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ImageRow {
     pub runtime: String,
+    pub owner: String,
     pub id: String,
     pub repo: String,
     pub tag: String,
@@ -246,6 +604,10 @@ impl ImageRow {
 
 /// Parse tab-separated `images --format` output for one runtime.
 pub fn parse_images(text: &str, runtime: &str) -> Vec<ImageRow> {
+    parse_images_owned(text, runtime, "root")
+}
+
+pub fn parse_images_owned(text: &str, runtime: &str, owner: &str) -> Vec<ImageRow> {
     let mut rows = Vec::new();
     for line in text.lines() {
         let line = line.trim_end_matches('\r');
@@ -262,6 +624,7 @@ pub fn parse_images(text: &str, runtime: &str) -> Vec<ImageRow> {
         }
         rows.push(ImageRow {
             runtime: runtime.to_string(),
+            owner: owner.to_string(),
             id: id.to_string(),
             repo: parts[1].trim().to_string(),
             tag: parts[2].trim().to_string(),
@@ -272,6 +635,7 @@ pub fn parse_images(text: &str, runtime: &str) -> Vec<ImageRow> {
     rows.sort_by(|a, b| {
         a.runtime
             .cmp(&b.runtime)
+            .then(a.owner.cmp(&b.owner))
             .then(a.repo.cmp(&b.repo))
             .then(a.tag.cmp(&b.tag))
     });
@@ -306,22 +670,60 @@ fn valid_runtime(runtime: &str) -> bool {
     matches!(runtime, "docker" | "podman")
 }
 
-/// Query images from every installed runtime. Runs subprocesses: worker thread.
+/// Query images from rootful Docker (unless it is the podman-docker shim),
+/// rootful Podman and every discovered rootless Podman user. Runs
+/// subprocesses: worker thread.
 pub fn collect_images(target_user: &str) -> Vec<ImageRow> {
     let mut rows = Vec::new();
-    for runtime in ["docker", "podman"] {
-        if !have(runtime) {
-            continue;
-        }
-        let out = runtime_command(runtime, target_user)
+    let shim = docker_is_podman_shim();
+    if have("docker") && !shim {
+        if let Ok(out) = Command::new("docker")
             .args(["images", "--format", IMAGES_FORMAT])
-            .output();
-        if let Ok(out) = out {
+            .output()
+        {
             if out.status.success() {
-                rows.extend(parse_images(&String::from_utf8_lossy(&out.stdout), runtime));
+                rows.extend(parse_images(
+                    &String::from_utf8_lossy(&out.stdout),
+                    "docker",
+                ));
             }
         }
     }
+    if have("podman") {
+        if let Ok(out) = Command::new("podman")
+            .args(["images", "--format", IMAGES_FORMAT])
+            .output()
+        {
+            if out.status.success() {
+                rows.extend(parse_images(
+                    &String::from_utf8_lossy(&out.stdout),
+                    "podman",
+                ));
+            }
+        }
+    }
+    for user in discover_rootless_podman_users(target_user) {
+        let out =
+            rootless_command(&user, "podman", &["images", "--format", IMAGES_FORMAT]).output();
+        if let Ok(out) = out {
+            if out.status.success() {
+                rows.extend(parse_images_owned(
+                    "podman",
+                    &String::from_utf8_lossy(&out.stdout),
+                    &user.name,
+                ));
+            }
+        }
+    }
+    let mut seen = BTreeSet::new();
+    rows.retain(|row| seen.insert((row.runtime.clone(), row.owner.clone(), row.id.clone())));
+    rows.sort_by(|a, b| {
+        a.runtime
+            .cmp(&b.runtime)
+            .then(a.owner.cmp(&b.owner))
+            .then(a.repo.cmp(&b.repo))
+            .then(a.tag.cmp(&b.tag))
+    });
     rows
 }
 
@@ -354,7 +756,15 @@ pub fn pull_image(
     if !valid_image_ref(image_ref) {
         return Err(anyhow::anyhow!("invalid image reference '{}'", image_ref));
     }
-    let mut argv = runtime_argv(runtime, target_user);
+    let owner = {
+        let given = target_user.trim();
+        if !given.is_empty() {
+            given.to_string()
+        } else {
+            ctx.target_user().name.trim().to_string()
+        }
+    };
+    let mut argv = runtime_argv_for_owner(runtime, &owner);
     argv.extend(["pull".into(), image_ref.to_string()]);
     let result = ctx
         .run_cmd(&format!("Pull image {}", image_ref), &argv)
@@ -378,7 +788,17 @@ pub fn remove_image(ctx: &mut Ctx, row: &ImageRow, target_user: &str) -> Result<
     if !valid_image_id(&row.id) {
         return Err(anyhow::anyhow!("invalid image id '{}'", row.id));
     }
-    let mut argv = runtime_argv(&row.runtime, target_user);
+    let owner = {
+        let row_owner = row.owner.trim();
+        if !row_owner.is_empty() {
+            row_owner.to_string()
+        } else if !ctx.target_user().name.trim().is_empty() {
+            ctx.target_user().name.trim().to_string()
+        } else {
+            target_user.trim().to_string()
+        }
+    };
+    let mut argv = runtime_argv_for_owner(&row.runtime, &owner);
     argv.extend(["rmi".into(), row.id.clone()]);
     let target = format!("{} {}", row.runtime, row.reference());
     let result = ctx
@@ -401,7 +821,15 @@ pub fn prune_dangling_images(ctx: &mut Ctx, runtime: &str, target_user: &str) ->
             runtime
         ));
     }
-    let mut argv = runtime_argv(runtime, target_user);
+    let owner = {
+        let given = target_user.trim();
+        if !given.is_empty() {
+            given.to_string()
+        } else {
+            ctx.target_user().name.trim().to_string()
+        }
+    };
+    let mut argv = runtime_argv_for_owner(runtime, &owner);
     argv.extend(["image".into(), "prune".into(), "-f".into()]);
     let result = ctx
         .run_cmd(&format!("Prune dangling images ({})", runtime), &argv)
@@ -428,6 +856,7 @@ pub struct ContainerRuntime {
 pub struct RuntimeSnapshot {
     pub docker: ContainerRuntime,
     pub podman: ContainerRuntime,
+    pub rootless_users: Vec<RootlessPodmanUser>,
     pub compose: Vec<(String, String)>,
     pub network: Vec<(String, String)>,
     pub disk: Vec<String>,
@@ -561,6 +990,7 @@ fn normalize_df(text: &str) -> Vec<String> {
 pub fn collect_runtime(target_user: &str) -> RuntimeSnapshot {
     let mut snap = RuntimeSnapshot::default();
     let mut network: Vec<(String, String)> = Vec::new();
+    snap.rootless_users = discover_rootless_podman_users(target_user);
 
     let mut docker = ContainerRuntime {
         name: "Docker".into(),
@@ -599,12 +1029,11 @@ pub fn collect_runtime(target_user: &str) -> RuntimeSnapshot {
         ..ContainerRuntime::default()
     };
     if podman.installed {
-        let argv = runtime_argv("podman", target_user);
-        let refs: Vec<&str> = argv.iter().map(String::as_str).collect();
-        let mut version_argv = refs.clone();
-        version_argv.push("--version");
-        podman.version = capture(&version_argv).unwrap_or_default();
-        podman.service = service_state("podman.socket");
+        podman.version = capture(&["podman", "--version"]).unwrap_or_default();
+        podman.service = format!(
+            "podman.socket (rootful): {}",
+            service_state("podman.socket")
+        );
         podman.settings.push((
             "Rootless port forwarder".into(),
             containers_conf_value("rootless_port_forwarder", target_user)
@@ -768,5 +1197,129 @@ malformed
         assert!(lines.iter().all(|l| !l.contains('\t')));
         assert!(lines[1].starts_with("Images"));
         assert!(lines[1].contains("1.2GB"));
+    }
+
+    fn temp_home(tag: &str) -> (PathBuf, crate::users::PasswdEntry) {
+        let base = std::env::temp_dir().join(format!(
+            "temper-rootless-{}-{}-{}",
+            tag,
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let home = base.join("home");
+        fs::create_dir_all(&home).unwrap();
+        let entry = crate::users::PasswdEntry {
+            name: "mahdi".into(),
+            uid: 1000,
+            gid: 1000,
+            gecos: String::new(),
+            home: home.to_string_lossy().to_string(),
+            shell: "/bin/bash".into(),
+        };
+        (base, entry)
+    }
+
+    #[test]
+    fn rootless_user_discovery_matches_socket_storage_and_config() {
+        let (base, entry) = temp_home("match");
+        let home = PathBuf::from(&entry.home);
+        let linger = base.join("linger");
+        fs::create_dir_all(&linger).unwrap();
+        fs::write(linger.join("mahdi"), "").unwrap();
+
+        let socket = base.join("run/user/1000/podman/podman.sock");
+        let missing = base.join("run/user/1000/missing.sock");
+        assert!(rootless_podman_user_from(&entry, &home, &missing, &linger, false).is_none());
+
+        fs::create_dir_all(socket.parent().unwrap()).unwrap();
+        fs::write(&socket, "").unwrap();
+        let by_socket = rootless_podman_user_from(&entry, &home, &socket, &linger, false).unwrap();
+        assert!(by_socket.socket_active);
+        assert!(by_socket
+            .socket_path
+            .ends_with("/run/user/1000/podman/podman.sock"));
+        assert!(by_socket.linger);
+        assert!(!by_socket.has_user_config);
+        let without_socket =
+            rootless_podman_user_from(&entry, &home, &missing, &linger, true).unwrap();
+        assert!(without_socket.socket_active);
+        fs::remove_file(&socket).unwrap();
+
+        fs::create_dir_all(home.join(".local/share/containers/storage")).unwrap();
+        assert!(rootless_podman_user_from(&entry, &home, &missing, &linger, false).is_some());
+        fs::remove_dir_all(home.join(".local/share/containers")).unwrap();
+
+        fs::create_dir_all(home.join(".config/containers")).unwrap();
+        assert!(rootless_podman_user_from(&entry, &home, &missing, &linger, false).is_some());
+        assert!(!has_containers_user_config(&home));
+        fs::create_dir_all(home.join(".config/containers/containers.conf.d")).unwrap();
+        fs::write(
+            home.join(".config/containers/containers.conf.d/99-custom.conf"),
+            "[engine]\n",
+        )
+        .unwrap();
+        let configured =
+            rootless_podman_user_from(&entry, &home, &missing, &linger, false).unwrap();
+        assert!(configured.has_user_config);
+        fs::write(home.join(".config/containers/registries.conf"), "").unwrap();
+        assert!(has_containers_user_config(&home));
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn podman_config_scope_paths_and_override_conflicts() {
+        let home = Path::new("/home/mahdi");
+        let system = PodmanConfigScope::System;
+        assert_eq!(
+            system.containers_dropin(home),
+            PathBuf::from("/etc/containers/containers.conf.d/99-temper-podman.conf")
+        );
+        assert_eq!(
+            system.registries_dropin(home),
+            PathBuf::from("/etc/containers/registries.conf.d/99-temper-mirror.conf")
+        );
+        let user = PodmanConfigScope::User("mahdi".into());
+        assert_eq!(
+            user.containers_dropin(home),
+            PathBuf::from("/home/mahdi/.config/containers/containers.conf.d/99-temper-podman.conf")
+        );
+        assert_eq!(
+            user.registries_dropin(home),
+            PathBuf::from("/home/mahdi/.config/containers/registries.conf.d/99-temper-mirror.conf")
+        );
+        assert_eq!(user.label(), "User: mahdi (~/.config/containers)");
+        assert_eq!(
+            PodmanConfigScope::from_choice_value(&user.choice_value()),
+            Some(user.clone())
+        );
+        assert_eq!(
+            PodmanConfigScope::from_choice_value("system"),
+            Some(PodmanConfigScope::System)
+        );
+
+        let plain = RootlessPodmanUser {
+            name: "plain".into(),
+            uid: 1001,
+            gid: 1001,
+            home: "/home/plain".into(),
+            socket_path: "/run/user/1001/podman/podman.sock".into(),
+            socket_active: true,
+            linger: true,
+            has_user_config: false,
+        };
+        let override_user = RootlessPodmanUser {
+            name: "mahdi".into(),
+            has_user_config: true,
+            ..plain.clone()
+        };
+        assert!(rootless_override_conflicts(std::slice::from_ref(&plain)).is_empty());
+        assert_eq!(
+            rootless_override_conflicts(&[plain, override_user]),
+            vec!["mahdi".to_string()]
+        );
     }
 }

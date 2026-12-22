@@ -518,6 +518,7 @@ mod tests {
             dir: "/opt/stacks/web".into(),
             compose_file: "/opt/stacks/web/compose.yaml".into(),
             runtime: "docker".into(),
+            owner: "root".into(),
             status: "running".into(),
             services: vec!["web (running)".into()],
             env_exists: true,
@@ -639,6 +640,7 @@ mod tests {
                 dir: "/opt/one".into(),
                 compose_file: "/opt/one/compose.yaml".into(),
                 runtime: "docker".into(),
+                owner: "root".into(),
                 status: "running".into(),
                 services: Vec::new(),
                 env_exists: false,
@@ -648,6 +650,7 @@ mod tests {
                 dir: "/opt/two".into(),
                 compose_file: "/opt/two/compose.yaml".into(),
                 runtime: "docker".into(),
+                owner: "root".into(),
                 status: "stopped".into(),
                 services: Vec::new(),
                 env_exists: false,
@@ -1174,6 +1177,7 @@ mod tests {
         app.switch_section(app::Section::Containers);
         app.containers.rows = vec![crate::containers::ContainerRow {
             runtime: "docker".into(),
+            owner: "root".into(),
             id: "3f4a1b2c9d8e".into(),
             name: "web-nginx".into(),
             image: "nginx:1.27".into(),
@@ -1184,6 +1188,7 @@ mod tests {
         app.containers.images_loaded = true;
         app.containers.images = vec![crate::containers::ImageRow {
             runtime: "docker".into(),
+            owner: "root".into(),
             id: "sha256:aaaa1111bbbb".into(),
             repo: "nginx".into(),
             tag: "1.27".into(),
@@ -1211,6 +1216,7 @@ mod tests {
                         name: "Podman".into(),
                         ..Default::default()
                     },
+                    rootless_users: Vec::new(),
                     compose: vec![("docker compose".into(), "2.29.7".into())],
                     network: vec![(
                         "Docker registry mirrors".into(),
@@ -2038,6 +2044,7 @@ mod tests {
             dir: "/opt/stacks/web".into(),
             compose_file: "/opt/stacks/web/compose.yaml".into(),
             runtime: "docker".into(),
+            owner: "root".into(),
             status: "running".into(),
             services: Vec::new(),
             env_exists: false,
@@ -3448,6 +3455,7 @@ mod tests {
         app.set_active_sub(1);
         app.containers.rows = vec![crate::containers::ContainerRow {
             runtime: "docker".into(),
+            owner: "root".into(),
             id: "abc123def456".into(),
             name: "web".into(),
             image: "nginx:latest".into(),
@@ -3461,6 +3469,7 @@ mod tests {
         app.containers.images_loaded = true;
         app.containers.images = vec![crate::containers::ImageRow {
             runtime: "docker".into(),
+            owner: "root".into(),
             id: "sha256:abc123def456".into(),
             repo: "nginx".into(),
             tag: "latest".into(),
@@ -4570,6 +4579,7 @@ mod tests {
                 name: "Podman".into(),
                 ..Default::default()
             },
+            rootless_users: Vec::new(),
             compose: vec![("docker compose".into(), "2.29.7".into())],
             network: vec![(
                 "Docker registry mirrors".into(),
@@ -4586,6 +4596,7 @@ mod tests {
             "[a] Apply",
             "[r] Refresh",
             "Editable settings",
+            "Podman config scope",
             "Registry mirror",
         ] {
             assert!(text.contains(needle), "{needle}: {text}");
@@ -4597,7 +4608,7 @@ mod tests {
         let x = char_pos(&lines[y], "Registry");
         assert_eq!(
             app.hitmap.hit(x as u16, y as u16),
-            Some(&crate::tui::hitmap::HitAction::RuntimeSettingRow(0))
+            Some(&crate::tui::hitmap::HitAction::RuntimeSettingRow(1))
         );
 
         app.handle_hit(crate::tui::hitmap::HitAction::RuntimeSettingRow(5));
@@ -4607,7 +4618,7 @@ mod tests {
         app.handle_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
         assert_eq!(app.containers.runtime_selected, 5);
         app.handle_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
-        assert_eq!(app.containers.runtime_selected, 5);
+        assert_eq!(app.containers.runtime_selected, 6);
 
         app.containers.runtime_scroll = 0;
         app.handle_key(KeyEvent::new(KeyCode::PageDown, KeyModifiers::NONE));
@@ -5335,6 +5346,7 @@ mod tests {
                 name: "Podman".into(),
                 ..Default::default()
             },
+            rootless_users: Vec::new(),
             compose: vec![("docker compose".into(), "2.29.7".into())],
             network: vec![(
                 "Docker registry mirrors".into(),
@@ -5373,8 +5385,8 @@ mod tests {
         assert!(app.containers.runtime_scroll > 0);
 
         // Space activates the selected runtime setting without breaking PgDn.
-        app.containers.runtime_selected = 2;
-        app.containers.runtime_last_selected = Some(2);
+        app.containers.runtime_selected = 3;
+        app.containers.runtime_last_selected = Some(3);
         let before = app.settings.get("podman_unprivileged_ports").to_string();
         app.handle_key(KeyEvent::new(KeyCode::Char(' '), KeyModifiers::NONE));
         let after_toggle = app.settings.get("podman_unprivileged_ports").to_string();
@@ -5826,15 +5838,16 @@ mod tests {
                 name: "Podman".into(),
                 ..Default::default()
             },
+            rootless_users: Vec::new(),
             compose: vec![("docker compose".into(), "2.29.7".into())],
             network: Vec::new(),
             disk: Vec::new(),
         });
         app.settings.registry_mirror = format!("mirror.{}", "x".repeat(120));
-        app.containers.runtime_selected = 0;
+        app.containers.runtime_selected = 1;
         app.containers.runtime_last_selected = None;
         app.containers.runtime_scroll = 0;
-        let lines = frame_lines(&mut app, 70, 30);
+        let lines = frame_lines(&mut app, 70, 36);
         let text = lines.join("\n");
         assert!(text.contains("Registry mirror"), "{text}");
         assert!(text.contains("podman-docker shim"), "{text}");
@@ -5845,12 +5858,108 @@ mod tests {
         let x = char_pos(&lines[y], "Registry") as u16;
         assert_eq!(
             app.hitmap.hit(x, y as u16),
-            Some(&crate::tui::hitmap::HitAction::RuntimeSettingRow(0))
+            Some(&crate::tui::hitmap::HitAction::RuntimeSettingRow(1))
         );
         // A wrapped value keeps the whole multi-line row clickable.
         assert_eq!(
             app.hitmap.hit(x, (y + 1) as u16),
-            Some(&crate::tui::hitmap::HitAction::RuntimeSettingRow(0))
+            Some(&crate::tui::hitmap::HitAction::RuntimeSettingRow(1))
+        );
+    }
+
+    #[test]
+    fn containers_stacks_render_rootless_owner_label() {
+        let mut app = test_app();
+        app.switch_section(app::Section::Containers);
+        app.containers_sub = 0;
+        app.stacks.rx = None;
+        app.stacks.action_rx = None;
+        app.stacks.stacks = vec![crate::stacks::Stack {
+            name: "haproxy".into(),
+            dir: "/home/mahdi/apps/haproxy".into(),
+            compose_file: "/home/mahdi/apps/haproxy/compose.yaml".into(),
+            runtime: "podman".into(),
+            owner: "mahdi".into(),
+            status: "running".into(),
+            services: vec!["haproxy (running)".into()],
+            env_exists: true,
+        }];
+        app.stacks.selected = 0;
+        let text = frame_text(&mut app, 120, 30);
+        assert!(text.contains("podman (mahdi)"), "{text}");
+    }
+
+    #[test]
+    fn containers_runtime_shows_rootless_users_and_config_scope_modal() {
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+        let mut app = test_app();
+        app.switch_section(app::Section::Containers);
+        app.containers_sub = 3;
+        app.containers.runtime_rx = None;
+        app.containers.action_rx = None;
+        app.containers.runtime = Some(crate::containers::RuntimeSnapshot {
+            docker: crate::containers::ContainerRuntime {
+                name: "Docker".into(),
+                installed: true,
+                version: "Docker version 27.3.1".into(),
+                service: "active".into(),
+                settings: Vec::new(),
+            },
+            podman: crate::containers::ContainerRuntime {
+                name: "Podman".into(),
+                installed: true,
+                version: "podman version 5.0.0".into(),
+                service: "podman.socket (rootful): active".into(),
+                settings: Vec::new(),
+            },
+            rootless_users: vec![crate::containers::RootlessPodmanUser {
+                name: "mahdi".into(),
+                uid: 1000,
+                gid: 1000,
+                home: "/home/mahdi".into(),
+                socket_path: "/run/user/1000/podman/podman.sock".into(),
+                socket_active: true,
+                linger: true,
+                has_user_config: true,
+            }],
+            compose: Vec::new(),
+            network: Vec::new(),
+            disk: Vec::new(),
+        });
+        app.containers.runtime_selected = 0;
+        app.containers.runtime_last_selected = None;
+        app.containers.runtime_scroll = 0;
+        let text = frame_text(&mut app, 120, 40);
+        for needle in [
+            "Podman config scope",
+            "Rootless Podman users",
+            "mahdi",
+            "Socket",
+            "active",
+            "Linger",
+            "enabled",
+            "WARN ~/.config/containers overrides /etc/containers",
+        ] {
+            assert!(text.contains(needle), "{needle}: {text}");
+        }
+        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        match &app.overlay {
+            Some(app::Overlay::Choice(modal)) => {
+                assert_eq!(modal.target_key, "podman-config-scope");
+                let labels: Vec<&str> = modal.options.iter().map(|(_, l, _)| l.as_str()).collect();
+                assert!(labels.contains(&"System (/etc/containers)"), "{labels:?}");
+                assert!(
+                    labels.contains(&"User: mahdi (~/.config/containers)"),
+                    "{labels:?}"
+                );
+            }
+            other => panic!("expected Podman config scope choice modal, got {other:?}"),
+        }
+        let modal_text = frame_text(&mut app, 120, 40);
+        assert!(modal_text.contains("Podman config scope"), "{modal_text}");
+        assert!(
+            modal_text.contains("System (/etc/containers)"),
+            "{modal_text}"
         );
     }
 }

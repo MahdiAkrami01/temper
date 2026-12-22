@@ -612,20 +612,6 @@ fn toml_section_merge(existing: Option<&str>, section: &str, pairs: &[(String, S
     out
 }
 
-fn toml_section_set(ctx: &mut Ctx, file: &str, section: &str, pairs: &[(String, String)]) {
-    let existing = if Path::new(file).is_file() {
-        fs::read_to_string(file).ok()
-    } else {
-        None
-    };
-    let out = toml_section_merge(existing.as_deref(), section, pairs);
-    ctx.write_config_file(file, 0o644, &out);
-}
-
-fn toml_engine_set(ctx: &mut Ctx, file: &str, pairs: &[(String, String)]) {
-    toml_section_set(ctx, file, "engine", pairs);
-}
-
 fn toml_top_set(ctx: &mut Ctx, file: &str, key: &str, value: &str) {
     let mut out = String::new();
     if Path::new(file).is_file() {
@@ -1353,21 +1339,56 @@ fn podman_configure_unprivileged_ports(ctx: &mut Ctx) -> Result<()> {
     Ok(())
 }
 
-fn podman_configure_user_files(
-    ctx: &mut Ctx,
-    providers: &str,
-    pasta: bool,
-    mirror: &str,
-    insecure: bool,
-) {
-    let target = ctx.target_user().clone();
-    if target.is_root || !target.exists {
-        return;
+fn chown_path(path: &Path, uid: u32, gid: u32) {
+    if let Ok(cpath) = std::ffi::CString::new(path.to_string_lossy().as_bytes()) {
+        unsafe {
+            libc::chown(cpath.as_ptr(), uid, gid);
+        }
     }
-    let containers_path = ctx.target_config_dir().join("containers/containers.conf");
-    let existing = fs::read_to_string(&containers_path).ok();
-    let mut merged = toml_section_merge(
-        existing.as_deref(),
+}
+
+fn write_owned_user_config(
+    ctx: &mut Ctx,
+    user: &crate::containers::RootlessPodmanUser,
+    rel_path: &str,
+    mode: u32,
+    content: &str,
+) -> bool {
+    let full = Path::new(&user.home).join(rel_path);
+    let path_str = full.to_string_lossy().to_string();
+    if ctx.dry_run {
+        return ctx.write_config_file(&path_str, mode, content);
+    }
+    let existed_before = full.exists() || fs::symlink_metadata(&full).is_ok();
+    let mut created_dirs = Vec::new();
+    if let Some(parent) = full.parent() {
+        let mut missing: Vec<std::path::PathBuf> = Vec::new();
+        let mut cur = parent.to_path_buf();
+        while !cur.exists() {
+            missing.push(cur.clone());
+            match cur.parent() {
+                Some(p) if p != cur => cur = p.to_path_buf(),
+                _ => break,
+            }
+        }
+        if fs::create_dir_all(parent).is_ok() {
+            created_dirs = missing.into_iter().rev().collect();
+        }
+    }
+    let changed = ctx.write_config_file(&path_str, mode, content);
+    for dir in &created_dirs {
+        chown_path(dir, user.uid, user.gid);
+        ctx.record_created_path(&dir.to_string_lossy());
+    }
+    if (changed || !existed_before) && full.exists() {
+        chown_path(&full, user.uid, user.gid);
+    }
+    changed
+}
+
+fn podman_dropin_content(existing: Option<&str>, providers: &str, pasta: bool) -> String {
+    let mut out = toml_section_merge(
+        existing,
         "engine",
         &[
             ("compose_providers".into(), providers.to_string()),
@@ -1375,22 +1396,142 @@ fn podman_configure_user_files(
         ],
     );
     if pasta {
-        merged = toml_section_merge(
-            Some(&merged),
+        out = toml_section_merge(
+            Some(&out),
             "network",
             &[("rootless_port_forwarder".into(), "\"pasta\"".into())],
         );
     }
-    ctx.write_user_config_file(".config/containers/containers.conf", 0o644, &merged);
-    ctx.write_user_config_file(
-        ".config/containers/registries.conf",
-        0o644,
-        &podman_registries_conf(mirror, insecure),
-    );
-    ctx.write_user_config_file(".config/containers/nodocker", 0o644, "");
+    out
 }
 
-fn podman_configure(ctx: &mut Ctx) -> Result<()> {
+fn write_podman_scope_dropins(
+    ctx: &mut Ctx,
+    scope: &crate::containers::PodmanConfigScope,
+    scope_user: Option<&crate::containers::RootlessPodmanUser>,
+    providers: &str,
+    pasta: bool,
+    mirror: &str,
+    insecure: bool,
+) -> Result<()> {
+    match scope {
+        crate::containers::PodmanConfigScope::System => {
+            let path = crate::containers::SYSTEM_PODMAN_DROPIN;
+            let existing = fs::read_to_string(path).ok();
+            let content = podman_dropin_content(existing.as_deref(), providers, pasta);
+            ctx.write_config_file(path, 0o644, &content);
+            let reg_path = crate::containers::SYSTEM_REGISTRIES_DROPIN;
+            if mirror.trim().is_empty() {
+                ctx.remove_file(reg_path);
+            } else {
+                ctx.write_config_file(reg_path, 0o644, &podman_registries_conf(mirror, insecure));
+            }
+            toml_top_set(
+                ctx,
+                "/etc/containers/registries.conf",
+                "unqualified-search-registries",
+                "[\"docker.io\"]",
+            );
+            toml_top_set(
+                ctx,
+                "/etc/containers/registries.conf",
+                "short-name-mode",
+                "\"disabled\"",
+            );
+        }
+        crate::containers::PodmanConfigScope::User(name) => {
+            let user = match scope_user {
+                Some(user) => user.clone(),
+                None => crate::containers::rootless_user_for_name(name)
+                    .ok_or_else(|| anyhow!("unknown user '{}' for Podman config scope", name))?,
+            };
+            let home = Path::new(&user.home);
+            let conf_path = scope.containers_dropin(home);
+            let existing = fs::read_to_string(&conf_path).ok();
+            let content = podman_dropin_content(existing.as_deref(), providers, pasta);
+            write_owned_user_config(
+                ctx,
+                &user,
+                ".config/containers/containers.conf.d/99-temper-podman.conf",
+                0o644,
+                &content,
+            );
+            if mirror.trim().is_empty() {
+                let reg_path = scope.registries_dropin(home);
+                ctx.remove_file(&reg_path.to_string_lossy());
+            } else {
+                write_owned_user_config(
+                    ctx,
+                    &user,
+                    ".config/containers/registries.conf.d/99-temper-mirror.conf",
+                    0o644,
+                    &podman_registries_conf(mirror, insecure),
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+fn restart_rootless_socket(
+    ctx: &mut Ctx,
+    user: &crate::containers::RootlessPodmanUser,
+    reason: &str,
+) {
+    if !ctx.is_systemd() || !user.socket_active {
+        return;
+    }
+    let unit_user = format!("{}@", user.name);
+    let _ = ctx.run_cmd(
+        &format!(
+            "Restart rootless podman.socket for {} {}",
+            user.name, reason
+        ),
+        &[
+            "systemctl",
+            "--user",
+            "-M",
+            &unit_user,
+            "restart",
+            "podman.socket",
+        ],
+    );
+}
+
+fn restart_podman_sockets(
+    ctx: &mut Ctx,
+    scope: &crate::containers::PodmanConfigScope,
+    rootless_users: &[crate::containers::RootlessPodmanUser],
+) {
+    if !ctx.is_systemd() {
+        return;
+    }
+    match scope {
+        crate::containers::PodmanConfigScope::System => {
+            if ctx.service_active("podman.socket") {
+                let _ = ctx.run_cmd(
+                    "Restart podman.socket to apply Podman configuration",
+                    &["systemctl", "restart", "podman.socket"],
+                );
+            }
+            for user in rootless_users {
+                restart_rootless_socket(ctx, user, "to apply Podman configuration");
+            }
+        }
+        crate::containers::PodmanConfigScope::User(name) => {
+            if let Some(user) = rootless_users.iter().find(|u| &u.name == name).cloned() {
+                restart_rootless_socket(ctx, &user, "to apply Podman configuration");
+            } else if let Some(user) = crate::containers::rootless_user_for_name(name) {
+                restart_rootless_socket(ctx, &user, "to apply Podman configuration");
+            }
+        }
+    }
+}
+
+fn podman_configure(
+    ctx: &mut Ctx,
+    scope: Option<crate::containers::PodmanConfigScope>,
+) -> Result<()> {
     podman_install_packages(ctx)?;
     podman_install_docker_compat(ctx)?;
     compose_install_binary(ctx)?;
@@ -1404,70 +1545,54 @@ fn podman_configure(ctx: &mut Ctx) -> Result<()> {
             "TEMPER_PODMAN_PASTA=yes but pasta is not installed; leaving the port forwarder at its default",
         );
     }
-    if ctx.dry_run {
-        ctx.log.info(&format!(
-            "[dry-run] would set [engine] compose_providers={} and compose_warning_logs=false in /etc/containers/containers.conf{}, mirror {:?}, unprivileged ports {}, and user-scoped container files for the target user",
-            providers,
-            if pasta {
-                " with [network] rootless_port_forwarder=\"pasta\""
-            } else {
-                ""
-            },
-            mirror,
-            is_truthy(&ctx.settings.podman_unprivileged_ports)
-        ));
-        let _ = podman_configure_socket_and_user(ctx);
-        return Ok(());
+    let scope =
+        scope.unwrap_or_else(|| crate::containers::default_podman_config_scope(ctx.target_user()));
+    let rootless_users = crate::containers::discover_rootless_podman_users(&ctx.target_user().name);
+    if matches!(scope, crate::containers::PodmanConfigScope::System) {
+        for name in crate::containers::rootless_override_conflicts(&rootless_users) {
+            ctx.log.warn(&format!(
+                "WARN: rootless user '{}' has ~/.config/containers overrides that shadow /etc/containers; System scope changes may not apply to that user until its overrides are aligned",
+                name
+            ));
+        }
     }
-    toml_engine_set(
+    let scope_user = match &scope {
+        crate::containers::PodmanConfigScope::User(name) => rootless_users
+            .iter()
+            .find(|u| &u.name == name)
+            .cloned()
+            .or_else(|| crate::containers::rootless_user_for_name(name)),
+        crate::containers::PodmanConfigScope::System => None,
+    };
+    ctx.log.debug(&format!(
+        "Target Podman config dir: {}",
+        ctx.target_config_dir().display()
+    ));
+    ctx.log
+        .info(&format!("Podman config scope: {}", scope.label()));
+    write_podman_scope_dropins(
         ctx,
-        "/etc/containers/containers.conf",
-        &[
-            ("compose_providers".into(), providers.clone()),
-            ("compose_warning_logs".into(), "false".into()),
-        ],
-    );
-    if pasta {
-        toml_section_set(
-            ctx,
-            "/etc/containers/containers.conf",
-            "network",
-            &[("rootless_port_forwarder".into(), "\"pasta\"".into())],
-        );
-    }
-    toml_top_set(
-        ctx,
-        "/etc/containers/registries.conf",
-        "unqualified-search-registries",
-        "[\"docker.io\"]",
-    );
-    toml_top_set(
-        ctx,
-        "/etc/containers/registries.conf",
-        "short-name-mode",
-        "\"disabled\"",
-    );
-    let mirror_dropin = "/etc/containers/registries.conf.d/99-temper-mirror.conf";
-    if mirror.trim().is_empty() {
-        ctx.remove_file(mirror_dropin);
-    } else {
-        ctx.write_config_file(
-            mirror_dropin,
-            0o644,
-            &podman_registries_conf(&mirror, insecure),
-        );
-    }
+        &scope,
+        scope_user.as_ref(),
+        &providers,
+        pasta,
+        &mirror,
+        insecure,
+    )?;
     podman_configure_unprivileged_ports(ctx)?;
-    podman_configure_user_files(ctx, &providers, pasta, &mirror, insecure);
     ctx.log.ok(&format!(
-        "Configured Podman compose providers ({}), registry settings and rootless networking",
-        providers
+        "Configured Podman compose providers ({}), registry settings and rootless networking ({})",
+        providers,
+        scope.label()
     ));
     if podman_configure_socket_and_user(ctx).is_err() {
         ctx.log
             .warn("Some Podman socket/linger options failed; review the warnings above");
     }
-    podman_compose_verify(ctx);
+    restart_podman_sockets(ctx, &scope, &rootless_users);
+    if !ctx.dry_run {
+        podman_compose_verify(ctx);
+    }
     Ok(())
 }
 
@@ -1535,6 +1660,13 @@ pub fn summary(settings: &Settings, compose_effective: &str) -> String {
 }
 
 pub fn run(ctx: &mut Ctx) -> Result<()> {
+    run_with_scope(ctx, None)
+}
+
+pub fn run_with_scope(
+    ctx: &mut Ctx,
+    scope: Option<crate::containers::PodmanConfigScope>,
+) -> Result<()> {
     match ctx.settings.container_runtime.to_ascii_lowercase().as_str() {
         "none" => {
             ctx.log
@@ -1542,7 +1674,7 @@ pub fn run(ctx: &mut Ctx) -> Result<()> {
             Ok(())
         }
         "docker" => docker_configure(ctx),
-        "podman" => podman_configure(ctx),
+        "podman" => podman_configure(ctx, scope),
         _ => {
             let raw = ctx.settings.container_runtime.clone();
             ctx.log.error(&format!(
@@ -1574,6 +1706,7 @@ pub fn uninstall(ctx: &mut Ctx, purge_packages: bool) -> Result<()> {
     );
     for path in [
         "/etc/containers/nodocker",
+        "/etc/containers/containers.conf.d/99-temper-podman.conf",
         "/etc/containers/registries.conf.d/99-temper-mirror.conf",
         "/etc/sysctl.d/99-temper-podman-ports.conf",
         "/etc/tmpfiles.d/temper-podman-docker.conf",

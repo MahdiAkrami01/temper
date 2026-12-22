@@ -52,7 +52,11 @@ fn render_list(frame: &mut Frame, area: Rect, app: &mut App) {
             .iter()
             .enumerate()
             .map(|(idx, stack)| {
-                let value = format!("{}  {}", stack.runtime, stack.status);
+                let runtime = crate::tui::views::containers::runtime_owner_label(
+                    &stack.runtime,
+                    &stack.owner,
+                );
+                let value = format!("{}  {}", runtime, stack.status);
                 let lines = if idx == selected {
                     value_lines_selected(&stack.name, &value, width)
                 } else {
@@ -122,7 +126,14 @@ fn render_details(frame: &mut Frame, area: Rect, app: &mut App) {
                 ("Name", stack.name.clone()),
                 ("Directory", stack.dir.display().to_string()),
                 ("Compose file", stack.compose_file.display().to_string()),
-                ("Runtime", stack.runtime.clone()),
+                (
+                    "Runtime",
+                    crate::tui::views::containers::runtime_owner_label(
+                        &stack.runtime,
+                        &stack.owner,
+                    ),
+                ),
+                ("Owner", stack.owner.clone()),
                 ("Status", stack.status.clone()),
                 (
                     "Services",

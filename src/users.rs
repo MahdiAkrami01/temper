@@ -323,6 +323,99 @@ pub fn current_user() -> String {
         .unwrap_or_else(|| "root".to_string())
 }
 
+fn parse_proc_environ_sudo_user(bytes: &[u8]) -> Option<String> {
+    for entry in bytes.split(|b| *b == 0) {
+        if let Some(value) = entry.strip_prefix(b"SUDO_USER=") {
+            let value = String::from_utf8_lossy(value).trim().to_string();
+            if !value.is_empty() {
+                return Some(value);
+            }
+        }
+    }
+    None
+}
+
+fn proc_ppid(pid: u32) -> Option<u32> {
+    let stat = fs::read_to_string(format!("/proc/{}/stat", pid)).ok()?;
+    let (_, rest) = stat.rsplit_once(')')?;
+    rest.split_whitespace().nth(1)?.parse().ok()
+}
+
+/// Every `SUDO_USER` visible from the environment or ancestor `/proc` entries.
+pub fn detected_sudo_users() -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    if let Ok(value) = std::env::var("SUDO_USER") {
+        let value = value.trim().to_string();
+        if !value.is_empty() {
+            out.push(value);
+        }
+    }
+    let mut pid = std::process::id();
+    for _ in 0..8 {
+        let Some(ppid) = proc_ppid(pid) else {
+            break;
+        };
+        if ppid <= 1 {
+            break;
+        }
+        if let Ok(bytes) = fs::read(format!("/proc/{}/environ", ppid)) {
+            if let Some(value) = parse_proc_environ_sudo_user(&bytes) {
+                if !out.iter().any(|existing| existing == &value) {
+                    out.push(value);
+                }
+            }
+        }
+        pid = ppid;
+    }
+    out
+}
+
+/// Candidate non-root accounts that may host rootless Podman state: the
+/// supplied hint, `SUDO_USER`/ancestor users, and every regular human account
+/// (`uid >= 1000`, `uid != 65534`) with an existing home directory.
+pub fn rootless_candidate_accounts(
+    hint_user: &str,
+    passwd_text: &str,
+    sudo_users: &[String],
+    home_exists: &dyn Fn(&str) -> bool,
+) -> Vec<PasswdEntry> {
+    let entries = parse_passwd(passwd_text);
+    let mut out: Vec<PasswdEntry> = Vec::new();
+    let mut seen: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    let mut push = |entry: &PasswdEntry| {
+        if entry.uid == 0 || entry.name == "root" {
+            return;
+        }
+        if seen.insert(entry.name.clone()) {
+            out.push(entry.clone());
+        }
+    };
+    let hint = hint_user.trim();
+    if !hint.is_empty() {
+        if let Some(entry) = entries.iter().find(|e| e.name == hint) {
+            push(entry);
+        }
+    }
+    for sudo in sudo_users {
+        let name = sudo.trim();
+        if !name.is_empty() {
+            if let Some(entry) = entries.iter().find(|e| e.name == name) {
+                push(entry);
+            }
+        }
+    }
+    for entry in &entries {
+        if entry.uid >= 1000
+            && entry.uid != 65534
+            && !entry.home.trim().is_empty()
+            && home_exists(&entry.home)
+        {
+            push(entry);
+        }
+    }
+    out
+}
+
 pub fn parse_shadow_locked(text: &str, user: &str) -> Option<bool> {
     text.lines().find_map(|line| {
         let f: Vec<&str> = line.split(':').collect();

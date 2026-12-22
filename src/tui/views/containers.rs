@@ -36,6 +36,15 @@ fn state_style(state: &str) -> Style {
     }
 }
 
+pub fn runtime_owner_label(runtime: &str, owner: &str) -> String {
+    let owner = owner.trim();
+    if owner.is_empty() || owner == "root" {
+        runtime.to_string()
+    } else {
+        format!("{} ({})", runtime, owner)
+    }
+}
+
 fn render_list(frame: &mut Frame, area: Rect, app: &mut App) {
     let rows = app.containers.rows.clone();
     let selected = app.containers.selected.min(rows.len().saturating_sub(1));
@@ -80,7 +89,7 @@ fn render_list(frame: &mut Frame, area: Rect, app: &mut App) {
     let columns: Vec<(&'static str, usize)> = vec![
         ("NAME", 18),
         ("STATE", 9),
-        ("RUNTIME", 7),
+        ("RUNTIME", 16),
         ("IMAGE", 20),
         ("STATUS", 20),
     ];
@@ -90,7 +99,10 @@ fn render_list(frame: &mut Frame, area: Rect, app: &mut App) {
             vec![
                 (row.name.clone(), theme::bold()),
                 (row.state.clone(), state_style(&row.state)),
-                (row.runtime.clone(), theme::accent()),
+                (
+                    runtime_owner_label(&row.runtime, &row.owner),
+                    theme::accent(),
+                ),
                 (row.image.clone(), theme::dim()),
                 (row.status.clone(), theme::muted()),
             ]
@@ -241,7 +253,7 @@ fn render_images(frame: &mut Frame, area: Rect, app: &mut App) {
     let table_area = chunks[0];
     let columns: Vec<(&'static str, usize)> = vec![
         ("IMAGE", 24),
-        ("RUNTIME", 7),
+        ("RUNTIME", 16),
         ("SIZE", 8),
         ("CREATED", 11),
         ("ID", 16),
@@ -258,7 +270,10 @@ fn render_images(frame: &mut Frame, area: Rect, app: &mut App) {
                     },
                     theme::accent(),
                 ),
-                (row.runtime.clone(), theme::muted()),
+                (
+                    runtime_owner_label(&row.runtime, &row.owner),
+                    theme::muted(),
+                ),
                 (row.size.clone(), theme::base()),
                 (row.created.clone(), theme::muted()),
                 (row.short_id().to_string(), theme::base()),
@@ -366,6 +381,43 @@ fn runtime_lines(
         }
         lines.push(Line::from(""));
     }
+    if !snapshot.rootless_users.is_empty() {
+        lines.push(Line::from(Span::styled(
+            "Rootless Podman users",
+            theme::badge_info(),
+        )));
+        for user in &snapshot.rootless_users {
+            lines.push(Line::from(Span::styled(
+                format!("{} (uid {})", user.name, user.uid),
+                theme::accent(),
+            )));
+            lines.extend(value_lines(
+                "Socket",
+                if user.socket_active {
+                    "active"
+                } else {
+                    "inactive"
+                },
+                width,
+            ));
+            lines.extend(value_lines(
+                "Linger",
+                if user.linger { "enabled" } else { "disabled" },
+                width,
+            ));
+            lines.extend(value_lines("Home", &user.home, width));
+            if user.has_user_config {
+                lines.extend(value_lines(
+                    "Config",
+                    "WARN ~/.config/containers overrides /etc/containers",
+                    width,
+                ));
+            } else {
+                lines.extend(value_lines("Config", "system defaults", width));
+            }
+        }
+        lines.push(Line::from(""));
+    }
     lines.push(Line::from(Span::styled("Compose", theme::badge_info())));
     if snapshot.compose.is_empty() {
         lines.push(Line::from(Span::styled(
@@ -396,11 +448,15 @@ fn runtime_lines(
         theme::accent(),
     )));
     for (idx, (key, label)) in crate::tui::app::RUNTIME_SETTINGS.iter().enumerate() {
-        let value = app.settings.get(key);
-        let display = if value.trim().is_empty() {
-            "(unset)".to_string()
+        let display = if *key == "podman_config_scope" {
+            app.effective_podman_config_scope().label()
         } else {
-            value.to_string()
+            let value = app.settings.get(key);
+            if value.trim().is_empty() {
+                "(unset)".to_string()
+            } else {
+                value.to_string()
+            }
         };
         let row = if idx == app.containers.runtime_selected {
             value_lines_selected(label, &display, width)
