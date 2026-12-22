@@ -25,16 +25,17 @@ def color256(n):
 
 
 class Attr:
-    __slots__ = ("fg", "bg", "bold")
+    __slots__ = ("fg", "bg", "bold", "reverse")
 
     def __init__(self):
         self.fg = None
         self.bg = None
         self.bold = False
+        self.reverse = False
 
     def copy(self):
         a = Attr()
-        a.fg, a.bg, a.bold = self.fg, self.bg, self.bold
+        a.fg, a.bg, a.bold, a.reverse = self.fg, self.bg, self.bold, self.reverse
         return a
 
 
@@ -47,12 +48,17 @@ def apply_sgr(attr, params):
         if p == 0:
             attr.fg = attr.bg = None
             attr.bold = False
+            attr.reverse = False
         elif p == 1:
             attr.bold = True
+        elif p == 7:
+            attr.reverse = True
         elif p == 22:
             attr.bold = False
-        elif p in (2, 3, 4, 5, 7, 8, 9):
-            pass  # dim/italic/underline/blink/reverse/... not modeled
+        elif p == 27:
+            attr.reverse = False
+        elif p in (2, 3, 4, 5, 8, 9):
+            pass  # dim/italic/underline/blink/strike not modeled
         elif 30 <= p <= 37:
             attr.fg = BASE16[p - 30]
         elif p == 39:
@@ -112,9 +118,13 @@ def parse(text):
         if ch == "\r":
             i += 1
             continue
-        rows[-1].append((ch, attr.fg, attr.bg, attr.bold))
+        fg, bg = attr.fg, attr.bg
+        if attr.reverse:
+            # SGR 7 swaps the foreground and background of the emitted cell.
+            fg, bg = bg, fg
+        rows[-1].append((ch, fg, bg, attr.bold))
         if is_wide(ch):
-            rows[-1].append(("", attr.fg, attr.bg, attr.bold))
+            rows[-1].append(("", fg, bg, attr.bold))
         i += 1
     return rows
 
@@ -122,6 +132,8 @@ def parse(text):
 def resolve_defaults(rows, width):
     """Fill None colors: fg = most common non-None fg, bg = most common bg."""
     from collections import Counter
+    if not any(ch.strip() for row in rows for ch, *_ in row):
+        raise SystemExit("blank capture - the TUI produced no output (check capture.sh)")
     fgs, bgs = Counter(), Counter()
     for row in rows:
         for ch, fg, bg, bold in row:
@@ -129,8 +141,8 @@ def resolve_defaults(rows, width):
                 fgs[fg] += 1
             if bg:
                 bgs[bg] += 1
-    dfg = fgs.most_common(1)[0][0]
-    dbg = bgs.most_common(1)[0][0]
+    dfg = fgs.most_common(1)[0][0] if fgs else (0xe2, 0xe8, 0xf0)
+    dbg = bgs.most_common(1)[0][0] if bgs else (0x0f, 0x17, 0x2a)
     out = []
     for row in rows:
         cells = []

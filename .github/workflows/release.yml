@@ -150,3 +150,68 @@ jobs:
           else
             gh release create "$tag" "${assets[@]}" --target "$GITHUB_SHA" --title "temper $tag" --generate-notes "${prerelease[@]}"
           fi
+
+  screenshots:
+    name: Refresh README screenshots
+    needs: [build, release]
+    runs-on: ubuntu-latest
+    env:
+      RELEASE_TAG: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
+    steps:
+      - name: Checkout main
+        uses: actions/checkout@v4
+        with:
+          ref: main
+
+      - name: Download amd64 binary
+        uses: actions/download-artifact@v4
+        with:
+          name: temper-linux-amd64
+          path: dist
+
+      - name: Prepare binary
+        run: chmod 0755 dist/temper-linux-amd64
+
+      - name: Install capture dependencies
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y tmux unzip python3-pil fonts-dejavu-core
+          # Iosevka Nerd Font, pinned - the terminal font the screenshots are rendered with
+          tmp="$(mktemp -d)"
+          curl -fsSL -o "$tmp/Iosevka.zip" \
+            https://github.com/ryanoasis/nerd-fonts/releases/download/v3.3.0/Iosevka.zip
+          unzip -j "$tmp/Iosevka.zip" \
+            IosevkaNerdFontMono-Regular.ttf IosevkaNerdFontMono-Bold.ttf -d "$tmp/fonts"
+          sudo mkdir -p /usr/share/fonts/truetype/iosevka
+          sudo install -m 0644 "$tmp"/fonts/*.ttf /usr/share/fonts/truetype/iosevka/
+
+      - name: Sanitizer tests
+        run: python3 -m unittest scripts/screenshots/test_render_shots.py
+
+      - name: Generate screenshots
+        run: |
+          set -euo pipefail
+          # the TUI must run as root to render fully
+          sudo env TEMPER_SHOT_BIN="$PWD/dist/temper-linux-amd64" bash scripts/screenshots/generate.sh
+          sudo chown "$(id -u):$(id -g)" docs/screenshots/*.png
+
+      - name: Upload screenshots artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: screenshots
+          path: docs/screenshots/*.png
+
+      - name: Commit refreshed screenshots
+        run: |
+          set -euo pipefail
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add docs/screenshots
+          if git diff --cached --quiet; then
+            echo "screenshots unchanged"
+            exit 0
+          fi
+          git commit -m "📸 docs(screenshots): refresh for ${RELEASE_TAG} [skip ci]"
+          git pull --rebase --autostash origin main
+          git push origin main

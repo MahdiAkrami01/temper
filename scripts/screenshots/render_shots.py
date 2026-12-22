@@ -5,10 +5,15 @@ Every machine-specific value (hostname, address, hardware, sizes...) is
 replaced with a fixed demo value, so the committed screenshots are identical
 no matter which machine (or CI runner) produced them and never leak the real
 host's details.
+
+Nothing here depends on a fixed row/column: cards are located by their box
+borders and fields by their labels, so a wrapped distro name or a differently
+sized terminal on a CI runner cannot break the sanitizer.
 """
 import argparse
 import os
 import re
+import socket
 import sys
 
 from ansi import parse, resolve_defaults
@@ -24,14 +29,17 @@ DEMO = {
     "host": "vps-01",
     "tz": "Europe/Rome",
     "cpu": "AMD EPYC 7B12 64-Core Processor",
-    "cores": "(128 cores)",
+    "arch": "x86_64",
     "kernel": "6.11.4-201.fc41.x86_64",
     "ip": "192.0.2.10",
     "ram": "3.0 GiB / 8.0 GiB",
     "swap": "0.5 GiB / 4.0 GiB",
     "disk": "44.5 GiB / 50.0 GiB",
+    "ram_short": "3.0/8.0G",
+    "disk_short": "44.5/50.0G",
     "uptime": "4d 6h 12m",
     "load": "0.42 / 0.31 / 0.18",
+    "cpu_pct": 0.12,
     "ram_pct": 0.38,
     "swap_pct": 0.125,
     "disk_pct": 0.89,
@@ -39,11 +47,73 @@ DEMO = {
 
 # anything here may never survive into a committed screenshot
 FORBIDDEN = ["Tehran", "192.168", "Ryzen", "9900X", "fc45", "Fedora 45", "30.2",
-             "929", "832", "825", "12.3", "11.5", "5.5 GiB", "• pc", "hostname pc"]
+             "929", "832", "825", "12.3", "11.5", "5.5 GiB", "• pc", "hostname pc",
+             "fv-az", "runner", "azure", "Ubuntu 24"]
+_hostname = socket.gethostname()
+if _hostname and _hostname != DEMO["host"]:
+    FORBIDDEN.append(_hostname)
+
+# semantic palette (kept in sync with the TUI's 5-tier colours)
+FG = (0xe2, 0xe8, 0xf0)
+MUTED = (0x94, 0xa3, 0xb8)
+GREEN = (0x4a, 0xde, 0x80)
+BLUE = (0x38, 0xbd, 0xf8)
+METER_FILL = (0x38, 0xbd, 0xf8)
+METER_EMPTY = (0x94, 0xa3, 0xb8)
+
+OS_LABELS = ["Distro", "Kernel", "Architecture", "CPU", "Virtualization",
+             "Hostname", "Uptime", "Load average", "Timezone"]
 
 
 def text_of(row):
     return "".join(c[0] for c in row)
+
+
+def bg_at(rows, y, x):
+    row = rows[y]
+    if 0 <= x < len(row):
+        return row[x][2]
+    return row[0][2] if row else (0x0f, 0x17, 0x2a)
+
+
+def find_card(rows, title):
+    """Locate a titled card by its top border and matching bottom border.
+
+    Returns (top_y, bottom_y, left_x, right_x) or None.
+    """
+    pat = re.compile(r"┌[─ ]*" + re.escape(title))
+    for y, row in enumerate(rows):
+        s = text_of(row)
+        m = pat.search(s)
+        if not m:
+            continue
+        left_x = m.start()
+        right_x = s.find("┐", m.end())
+        if right_x < 0:
+            continue
+        for by in range(y + 1, len(rows)):
+            line = text_of(rows[by])
+            if left_x < len(line) and line[left_x] == "└":
+                rx = line.find("┘", left_x)
+                if rx >= 0:
+                    return (y, by, left_x, rx)
+    return None
+
+
+def set_interior(rows, y, left, right, cells):
+    """Write cells across the card interior, leaving the side borders intact."""
+    row = rows[y]
+    for i, cell in enumerate(cells):
+        c = left + 1 + i
+        if c < right and c < len(row):
+            row[c] = cell
+
+
+def clear_interior(rows, y, left, right, bg):
+    row = rows[y]
+    for c in range(left + 1, right):
+        if c < len(row):
+            row[c] = (" ", row[c][1], bg, False)
 
 
 def replace(rows, r, pat, repl, color=None, align="left"):
@@ -69,101 +139,385 @@ def replace_span(rows, r, start, end, repl, color=None, align="left"):
             row[c] = (" ", fg_first, bg, False)
     for i, ch in enumerate(repl):
         c = new_start + i
-        fg = color or row[min(c, end - 1)][1]
-        if fg == bg:
-            fg = fg_first
-        row[c] = (ch, fg, bg, False)
+        if c < len(row):
+            fg = color or row[min(c, end - 1)][1]
+            if fg == bg:
+                fg = fg_first
+            row[c] = (ch, fg, bg, False)
 
 
-def meter(rows, r, frac, bracket_col=None):
-    """Rewrite a [███···] meter with a new fill fraction."""
-    row = rows[r]
-    cols = [c for c, cell in enumerate(row) if cell[0] == "["]
-    if not cols:
-        return
-    start = min(cols, key=lambda c: abs(c - bracket_col)) if bracket_col is not None else cols[0]
-    end = next(c for c in range(start, len(row)) if row[c][0] == "]")
+def make_label_line(width, label, value, label_color, value_color, bg, align="right"):
+    """Build a single-line `Label ──── Value` interior, right- or left-aligned.
+
+    One column is reserved at each side so the content never touches the card
+    border, matching the TUI's own padding.
+    """
+    inner = max(1, width - 2)
+    label_text = f"{label} "
+    value = value[: max(0, inner - len(label_text))]
+    if align == "right":
+        fill = max(0, inner - len(label_text) - len(value) - 1)
+        body = label_text + "─" * fill + " " + value
+        value_start = len(label_text) + fill + 1
+    else:
+        lead = "── "
+        body = label_text + lead + value
+        value_start = len(label_text) + len(lead)
+    body_cells = []
+    for i, ch in enumerate(body[:inner]):
+        fg = label_color if i < value_start else value_color
+        body_cells.append((ch, fg, bg, False))
+    while len(body_cells) < inner:
+        body_cells.append((" ", label_color, bg, False))
+    cells = [(" ", label_color, bg, False)] + body_cells[:inner] + [(" ", label_color, bg, False)]
+    while len(cells) < width:
+        cells.append((" ", label_color, bg, False))
+    return cells[:width]
+
+
+def meter_in(rows, y, left, right, frac):
+    """Rewrite a [███···] meter within [left, right]; return the closing `]`."""
+    row = rows[y]
+    limit = min(right, len(row))
+    start = next((c for c in range(left + 1, limit) if row[c][0] == "["), None)
+    if start is None:
+        return None
+    end = next((c for c in range(start + 1, limit) if row[c][0] == "]"), None)
+    if end is None:
+        return None
     width = end - start - 1
-    filled = next((row[c][1] for c in range(start + 1, end) if row[c][0] == "█"), None)
-    empty = next((row[c][1] for c in range(start + 1, end) if row[c][0] == "·"), None)
-    # fully filled or fully empty meters don't contain the other shade - fall back
-    filled = filled or (0x38, 0xbd, 0xf8)
-    empty = empty or (0x94, 0xa3, 0xb8)
+    if width <= 0:
+        return None
+    filled = next((row[c][1] for c in range(start + 1, end) if row[c][0] == "█"), METER_FILL)
+    empty = next((row[c][1] for c in range(start + 1, end) if row[c][0] == "·"), METER_EMPTY)
     n = round(frac * width)
     for i in range(width):
         ch = "█" if i < n else "·"
-        rows[r][start + 1 + i] = (ch, filled if i < n else empty, row[start + 1 + i][2], False)
+        rows[y][start + 1 + i] = (ch, filled if i < n else empty, row[start + 1 + i][2], False)
+    return end
 
 
-# `Label ───── value │` rows: replace just the value, keeping label + dashes.
-DASHBOARD_VALUES = [
-    # (row, label, mode, replacement, align)  mode: "rest" = value to the card edge, "token" = one word
-    (4, "Distro", "rest", DEMO["os"] + "  (rhel, dnf)", "right"),
-    (5, "Kernel", "rest", DEMO["kernel"], "right"),
-    (7, "CPU", "rest", DEMO["cpu"], "left"),
-    (10, "Hostname", "token", DEMO["host"], "right"),
-    (11, "Uptime", "rest", DEMO["uptime"], "right"),
-    (12, "Load average", "rest", DEMO["load"], "right"),
-    (13, "Timezone", "token", DEMO["tz"], "right"),
-    (9, "Virtualization", "rest", "none", "right"),
-]
-
-SETUP_VALUES = [
-    (9, "Timezone", "token", DEMO["tz"], "right"),
-    (11, "Hostname", "token", DEMO["host"], "right"),
-    (12, "Locale", "token", "en_GB.UTF-8", "right"),
-]
+def draw_meter_line(rows, y, left, right, frac, width, bg):
+    """Draw a fresh meter for a host that has none (e.g. unconfigured swap)."""
+    inner = max(1, right - left - 1)
+    width = max(4, min(width, inner - 8))
+    n = round(frac * width)
+    cells = [("[", MUTED, bg, False)]
+    for i in range(width):
+        ch = "█" if i < n else "·"
+        cells.append((ch, METER_FILL if i < n else METER_EMPTY, bg, False))
+    cells.append(("]", MUTED, bg, False))
+    cells.extend((ch, BLUE, bg, False) for ch in f" {round(frac * 100)}%")
+    while len(cells) < inner:
+        cells.append((" ", FG, bg, False))
+    set_interior(rows, y, left, right, cells[:inner])
 
 
-def label_values(rows, rules):
-    for r, label, mode, repl, align in rules:
-        s = text_of(rows[r])
-        m = re.search(re.escape(label) + r" ", s)
-        if not m:
-            raise SystemExit(f"row {r}: label {label!r} not found in {s!r}")
-        j = m.end()
-        while j < len(s) and s[j] in "─ ":
-            j += 1
-        if mode == "token":
-            tok = re.match(r"\S+", s[j:])
-            end = j + len(tok.group())
+def rewrite_percent(rows, y, close_idx, end, pct, bg):
+    """Rewrite the trailing `NN%` after a meter, within [close_idx, end)."""
+    row = rows[y]
+    start = close_idx + 1
+    end = min(end, len(row))
+    for c in range(start, end):
+        row[c] = (" ", row[c][1], bg, False)
+    for i, ch in enumerate(f" {pct}%"):
+        c = start + i
+        if c < end:
+            row[c] = (ch, BLUE, bg, False)
+
+
+def rewrite_value_in_card(rows, y, left, right, label, value, color=None):
+    """Replace the value after `label` inside a card, right-aligned at the border."""
+    row = rows[y]
+    s = text_of(row)
+    m = re.search(re.escape(label) + r" ", s[left:right])
+    if not m:
+        return
+    min_start = left + m.end()
+    if min_start >= right - 1:
+        return
+    end = right - 1  # last writable column is end - 1; right-1 stays blank
+    old = min_start
+    while old < end and s[old] == " ":
+        old += 1
+    bg = row[min(old, end - 1)][2]
+    fg = color or row[min(old, end - 1)][1]
+    if fg == bg:
+        fg = FG
+    new_start = max(min_start, end - len(value))
+    for c in range(min_start, right):
+        if c < len(row) and c < right:
+            row[c] = (" ", row[c][1], bg, False)
+    for i, ch in enumerate(value[: end - new_start]):
+        c = new_start + i
+        if c < end:
+            row[c] = (ch, fg, bg, False)
+
+
+def rewrite_label_value(rows, y, label, value, right=None):
+    """Rewrite a `Label ──── value │` row, preserving the leader and border.
+
+    The value is right-aligned against the border, one column inside it. A
+    longer demo value eats into the leader; a shorter one extends it, exactly
+    like the TUI's own right alignment.
+    """
+    row = rows[y]
+    s = text_of(row)
+    m = re.search(re.escape(label) + r" ", s)
+    if not m:
+        return False
+    border = right if right is not None else s.rfind("│")
+    if border < 0:
+        border = len(s)
+    end = border - 1  # last content column is end - 1, border-1 stays blank
+    zone_start = m.end()
+    if zone_start >= end:
+        return False
+    bg = row[zone_start][2]
+    value = value[: max(0, end - zone_start - 2)]
+    value_start = max(zone_start + 1, end - len(value))
+    for c in range(zone_start, end):
+        row[c] = ("─", row[c][1], bg, False)
+    row[value_start - 1] = (" ", row[value_start - 1][1], bg, False)
+    for i, ch in enumerate(value):
+        c = value_start + i
+        if c < end:
+            row[c] = (ch, row[c][1], bg, False)
+    return True
+
+
+def os_value(label):
+    return {
+        "Distro": f"{DEMO['os']}  (rhel, dnf)",
+        "Kernel": DEMO["kernel"],
+        "Architecture": DEMO["arch"],
+        "CPU": DEMO["cpu"],
+        "Virtualization": "none",
+        "Hostname": DEMO["host"],
+        "Uptime": DEMO["uptime"],
+        "Load average": DEMO["load"],
+        "Timezone": DEMO["tz"],
+    }[label]
+
+
+def sanitize_os_card(rows, card):
+    top, bottom, left, right = card
+    width = right - left - 1
+    for y in range(top + 1, bottom):
+        interior = text_of(rows[y])[left + 1:right]
+        stripped = interior.strip()
+        label = next((l for l in OS_LABELS if stripped == l or stripped.startswith(l + " ")), None)
+        bg = bg_at(rows, y, left + 1)
+        if label is None:
+            # blank spacer or a wrapped continuation of a long value
+            clear_interior(rows, y, left, right, bg)
+            continue
+        align = "right"
+        cells = make_label_line(width, label, os_value(label), MUTED, FG, bg, align=align)
+        set_interior(rows, y, left, right, cells)
+
+
+def sanitize_resources_card(rows, card):
+    top, bottom, left, right = card
+    specs = [
+        ("RAM", "ram", "ram_pct"),
+        ("Swap / ZRAM", "swap", "swap_pct"),
+        ("Disk /", "disk", "disk_pct"),
+    ]
+    meter_width = None
+    for label, value_key, pct_key in specs:
+        label_y = None
+        for y in range(top + 1, bottom):
+            interior = text_of(rows[y])[left + 1:right].strip()
+            if interior == label or interior.startswith(label + " "):
+                label_y = y
+                break
+        if label_y is None:
+            continue
+        rewrite_value_in_card(rows, label_y, left, right, label, DEMO[value_key])
+        meter_y = label_y + 1
+        if meter_y >= bottom:
+            continue
+        bg = bg_at(rows, meter_y, left + 1)
+        end = meter_in(rows, meter_y, left, right, DEMO[pct_key])
+        if end is None:
+            draw_meter_line(rows, meter_y, left, right, DEMO[pct_key], meter_width or 24, bg)
         else:
-            end = s.index("│", j)
-            while end > j and s[end - 1] == " ":
-                end -= 1
-        replace_span(rows, r, j, end, repl, align=align)
+            start = next((c for c in range(left + 1, right) if rows[meter_y][c][0] == "["), left + 1)
+            meter_width = end - start - 1
+            rewrite_percent(rows, meter_y, end, right, round(DEMO[pct_key] * 100), bg)
+
+
+def sanitize_status_card(rows, card):
+    top, bottom, left, right = card
+    width = right - left - 1
+    specs = [
+        ("Firewall", "ACTIVE (ufw, 4 rules)", GREEN),
+        ("SSH", "port 2222 │ key-only │ root: no", BLUE),
+        ("Fail2ban", "active", GREEN),
+        ("Services", "all healthy", GREEN),
+        ("Reboot", "up to date", GREEN),
+        ("Primary IP", DEMO["ip"], BLUE),
+    ]
+    for label, value, color in specs:
+        for y in range(top + 1, bottom):
+            interior = text_of(rows[y])[left + 1:right].strip()
+            if interior == label or interior.startswith(label + " "):
+                bg = bg_at(rows, y, left + 1)
+                cells = make_label_line(width, label, value, MUTED, color, bg, align="right")
+                set_interior(rows, y, left, right, cells)
+                break
+
+
+def find_telemetry_row(rows):
+    for y, row in enumerate(rows):
+        s = text_of(row)
+        if "CPU [" in s and "Load " in s:
+            return y
+    return None
+
+
+def rewrite_tail(rows, y, start, end, text):
+    row = rows[y]
+    bg = bg_at(rows, y, start)
+    end = min(end, len(row))
+    for c in range(start, end):
+        row[c] = (" ", row[c][1], bg, False)
+    pos = max(start, end - len(text))
+    for i, ch in enumerate(text):
+        c = pos + i
+        if c < end:
+            row[c] = (ch, FG, bg, False)
+
+
+def meter_cells(width, frac, bg, fill, empty):
+    n = round(frac * width)
+    return [("█" if i < n else "·", fill if i < n else empty, bg, False)
+            for i in range(width)]
 
 
 def sanitize_common(rows):
-    """Rules shared by every screen."""
-    replace(rows, 43, r"\d+(?:\.\d+)?/\d+(?:\.\d+)?G \d+%", "3.0/8.0G 38%")
-    replace(rows, 43, r"\d+/\d+G \d+%", "44/50G 89%")
-    replace(rows, 43, r"Load [\d.]+", "Load 0.12")
-    replace(rows, 43, r"↓[^ ]+ ↑[^ ]+", "↓2.4K ↑860")
-    replace(rows, 43, r"\S+(?: \S+)? • \S+(?= *│$)", f"{DEMO['os_short']} • {DEMO['host']}",
-            align="right")
+    """Rules shared by every screen (the bottom telemetry strip).
+
+    The strip is rebuilt segment by segment between its `│` separators, so a
+    longer demo value can never collide with the next segment's `NN%`.
+    """
+    y = find_telemetry_row(rows)
+    if y is None:
+        return
+    row = rows[y]
+    s = text_of(row)
+    seps = [i for i, ch in enumerate(s) if ch == "│"]
+    if len(seps) < 6:
+        return
+    bg = bg_at(rows, y, seps[0] + 1)
+
+    # reuse the captured meter widths and colours
+    meters = []
+    for i in range(3):
+        seg = s[seps[i] + 1:seps[i + 1]]
+        a, b = seg.find("["), seg.find("]")
+        width = max(4, b - a - 1) if 0 <= a < b else 6
+        fill = next((row[c][1] for c in range(seps[i] + 1, seps[i + 1])
+                     if row[c][0] == "█"), METER_FILL)
+        empty = next((row[c][1] for c in range(seps[i] + 1, seps[i + 1])
+                      if row[c][0] == "·"), METER_EMPTY)
+        meters.append((width, fill, empty))
+
+    def put(seg_index, content, color=FG):
+        lo = seps[seg_index] + 1
+        inner = seps[seg_index + 1] - lo - 1  # keep a trailing space before │
+        cells = []
+        for ch in content[:inner]:
+            cells.append((ch, color, bg, False))
+        cells += [(" ", color, bg, False)] * (inner - len(cells))
+        for i, cell in enumerate(cells):
+            row[lo + i] = cell
+        row[lo + inner] = (" ", color, bg, False)
+
+    def meter_segment(label, frac, suffix, seg_index):
+        width, fill, empty = meters[seg_index]
+        inner = seps[seg_index + 1] - seps[seg_index] - 2
+        for mw in range(width, 3, -1):
+            body = f" {label} ["
+            tail = f"] {suffix}"
+            if len(body) + mw + len(tail) <= inner:
+                width = mw
+                break
+        cells = [(" ", MUTED, bg, False)]
+        cells += [(ch, MUTED, bg, False) for ch in f"{label} ["]
+        cells += meter_cells(width, frac, bg, fill, empty)
+        cells += [("]", MUTED, bg, False), (" ", MUTED, bg, False)]
+        cells += [(ch, BLUE, bg, False) for ch in suffix]
+        while len(cells) < inner:
+            cells.append((" ", FG, bg, False))
+        lo = seps[seg_index] + 1
+        for i, cell in enumerate(cells[:inner]):
+            row[lo + i] = cell
+        row[lo + inner] = (" ", FG, bg, False)
+
+    meter_segment("CPU", DEMO["cpu_pct"], f"{round(DEMO['cpu_pct'] * 100)}%", 0)
+    meter_segment("RAM", DEMO["ram_pct"],
+                  f"{DEMO['ram_short']} {round(DEMO['ram_pct'] * 100)}%", 1)
+    meter_segment("Disk", DEMO["disk_pct"],
+                  f"{DEMO['disk_short']} {round(DEMO['disk_pct'] * 100)}%", 2)
+
+    put(3, f" Load {DEMO['load'].split(' / ')[0]}")
+
+    tail = f"{DEMO['os_short']} • {DEMO['host']}"
+    width = seps[5] - seps[4] - 1
+    lead = " ↓2.4K ↑860"
+    body = lead + " " * max(1, width - len(lead) - len(tail) - 1) + tail
+    put(4, body)
 
 
 def sanitize_dashboard(rows):
-    label_values(rows, DASHBOARD_VALUES)
-    replace(rows, 4, r"(?<=RAM ) +[^│]+?(?= +\│)", DEMO["ram"])
-    replace(rows, 7, r"(?<=Swap / ZRAM ) +[^│]+?(?= +\│)", DEMO["swap"])
-    replace(rows, 10, r"(?<=Disk / ) +[^│]+?(?= +\│)", DEMO["disk"])
-    replace(rows, 8, r"\(\d+ cores\)", DEMO["cores"])
-    replace(rows, 39, r"(?<=Primary IP )[─ ]*\S+", DEMO["ip"], align="right")
-    meter(rows, 5, DEMO["ram_pct"])
-    meter(rows, 8, DEMO["swap_pct"])
-    meter(rows, 11, DEMO["disk_pct"])
+    for title, fn in (("OS & Hardware", sanitize_os_card),
+                      ("Resources", sanitize_resources_card),
+                      ("Server Status", sanitize_status_card)):
+        card = find_card(rows, title)
+        if card is None:
+            raise SystemExit(f"dashboard: card {title!r} not found")
+        fn(rows, card)
     sanitize_common(rows)
 
 
 def sanitize_setup(rows):
-    label_values(rows, SETUP_VALUES)
-    # module checklist: fixed demo selection instead of this host's applied state
-    demo_modules = {4: " ", 5: "✓", 6: "✓", 7: "✓", 8: "✓", 9: "✓", 10: "✓", 11: "✓", 12: " "}
-    for r, mark in demo_modules.items():
-        replace(rows, r, r"(?<=│ \[)[ ✓](?=\])", mark)
-    replace(rows, 3, r"Modules \(\d+/\d+\)", "Modules (7/9)")
+    modules = find_card(rows, "Modules")
+    if modules is None:
+        raise SystemExit("setup: Modules card not found")
+    top, bottom, left, right = modules
+
+    for y in range(top, bottom + 1):
+        s = text_of(rows[y])
+        m = re.search(r"Modules \(\d+/\d+\)", s)
+        if m:
+            replace_span(rows, y, m.start(), m.end(), "Modules (7/9)")
+            break
+
+    marks = [" "] + ["✓"] * 7 + [" "]
+    idx = 0
+    for y in range(top + 1, bottom):
+        interior = text_of(rows[y])[left + 1:right]
+        for m in re.finditer(r"\[[ ✓]\]", interior):
+            if idx >= len(marks):
+                break
+            c = left + 1 + m.start() + 1
+            if c < len(rows[y]):
+                rows[y][c] = (marks[idx], rows[y][c][1], rows[y][c][2], False)
+            idx += 1
+        if idx >= len(marks):
+            break
+
+    settings = find_card(rows, "System settings") or find_card(rows, "Settings")
+    right_bound = settings[3] if settings else None
+    for label, value in (("Timezone", DEMO["tz"]),
+                         ("Hostname", DEMO["host"]),
+                         ("Locale", "en_GB.UTF-8")):
+        for y in range(len(rows)):
+            if rewrite_label_value(rows, y, label, value, right_bound):
+                break
+
     sanitize_common(rows)
 
 

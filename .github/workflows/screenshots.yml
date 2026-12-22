@@ -1,11 +1,8 @@
 name: Screenshots
 
-# Regenerates the README screenshots (docs/screenshots/*.png) from the TUI
-# after every release tag, and commits them back to main.
+# Regenerates the README screenshots (docs/screenshots/*.png) from the TUI on
+# demand. Release tags trigger this from the release workflow instead.
 on:
-  push:
-    tags:
-      - 'v*.*.*'
   workflow_dispatch:
 
 permissions:
@@ -49,13 +46,16 @@ jobs:
           sudo install -m 0644 "$tmp"/fonts/*.ttf /usr/share/fonts/truetype/iosevka/
 
       - name: Build
-        run: cargo build --release
+        run: cargo build --release --locked
+
+      - name: Sanitizer tests
+        run: python3 -m unittest scripts/screenshots/test_render_shots.py
 
       - name: Generate screenshots
         run: |
           set -euo pipefail
           # the TUI must run as root to render fully
-          sudo -E bash scripts/screenshots/generate.sh
+          sudo env TEMPER_SHOT_BIN="$PWD/target/release/temper" bash scripts/screenshots/generate.sh
           sudo chown "$(id -u):$(id -g)" docs/screenshots/*.png
 
       - name: Upload screenshots artifact
@@ -76,4 +76,5 @@ jobs:
           fi
           tag="${{ github.ref_type == 'tag' && github.ref_name || 'manual' }}"
           git commit -m "📸 docs(screenshots): refresh for ${tag} [skip ci]"
+          git pull --rebase --autostash origin main
           git push origin main

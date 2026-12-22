@@ -65,6 +65,8 @@ class Renderer:
         self.top = max(0, (CH - block) // 2)
         self.baseline = self.top + asc
         self._notdef = self._render(self.font, "\U0010FFFF")
+        self._notdef_bold = self._render(self.bold, "\U0010FFFF")
+        self._fallback_notdef = [self._render(f, "\U0010FFFF") for f in self.fallbacks]
         self._cache = {}
 
     @staticmethod
@@ -73,14 +75,16 @@ class Renderer:
         ImageDraw.Draw(img).text((0, 0), ch, font=font, fill=255)
         return img.tobytes()
 
-    def font_for(self, ch):
-        key = ("font", ch)
+    def font_for(self, ch, bold=False):
+        key = ("font", ch, bold)
         if key in self._cache:
             return self._cache[key]
-        chosen = self.font
-        if self._render(self.font, ch) == self._notdef:
-            for f in self.fallbacks:
-                if self._render(f, ch) != self._render(f, "\U0010FFFF"):
+        primary = self.bold if bold else self.font
+        notdef = self._notdef_bold if bold else self._notdef
+        chosen = primary
+        if self._render(primary, ch) == notdef:
+            for f, fallback_notdef in zip(self.fallbacks, self._fallback_notdef):
+                if self._render(f, ch) != fallback_notdef:
                     chosen = f
                     break
         self._cache[key] = chosen
@@ -117,7 +121,7 @@ class Renderer:
                     x0, y0, x1, y1 = BLOCKS[ch]
                     d.rectangle([x + x0, y + y0, x + x1 - 1, y + y1 - 1], fill=fg)
                     continue
-                font = self.bold if bold else self.font_for(ch)
+                font = self.font_for(ch, bold)
                 adv = font.getlength(ch)
                 gx = x + (CW - adv) / 2
                 d.text((gx, y + self.baseline), ch, font=font, fill=fg, anchor="ls")
