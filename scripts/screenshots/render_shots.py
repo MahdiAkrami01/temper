@@ -400,12 +400,44 @@ def meter_cells(width, frac, bg, fill, empty):
             for i in range(width)]
 
 
+def sanitize_header(rows):
+    """Replace a leaked CI sudo user in the header target badge with root.
+
+    The TUI runs under `sudo`, so an unsanitized environment can render
+    `👤 runner` or `user: runner` in the top bar. Keep the badge's exact cell
+    width by padding the shorter replacement.
+    """
+    for y in range(min(5, len(rows))):
+        row = rows[y]
+        cells = []
+        for idx, cell in enumerate(row):
+            if cell[0] == "":
+                continue  # continuation cell of a wide glyph
+            cells.append((idx, cell[0]))
+        text = "".join(ch for _, ch in cells)
+        for marker in ("👤 runner", "user: runner"):
+            pos = text.find(marker)
+            if pos < 0:
+                continue
+            user_start = pos + len(marker) - len("runner")
+            start_idx = cells[user_start][0]
+            fg = row[start_idx][1]
+            bg = row[start_idx][2]
+            replacement = "root"
+            for i in range(len("runner")):
+                cell_idx = cells[user_start + i][0]
+                ch = replacement[i] if i < len(replacement) else " "
+                row[cell_idx] = (ch, fg, bg, False)
+            break
+
+
 def sanitize_common(rows):
-    """Rules shared by every screen (the bottom telemetry strip).
+    """Rules shared by every screen (header badge and telemetry strip).
 
     The strip is rebuilt segment by segment between its `│` separators, so a
     longer demo value can never collide with the next segment's `NN%`.
     """
+    sanitize_header(rows)
     y = find_telemetry_row(rows)
     if y is None:
         return

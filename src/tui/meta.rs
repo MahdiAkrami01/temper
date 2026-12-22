@@ -2047,7 +2047,7 @@ pub const METAS: &[SettingMeta] = &[
         "TEMPER_DOCKER_GROUP",
         "containers",
         "containers_docker",
-        "Add admin to docker group",
+        "Add target user to docker group",
         "Add the target user to the docker group (root-equivalent).",
         BOOL,
         "1/0",
@@ -2128,7 +2128,7 @@ pub const METAS: &[SettingMeta] = &[
         "containers",
         "containers_podman",
         "Rootless linger",
-        "Enable linger and user podman.socket for admin.",
+        "Enable linger and user podman.socket for target user.",
         BOOL,
         "1/0",
     ),
@@ -2698,6 +2698,17 @@ mod tests {
             );
             assert!(!meta.hint.is_empty());
         }
+    }
+
+    #[test]
+    fn container_user_labels_use_target_user_terminology() {
+        let docker_group = setting_meta_by_key("docker_group").unwrap();
+        assert_eq!(docker_group.label, "Add target user to docker group");
+        let linger = setting_meta_by_key("podman_linger").unwrap();
+        assert_eq!(
+            linger.desc,
+            "Enable linger and user podman.socket for target user."
+        );
     }
 
     #[test]

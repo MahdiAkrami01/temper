@@ -208,6 +208,21 @@ fn render_status(frame: &mut Frame, app: &mut App, body: Rect) {
     }
 }
 
+fn filter_bar(app: &App) -> Vec<Line<'static>> {
+    if !(app.mac.filter_editing || !app.mac.filter.value().is_empty()) {
+        return Vec::new();
+    }
+    let label = if app.mac.filter_editing {
+        "Filter (editing): "
+    } else {
+        "Filter: "
+    };
+    vec![Line::from(vec![
+        Span::styled(label, theme::accent()),
+        Span::styled(app.mac.filter.value().to_string(), theme::bold()),
+    ])]
+}
+
 fn detail_lines(text: &str, width: usize, extra: Option<&str>) -> Vec<Line<'static>> {
     let mut out = Vec::new();
     for part in wrap_text(text, width.max(1)) {
@@ -233,13 +248,26 @@ fn render_table_view(
     detail: &str,
     extra: Option<&str>,
     detail_height: u16,
+    show_filter: bool,
+    empty_message: &str,
 ) {
+    let filter_lines = if show_filter {
+        filter_bar(app)
+    } else {
+        Vec::new()
+    };
+    let filter_h = filter_lines.len() as u16;
     let parts = Layout::vertical([
+        Constraint::Length(filter_h),
         Constraint::Min(0),
         Constraint::Length(1),
         Constraint::Length(detail_height),
     ])
     .split(body);
+    if filter_h > 0 {
+        frame.render_widget(Paragraph::new(filter_lines).style(theme::base()), parts[0]);
+    }
+    let table_area = parts[1];
     let selected = if rows.is_empty() {
         0
     } else {
@@ -249,7 +277,7 @@ fn render_table_view(
     let new_start = draw_table(
         frame,
         app,
-        parts[0],
+        table_area,
         columns,
         &rows,
         selected,
@@ -258,16 +286,33 @@ fn render_table_view(
         Some(hit),
     );
     app.mac.list_scroll = new_start;
+    if rows.is_empty() && table_area.width > 0 && table_area.height > 0 {
+        let message_rect = if table_area.height > 2 {
+            Rect::new(
+                table_area.x,
+                table_area.y + 2,
+                table_area.width,
+                table_area.height - 2,
+            )
+        } else {
+            table_area
+        };
+        frame.render_widget(
+            Paragraph::new(Line::from(Span::styled(empty_message, theme::muted())))
+                .style(theme::base()),
+            message_rect,
+        );
+    }
     frame.render_widget(
-        Paragraph::new(table_divider(parts[1].width as usize)).style(theme::base()),
-        parts[1],
+        Paragraph::new(table_divider(parts[2].width as usize)).style(theme::base()),
+        parts[2],
     );
-    let lines = detail_lines(detail, parts[2].width as usize, extra);
+    let lines = detail_lines(detail, parts[3].width as usize, extra);
     frame.render_widget(
         Paragraph::new(lines)
             .style(theme::base())
             .wrap(ratatui::widgets::Wrap { trim: false }),
-        parts[2],
+        parts[3],
     );
 }
 
@@ -319,6 +364,11 @@ fn render_booleans(frame: &mut Frame, app: &mut App, body: Rect) {
         })
         .unwrap_or_else(|| "No SELinux booleans found".to_string());
     let hit = |idx: usize| HitAction::MacBooleanRow(idx);
+    let empty = if app.mac.filter.value().trim().is_empty() {
+        "No SELinux booleans found."
+    } else {
+        "No SELinux booleans match the filter."
+    };
     render_table_view(
         frame,
         app,
@@ -335,6 +385,8 @@ fn render_booleans(frame: &mut Frame, app: &mut App, body: Rect) {
         &detail,
         None,
         2,
+        true,
+        empty,
     );
 }
 
@@ -362,6 +414,11 @@ fn render_profiles(frame: &mut Frame, app: &mut App, body: Rect) {
         .map(|p| format!("{} — mode {}", p.name, p.mode))
         .unwrap_or_else(|| "No AppArmor profiles loaded".to_string());
     let hit = |idx: usize| HitAction::MacProfileRow(idx);
+    let empty = if app.mac.filter.value().trim().is_empty() {
+        "No AppArmor profiles loaded."
+    } else {
+        "No AppArmor profiles match the filter."
+    };
     render_table_view(
         frame,
         app,
@@ -373,6 +430,8 @@ fn render_profiles(frame: &mut Frame, app: &mut App, body: Rect) {
         &detail,
         None,
         2,
+        true,
+        empty,
     );
 }
 
@@ -394,6 +453,11 @@ fn render_ports(frame: &mut Frame, app: &mut App, body: Rect) {
         .map(|p| format!("{} {} — ports {}", p.port_type, p.proto, p.ports))
         .unwrap_or_else(|| "No SELinux port labels found".to_string());
     let hit = |idx: usize| HitAction::MacPortRow(idx);
+    let empty = if app.mac.filter.value().trim().is_empty() {
+        "No SELinux port labels found."
+    } else {
+        "No SELinux port labels match the filter."
+    };
     render_table_view(
         frame,
         app,
@@ -405,6 +469,8 @@ fn render_ports(frame: &mut Frame, app: &mut App, body: Rect) {
         &detail,
         None,
         2,
+        true,
+        empty,
     );
 }
 
@@ -471,6 +537,8 @@ fn render_denials(frame: &mut Frame, app: &mut App, body: Rect) {
         &detail,
         extra.as_deref(),
         detail_height,
+        false,
+        "No recent MAC denials.",
     );
 }
 
@@ -551,7 +619,8 @@ fn action_entries(app: &App) -> Vec<(&'static str, &'static str)> {
 }
 
 pub fn render(frame: &mut Frame, area: Rect, app: &mut App) {
-    let loading = app.mac.rx.is_some();
+    let loading =
+        app.mac.rx.is_some() || app.mac.action_rx.is_some() || app.mac.explain_rx.is_some();
     let title = title_with_spinner(app, title_for(app), loading);
     let block = pane_block(&title, app.content_focused());
     let inner = padded_inner(&block, area);

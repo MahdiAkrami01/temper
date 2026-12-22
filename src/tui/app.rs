@@ -1328,6 +1328,34 @@ enum MacAction {
     InstallAppArmorUtils,
 }
 
+fn resolve_container_apply_runtime(
+    configured: &str,
+    scope: &crate::containers::PodmanConfigScope,
+    podman_available: bool,
+    docker_available: bool,
+    docker_is_shim: bool,
+) -> anyhow::Result<String> {
+    let configured = configured.trim();
+    if !configured.is_empty() && !configured.eq_ignore_ascii_case("none") {
+        return Ok(configured.to_string());
+    }
+    if matches!(scope, crate::containers::PodmanConfigScope::User(_)) || podman_available {
+        return Ok("podman".to_string());
+    }
+    if docker_available && !docker_is_shim {
+        return Ok("docker".to_string());
+    }
+    Err(anyhow::anyhow!("no container runtime installed"))
+}
+
+fn default_pull_runtime(have_docker: bool, docker_is_shim: bool) -> &'static str {
+    if have_docker && !docker_is_shim {
+        "docker"
+    } else {
+        "podman"
+    }
+}
+
 #[derive(Debug, Clone)]
 enum GuidedJob {
     Fail2banInstall,
@@ -5154,11 +5182,11 @@ impl App {
                     .map(|r| (r.runtime.clone(), r.reference()))
                     .unwrap_or_else(|| {
                         (
-                            if crate::sys::cmd::have("docker") {
-                                "docker".to_string()
-                            } else {
-                                "podman".to_string()
-                            },
+                            default_pull_runtime(
+                                crate::sys::cmd::have("docker"),
+                                crate::containers::docker_is_podman_shim(),
+                            )
+                            .to_string(),
                             String::new(),
                         )
                     });
@@ -5194,11 +5222,11 @@ impl App {
             KeyCode::Char('P') => {
                 let selected_row = rows.get(self.containers.image_selected);
                 let runtime = selected_row.map(|r| r.runtime.clone()).unwrap_or_else(|| {
-                    if crate::sys::cmd::have("docker") {
-                        "docker".to_string()
-                    } else {
-                        "podman".to_string()
-                    }
+                    default_pull_runtime(
+                        crate::sys::cmd::have("docker"),
+                        crate::containers::docker_is_podman_shim(),
+                    )
+                    .to_string()
                 });
                 let owner = selected_row
                     .map(|r| r.owner.clone())
@@ -5820,8 +5848,7 @@ impl App {
         self.overlay = Some(Overlay::Confirm(ConfirmModal {
             title: "Install SELinux policy tools".into(),
             lines: vec![
-                "Install policycoreutils-python-utils (RHEL/Fedora) or policycoreutils (Debian)?"
-                    .to_string(),
+                "Install policycoreutils-python-utils (RHEL/Fedora/Debian)?".to_string(),
                 "Enables semanage for booleans and port labels.".to_string(),
                 "Honors --dry-run and is recorded in the audit trail.".to_string(),
             ],
@@ -6945,10 +6972,18 @@ impl App {
                     crate::modules::containers::run(&mut ctx)
                         .map(|_| "Container runtime installed".to_string())
                 }
-                GuidedJob::ContainerApply { scope } => {
+                GuidedJob::ContainerApply { scope } => resolve_container_apply_runtime(
+                    &ctx.settings.container_runtime,
+                    &scope,
+                    crate::sys::cmd::have("podman"),
+                    crate::sys::cmd::have("docker"),
+                    crate::containers::docker_is_podman_shim(),
+                )
+                .and_then(|runtime| {
+                    ctx.settings.container_runtime = runtime;
                     crate::modules::containers::run_with_scope(&mut ctx, Some(scope))
                         .map(|_| "Container runtime settings applied".to_string())
-                }
+                }),
                 GuidedJob::EnableEpel => {
                     if !ctx.env.supports_epel() {
                         Err(anyhow::anyhow!(
@@ -11634,7 +11669,10 @@ impl App {
             TreeRow::Setting { meta, .. } => Some(meta.key),
         };
         if let Some(key) = key {
-            if meta::reset_setting(&mut self.settings, key) {
+            let previous_admin = self.settings.admin_user.clone();
+            let changed = meta::reset_setting(&mut self.settings, key);
+            self.refresh_target_user_if_changed(&previous_admin);
+            if changed {
                 self.set_status(format!("Reset {} to default", key), StatusKind::Ok);
             } else {
                 self.set_status(format!("{} is already at default", key), StatusKind::Info);
@@ -11972,6 +12010,11 @@ impl App {
                 self.kernel.modules_selected = 0;
                 self.kernel.modules_last_selected = None;
             }
+            return;
+        }
+        if self.overlay.is_none() && self.section == Section::Mac && self.mac.filter_editing {
+            self.mac.filter.handle_paste(text);
+            self.reset_mac_filter_selection();
             return;
         }
         match self.overlay.as_mut() {
@@ -18876,5 +18919,46 @@ mod tests {
         firewall.toggle(&mut settings, web_idx);
         assert!(!firewall.entries(&settings)[web_idx].checked);
         assert!(!settings.firewall_ports.contains("443/tcp"));
+    }
+
+    #[test]
+    fn container_apply_resolves_runtime_instead_of_skipping_none() {
+        let system = crate::containers::PodmanConfigScope::System;
+        let user = crate::containers::PodmanConfigScope::User("alice".into());
+        assert_eq!(
+            resolve_container_apply_runtime("", &system, true, false, false).unwrap(),
+            "podman"
+        );
+        assert_eq!(
+            resolve_container_apply_runtime("none", &system, false, true, false).unwrap(),
+            "docker"
+        );
+        assert_eq!(
+            resolve_container_apply_runtime("none", &system, false, true, true)
+                .unwrap_err()
+                .to_string(),
+            "no container runtime installed"
+        );
+        assert_eq!(
+            resolve_container_apply_runtime("none", &user, false, false, false).unwrap(),
+            "podman"
+        );
+        assert_eq!(
+            resolve_container_apply_runtime("docker", &system, true, true, false).unwrap(),
+            "docker"
+        );
+        assert_eq!(
+            resolve_container_apply_runtime("none", &system, false, false, false)
+                .unwrap_err()
+                .to_string(),
+            "no container runtime installed"
+        );
+    }
+
+    #[test]
+    fn default_pull_runtime_avoids_podman_docker_shim() {
+        assert_eq!(default_pull_runtime(true, false), "docker");
+        assert_eq!(default_pull_runtime(true, true), "podman");
+        assert_eq!(default_pull_runtime(false, false), "podman");
     }
 }

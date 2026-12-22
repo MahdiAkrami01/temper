@@ -613,7 +613,16 @@ pub fn render_header(frame: &mut Frame, area: Rect, app: &mut App) {
     let width = inner.width as usize;
     let g = app.glyphs;
     let left = format!("{} temper v{}", g.brand(), env!("CARGO_PKG_VERSION"));
-    let crumb = format!("{} › {}", app.section.group(), app.section.title());
+    let section_title = if app.section == Section::Mac {
+        match app.mac_kind {
+            crate::mac::MacKind::SeLinux => "SELinux",
+            crate::mac::MacKind::AppArmor => "AppArmor",
+            crate::mac::MacKind::None => "SELinux/MAC",
+        }
+    } else {
+        app.section.title()
+    };
+    let crumb = format!("{} › {}", app.section.group(), section_title);
     let preset = app.settings.preset_name.trim().to_string();
     let preset_pill = if preset.is_empty() {
         String::new()
@@ -694,10 +703,9 @@ pub fn render_header(frame: &mut Frame, area: Rect, app: &mut App) {
         theme::accent()
     };
     let about_x = inner.x + inner.width.saturating_sub(about_w as u16);
-    let mut target_x = about_x.saturating_sub(1 + target_w as u16);
+    let target_x = about_x.saturating_sub(1 + target_w as u16);
     if let Some(text) = update_text {
-        let update_x = about_x.saturating_sub(1 + update_w as u16);
-        target_x = update_x.saturating_sub(1 + target_w as u16);
+        let update_x = target_x.saturating_sub(1 + update_w as u16);
         spans.push(Span::styled(text, theme::warn_pill()));
         spans.push(Span::styled(" ", theme::base()));
         app.hitmap.add(

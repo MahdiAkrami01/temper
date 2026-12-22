@@ -5698,6 +5698,52 @@ mod tests {
     }
 
     #[test]
+    fn header_update_badge_and_target_user_hitboxes_match_rendered_cells() {
+        use ratatui::backend::TestBackend;
+        use ratatui::Terminal;
+        let mut app = test_app();
+        app.glyphs = crate::tui::glyphs::Glyphs { utf8: true };
+        app.settings.admin_user = "root".into();
+        app.refresh_target_user();
+        app.section = app::Section::Dashboard;
+        app.tools.update.latest = Some("9.9.9".into());
+        let width = 110u16;
+        let backend = TestBackend::new(width, 30);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal.draw(|f| draw(f, &mut app)).unwrap();
+        let row = 1usize;
+        let mut update_xs = Vec::new();
+        let mut target_xs = Vec::new();
+        for x in 0..width {
+            match app.hitmap.hit(x, row as u16) {
+                Some(crate::tui::hitmap::HitAction::OpenUpdate) => update_xs.push(x),
+                Some(crate::tui::hitmap::HitAction::SelectTargetUser) => target_xs.push(x),
+                _ => {}
+            }
+        }
+        assert!(!update_xs.is_empty(), "update badge hitbox missing");
+        assert!(!target_xs.is_empty(), "target user hitbox missing");
+        let buffer = terminal.backend().buffer();
+        let cells = &buffer.content()[row * width as usize..(row + 1) * width as usize];
+        let update_text: String = update_xs
+            .iter()
+            .map(|x| cells[*x as usize].symbol())
+            .collect();
+        let target_text: String = target_xs
+            .iter()
+            .map(|x| cells[*x as usize].symbol())
+            .collect();
+        assert_eq!(update_text, "[↑ v9.9.9]", "{update_text:?}");
+        assert!(target_text.contains("root"), "{target_text:?}");
+        assert!(
+            target_text.starts_with('👤') || target_text.starts_with("user:"),
+            "{target_text:?}"
+        );
+        // The update badge sits immediately to the left of the target badge.
+        assert!(update_xs.iter().all(|x| *x < target_xs[0]));
+    }
+
+    #[test]
     fn ctrl_u_opens_target_user_switcher_and_commits_resolution() {
         use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
         let mut app = test_app();
@@ -5975,6 +6021,54 @@ mod tests {
         );
     }
 
+    #[test]
+    fn containers_runtime_rootless_rows_use_semantic_colors() {
+        let mut app = test_app();
+        app.switch_section(app::Section::Containers);
+        app.containers_sub = 3;
+        app.containers.runtime_rx = None;
+        app.containers.action_rx = None;
+        app.containers.runtime = Some(crate::containers::RuntimeSnapshot {
+            rootless_users: vec![
+                crate::containers::RootlessPodmanUser {
+                    name: "idle".into(),
+                    uid: 1001,
+                    gid: 1001,
+                    home: "/home/idle".into(),
+                    socket_path: "/run/user/1001/podman/podman.sock".into(),
+                    socket_active: false,
+                    linger: false,
+                    has_user_config: false,
+                },
+                crate::containers::RootlessPodmanUser {
+                    name: "mahdi".into(),
+                    uid: 1000,
+                    gid: 1000,
+                    home: "/home/mahdi".into(),
+                    socket_path: "/run/user/1000/podman/podman.sock".into(),
+                    socket_active: true,
+                    linger: true,
+                    has_user_config: true,
+                },
+            ],
+            ..Default::default()
+        });
+        app.containers.runtime_selected = 0;
+        app.containers.runtime_last_selected = None;
+        app.containers.runtime_scroll = 0;
+        let (buffer, text) = frame_cells(&mut app, 125, 45);
+        assert_eq!(
+            fg_at(&buffer, &text, "WARN ~/.config"),
+            crate::tui::theme::WARN
+        );
+        assert_eq!(
+            fg_at(&buffer, &text, "system defaults"),
+            crate::tui::theme::MUTED
+        );
+        assert_eq!(fg_at(&buffer, &text, "inactive"), crate::tui::theme::MUTED);
+        assert_eq!(fg_at(&buffer, &text, "enabled"), crate::tui::theme::OK);
+    }
+
     fn sample_selinux_snapshot() -> crate::mac::MacSnapshot {
         crate::mac::MacSnapshot {
             kind: crate::mac::MacKind::SeLinux,
@@ -6093,6 +6187,93 @@ mod tests {
         aa.set_active_sub(2);
         let text = frame_text(&mut aa, 125, 45);
         assert!(text.contains("/etc/shadow"), "{text}");
+    }
+
+    #[test]
+    fn mac_filter_bar_paste_empty_state_and_dynamic_header_render() {
+        let mut app = test_app();
+        app.mac_kind = crate::mac::MacKind::SeLinux;
+        app.switch_section(app::Section::Mac);
+        app.mac.rx = None;
+        app.mac.snapshot = Some(sample_selinux_snapshot());
+        app.set_active_sub(1);
+        app.mac.booleans_selected = 7;
+        app.mac.filter_editing = true;
+        let text = frame_text(&mut app, 125, 45);
+        assert!(text.contains("Filter (editing): "), "{text}");
+        assert!(text.contains("SECURITY › SELinux"), "{text}");
+
+        app.handle_paste("httpd");
+        assert_eq!(app.mac.filter.value(), "httpd");
+        assert_eq!(app.mac.booleans_selected, 0);
+        app.mac.filter_editing = false;
+        let text = frame_text(&mut app, 125, 45);
+        assert!(text.contains("Filter: httpd"), "{text}");
+        assert!(text.contains("httpd_can_network_connect"), "{text}");
+
+        app.mac.filter.clear();
+        app.mac.filter.handle_paste("no-such-boolean");
+        let text = frame_text(&mut app, 125, 45);
+        assert!(
+            text.contains("No SELinux booleans match the filter."),
+            "{text}"
+        );
+
+        app.set_active_sub(2);
+        app.mac.filter.handle_paste("no-such-boolean");
+        let text = frame_text(&mut app, 125, 45);
+        assert!(text.contains("Filter: no-such-boolean"), "{text}");
+        assert!(
+            text.contains("No SELinux port labels match the filter."),
+            "{text}"
+        );
+
+        app.mac_kind = crate::mac::MacKind::AppArmor;
+        app.set_active_sub(1);
+        app.mac.filter.handle_paste("no-such-boolean");
+        let text = frame_text(&mut app, 125, 45);
+        assert!(
+            text.contains("No AppArmor profiles match the filter."),
+            "{text}"
+        );
+        assert!(text.contains("SECURITY › AppArmor"), "{text}");
+
+        app.mac_kind = crate::mac::MacKind::None;
+        let text = frame_text(&mut app, 125, 45);
+        assert!(text.contains("SECURITY › SELinux/MAC"), "{text}");
+    }
+
+    #[test]
+    fn reset_highlighted_resyncs_target_user_after_admin_user_reset() {
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+        let mut app = test_app();
+        app.switch_section(app::Section::Setup);
+        app.setup.module_idx = crate::sys::MODULE_ORDER
+            .iter()
+            .position(|m| *m == "ssh")
+            .expect("ssh module index");
+        app.settings.admin_user = "temper-reset-test-user".into();
+        app.refresh_target_user();
+        assert_eq!(app.resolved_target_user.name, "temper-reset-test-user");
+        app.setup.selected_row = app
+            .current_tree_rows()
+            .iter()
+            .position(|row| {
+                matches!(
+                    row,
+                    crate::tui::meta::TreeRow::Setting { meta, .. } if meta.key == "admin_user"
+                )
+            })
+            .expect("admin_user row");
+        app.setup.focus = app::Focus::Tree;
+        app.nav_focus = app::NavFocus::Content;
+        app.handle_key(KeyEvent::new(KeyCode::Backspace, KeyModifiers::NONE));
+        assert_eq!(app.settings.admin_user, "");
+        assert_ne!(app.resolved_target_user.name, "temper-reset-test-user");
+        assert_eq!(
+            app.resolved_target_user.name,
+            crate::sys::TargetUser::resolve("").name
+        );
     }
 
     #[test]

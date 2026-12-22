@@ -708,8 +708,8 @@ pub fn collect_images(target_user: &str) -> Vec<ImageRow> {
         if let Ok(out) = out {
             if out.status.success() {
                 rows.extend(parse_images_owned(
-                    "podman",
                     &String::from_utf8_lossy(&out.stdout),
+                    "podman",
                     &user.name,
                 ));
             }
@@ -978,6 +978,10 @@ fn registry_mirrors() -> Vec<String> {
     out
 }
 
+fn docker_system_df_enabled(is_shim: bool) -> bool {
+    !is_shim
+}
+
 fn normalize_df(text: &str) -> Vec<String> {
     text.lines()
         .map(|line| line.replace('\t', "  ").trim_end().to_string())
@@ -999,7 +1003,8 @@ pub fn collect_runtime(target_user: &str) -> RuntimeSnapshot {
     };
     if docker.installed {
         let raw_version = capture(&["docker", "--version"]).unwrap_or_default();
-        if is_podman_docker_shim(&raw_version) {
+        let shim = is_podman_docker_shim(&raw_version);
+        if shim {
             docker.version =
                 "podman-docker shim (Podman emulating docker; not Docker Engine)".into();
             let socket = service_state("podman.socket");
@@ -1017,8 +1022,10 @@ pub fn collect_runtime(target_user: &str) -> RuntimeSnapshot {
             "docker compose".into(),
             capture(&["docker", "compose", "version"]).unwrap_or_else(|| "not available".into()),
         ));
-        if let Some(df) = capture(&["docker", "system", "df"]) {
-            snap.disk.extend(normalize_df(&df));
+        if docker_system_df_enabled(shim) {
+            if let Some(df) = capture(&["docker", "system", "df"]) {
+                snap.disk.extend(normalize_df(&df));
+            }
         }
     }
     snap.docker = docker;
@@ -1178,6 +1185,24 @@ malformed
     }
 
     #[test]
+    fn parse_images_owned_parses_podman_rows_for_non_root_owner() {
+        let text = "c0ffee123456\tlocalhost/postgres\t16\t412MB\t2 days ago\r\n\
+                    deadbeef9876\tdocker.io/library/nginx\t1.27\t142MB\t5 hours ago\n";
+        let rows = parse_images_owned(text, "podman", "alice");
+        assert_eq!(rows.len(), 2);
+        let nginx = rows
+            .iter()
+            .find(|row| row.repo == "docker.io/library/nginx")
+            .expect("nginx image row");
+        assert_eq!(nginx.runtime, "podman");
+        assert_eq!(nginx.owner, "alice");
+        assert_eq!(nginx.id, "deadbeef9876");
+        assert_eq!(nginx.tag, "1.27");
+        assert_eq!(nginx.size, "142MB");
+        assert_eq!(nginx.created, "5 hours ago");
+    }
+
+    #[test]
     fn podman_docker_shim_is_detected_from_version_output() {
         assert!(is_podman_docker_shim(
             "podman version 4.9.4\nEmulate Docker CLI using podman. Create /etc/containers/nodocker to quiet msg."
@@ -1187,6 +1212,8 @@ malformed
             "Docker version 27.3.1, build ce12230"
         ));
         assert!(!is_podman_docker_shim(""));
+        assert!(!docker_system_df_enabled(true));
+        assert!(docker_system_df_enabled(false));
     }
 
     #[test]

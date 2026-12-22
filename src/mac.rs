@@ -452,12 +452,7 @@ pub fn set_selinux_boolean(
         name,
         result.is_ok(),
         if result.is_ok() {
-            format!(
-                "setsebool {} {}{}",
-                if persistent { "-P " } else { "" },
-                name,
-                value
-            )
+            selinux_boolean_audit_detail(name, value, persistent)
         } else {
             result
                 .as_ref()
@@ -467,6 +462,15 @@ pub fn set_selinux_boolean(
         },
     );
     result
+}
+
+fn selinux_boolean_audit_detail(name: &str, value: &str, persistent: bool) -> String {
+    format!(
+        "setsebool {}{} {}",
+        if persistent { "-P " } else { "" },
+        name,
+        value
+    )
 }
 
 /// Parse `semanage port -l`: `type proto port[, port...]`.
@@ -637,21 +641,35 @@ fn active_ssh_port(ctx: &Ctx) -> String {
     }
 }
 
+fn ssh_ports_to_guard(configured: &str, live: &str) -> Vec<String> {
+    let mut ports = vec![configured.trim().to_string()];
+    let live = live.trim();
+    if !live.is_empty() && !ports.iter().any(|port| port == live) {
+        ports.push(live.to_string());
+    }
+    ports
+}
+
 pub fn del_selinux_port(ctx: &mut Ctx, port_type: &str, proto: &str, port: &str) -> Result<()> {
     if !valid_port_type(port_type) {
         bail!("invalid SELinux port type");
     }
     let (proto, port) = normalize_port_spec(proto, port)?;
-    let ssh_port = active_ssh_port(ctx);
-    if let Err(e) = selinux_port_delete_guard(port_type, &proto, &port, &ssh_port) {
-        audit::append(
-            "mac",
-            "delete-port",
-            format!("{} {}/{}", port_type, proto, port),
-            false,
-            e.to_string(),
-        );
-        return Err(e);
+    if port_type == "ssh_port_t" {
+        let configured_ssh_port = active_ssh_port(ctx);
+        let live_ssh_port = crate::modules::ssh::current_port();
+        for ssh_port in ssh_ports_to_guard(&configured_ssh_port, &live_ssh_port) {
+            if let Err(e) = selinux_port_delete_guard(port_type, &proto, &port, &ssh_port) {
+                audit::append(
+                    "mac",
+                    "delete-port",
+                    format!("{} {}/{}", port_type, proto, port),
+                    false,
+                    e.to_string(),
+                );
+                return Err(e);
+            }
+        }
     }
     let desc = format!("Delete SELinux port {} {}/{}", port_type, proto, port);
     let result = ctx.run_cmd(
@@ -881,7 +899,7 @@ pub fn restorecon_path(ctx: &mut Ctx, path: &str) -> Result<()> {
 }
 
 fn selinux_tools_package(os_family: &str) -> &'static str {
-    if os_family == "rhel" {
+    if matches!(os_family, "rhel" | "debian") {
         "policycoreutils-python-utils"
     } else {
         "policycoreutils"
@@ -1267,6 +1285,43 @@ mod tests {
         assert!(selinux_port_delete_guard("http_port_t", "tcp", "80", "2222").is_ok());
         // Non-SSH port types are deletable in dry-run.
         assert!(del_selinux_port(&mut ctx, "http_port_t", "tcp", "8080").is_ok());
+
+        // Both the configured port and the live sshd port are guarded.
+        let guarded = ssh_ports_to_guard("22", "2222");
+        assert_eq!(guarded, vec!["22".to_string(), "2222".to_string()]);
+        assert!(guarded.iter().any(|port| selinux_port_delete_guard(
+            "ssh_port_t",
+            "tcp",
+            "2222",
+            port
+        )
+        .is_err()));
+        assert_eq!(ssh_ports_to_guard("2222", "2222"), vec!["2222".to_string()]);
+    }
+
+    #[test]
+    fn selinux_tools_package_uses_semanage_package_on_debian_and_rhel() {
+        assert_eq!(
+            selinux_tools_package("debian"),
+            "policycoreutils-python-utils"
+        );
+        assert_eq!(
+            selinux_tools_package("rhel"),
+            "policycoreutils-python-utils"
+        );
+        assert_eq!(selinux_tools_package("other"), "policycoreutils");
+    }
+
+    #[test]
+    fn selinux_boolean_audit_detail_keeps_spacing() {
+        assert_eq!(
+            selinux_boolean_audit_detail("httpd_can_network_connect", "on", false),
+            "setsebool httpd_can_network_connect on"
+        );
+        assert_eq!(
+            selinux_boolean_audit_detail("httpd_can_network_connect", "off", true),
+            "setsebool -P httpd_can_network_connect off"
+        );
     }
 
     #[test]

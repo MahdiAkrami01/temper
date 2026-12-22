@@ -360,6 +360,30 @@ class SanitizerTests(unittest.TestCase):
         # Empty Locale value still gets replaced, keeping the right border.
         self.assertEqual(rs.text_of(rows[12])[124], "│")
 
+    def test_header_runner_badge_is_sanitized_preserving_width(self):
+        lines = blank_lines()
+        write(lines, 1, 0, "│ ◆ temper v0.6.0-pre.22  SECURITY › SELinux        👤 runner  [i] About │")
+        rows = to_rows(lines)
+        before = rs.text_of(rows[1])
+        rs.sanitize_common(rows)
+        rs.check(rows, "dashboard")
+        after = rs.text_of(rows[1])
+        self.assertEqual(len(before), len(after))
+        self.assertNotIn("runner", after)
+        self.assertIn("👤 root  ", after)
+        self.assertIn("[i] About", after)
+
+        lines = blank_lines()
+        write(lines, 1, 0, "│ temper  SYSTEM › Containers           user: runner  [i] About │")
+        rows = to_rows(lines)
+        before = rs.text_of(rows[1])
+        rs.sanitize_common(rows)
+        rs.check(rows, "dashboard")
+        after = rs.text_of(rows[1])
+        self.assertEqual(len(before), len(after))
+        self.assertNotIn("runner", after)
+        self.assertIn("user: root  ", after)
+
     def test_sanitize_common_finds_telemetry_dynamically(self):
         lines = blank_lines()
         write(lines, 27, 0, telemetry_line(V_UBUNTU))

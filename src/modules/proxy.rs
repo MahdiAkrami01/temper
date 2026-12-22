@@ -494,12 +494,21 @@ fn write_podman(ctx: &mut Ctx) -> Result<()> {
     Ok(())
 }
 
+fn should_configure_docker(have_docker: bool, is_shim: bool, service_files_present: bool) -> bool {
+    !is_shim && (have_docker || service_files_present)
+}
+
 fn configure_containers(ctx: &mut Ctx) -> Result<()> {
     // Configure every runtime actually installed: the proxy module must not
     // depend on the containers module being selected or on one runtime name.
-    let docker = crate::sys::cmd::have("docker")
-        || Path::new("/etc/systemd/system/docker.service").exists()
-        || Path::new("/usr/lib/systemd/system/docker.service").exists();
+    // A podman-docker shim is Podman, so never emit a Docker daemon drop-in.
+    let docker_shim = crate::containers::docker_is_podman_shim();
+    let docker = should_configure_docker(
+        crate::sys::cmd::have("docker"),
+        docker_shim,
+        Path::new("/etc/systemd/system/docker.service").exists()
+            || Path::new("/usr/lib/systemd/system/docker.service").exists(),
+    );
     let podman = crate::sys::cmd::have("podman");
     let mut configured = false;
     if docker {
@@ -974,9 +983,10 @@ mod tests {
     fn configure_containers_ignores_selected_runtime_and_dry_runs() {
         let docker_path = "/etc/systemd/system/docker.service.d/http-proxy.conf";
         let podman_path = "/etc/containers/containers.conf.d/99-temper-proxy.conf";
-        let docker_present = crate::sys::cmd::have("docker")
-            || Path::new("/etc/systemd/system/docker.service").exists()
-            || Path::new("/usr/lib/systemd/system/docker.service").exists();
+        let docker_present = !crate::containers::docker_is_podman_shim()
+            && (crate::sys::cmd::have("docker")
+                || Path::new("/etc/systemd/system/docker.service").exists()
+                || Path::new("/usr/lib/systemd/system/docker.service").exists());
         let podman_present = crate::sys::cmd::have("podman");
         for selected in ["none", "docker", "podman"] {
             let settings = Settings {
@@ -1018,6 +1028,14 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn configure_containers_skips_docker_dropin_for_podman_shim() {
+        assert!(!should_configure_docker(true, true, true));
+        assert!(should_configure_docker(true, false, false));
+        assert!(should_configure_docker(false, false, true));
+        assert!(!should_configure_docker(false, false, false));
     }
 
     #[test]

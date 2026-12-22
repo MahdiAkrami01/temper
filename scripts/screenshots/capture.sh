@@ -51,16 +51,29 @@ fi
 STATE_Q="$(printf '%q' "$CAP/state.json")"
 BIN_Q="$(printf '%q' "$BIN")"
 ROOT_Q="$(printf '%q' "$ROOT")"
-CMD="cd $ROOT_Q && ${PREFIX:+$PREFIX }env -u NO_COLOR TERM=tmux-256color COLORTERM=truecolor LANG=C.UTF-8 TEMPER_UI_STATE_FILE=$STATE_Q $BIN_Q"
+CMD="cd $ROOT_Q && ${PREFIX:+$PREFIX }env -u NO_COLOR TERM=tmux-256color COLORTERM=truecolor LANG=C.UTF-8 TEMPER_TARGET_USER=root TEMPER_AUTO_UPDATE_CHECK=0 TEMPER_UI_STATE_FILE=$STATE_Q $BIN_Q --no-state"
 
 tmux -L "$TMUX_SOCKET" -f "$CAP/tmux.conf" \
   new-session -d -s "$SESSION" -x 125 -y 45 "$CMD"
 
 pane="$(tmux -L "$TMUX_SOCKET" capture-pane -p -t "$SESSION" 2>/dev/null || true)"
 ready=""
+navigated=""
 for _ in $(seq 1 30); do
   if tmux -L "$TMUX_SOCKET" has-session -t "$SESSION" 2>/dev/null; then
     pane="$(tmux -L "$TMUX_SOCKET" capture-pane -p -t "$SESSION" 2>/dev/null || true)"
+    if [ "$SECT" = "setup" ] && [ -z "$navigated" ] && [[ "$pane" == *"temper v"* ]]; then
+      # --no-state ignores ui-state.json, so open Setup through the command
+      # palette instead of relying on the persisted last page.
+      tmux -L "$TMUX_SOCKET" send-keys -t "$SESSION" C-k
+      sleep 0.2
+      tmux -L "$TMUX_SOCKET" send-keys -t "$SESSION" -l "setup"
+      sleep 0.2
+      tmux -L "$TMUX_SOCKET" send-keys -t "$SESSION" Enter
+      navigated=1
+      sleep 0.3
+      continue
+    fi
     if [[ "$pane" == *"$READY_A"* ]] \
       && { [ -z "$READY_B" ] || [[ "$pane" == *"$READY_B"* ]]; } \
       && [[ "$pane" != *"Collecting system information"* ]]; then

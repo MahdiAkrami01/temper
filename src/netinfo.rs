@@ -474,6 +474,19 @@ pub fn parse_published_ports(text: &str) -> BTreeMap<(u16, String), String> {
     map
 }
 
+fn collect_rootless_podman_ports(
+    users: &[crate::containers::RootlessPodmanUser],
+    query: impl Fn(&crate::containers::RootlessPodmanUser, &[&str]) -> Option<String>,
+) -> BTreeMap<(u16, String), String> {
+    let mut map = BTreeMap::new();
+    for user in users {
+        if let Some(out) = query(user, &["ps", "--format", "{{.Names}}\t{{.Ports}}"]) {
+            map.extend(parse_published_ports(&out));
+        }
+    }
+    map
+}
+
 fn container_port_map() -> BTreeMap<(u16, String), String> {
     let mut map = BTreeMap::new();
     for runtime in ["docker", "podman"] {
@@ -481,6 +494,15 @@ fn container_port_map() -> BTreeMap<(u16, String), String> {
             map.extend(parse_published_ports(&out));
         }
     }
+    let users = crate::containers::discover_rootless_podman_users("");
+    let rootless = collect_rootless_podman_ports(&users, |user, args| {
+        crate::containers::rootless_command(user, "podman", args)
+            .output()
+            .ok()
+            .filter(|out| out.status.success())
+            .map(|out| String::from_utf8_lossy(&out.stdout).to_string())
+    });
+    map.extend(rootless);
     map
 }
 
@@ -790,6 +812,29 @@ Netid State  Recv-Q Send-Q Local Peer
         assert_eq!(v4, &vec!["10.0.0.5".to_string()]);
         assert_eq!(v6, &vec!["fe80::1".to_string()]);
     }
+    #[test]
+    fn rootless_podman_published_ports_are_collected() {
+        let users = vec![crate::containers::RootlessPodmanUser {
+            name: "alice".into(),
+            uid: 1000,
+            gid: 1000,
+            home: "/home/alice".into(),
+            socket_path: "/run/user/1000/podman/podman.sock".into(),
+            socket_active: true,
+            linger: true,
+            has_user_config: false,
+        }];
+        let map = collect_rootless_podman_ports(&users, |user, args| {
+            assert_eq!(user.name, "alice");
+            assert_eq!(args[0], "ps");
+            Some("rootless-web\t127.0.0.1:8081->80/tcp\n".into())
+        });
+        assert_eq!(
+            map.get(&(8081, "tcp".into())).map(String::as_str),
+            Some("rootless-web")
+        );
+    }
+
     #[test]
     fn port_container_firewall_correlation() {
         let containers = parse_published_ports(

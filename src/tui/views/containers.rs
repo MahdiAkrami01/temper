@@ -6,8 +6,8 @@ use crate::tui::hitmap::{HitAction, ScrollArea};
 use crate::tui::theme;
 use crate::tui::widgets::{
     draw_scrollbar, draw_table, loading_line, padded_inner, pane_block, render_action_bar,
-    split_scrollbar, table_divider, title_with_spinner, value_lines, value_lines_selected,
-    wrap_text,
+    split_scrollbar, styled_value_lines, table_divider, title_with_spinner, value_lines,
+    value_lines_selected, wrap_text,
 };
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::Style;
@@ -391,29 +391,54 @@ fn runtime_lines(
                 format!("{} (uid {})", user.name, user.uid),
                 theme::accent(),
             )));
-            lines.extend(value_lines(
+            lines.extend(styled_value_lines(
                 "Socket",
-                if user.socket_active {
-                    "active"
-                } else {
-                    "inactive"
-                },
+                vec![Span::styled(
+                    if user.socket_active {
+                        "active"
+                    } else {
+                        "inactive"
+                    },
+                    if user.socket_active {
+                        theme::ok()
+                    } else {
+                        theme::muted()
+                    },
+                )],
                 width,
+                false,
             ));
-            lines.extend(value_lines(
+            lines.extend(styled_value_lines(
                 "Linger",
-                if user.linger { "enabled" } else { "disabled" },
+                vec![Span::styled(
+                    if user.linger { "enabled" } else { "disabled" },
+                    if user.linger {
+                        theme::ok()
+                    } else {
+                        theme::muted()
+                    },
+                )],
                 width,
+                false,
             ));
             lines.extend(value_lines("Home", &user.home, width));
             if user.has_user_config {
-                lines.extend(value_lines(
+                lines.extend(styled_value_lines(
                     "Config",
-                    "WARN ~/.config/containers overrides /etc/containers",
+                    vec![Span::styled(
+                        "WARN ~/.config/containers overrides /etc/containers",
+                        theme::warn(),
+                    )],
                     width,
+                    false,
                 ));
             } else {
-                lines.extend(value_lines("Config", "system defaults", width));
+                lines.extend(styled_value_lines(
+                    "Config",
+                    vec![Span::styled("system defaults", theme::muted())],
+                    width,
+                    false,
+                ));
             }
         }
         lines.push(Line::from(""));
