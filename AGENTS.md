@@ -1,6 +1,8 @@
-# temper — Project Rules, Architecture & Roadmap (Source of Truth)
+# temper — Agent Guidelines, Architecture & Roadmap
 
 All contributors and coding agents MUST follow this file strictly across every phase.
+
+> **Canonical workflow & red lines:** [`.a2a/RULES.md`](.a2a/RULES.md) is the canonical Zero-Ops workflow and permanent red-lines contract and takes precedence over any workflow detail in this document. It governs the Zero-Ops human boundaries (the human performs zero manual git, gh, or file operations; drive all repo, GitHub, and release work through `@A2A` packets), Gitmoji Conventional Commits (`<emoji> <type>(<scope>): <summary>`), no host git/gh config tampering or GPG/SSH signing bypass, SemVer `0.x` discipline (`0.1.0` start, pre-1.0 early-development warning, no `1.0` without explicit Product Owner approval), GitHub metadata & world-class UX (crisp product-focused one-line description + topics, clean scannable CLI/README), and natural, fluent Persian documentation.
 
 ## 1. Core Identity & Non-Negotiable Constraints
 - **Product Scope:** temper is a focused **Linux Server Configuration Manager & VPS Provisioner** covering settings, security, networking, services, packages, storage and containers with real CRUD, safe guards, confirmation and audit. It intentionally excludes file managers, process monitors (`htop`/`btop`), and web/database hosting panels.
@@ -19,7 +21,7 @@ All contributors and coding agents MUST follow this file strictly across every p
 ## 2. Versioning & Release Policy
 - **Pre-1.0 Track:** All versions before `v1.0.0` use `0.x` SemVer and MUST be published as GitHub **Pre-releases** (`.github/workflows/release.yml` auto-sets `--prerelease` for `v0.*` and `*-*`).
 - **Strict Pre-1.0 SemVer:** every feature pass uses `0.<minor>.0-pre.<n>`, milestone stabilization uses `0.<minor>.0`, and hotfixes use `0.<minor>.<patch>`.
-- **Auto-Push & Pre-Release Every Pass:** after the 4 mandatory checks pass and `dist/temper` is verified, commit on `main`, create the annotated tag `v<Cargo.toml version>` and push `main` plus the tag so GitHub Actions publishes the Pre-release.
+- **Zero-Ops Release Gate:** NEVER commit, tag, or push before both Leader audit and explicit human Product Owner approval. Only after that gate may a verified pass be committed on `main`, tagged with an annotated `v<Cargo.toml version>` tag, and pushed so GitHub Actions publishes the Pre-release.
 - **Hard Stability Gate:** **NEVER** bump to `1.0.0` or tag `v1.0.0` unless the maintainer explicitly instructs to freeze and release `v1.0.0`.
 - **Pre-Release Resolution:** Both `scripts/run.sh` and `src/selfupdate.rs` resolve the tag from `https://github.com/<repo>/releases.atom` first whenever `/releases/latest` 404s/ignores pre-releases or `TEMPER_PRERELEASE=1`/`TEMPER_CHANNEL=beta|pre` is set (the Atom feed lives on `github.com`, so it avoids the unauthenticated API 60 req/h limit). Only if the feed fails do they fall back to the GitHub API `/releases?per_page=1` with `Accept: application/vnd.github+json`, `User-Agent: temper` and `Authorization: Bearer $GITHUB_TOKEN` when the token is set.
 
@@ -83,7 +85,7 @@ All contributors and coding agents MUST follow this file strictly across every p
   3. `cargo test --locked`
   4. `shellcheck -s sh scripts/run.sh`
 - **Local Test Build (`dist/temper`):** At the end of EVERY phase/fix pass, ensure `dist/` is in `.gitignore`, build a release binary (prefer static `x86_64-unknown-linux-musl`, fallback native release) into `dist/temper` (`0755`), verify `--version` and `--health`, and report path, size, and build type.
-- **Publish After Verification:** once all checks are green and the build is verified, commit on `main`, tag `v<Cargo.toml version>` and push both so the release workflow publishes the Pre-release.
+- **Zero-Ops Publish Gate:** Publishing is never automatic; committing, tagging, and pushing are governed by the Zero-Ops Release Gate in Section 2 (Leader audit + explicit human Product Owner approval).
 
 ## 6. Phased Roadmap
 - [x] **Phase 1 (`0.1.0-pre.1`):** Pre-1.0 versioning reset, framed Sidebar shell, `HitMap`, wheel scroll, real `TextInput`, unified `SystemMetrics`, `TEMPER_PRESET_NAME` field.
@@ -136,9 +138,8 @@ All contributors and coding agents MUST follow this file strictly across every p
 - [x] **W6 SELinux & AppArmor MAC manager `v0.6.0-pre.22`:** `SECURITY > SELinux/MAC` (dynamic SELinux/AppArmor sidebar label) with unified pane chrome, Status/Booleans/Ports/Denials (SELinux) and Status/Profiles/Denials (AppArmor) sub-tabs, filterable aligned tables with pinned detail strips, audited `--dry-run`-honoring runtime/boot mode, boolean, port (SSH anti-lockout), restorecon, profile mode and guided policy-tool actions, dashboard 7-row Server Status height fix, Health/Security Audit MAC checks with `SetSelinuxEnforcing` fix, and host-independent screenshot sanitizer updates.
 - [ ] **Stable `v1.0.0`:** Strictly gated on explicit maintainer sign-off.
 
-## 7. A2A_BRIDGE_V1 Protocol
-- Inbound prompts use the compact DSL (`[0]..[N]`, `WIRE`, `GATE`).
-- Every final response MUST contain ONLY the `===A2A_REPORT===` block (zero prose outside).
-- The report records `TASK`/`STATUS`, `GIT` (commit, tag, pushed, tracked), `CHECKS`, `BIN`, `FILES`, `MATRIX`, `SELF_AUDIT`, `DEVIATIONS_OR_RISKS` and `NEXT_IF_PARTIAL`.
-- `SELF_AUDIT` includes `scrollbar`, `spinner` and `color_policy` checks so every future pass enforces the Section 3 UI standards.
-- If any gate or item is incomplete, set `STATUS: PARTIAL`, do NOT tag or push, and list the exact remaining items in `NEXT_IF_PARTIAL`.
+## 7. Zero-Ops @A2A Workflow
+- `.a2a/RULES.md` is the canonical Zero-Ops workflow and permanent red-lines contract; `.a2a/STATE.md` is the live session state.
+- All work is driven by atomic `@A2A` packets (`ID`, `PRE_COMMIT`, `READ`, `ALLOW`, `DENY`, `DO`, `VERIFY`, `GIT`, `STOP_IF`) with strict file-scope discipline: edit only `ALLOW` files and never touch `DENY`.
+- The packet's `VERIFY` command MUST pass before any report is accepted; stop and report `BLOCKED` on `missing_dep`, `scope_conflict`, or `verify_fail_3x`.
+- No git write/publish operation (commit, tag, push, or `gh` repository op) may run before the mandatory Leader audit and explicit human Product Owner sign-off gate.

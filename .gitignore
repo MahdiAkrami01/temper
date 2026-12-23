@@ -10,3 +10,4 @@ dist/
 /target/
 
 code_part_*.txt
+.a2a/out/
