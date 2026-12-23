@@ -1597,6 +1597,9 @@ fn selinux_port(ctx: &mut Ctx, port: &str) {
 }
 
 fn preopen_firewall_port(ctx: &mut Ctx, port: &str) {
+    if cfg!(test) || ctx.dry_run {
+        return;
+    }
     if have("ufw") {
         let active = Command::new("ufw")
             .arg("status")
@@ -1637,6 +1640,9 @@ fn preopen_firewall_port(ctx: &mut Ctx, port: &str) {
 }
 
 fn unit_file_exists(unit: &str) -> bool {
+    if cfg!(test) {
+        return false;
+    }
     Command::new("systemctl")
         .args(["list-unit-files", "--no-legend", unit])
         .stderr(Stdio::null())

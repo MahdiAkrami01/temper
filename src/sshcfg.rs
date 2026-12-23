@@ -614,6 +614,9 @@ fn restore_listen_dropins(ctx: &Ctx) {
 }
 
 fn detect_service_unit() -> Option<&'static str> {
+    if cfg!(test) {
+        return None;
+    }
     ["ssh.service", "sshd.service"].into_iter().find(|unit| {
         capture_cmd("systemctl", &["list-unit-files", "--no-legend", unit])
             .map(|t| t.lines().any(|l| l.starts_with(unit)))
@@ -622,6 +625,9 @@ fn detect_service_unit() -> Option<&'static str> {
 }
 
 fn preopen_firewall_port(ctx: &mut Ctx, port: &str) {
+    if cfg!(test) || ctx.dry_run {
+        return;
+    }
     if have("ufw") {
         let active = Command::new("ufw")
             .arg("status")

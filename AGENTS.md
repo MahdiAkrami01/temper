@@ -76,14 +76,15 @@ All contributors and coding agents MUST follow this file strictly across every p
 - **Anti-Lockout Guards:** Never delete active SSH allow rules or blanket/loopback/`$SSH_CLIENT` rules; never ban loopback or `$SSH_CLIENT`; never signal PID 1 or self; require confirmation before stopping/disabling critical services (`ssh`, `dbus`, `journald`, `logind`).
 - **Secret Hygiene:** Passwords, SSH private/public keys, and proxy credentials MUST NEVER be written to `/var/log/temper.log`, `/var/lib/temper/audit.jsonl` (mode `0600`, auto-rotated), or `/etc/temper/config.toml` (mode `0600`).
 - **Atomic & EXDEV-Safe Writes:** Self-update stages verified binaries in the target binary's own directory before `rename()`.
+- **Isolated Tests & Background Work:** Unit tests MUST stay isolated from live host commands (the mandated suite runs through `sh scripts/test-safe.sh` with trapped PATH stubs); TUI async work MUST route through `app::spawn_bg` (runner jobs via `App::start_runner`) instead of direct `std::thread::spawn`, and view code MUST NOT call `Command::new` outside the `SystemDashboard` collector in `src/tui/views/system.rs`.
 
 ## 5. Development Workflow & End-of-Pass Checklist
 - **Strict Gating:** Never start the next phase until all bugs from the current phase are fixed, tested, and approved.
 - **Mandatory Checks (zero warnings/errors):**
   1. `cargo fmt --all -- --check`
   2. `cargo clippy --all-targets -- -D warnings`
-  3. `cargo test --locked`
-  4. `shellcheck -s sh scripts/run.sh`
+  3. `sh scripts/test-safe.sh`
+  4. `shellcheck -s sh scripts/run.sh scripts/test-safe.sh`
 - **Local Test Build (`dist/temper`):** At the end of EVERY phase/fix pass, ensure `dist/` is in `.gitignore`, build a release binary (prefer static `x86_64-unknown-linux-musl`, fallback native release) into `dist/temper` (`0755`), verify `--version` and `--health`, and report path, size, and build type.
 - **Zero-Ops Publish Gate:** Publishing is never automatic; committing, tagging, and pushing are governed by the Zero-Ops Release Gate in Section 2 (Leader audit + explicit human Product Owner approval).
 

@@ -5,7 +5,7 @@ Stack: rust
 ## VERIFY
 
 ```bash
-cargo fmt --all -- --check && cargo clippy --all-targets -- -D warnings && cargo test
+cargo fmt --all -- --check && cargo clippy --all-targets -- -D warnings && shellcheck -s sh scripts/run.sh scripts/test-safe.sh && sh scripts/test-safe.sh
 ```
 
 ## Engineering Rules

@@ -480,6 +480,9 @@ pub fn toggle_hold_pkg(ctx: &mut Ctx, name: &str, hold: bool) -> Result<String> 
 pub fn inspect_pkg(name: &str) -> Result<String> {
     let name = name.trim();
     validate_pkg_name(name).map_err(|e| anyhow!(e))?;
+    if cfg!(test) {
+        return Err(anyhow!("no metadata found for '{}'", name));
+    }
     let mut out = String::new();
     if have("apt-cache") {
         if let Some(text) = capture_checked("apt-cache", &["show", name]) {

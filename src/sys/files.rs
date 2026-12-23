@@ -45,6 +45,9 @@ pub fn copy_recursive(src: &Path, dst: &Path) -> io::Result<()> {
 }
 
 pub fn selinux_relabel(path: &Path) -> io::Result<()> {
+    if cfg!(test) {
+        return Ok(());
+    }
     if crate::sys::cmd::have("restorecon") {
         let _ = std::process::Command::new("restorecon")
             .arg("-F")

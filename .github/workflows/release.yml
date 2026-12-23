@@ -43,10 +43,10 @@ jobs:
         run: sudo apt-get update && sudo apt-get install -y shellcheck
 
       - name: Tests
-        run: cargo test --locked
+        run: sh scripts/test-safe.sh
 
-      - name: ShellCheck launcher
-        run: shellcheck -s sh scripts/run.sh
+      - name: ShellCheck launcher & test harness
+        run: shellcheck -s sh scripts/run.sh scripts/test-safe.sh
 
   build:
     name: Build ${{ matrix.asset }}

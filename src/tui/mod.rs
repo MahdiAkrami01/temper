@@ -6460,4 +6460,175 @@ mod tests {
             "Server Status triggered a scrollbar:\n{text}"
         );
     }
+
+    fn guard_rs_files(root: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
+        let mut entries: Vec<std::path::PathBuf> = std::fs::read_dir(root)
+            .unwrap_or_else(|e| panic!("read_dir {}: {e}", root.display()))
+            .map(|entry| entry.unwrap().path())
+            .collect();
+        entries.sort();
+        for path in entries {
+            if path.is_dir() {
+                guard_rs_files(&path, out);
+            } else if path.extension().and_then(|ext| ext.to_str()) == Some("rs") {
+                out.push(path);
+            }
+        }
+    }
+
+    fn guard_brace_counts(line: &str) -> (i32, i32) {
+        let (mut opens, mut closes) = (0, 0);
+        let mut in_string = false;
+        let mut escaped = false;
+        for ch in line.chars() {
+            if in_string {
+                if escaped {
+                    escaped = false;
+                } else if ch == '\\' {
+                    escaped = true;
+                } else if ch == '"' {
+                    in_string = false;
+                }
+            } else if ch == '"' {
+                in_string = true;
+            } else if ch == '{' {
+                opens += 1;
+            } else if ch == '}' {
+                closes += 1;
+            }
+        }
+        (opens, closes)
+    }
+
+    fn guard_code_lines(path: &std::path::Path) -> Vec<(usize, String)> {
+        let source = std::fs::read_to_string(path)
+            .unwrap_or_else(|e| panic!("read {}: {e}", path.display()));
+        let stripped: Vec<(usize, String)> = source
+            .lines()
+            .enumerate()
+            .map(|(idx, line)| {
+                let code = line.find("//").map_or(line, |pos| &line[..pos]);
+                (idx + 1, code.to_string())
+            })
+            .collect();
+        let mut kept = Vec::new();
+        let mut idx = 0;
+        while idx < stripped.len() {
+            let (lineno, line) = &stripped[idx];
+            if line.trim().starts_with("#[cfg(test)]") {
+                // Trailing test modules are ignored entirely so their
+                // assertions never trip the production-code guards.
+                let next = stripped[idx + 1..]
+                    .iter()
+                    .map(|(_, text)| text.trim())
+                    .find(|text| !text.is_empty());
+                if matches!(next, Some(text) if text.starts_with("mod tests")) {
+                    break;
+                }
+                // Skip any other test-only item (attribute plus its body).
+                idx += 1;
+                let mut saw_open = false;
+                let mut depth = 0i32;
+                while idx < stripped.len() {
+                    let (_, item_line) = &stripped[idx];
+                    let (opens, closes) = guard_brace_counts(item_line);
+                    if opens > 0 {
+                        saw_open = true;
+                    }
+                    depth += opens - closes;
+                    let item_done =
+                        (saw_open && depth <= 0) || (!saw_open && item_line.trim().ends_with(';'));
+                    idx += 1;
+                    if item_done {
+                        break;
+                    }
+                }
+                continue;
+            }
+            kept.push((*lineno, line.clone()));
+            idx += 1;
+        }
+        kept
+    }
+
+    fn guard_enclosing_fn(lines: &[(usize, String)], at: usize) -> String {
+        for (_, line) in lines[..=at].iter().rev() {
+            let mut rest = line.trim_start();
+            while let Some(stripped) = rest
+                .strip_prefix("pub(crate) ")
+                .or_else(|| rest.strip_prefix("pub "))
+                .or_else(|| rest.strip_prefix("async "))
+                .or_else(|| rest.strip_prefix("unsafe "))
+                .or_else(|| rest.strip_prefix("const "))
+            {
+                rest = stripped;
+            }
+            if let Some(after_fn) = rest.strip_prefix("fn ") {
+                let name: String = after_fn
+                    .chars()
+                    .take_while(|ch| ch.is_alphanumeric() || *ch == '_')
+                    .collect();
+                if !name.is_empty() {
+                    return name;
+                }
+            }
+        }
+        "<unknown>".to_string()
+    }
+
+    fn guard_scan(root: &std::path::Path, token: &str) -> Vec<(String, usize, String)> {
+        let manifest = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let mut files = Vec::new();
+        guard_rs_files(root, &mut files);
+        let mut hits = Vec::new();
+        for path in files {
+            let rel = path
+                .strip_prefix(manifest)
+                .unwrap_or(&path)
+                .display()
+                .to_string();
+            let lines = guard_code_lines(&path);
+            for (idx, (lineno, line)) in lines.iter().enumerate() {
+                if line.contains(token) {
+                    hits.push((rel.clone(), *lineno, guard_enclosing_fn(&lines, idx)));
+                }
+            }
+        }
+        hits
+    }
+
+    #[test]
+    fn tui_background_spawns_go_through_spawn_bg() {
+        let manifest = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let hits = guard_scan(&manifest.join("src/tui"), "thread::spawn");
+        let bad: Vec<String> = hits
+            .iter()
+            .filter(|(file, _, func)| {
+                !(file.as_str() == "src/tui/app.rs"
+                    && (func.as_str() == "spawn_bg" || func.as_str() == "start_runner"))
+            })
+            .map(|(file, line, func)| format!("{file}:{line}: thread::spawn inside fn {func}"))
+            .collect();
+        assert!(
+            bad.is_empty(),
+            "TUI thread::spawn is only allowed in app::spawn_bg or App::start_runner:\n{}",
+            bad.join("\n")
+        );
+    }
+
+    #[test]
+    fn tui_views_avoid_direct_command_spawns() {
+        let manifest = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let hits = guard_scan(&manifest.join("src/tui/views"), "Command::new");
+        let bad: Vec<String> = hits
+            .iter()
+            .filter(|(file, _, _)| file.as_str() != "src/tui/views/system.rs")
+            .map(|(file, line, func)| format!("{file}:{line}: Command::new inside fn {func}"))
+            .collect();
+        assert!(
+            bad.is_empty(),
+            "TUI views must not spawn commands directly; only views/system.rs (SystemDashboard::collect) may:\n{}",
+            bad.join("\n")
+        );
+    }
 }

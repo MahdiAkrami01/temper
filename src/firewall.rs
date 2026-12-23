@@ -304,7 +304,7 @@ pub fn select_backend(
 }
 
 fn ufw_active() -> bool {
-    if !have("ufw") {
+    if cfg!(test) || !have("ufw") {
         return false;
     }
     Command::new("ufw")
@@ -322,7 +322,7 @@ fn ufw_active() -> bool {
 }
 
 fn firewalld_active() -> bool {
-    if !have("firewall-cmd") {
+    if cfg!(test) || !have("firewall-cmd") {
         return false;
     }
     Command::new("firewall-cmd")

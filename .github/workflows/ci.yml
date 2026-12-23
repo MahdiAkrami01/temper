@@ -38,7 +38,7 @@ jobs:
         run: sudo apt-get update && sudo apt-get install -y shellcheck
 
       - name: Tests
-        run: cargo test --locked
+        run: sh scripts/test-safe.sh
 
   shellcheck:
     name: ShellCheck launcher
@@ -55,8 +55,8 @@ jobs:
           sudo install -m 0755 /tmp/shellcheck-v0.10.0/shellcheck /usr/local/bin/shellcheck
           shellcheck --version
 
-      - name: ShellCheck scripts/run.sh
-        run: shellcheck -s sh scripts/run.sh
+      - name: ShellCheck launcher & test harness
+        run: shellcheck -s sh scripts/run.sh scripts/test-safe.sh
 
   build:
     name: Static musl ${{ matrix.target }}
