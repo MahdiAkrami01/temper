@@ -402,7 +402,7 @@ fn write_docker(ctx: &mut Ctx) -> Result<()> {
             "Reload systemd manager configuration",
             &["systemctl", "daemon-reload"],
         );
-        if ctx.service_active("docker") {
+        if !ctx.dry_run && ctx.service_active("docker") {
             let _ = ctx.run_cmd(
                 "Restart docker to apply proxy environment",
                 &["systemctl", "restart", "docker"],
@@ -493,9 +493,13 @@ fn write_podman(ctx: &mut Ctx) -> Result<()> {
             &content,
         );
     }
-    let users = discover_rootless_podman_users(&ctx.target_user().name);
+    let users = if ctx.dry_run {
+        Vec::new()
+    } else {
+        discover_rootless_podman_users(&ctx.target_user().name)
+    };
     warn_rootless_engine_env_overrides(ctx, &users);
-    if ctx.is_systemd() && ctx.service_active("podman.socket") {
+    if !ctx.dry_run && ctx.is_systemd() && ctx.service_active("podman.socket") {
         let _ = ctx.run_cmd(
             "Restart podman.socket to apply proxy environment",
             &["systemctl", "restart", "podman.socket"],
@@ -511,18 +515,7 @@ fn should_configure_docker(have_docker: bool, is_shim: bool, service_files_prese
     !is_shim && (have_docker || service_files_present)
 }
 
-fn configure_containers(ctx: &mut Ctx) -> Result<()> {
-    // Configure every runtime actually installed: the proxy module must not
-    // depend on the containers module being selected or on one runtime name.
-    // A podman-docker shim is Podman, so never emit a Docker daemon drop-in.
-    let docker_shim = crate::containers::docker_is_podman_shim();
-    let docker = should_configure_docker(
-        crate::sys::cmd::have("docker"),
-        docker_shim,
-        Path::new("/etc/systemd/system/docker.service").exists()
-            || Path::new("/usr/lib/systemd/system/docker.service").exists(),
-    );
-    let podman = crate::sys::cmd::have("podman");
+fn configure_containers_with(ctx: &mut Ctx, docker: bool, podman: bool) -> Result<()> {
     let mut configured = false;
     if docker {
         write_docker(ctx)?;
@@ -537,6 +530,21 @@ fn configure_containers(ctx: &mut Ctx) -> Result<()> {
             .info("No container runtime detected; skipping container proxy configuration");
     }
     Ok(())
+}
+
+fn configure_containers(ctx: &mut Ctx) -> Result<()> {
+    // Configure every runtime actually installed: the proxy module must not
+    // depend on the containers module being selected or on one runtime name.
+    // A podman-docker shim is Podman, so never emit a Docker daemon drop-in.
+    let docker_shim = !cfg!(test) && crate::containers::docker_is_podman_shim();
+    let docker = should_configure_docker(
+        crate::sys::cmd::have("docker"),
+        docker_shim,
+        Path::new("/etc/systemd/system/docker.service").exists()
+            || Path::new("/usr/lib/systemd/system/docker.service").exists(),
+    );
+    let podman = crate::sys::cmd::have("podman");
+    configure_containers_with(ctx, docker, podman)
 }
 
 pub fn proxychains_conf_path(settings: &Settings, os_family: &str) -> String {
@@ -644,14 +652,22 @@ pub fn proxy_remove_all(ctx: &mut Ctx) -> Result<()> {
             ctx.remove_file(&user_path);
         }
     }
-    let rootless_users = discover_rootless_podman_users(&ctx.target_user().name);
+    let rootless_users = if ctx.dry_run {
+        Vec::new()
+    } else {
+        discover_rootless_podman_users(&ctx.target_user().name)
+    };
     warn_rootless_engine_env_overrides(ctx, &rootless_users);
     if ctx.is_systemd() {
         let _ = ctx.run_cmd(
             "Reload systemd manager configuration",
             &["systemctl", "daemon-reload"],
         );
-        let units = proxy_restart_units(|unit| ctx.service_active(unit));
+        let units = if ctx.dry_run {
+            Vec::new()
+        } else {
+            proxy_restart_units(|unit| ctx.service_active(unit))
+        };
         restart_proxy_consumers(ctx, &units);
         restart_rootless_podman_sockets(ctx, &rootless_users, "to apply proxy removal");
     }
@@ -1016,11 +1032,6 @@ mod tests {
     fn configure_containers_ignores_selected_runtime_and_dry_runs() {
         let docker_path = "/etc/systemd/system/docker.service.d/http-proxy.conf";
         let podman_path = "/etc/containers/containers.conf.d/99-temper-proxy.conf";
-        let docker_present = !crate::containers::docker_is_podman_shim()
-            && (crate::sys::cmd::have("docker")
-                || Path::new("/etc/systemd/system/docker.service").exists()
-                || Path::new("/usr/lib/systemd/system/docker.service").exists());
-        let podman_present = crate::sys::cmd::have("podman");
         for selected in ["none", "docker", "podman"] {
             let settings = Settings {
                 proxy_url: "http://proxy.example:3128".into(),
@@ -1028,13 +1039,14 @@ mod tests {
                 container_runtime: selected.into(),
                 ..Default::default()
             };
-            let mut ctx = Ctx::new(settings, false, true, false);
-            configure_containers(&mut ctx).expect("dry-run container proxy configure");
-            let log = std::fs::read_to_string(
-                ctx.log_file_path().expect("dry-run context has a log file"),
-            )
-            .unwrap_or_default();
-            if docker_present {
+            {
+                let mut ctx = Ctx::new(settings.clone(), false, true, false);
+                configure_containers_with(&mut ctx, true, true)
+                    .expect("dry-run container proxy configure");
+                let log = std::fs::read_to_string(
+                    ctx.log_file_path().expect("dry-run context has a log file"),
+                )
+                .unwrap_or_default();
                 assert!(
                     log.contains(&format!(
                         "[dry-run] would write {} (mode 0644)",
@@ -1042,9 +1054,6 @@ mod tests {
                     )),
                     "runtime={selected}: {log}"
                 );
-                assert!(!Path::new(docker_path).exists());
-            }
-            if podman_present {
                 assert!(
                     log.contains(&format!(
                         "[dry-run] would write {} (mode 0644)",
@@ -1052,9 +1061,17 @@ mod tests {
                     )),
                     "runtime={selected}: {log}"
                 );
+                assert!(!Path::new(docker_path).exists());
                 assert!(!Path::new(podman_path).exists());
             }
-            if !docker_present && !podman_present {
+            {
+                let mut ctx = Ctx::new(settings, false, true, false);
+                configure_containers_with(&mut ctx, false, false)
+                    .expect("dry-run container proxy configure (none)");
+                let log = std::fs::read_to_string(
+                    ctx.log_file_path().expect("dry-run context has a log file"),
+                )
+                .unwrap_or_default();
                 assert!(
                     log.contains("No container runtime detected"),
                     "runtime={selected}: {log}"

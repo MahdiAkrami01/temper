@@ -657,7 +657,11 @@ pub fn del_selinux_port(ctx: &mut Ctx, port_type: &str, proto: &str, port: &str)
     let (proto, port) = normalize_port_spec(proto, port)?;
     if port_type == "ssh_port_t" {
         let configured_ssh_port = active_ssh_port(ctx);
-        let live_ssh_port = crate::modules::ssh::current_port();
+        let live_ssh_port = if ctx.dry_run {
+            String::new()
+        } else {
+            crate::modules::ssh::current_port()
+        };
         for ssh_port in ssh_ports_to_guard(&configured_ssh_port, &live_ssh_port) {
             if let Err(e) = selinux_port_delete_guard(port_type, &proto, &port, &ssh_port) {
                 audit::append(

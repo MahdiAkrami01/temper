@@ -562,8 +562,11 @@ pub fn wg_set_iface(ctx: &mut Ctx, iface: &str, up: bool) -> Result<String> {
         return Err(anyhow!("invalid WireGuard interface '{}'", iface));
     }
     if !up {
-        let ssh_iface =
-            crate::sys::current_ssh_client_ip().and_then(|ip| crate::netcfg::ssh_interface(&ip));
+        let ssh_iface = if ctx.dry_run {
+            None
+        } else {
+            crate::sys::current_ssh_client_ip().and_then(|ip| crate::netcfg::ssh_interface(&ip))
+        };
         guard_wg_down(iface, ssh_iface.as_deref())?;
     }
     let result = ctx
@@ -1178,7 +1181,7 @@ pub fn wg_save_interface_config(
             write_wg_conf(&effective.name, &render_wg_config(&effective))?;
         }
         if start_now {
-            if is_wg_live(&effective.name) {
+            if !ctx.dry_run && is_wg_live(&effective.name) {
                 wg_sync_live(ctx, &effective.name)?;
             } else {
                 ctx.run_cmd(
@@ -1215,10 +1218,13 @@ pub fn wg_delete_interface(ctx: &mut Ctx, iface: &str) -> Result<String> {
         if !valid_wg_iface(iface) {
             return Err(anyhow!("invalid WireGuard interface '{}'", iface));
         }
-        let ssh_iface =
-            crate::sys::current_ssh_client_ip().and_then(|ip| crate::netcfg::ssh_interface(&ip));
+        let ssh_iface = if ctx.dry_run {
+            None
+        } else {
+            crate::sys::current_ssh_client_ip().and_then(|ip| crate::netcfg::ssh_interface(&ip))
+        };
         guard_wg_down(iface, ssh_iface.as_deref())?;
-        if is_wg_live(iface) {
+        if !ctx.dry_run && is_wg_live(iface) {
             ctx.run_cmd(
                 &format!("Bring down WireGuard interface {}", iface),
                 &["wg-quick", "down", iface],
@@ -1334,11 +1340,11 @@ pub fn wg_upsert_peer(
             if !ctx.dry_run {
                 write_wg_conf(iface, &render_wg_config(&cfg))?;
             }
-            if is_wg_live(iface) {
+            if !ctx.dry_run && is_wg_live(iface) {
                 wg_sync_live(ctx, iface)?;
             }
         } else {
-            let live = is_wg_live(iface);
+            let live = !ctx.dry_run && is_wg_live(iface);
             if let Some(old) = original_pubkey.map(str::trim).filter(|old| !old.is_empty()) {
                 if old != incoming.public_key && (live || ctx.dry_run) {
                     ctx.run_cmd(
@@ -1416,12 +1422,12 @@ pub fn wg_remove_peer(ctx: &mut Ctx, iface: &str, pubkey: &str) -> Result<String
                 if !ctx.dry_run {
                     write_wg_conf(iface, &render_wg_config(&cfg))?;
                 }
-                if is_wg_live(iface) {
+                if !ctx.dry_run && is_wg_live(iface) {
                     wg_sync_live(ctx, iface)?;
                 }
             }
         }
-        if is_wg_live(iface) {
+        if !ctx.dry_run && is_wg_live(iface) {
             ctx.run_cmd(
                 &format!("Remove WireGuard peer from {}", iface),
                 &["wg", "set", iface, "peer", key, "remove"],

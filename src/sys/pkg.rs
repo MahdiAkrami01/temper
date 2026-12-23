@@ -94,11 +94,15 @@ fn pm_install_with(ctx: &mut Ctx, packages: &[String], no_recommends: bool) -> R
     if packages.is_empty() {
         return Ok(());
     }
-    let newly: Vec<String> = packages
-        .iter()
-        .filter(|p| !pkg_is_installed(ctx, p))
-        .cloned()
-        .collect();
+    let newly: Vec<String> = if ctx.dry_run {
+        Vec::new()
+    } else {
+        packages
+            .iter()
+            .filter(|p| !pkg_is_installed(ctx, p))
+            .cloned()
+            .collect()
+    };
     let joined = packages.join(" ");
     let result = match ctx.env.pkg_mgr.as_str() {
         "apt" => {

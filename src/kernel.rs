@@ -628,8 +628,12 @@ pub fn apply_sysctl_preset(ctx: &mut Ctx, idx: usize) -> Result<String> {
         content = upsert_sysctl_conf(&content, key, value);
     }
     ctx.write_config_file(SYSCTL_FILE, 0o644, &content);
-    let active = parse_active_tuned_profile(&tuned_profile());
-    let note = tuned_conflict_note(preset, &active);
+    let note = if ctx.dry_run {
+        String::new()
+    } else {
+        let active = parse_active_tuned_profile(&tuned_profile());
+        tuned_conflict_note(preset, &active)
+    };
     audit::append(
         "kernel",
         "sysctl-preset",

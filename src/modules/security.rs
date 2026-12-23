@@ -299,6 +299,9 @@ fn docker_guard_applicable(
 }
 
 fn firewall_configure_docker_protection(ctx: &mut Ctx) -> Result<()> {
+    if !is_truthy(&ctx.settings.firewall_docker_protect) {
+        return Ok(());
+    }
     let docker_is_shim = crate::containers::docker_is_podman_shim();
     firewall_configure_docker_protection_with(ctx, docker_is_shim)
 }

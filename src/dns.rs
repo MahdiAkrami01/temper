@@ -1060,7 +1060,12 @@ pub fn switch_dns_mode(ctx: &mut Ctx, target: DnsMode, remove_resolved: bool) ->
             Ok("Switched to systemd-resolved".into())
         }
         DnsMode::PlainResolvConf => {
-            let upstreams = current_upstreams();
+            let upstreams = if ctx.dry_run {
+                ResolvConf::parse(&fs::read_to_string("/etc/resolv.conf").unwrap_or_default())
+                    .nameservers
+            } else {
+                current_upstreams()
+            };
             ctx.run_cmd(
                 "Stop and disable systemd-resolved",
                 &["systemctl", "disable", "--now", "systemd-resolved"],

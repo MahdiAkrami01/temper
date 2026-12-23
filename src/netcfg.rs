@@ -301,7 +301,11 @@ pub fn set_link_state(ctx: &mut Ctx, iface: &str, up: bool) -> Result<String> {
         return Err(anyhow!("invalid interface '{}'", iface));
     }
     if !up {
-        let ssh_iface = current_ssh_client_ip().and_then(|ip| ssh_interface(&ip));
+        let ssh_iface = if ctx.dry_run {
+            None
+        } else {
+            current_ssh_client_ip().and_then(|ip| ssh_interface(&ip))
+        };
         guard_interface_down(iface, ssh_iface.as_deref())?;
     }
     let argv = vec![
@@ -348,7 +352,8 @@ pub fn del_ip(ctx: &mut Ctx, iface: &str, cidr: &str) -> Result<String> {
         return Err(anyhow!("invalid interface '{}'", iface));
     }
     let client = current_ssh_client_ip();
-    guard_ip_delete(cidr, client.as_deref(), &local_ips())?;
+    let local = if ctx.dry_run { Vec::new() } else { local_ips() };
+    guard_ip_delete(cidr, client.as_deref(), &local)?;
     let argv = vec![
         "ip".to_string(),
         "addr".to_string(),

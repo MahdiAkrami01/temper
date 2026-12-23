@@ -180,7 +180,7 @@ impl EnvInfo {
             other => other.into(),
         };
 
-        e.virt_type = if has("systemd-detect-virt") {
+        e.virt_type = if !cfg!(test) && has("systemd-detect-virt") {
             let out = std::process::Command::new("systemd-detect-virt")
                 .output()
                 .ok()
