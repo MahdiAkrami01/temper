@@ -1356,6 +1356,13 @@ fn default_pull_runtime(have_docker: bool, docker_is_shim: bool) -> &'static str
     }
 }
 
+fn map_install_names(family: &str, names: &[String]) -> Vec<String> {
+    names
+        .iter()
+        .map(|name| crate::sys::pkg::map_package_name(family, name))
+        .collect()
+}
+
 #[derive(Debug, Clone)]
 struct ZramFields {
     zram: String,
@@ -6574,6 +6581,21 @@ impl App {
                 _ => None,
             };
             if let Some(runtime) = runtime {
+                let installed = self
+                    .containers
+                    .runtime
+                    .as_ref()
+                    .map(|snap| {
+                        if runtime == "podman" {
+                            snap.podman.installed
+                        } else {
+                            snap.docker.installed
+                        }
+                    })
+                    .unwrap_or_else(|| crate::sys::cmd::have(runtime));
+                if installed {
+                    return;
+                }
                 self.overlay = Some(Overlay::Confirm(ConfirmModal {
                     title: format!(
                         "Install {}",
@@ -7119,17 +7141,25 @@ impl App {
                 PackagesAction::AddRepo(raw) => crate::packages::add_repo(&mut ctx, &raw),
                 PackagesAction::RemoveRepo(repo) => crate::packages::remove_repo(&mut ctx, &repo),
                 PackagesAction::InstallMany(names) => {
-                    let mut result: anyhow::Result<String> = Ok(String::new());
-                    for name in names {
-                        match crate::packages::install_pkg(&mut ctx, &name) {
-                            Ok(msg) => result = Ok(msg),
-                            Err(e) => {
-                                result = Err(e);
-                                break;
-                            }
+                    let mapped = map_install_names(&ctx.env.os_family, &names);
+                    let mut installed = 0usize;
+                    let mut errors: Vec<String> = Vec::new();
+                    for name in &mapped {
+                        match crate::packages::install_pkg(&mut ctx, name) {
+                            Ok(_) => installed += 1,
+                            Err(e) => errors.push(format!("{}: {}", name, e)),
                         }
                     }
-                    result
+                    if errors.is_empty() {
+                        Ok(format!("Installed {} package(s)", installed))
+                    } else {
+                        Err(anyhow::anyhow!(
+                            "Installed {} package(s), {} failed: {}",
+                            installed,
+                            errors.len(),
+                            errors.join("; ")
+                        ))
+                    }
                 }
             }
             .map_err(|e| e.to_string());
@@ -7738,6 +7768,9 @@ impl App {
         let Some(snapshot) = self.kernel.limits.as_ref() else {
             return true;
         };
+        if snapshot.tuned_installed {
+            return false;
+        }
         let tuned = snapshot.tuned.trim();
         tuned.is_empty()
             || tuned.to_ascii_lowercase().contains("not installed")
@@ -8221,15 +8254,18 @@ impl App {
                 self.kernel.limits_selected = self.kernel.limits_selected.min(3);
                 match key.code {
                     KeyCode::Char('I') => {
-                        self.overlay = Some(Overlay::Confirm(ConfirmModal {
-                            title: "Install tuned".into(),
-                            lines: vec![
-                                "Install tuned and enable its service?".to_string(),
-                                "Honors --dry-run and is recorded in the audit trail.".to_string(),
-                            ],
-                            action: ConfirmAction::TunedInstall,
-                            scroll: 0,
-                        }));
+                        if self.kernel_tuned_missing() {
+                            self.overlay = Some(Overlay::Confirm(ConfirmModal {
+                                title: "Install tuned".into(),
+                                lines: vec![
+                                    "Install tuned and enable its service?".to_string(),
+                                    "Honors --dry-run and is recorded in the audit trail."
+                                        .to_string(),
+                                ],
+                                action: ConfirmAction::TunedInstall,
+                                scroll: 0,
+                            }));
+                        }
                     }
                     KeyCode::Char('p') => self.open_kernel_tuned_profile_choice(false),
                     KeyCode::Char('b') => {
@@ -9178,15 +9214,25 @@ impl App {
     fn key_ssl(&mut self, key: KeyEvent) {
         match key.code {
             KeyCode::Char('I') => {
-                self.overlay = Some(Overlay::Confirm(ConfirmModal {
-                    title: "Install certbot".into(),
-                    lines: vec![
-                        "Install certbot for Let's Encrypt issuance and auto-renewal?".to_string(),
-                        "EPEL is enabled first on the RHEL family. Honors --dry-run.".to_string(),
-                    ],
-                    action: ConfirmAction::CertbotInstall,
-                    scroll: 0,
-                }));
+                let installed = self
+                    .ssl_view
+                    .certbot
+                    .as_ref()
+                    .map(|status| status.installed)
+                    .unwrap_or_else(|| crate::sys::cmd::have("certbot"));
+                if !installed {
+                    self.overlay = Some(Overlay::Confirm(ConfirmModal {
+                        title: "Install certbot".into(),
+                        lines: vec![
+                            "Install certbot for Let's Encrypt issuance and auto-renewal?"
+                                .to_string(),
+                            "EPEL is enabled first on the RHEL family. Honors --dry-run."
+                                .to_string(),
+                        ],
+                        action: ConfirmAction::CertbotInstall,
+                        scroll: 0,
+                    }));
+                }
             }
             KeyCode::Up => self.ssl_view.selected = self.ssl_view.selected.saturating_sub(1),
             KeyCode::Down => {
@@ -14702,6 +14748,8 @@ impl App {
                         } else {
                             self.set_status("Policy must be deny or reject", StatusKind::Error);
                         }
+                    } else if modal.key == "fw-ban" {
+                        self.ban_firewall_ip(&raw);
                     } else if modal.key == "fw-unban" {
                         let mut ctx = self.make_action_ctx();
                         match crate::firewall::unban_ip(&mut ctx, &raw) {
@@ -16735,17 +16783,29 @@ impl App {
             KeyCode::Char('x') if self.network.subview == 1 => self.confirm_port_block(),
             KeyCode::Char('k') if self.network.subview == 1 => self.confirm_port_kill(),
             KeyCode::Char('I') if self.network.subview == 3 => {
-                self.overlay = Some(Overlay::Confirm(ConfirmModal {
-                    title: "Install firewall".into(),
-                    lines: vec![
-                        "Install and enable ufw (Debian/Ubuntu) or firewalld (RHEL family)?"
-                            .to_string(),
-                        "The active SSH port is allowed before the firewall starts.".to_string(),
-                        "Honors --dry-run and is recorded in the audit trail.".to_string(),
-                    ],
-                    action: ConfirmAction::FirewallInstall,
-                    scroll: 0,
-                }));
+                let installed = self
+                    .network
+                    .snapshot
+                    .as_ref()
+                    .map(|s| {
+                        let backend = s.firewall_backend.trim();
+                        !backend.is_empty() && !backend.eq_ignore_ascii_case("none")
+                    })
+                    .unwrap_or_else(crate::firewall::available);
+                if !installed {
+                    self.overlay = Some(Overlay::Confirm(ConfirmModal {
+                        title: "Install firewall".into(),
+                        lines: vec![
+                            "Install and enable ufw (Debian/Ubuntu) or firewalld (RHEL family)?"
+                                .to_string(),
+                            "The active SSH port is allowed before the firewall starts."
+                                .to_string(),
+                            "Honors --dry-run and is recorded in the audit trail.".to_string(),
+                        ],
+                        action: ConfirmAction::FirewallInstall,
+                        scroll: 0,
+                    }));
+                }
             }
             KeyCode::Char('p') if self.network.subview == 3 => {
                 self.open_checklist(ChecklistKind::FirewallPresets);
@@ -17220,9 +17280,27 @@ impl App {
             }
         };
         let Some(ip) = ip else {
-            self.set_status("No remote IP selected", StatusKind::Warn);
+            if self.network.subview == 3 {
+                self.overlay = Some(Overlay::Input(InputModal {
+                    title: "Ban IP".into(),
+                    prompt: "IP address or CIDR to ban in the firewall.".into(),
+                    input: TextInput::new(""),
+                    masked: false,
+                    multiline: false,
+                    key: "fw-ban".into(),
+                    env: None,
+                    default: None,
+                    hint: None,
+                }));
+            } else {
+                self.set_status("No remote IP selected", StatusKind::Warn);
+            }
             return;
         };
+        self.ban_firewall_ip(&ip);
+    }
+
+    fn ban_firewall_ip(&mut self, ip: &str) {
         if let Some(note) = crate::firewall::manage_note() {
             self.set_status(note, StatusKind::Info);
             return;
@@ -17234,12 +17312,12 @@ impl App {
             .and_then(|s| s.ssh_client.as_deref())
             .and_then(|raw| raw.split_whitespace().next())
             .map(str::to_string);
-        if let Err(e) = crate::firewall::guard_ban(&ip, client.as_deref()) {
+        if let Err(e) = crate::firewall::guard_ban(ip, client.as_deref()) {
             self.set_status(e.to_string(), StatusKind::Warn);
             return;
         }
         let mut ctx = self.make_action_ctx();
-        match crate::firewall::ban_ip(&mut ctx, &ip) {
+        match crate::firewall::ban_ip(&mut ctx, ip) {
             Ok(()) => {
                 self.set_status(format!("Banned {}", ip), StatusKind::Ok);
                 self.network.snapshot = None;
@@ -18998,5 +19076,131 @@ mod tests {
         assert_eq!(default_pull_runtime(true, false), "docker");
         assert_eq!(default_pull_runtime(true, true), "podman");
         assert_eq!(default_pull_runtime(false, false), "podman");
+    }
+
+    fn test_app() -> App {
+        let ctx = crate::sys::Ctx::new(crate::config::Settings::default(), false, true, false);
+        App::new(
+            ctx,
+            TuiOptions {
+                dry_run: true,
+                verbose: false,
+                no_state: true,
+                state_loaded: false,
+                config_set_proxy_url: false,
+            },
+        )
+    }
+
+    #[test]
+    fn map_install_names_maps_rhel_packages() {
+        let names = vec![
+            "dnsutils".to_string(),
+            "iproute2".to_string(),
+            "gnupg".to_string(),
+        ];
+        assert_eq!(
+            map_install_names("rhel", &names),
+            vec![
+                "bind-utils".to_string(),
+                "iproute".to_string(),
+                "gnupg2".to_string(),
+            ]
+        );
+    }
+
+    #[test]
+    fn firewall_ban_prompt_opens_for_blanket_rule() {
+        let mut app = test_app();
+        let snapshot = crate::netinfo::NetworkSnapshot {
+            firewall: vec![crate::firewall::Rule {
+                num: 1,
+                to: "22/tcp".into(),
+                action: "ALLOW".into(),
+                from: "Anywhere".into(),
+                kind: crate::firewall::RuleKind::Ufw,
+            }],
+            ..Default::default()
+        };
+        app.network.snapshot = Some(snapshot);
+        app.network.subview = 3;
+        app.network.selected = 0;
+        app.section = Section::Firewall;
+        app.active_tab = Section::Firewall.tab();
+        app.nav_focus = NavFocus::Content;
+
+        app.handle_key(KeyEvent::new(KeyCode::Char('b'), KeyModifiers::NONE));
+        match &app.overlay {
+            Some(Overlay::Input(modal)) => assert_eq!(modal.key, "fw-ban"),
+            other => panic!("expected fw-ban input modal, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn container_install_shortcuts_skip_when_runtime_installed() {
+        let mut app = test_app();
+        let mut runtime = crate::containers::RuntimeSnapshot::default();
+        runtime.podman.installed = true;
+        runtime.docker.installed = true;
+        app.containers.runtime = Some(runtime);
+        app.section = Section::Containers;
+        app.active_tab = Section::Containers.tab();
+        app.nav_focus = NavFocus::Content;
+
+        app.handle_key(KeyEvent::new(KeyCode::Char('I'), KeyModifiers::NONE));
+        assert!(app.overlay.is_none());
+        app.handle_key(KeyEvent::new(KeyCode::Char('D'), KeyModifiers::NONE));
+        assert!(app.overlay.is_none());
+    }
+
+    #[test]
+    fn firewall_install_shortcut_skips_when_backend_present() {
+        let mut app = test_app();
+        let snapshot = crate::netinfo::NetworkSnapshot {
+            firewall_backend: "ufw".into(),
+            ..Default::default()
+        };
+        app.network.snapshot = Some(snapshot);
+        app.network.subview = 3;
+        app.section = Section::Firewall;
+        app.active_tab = Section::Firewall.tab();
+        app.nav_focus = NavFocus::Content;
+
+        app.handle_key(KeyEvent::new(KeyCode::Char('I'), KeyModifiers::NONE));
+        assert!(app.overlay.is_none());
+    }
+
+    #[test]
+    fn certbot_install_shortcut_skips_when_installed() {
+        let mut app = test_app();
+        app.ssl_view.certbot = Some(crate::ssl::CertbotStatus {
+            installed: true,
+            timer_active: true,
+        });
+        app.section = Section::Certs;
+        app.active_tab = Section::Certs.tab();
+        app.nav_focus = NavFocus::Content;
+        app.tools.active = Some(ToolKind::Ssl);
+
+        app.handle_key(KeyEvent::new(KeyCode::Char('I'), KeyModifiers::NONE));
+        assert!(app.overlay.is_none());
+    }
+
+    #[test]
+    fn tuned_install_shortcut_skips_when_installed() {
+        let mut app = test_app();
+        let limits = crate::kernel::LimitsSnapshot {
+            tuned_installed: true,
+            tuned: "current active profile: virtual-guest".into(),
+            ..Default::default()
+        };
+        app.kernel.limits = Some(limits);
+        app.kernel_sub = 2;
+        app.section = Section::Kernel;
+        app.active_tab = Section::Kernel.tab();
+        app.nav_focus = NavFocus::Content;
+
+        app.handle_key(KeyEvent::new(KeyCode::Char('I'), KeyModifiers::NONE));
+        assert!(app.overlay.is_none());
     }
 }

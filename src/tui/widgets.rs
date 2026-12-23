@@ -1511,7 +1511,7 @@ pub fn render_overlay(frame: &mut Frame, area: Rect, app: &mut App) {
 
 fn render_input(frame: &mut Frame, area: Rect, app: &mut App, modal: &crate::tui::app::InputModal) {
     let width = area.width.saturating_sub(8).min(88).max(area.width.min(44));
-    let inner_w = width.saturating_sub(2).max(1) as usize;
+    let inner_w = width.saturating_sub(4).max(1) as usize;
     let mut lines: Vec<Line> = Vec::new();
     for line in wrap_text(&modal.prompt, inner_w).into_iter().take(3) {
         lines.push(Line::from(Span::styled(line, theme::muted())));
