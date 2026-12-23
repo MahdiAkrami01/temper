@@ -193,6 +193,11 @@ fn ensure_admin_user(ctx: &mut Ctx) -> Result<()> {
         ctx.log.ok(&format!("Created target user '{}'", user));
     }
 
+    if !ctx.dry_run {
+        // Refresh uid/gid/home/exists so later modules see the real account.
+        ctx.target_user = crate::sys::TargetUser::resolve(&ctx.settings.admin_user);
+    }
+
     if !ctx.dry_run && user_exists(&user) {
         let in_group = Command::new("id")
             .args(["-nG", &user])
@@ -695,10 +700,11 @@ fn rollback_configs(ctx: &mut Ctx) {
     ));
     ctx.restore_from_backup("/etc/ssh/sshd_config.d/99-temper-hardening.conf");
     ctx.restore_from_backup("/etc/systemd/system/ssh.socket.d/listen.conf");
+    ctx.restore_from_backup("/etc/systemd/system/sshd.socket.d/listen.conf");
     ctx.restore_from_backup("/etc/ssh/sshd_config");
 }
 
-fn main_include_ok(content: &str) -> bool {
+pub(crate) fn main_include_ok(content: &str) -> bool {
     for line in content.lines() {
         let trimmed = line.trim_start();
         if trimmed.starts_with('#') || trimmed.is_empty() {
@@ -716,7 +722,7 @@ fn main_include_ok(content: &str) -> bool {
     false
 }
 
-fn ensure_main_include(ctx: &mut Ctx) {
+pub(crate) fn ensure_main_include(ctx: &mut Ctx) {
     let main = "/etc/ssh/sshd_config";
     let Ok(existing) = fs::read_to_string(main) else {
         ctx.log.warn(&format!(
@@ -954,6 +960,7 @@ LOG_FILE="/var/log/temper.log"
 SSHD_MAIN="/etc/ssh/sshd_config"
 HARDENING="/etc/ssh/sshd_config.d/99-temper-hardening.conf"
 LISTEN="/etc/systemd/system/ssh.socket.d/listen.conf"
+LISTEN_SSHD="/etc/systemd/system/sshd.socket.d/listen.conf"
 CONFIRMED="$GUARD_DIR/confirmed"
 
 log_guard() {
@@ -1003,6 +1010,9 @@ restore_ssh() {
   restore_one "$SSHD_MAIN" "$GUARD_DIR/orig/sshd_config" "$GUARD_DIR/exists.sshd_config"
   restore_one "$HARDENING" "$GUARD_DIR/orig/99-temper-hardening.conf" "$GUARD_DIR/exists.hardening"
   restore_one "$LISTEN" "$GUARD_DIR/orig/listen.conf" "$GUARD_DIR/exists.listen"
+  if [ -f "$GUARD_DIR/exists.listen-sshd" ]; then
+    restore_one "$LISTEN_SSHD" "$GUARD_DIR/orig/listen-sshd.conf" "$GUARD_DIR/exists.listen-sshd"
+  fi
   if command -v ufw >/dev/null 2>&1 && ufw status 2>/dev/null | grep -q '^Status: active'; then
     ufw allow "${old_port}/tcp" >/dev/null 2>&1 || true
   fi
@@ -1012,7 +1022,7 @@ restore_ssh() {
   fi
   if [ -d /run/systemd/system ] && command -v systemctl >/dev/null 2>&1; then
     systemctl daemon-reload >/dev/null 2>&1 || true
-    for unit in ssh.socket ssh.service sshd.service; do
+    for unit in ssh.socket sshd.socket ssh.service sshd.service; do
       if systemctl list-unit-files --no-legend "$unit" 2>/dev/null | grep -q "^${unit}"; then
         systemctl restart "$unit" >/dev/null 2>&1 || true
       fi
@@ -1030,8 +1040,16 @@ new_login_detected() {
     fi
   else
     for auth_log in /var/log/auth.log /var/log/secure; do
-      if [ -r "$auth_log" ] && grep -Eq 'Accepted (publickey|password|keyboard-interactive)' "$auth_log" 2>/dev/null; then
-        return 0
+      if [ -r "$auth_log" ]; then
+        case "$auth_log" in
+          /var/log/auth.log) base_file="$GUARD_DIR/auth.log.offset" ;;
+          *) base_file="$GUARD_DIR/secure.offset" ;;
+        esac
+        offset="$(cat "$base_file" 2>/dev/null || true)"
+        case "$offset" in '' | *[!0-9]*) offset=0 ;; esac
+        if tail -c +$((offset + 1)) "$auth_log" 2>/dev/null | grep -Eq 'Accepted (publickey|password|keyboard-interactive)'; then
+          return 0
+        fi
       fi
     done
   fi
@@ -1206,10 +1224,28 @@ fn current_sshd_port() -> String {
     "22".to_string()
 }
 
-fn socket_uses_dropin(ctx: &Ctx) -> bool {
-    ctx.is_systemd()
-        && unit_file_exists("ssh.socket")
-        && (ctx.service_enabled("ssh.socket") || ctx.service_active("ssh.socket"))
+pub(crate) fn active_socket_unit(ctx: &Ctx) -> Option<&'static str> {
+    if !ctx.is_systemd() {
+        return None;
+    }
+    ["ssh.socket", "sshd.socket"].into_iter().find(|unit| {
+        unit_file_exists(unit) && (ctx.service_enabled(unit) || ctx.service_active(unit))
+    })
+}
+
+pub(crate) fn listen_dropin_path(unit: &str) -> String {
+    format!("/etc/systemd/system/{}.d/listen.conf", unit)
+}
+
+fn record_authlog_offsets(guard: &Path) -> Result<()> {
+    for (path, name) in [
+        ("/var/log/auth.log", "auth.log.offset"),
+        ("/var/log/secure", "secure.offset"),
+    ] {
+        let len = fs::metadata(path).map(|m| m.len()).unwrap_or(0);
+        fs::write(guard.join(name), format!("{}\n", len))?;
+    }
+    Ok(())
 }
 
 fn arm_guard(ctx: &mut Ctx, old_port: &str) -> Result<()> {
@@ -1232,6 +1268,12 @@ fn arm_guard(ctx: &mut Ctx, old_port: &str) -> Result<()> {
             "listen.conf",
             "exists.listen",
         )?;
+        snapshot_file(
+            "/etc/systemd/system/sshd.socket.d/listen.conf",
+            "listen-sshd.conf",
+            "exists.listen-sshd",
+        )?;
+        record_authlog_offsets(guard)?;
         fs::write(
             guard.join("old_port"),
             format!(
@@ -1365,8 +1407,8 @@ fn harden_will_modify_config(ctx: &Ctx, pw_auth: &str, root_login: &str, port: &
     let main_ok = fs::read_to_string("/etc/ssh/sshd_config")
         .map(|c| main_include_ok(&c))
         .unwrap_or(true);
-    let listen_same = if socket_uses_dropin(ctx) {
-        fs::read_to_string("/etc/systemd/system/ssh.socket.d/listen.conf")
+    let listen_same = if let Some(unit) = active_socket_unit(ctx) {
+        fs::read_to_string(listen_dropin_path(unit))
             .map(|c| c == listen_dropin_content(port))
             .unwrap_or(false)
     } else {
@@ -1623,22 +1665,17 @@ fn apply_listen(ctx: &mut Ctx, port: &str) -> Result<()> {
         );
         return Ok(());
     }
-    if unit_file_exists("ssh.socket")
-        && (ctx.service_enabled("ssh.socket") || ctx.service_active("ssh.socket"))
-    {
+    if let Some(unit) = active_socket_unit(ctx) {
+        let path = listen_dropin_path(unit);
         let content = listen_dropin_content(port);
-        ctx.write_config_file(
-            "/etc/systemd/system/ssh.socket.d/listen.conf",
-            0o644,
-            &content,
-        );
+        ctx.write_config_file(&path, 0o644, &content);
         ctx.run_cmd(
             "Reload systemd manager configuration",
             &["systemctl", "daemon-reload"],
         )?;
         ctx.run_cmd(
-            &format!("Restart ssh.socket to listen on port {}", port),
-            &["systemctl", "restart", "ssh.socket"],
+            &format!("Restart {} to listen on port {}", unit, port),
+            &["systemctl", "restart", unit],
         )?;
         return Ok(());
     }
@@ -1896,11 +1933,15 @@ fn harden(ctx: &mut Ctx) -> Result<()> {
                     &["systemctl", "restart", unit],
                 );
             }
-            if ctx.service_enabled("ssh.socket") || ctx.service_active("ssh.socket") {
-                let _ = ctx.run_cmd(
-                    "Restart ssh.socket with restored configuration",
-                    &["systemctl", "restart", "ssh.socket"],
-                );
+            for socket in ["ssh.socket", "sshd.socket"] {
+                if unit_file_exists(socket)
+                    && (ctx.service_enabled(socket) || ctx.service_active(socket))
+                {
+                    let _ = ctx.run_cmd(
+                        &format!("Restart {} with restored configuration", socket),
+                        &["systemctl", "restart", socket],
+                    );
+                }
             }
         }
         return Err(anyhow::anyhow!("apply listen failed"));
@@ -2163,6 +2204,11 @@ mod tests {
         assert!(script.contains("disarm_and_cleanup"));
         assert!(script.contains("journalctl --since"));
         assert!(script.contains("Accepted (publickey|password|keyboard-interactive)"));
+        assert!(script.contains("auth.log.offset"));
+        assert!(script.contains("secure.offset"));
+        assert!(script.contains("tail -c +$((offset + 1))"));
+        assert!(script.contains("/var/log/auth.log"));
+        assert!(script.contains("exists.listen-sshd"));
         assert!(script.contains("ufw allow"));
         assert!(script.contains("firewall-cmd --permanent --add-port"));
         assert!(script.contains("rm -f /etc/cron.d/temper-ssh-rollback"));
@@ -2209,6 +2255,24 @@ mod tests {
         );
         assert_eq!(port_from_config_text("Port 0\n"), None);
         assert_eq!(port_from_config_text("PermitRootLogin no\n"), None);
+    }
+
+    #[test]
+    fn authlog_baseline_offsets_are_recorded() {
+        let dir =
+            std::env::temp_dir().join(format!("temper-authlog-offset-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        record_authlog_offsets(&dir).unwrap();
+        for name in ["auth.log.offset", "secure.offset"] {
+            let text = fs::read_to_string(dir.join(name)).unwrap();
+            assert!(
+                text.trim().chars().all(|c| c.is_ascii_digit()),
+                "{name}: {text}"
+            );
+            assert!(!text.trim().is_empty());
+        }
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

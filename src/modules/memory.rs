@@ -489,6 +489,85 @@ pub fn setup_zram(ctx: &mut Ctx) -> Result<()> {
     Ok(())
 }
 
+fn parse_zram_swap_devices(text: &str) -> Vec<String> {
+    text.lines()
+        .map(|l| l.trim().to_string())
+        .filter(|l| l.starts_with("/dev/zram"))
+        .collect()
+}
+
+fn active_zram_swap_devices() -> Vec<String> {
+    Command::new("swapon")
+        .args(["--show=NAME", "--noheadings"])
+        .output()
+        .map(|o| parse_zram_swap_devices(&String::from_utf8_lossy(&o.stdout)))
+        .unwrap_or_default()
+}
+
+fn remove_managed_zram_configs(ctx: &mut Ctx) {
+    for path in [
+        "/etc/systemd/zram-generator.conf",
+        "/etc/default/zramswap",
+        "/etc/modules-load.d/temper-zram.conf",
+        "/usr/local/sbin/temper-zram-setup",
+        "/etc/systemd/system/temper-zram.service",
+    ] {
+        if let Ok(text) = fs::read_to_string(path) {
+            if text.contains("Managed by temper") {
+                ctx.remove_file(path);
+            }
+        }
+    }
+}
+
+/// Safely turn ZRAM off: flip off active `/dev/zram*` swap devices,
+/// stop/disable the managed zram services when present and remove only
+/// temper-managed zram configuration files.
+pub fn disable_zram(ctx: &mut Ctx) -> Result<()> {
+    if ctx.dry_run {
+        ctx.log.info(
+            "[dry-run] would disable active /dev/zram* swap devices, stop/disable temper-zram.service and systemd-zram-setup@zram0.service if present, and remove temper-managed zram configs",
+        );
+        return Ok(());
+    }
+    if ctx.is_systemd() {
+        if systemd_unit_present("dev-zram0.swap") {
+            let _ = ctx.run_cmd(
+                "Stop dev-zram0.swap",
+                &["systemctl", "stop", "dev-zram0.swap"],
+            );
+        }
+        if systemd_unit_present("temper-zram.service") {
+            let _ = ctx.run_cmd(
+                "Stop and disable temper-zram.service",
+                &["systemctl", "disable", "--now", "temper-zram.service"],
+            );
+        }
+        if systemd_unit_present("systemd-zram-setup@zram0.service") {
+            let _ = ctx.run_cmd(
+                "Stop systemd-zram-setup@zram0.service",
+                &["systemctl", "stop", "systemd-zram-setup@zram0.service"],
+            );
+        }
+    }
+    let mut devices = active_zram_swap_devices();
+    if devices.is_empty() && crate::sys::is_zram_active() {
+        devices.push("/dev/zram0".to_string());
+    }
+    for dev in devices {
+        let _ = ctx.run_cmd(&format!("Disable ZRAM swap {}", dev), &["swapoff", &dev]);
+    }
+    remove_managed_zram_configs(ctx);
+    if ctx.is_systemd() {
+        let _ = ctx.run_cmd(
+            "Reload systemd manager configuration",
+            &["systemctl", "daemon-reload"],
+        );
+    }
+    ctx.log.ok("ZRAM disabled");
+    Ok(())
+}
+
 pub fn fstab_swap_entry_managed(existing: &str, path: &str, prio: &str) -> bool {
     let needle = format!("pri={}", prio);
     existing.lines().any(|line| {
@@ -880,5 +959,34 @@ mod tests {
         assert_eq!(pick_algorithm("zstd", &avail4), ("zstd".to_string(), false));
         assert_eq!(pick_algorithm("zstd", &[]), ("zstd".to_string(), false));
         let _ = zram_size_valid;
+    }
+
+    #[test]
+    fn zram_swap_devices_parse_only_zram_devices() {
+        let text = "/dev/zram0\n/dev/zram1\n/swapfile\n /dev/zram2 \n";
+        assert_eq!(
+            parse_zram_swap_devices(text),
+            vec!["/dev/zram0", "/dev/zram1", "/dev/zram2"]
+        );
+        assert!(parse_zram_swap_devices("/swapfile\n").is_empty());
+    }
+
+    #[test]
+    fn disable_zram_dry_run_is_safe_and_logs_intent() {
+        let mut ctx = Ctx::new(crate::config::Settings::default(), false, true, false);
+        disable_zram(&mut ctx).expect("dry-run disable_zram should succeed");
+        let log = fs::read_to_string(ctx.log_file_path().expect("dry-run context has a log file"))
+            .unwrap_or_default();
+        assert!(
+            log.contains("[dry-run] would disable active /dev/zram* swap devices"),
+            "{log}"
+        );
+        assert!(log.contains("temper-zram.service"), "{log}");
+        assert!(log.contains("systemd-zram-setup@zram0.service"), "{log}");
+        assert!(
+            log.contains("would write /etc/systemd/zram-generator.conf")
+                || log.contains("remove temper-managed zram configs"),
+            "{log}"
+        );
     }
 }

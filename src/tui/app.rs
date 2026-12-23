@@ -1357,6 +1357,20 @@ fn default_pull_runtime(have_docker: bool, docker_is_shim: bool) -> &'static str
 }
 
 #[derive(Debug, Clone)]
+struct ZramFields {
+    zram: String,
+    size: String,
+    algo: String,
+    priority: String,
+}
+
+#[derive(Debug, Clone)]
+struct GuidedOutcome {
+    message: String,
+    zram: Option<ZramFields>,
+}
+
+#[derive(Debug, Clone)]
 enum GuidedJob {
     Fail2banInstall,
     Fail2banStart,
@@ -2607,7 +2621,7 @@ pub struct App {
     pub temp_dirs: Vec<PathBuf>,
     pending_ctx: Option<Ctx>,
     /// One shared worker channel for guided install/start actions.
-    guided_rx: Option<Receiver<Result<String, String>>>,
+    guided_rx: Option<Receiver<Result<GuidedOutcome, String>>>,
     pub should_quit: bool,
     pub aborted: bool,
     pub hitmap: HitMap,
@@ -6954,10 +6968,11 @@ impl App {
                 port
             }
         };
-        let (tx, rx) = channel::<Result<String, String>>();
+        let (tx, rx) = channel::<Result<GuidedOutcome, String>>();
         self.guided_rx = Some(rx);
         self.set_status(format!("{}…", label), StatusKind::Info);
         std::thread::spawn(move || {
+            let is_zram = matches!(job, GuidedJob::Zram { .. });
             let res = match job {
                 GuidedJob::Fail2banInstall => crate::fail2ban::install_fail2ban(&mut ctx),
                 GuidedJob::Fail2banStart => crate::fail2ban::start_fail2ban(&mut ctx),
@@ -7014,12 +7029,26 @@ impl App {
                     if !priority.is_empty() {
                         ctx.settings.zram_priority = priority;
                     }
-                    crate::modules::memory::setup_zram(&mut ctx)
-                        .map(|_| "ZRAM configuration applied".to_string())
+                    if enable {
+                        crate::modules::memory::setup_zram(&mut ctx)
+                            .map(|_| "ZRAM configuration applied".to_string())
+                    } else {
+                        crate::modules::memory::disable_zram(&mut ctx)
+                            .map(|_| "ZRAM disabled".to_string())
+                    }
                 }
             }
             .map_err(|e| e.to_string());
-            let _ = tx.send(res);
+            let outcome = res.map(|message| GuidedOutcome {
+                message,
+                zram: is_zram.then(|| ZramFields {
+                    zram: ctx.settings.zram.clone(),
+                    size: ctx.settings.zram_size.clone(),
+                    algo: ctx.settings.zram_algo.clone(),
+                    priority: ctx.settings.zram_priority.clone(),
+                }),
+            });
+            let _ = tx.send(outcome);
         });
     }
 
@@ -11253,7 +11282,7 @@ impl App {
                 }
             }
         }
-        let mut guided_done: Option<Result<String, String>> = None;
+        let mut guided_done: Option<Result<GuidedOutcome, String>> = None;
         if let Some(rx) = &self.guided_rx {
             match rx.try_recv() {
                 Ok(res) => {
@@ -11266,7 +11295,15 @@ impl App {
         }
         if let Some(res) = guided_done {
             match res {
-                Ok(msg) => self.set_status(msg, StatusKind::Ok),
+                Ok(outcome) => {
+                    if let Some(zram) = outcome.zram {
+                        self.settings.zram = zram.zram;
+                        self.settings.zram_size = zram.size;
+                        self.settings.zram_algo = zram.algo;
+                        self.settings.zram_priority = zram.priority;
+                    }
+                    self.set_status(outcome.message, StatusKind::Ok);
+                }
                 Err(e) => self.set_status(format!("Action failed: {}", e), StatusKind::Error),
             }
             self.refresh_after_guided();
@@ -18401,6 +18438,7 @@ impl App {
             };
             let (outcomes, all_ok, revert, full_uninstall) = match job {
                 RunnerJob::Apply { selected } => {
+                    ctx.settings.modules = selected.join(",");
                     let (outcomes, all_ok) =
                         modules::run_selected(&mut ctx, &selected, start_cb, finish_cb);
                     (outcomes, all_ok, false, false)

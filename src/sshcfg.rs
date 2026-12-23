@@ -14,6 +14,7 @@ use std::process::Command;
 
 pub const DROPIN_PATH: &str = "/etc/ssh/sshd_config.d/99-temper-hardening.conf";
 pub const LISTEN_DROPIN: &str = "/etc/systemd/system/ssh.socket.d/listen.conf";
+pub const LISTEN_DROPIN_SSHD: &str = "/etc/systemd/system/sshd.socket.d/listen.conf";
 pub const FIELD_COUNT: usize = 15;
 pub const PENALTY_FIELD: usize = 14;
 
@@ -599,24 +600,17 @@ fn socket_dropin_content(port: &str) -> String {
     )
 }
 
-fn socket_uses_dropin() -> bool {
-    let unit_file = capture_cmd(
-        "systemctl",
-        &["list-unit-files", "--no-legend", "ssh.socket"],
-    )
-    .map(|t| t.lines().any(|l| l.starts_with("ssh.socket")))
-    .unwrap_or(false);
-    let enabled_or_active = Command::new("systemctl")
-        .args(["is-enabled", "--quiet", "ssh.socket"])
-        .status()
-        .map(|s| s.success())
-        .unwrap_or(false)
-        || Command::new("systemctl")
-            .args(["is-active", "--quiet", "ssh.socket"])
-            .status()
-            .map(|s| s.success())
-            .unwrap_or(false);
-    unit_file && enabled_or_active
+fn socket_dropin_path(unit: &str) -> String {
+    if unit == "sshd.socket" {
+        LISTEN_DROPIN_SSHD.to_string()
+    } else {
+        LISTEN_DROPIN.to_string()
+    }
+}
+
+fn restore_listen_dropins(ctx: &Ctx) {
+    ctx.restore_from_backup(LISTEN_DROPIN);
+    ctx.restore_from_backup(LISTEN_DROPIN_SSHD);
 }
 
 fn detect_service_unit() -> Option<&'static str> {
@@ -779,14 +773,16 @@ pub fn apply_ssh_config(
         }
     }
     ctx.write_config_file(DROPIN_PATH, 0o600, &content);
-    let socket_unit = socket_uses_dropin();
-    if socket_unit {
+    crate::modules::ssh::ensure_main_include(ctx);
+    let socket_unit = crate::modules::ssh::active_socket_unit(ctx);
+    if let Some(unit) = socket_unit {
+        let path = socket_dropin_path(unit);
         let listen = socket_dropin_content(&port);
-        let unchanged = fs::read_to_string(LISTEN_DROPIN)
+        let unchanged = fs::read_to_string(&path)
             .map(|c| c == listen)
             .unwrap_or(false);
         if !unchanged {
-            ctx.write_config_file(LISTEN_DROPIN, 0o644, &listen);
+            ctx.write_config_file(&path, 0o644, &listen);
         }
     }
     preopen_firewall_port(ctx, &port);
@@ -803,7 +799,7 @@ pub fn apply_ssh_config(
     let bin = sshd_bin();
     if bin.is_empty() {
         ctx.restore_from_backup(DROPIN_PATH);
-        ctx.restore_from_backup(LISTEN_DROPIN);
+        restore_listen_dropins(ctx);
         let _ = crate::modules::ssh::confirm_guard(ctx);
         record_audit(false, "sshd binary not found".into());
         return Err(anyhow!("sshd binary not found"));
@@ -825,20 +821,20 @@ pub fn apply_ssh_config(
             })
             .unwrap_or_else(|| "sshd -t failed to run".into());
         ctx.restore_from_backup(DROPIN_PATH);
-        ctx.restore_from_backup(LISTEN_DROPIN);
+        restore_listen_dropins(ctx);
         let _ = crate::modules::ssh::confirm_guard(ctx);
         record_audit(false, format!("sshd -t failed: {}", detail));
         return Err(anyhow!("sshd -t failed: {}", detail));
     }
-    let reload_result = if socket_unit {
+    let reload_result = if let Some(unit) = socket_unit {
         ctx.run_cmd(
             "Reload systemd manager configuration",
             &["systemctl", "daemon-reload"],
         )
         .and_then(|_| {
             ctx.run_cmd(
-                &format!("Restart ssh.socket to listen on port {}", port),
-                &["systemctl", "restart", "ssh.socket"],
+                &format!("Restart {} to listen on port {}", unit, port),
+                &["systemctl", "restart", unit],
             )
         })
     } else if let Some(unit) = detect_service_unit() {
@@ -1089,5 +1085,25 @@ allowgroups None
         let log =
             std::fs::read_to_string(ctx.log_file_path().expect("dry-run log")).unwrap_or_default();
         assert!(!log.contains("semanage"), "{log}");
+    }
+
+    #[test]
+    fn sshcfg_helpers_cover_dropin_include_and_both_socket_units() {
+        assert!(crate::modules::ssh::main_include_ok(
+            "Include /etc/ssh/sshd_config.d/*.conf\nPort 22\n"
+        ));
+        assert!(!crate::modules::ssh::main_include_ok("Port 22\n"));
+        assert_eq!(
+            socket_dropin_path("ssh.socket"),
+            "/etc/systemd/system/ssh.socket.d/listen.conf"
+        );
+        assert_eq!(
+            socket_dropin_path("sshd.socket"),
+            "/etc/systemd/system/sshd.socket.d/listen.conf"
+        );
+        assert_eq!(
+            crate::modules::ssh::listen_dropin_path("sshd.socket"),
+            socket_dropin_path("sshd.socket")
+        );
     }
 }

@@ -340,6 +340,16 @@ fn write_dnf_conf(ctx: &mut Ctx) {
     ctx.write_config_file(conf, mode, &out);
 }
 
+fn proxy_url_has_credentials(url: &str) -> bool {
+    parse_proxy_url(url)
+        .map(|p| !p.user.is_empty() || !p.pass.is_empty())
+        .unwrap_or(false)
+}
+
+fn proxy_mode_for_url(url: &str) -> u32 {
+    proxy_file_mode(proxy_url_has_credentials(url))
+}
+
 fn write_env(ctx: &mut Ctx) {
     let path = "/etc/profile.d/99-temper-proxy.sh";
     let qurl = sh_single_quote(&ctx.settings.proxy_url);
@@ -348,7 +358,8 @@ fn write_env(ctx: &mut Ctx) {
         "# Managed by temper - shell proxy environment\nexport http_proxy={}\nexport https_proxy={}\nexport all_proxy={}\nexport no_proxy={}\nexport HTTP_PROXY=\"$http_proxy\"\nexport HTTPS_PROXY=\"$https_proxy\"\nexport ALL_PROXY=\"$all_proxy\"\nexport NO_PROXY=\"$no_proxy\"\n",
         qurl, qurl, qurl, qnoproxy
     );
-    ctx.write_config_file(path, 0o644, &content);
+    let mode = proxy_mode_for_url(&ctx.settings.proxy_url);
+    ctx.write_config_file(path, mode, &content);
     let target = ctx.target_user().clone();
     if !target.is_root && target.exists {
         let user_content = format!(
@@ -384,7 +395,8 @@ fn podman_proxy_content(settings: &Settings) -> String {
 fn write_docker(ctx: &mut Ctx) -> Result<()> {
     let path = "/etc/systemd/system/docker.service.d/http-proxy.conf";
     let content = docker_proxy_content(&ctx.settings);
-    ctx.write_config_file(path, 0o644, &content);
+    let mode = proxy_mode_for_url(&ctx.settings.proxy_url);
+    ctx.write_config_file(path, mode, &content);
     if ctx.is_systemd() {
         let _ = ctx.run_cmd(
             "Reload systemd manager configuration",
@@ -471,12 +483,13 @@ pub fn restart_rootless_podman_sockets(ctx: &mut Ctx, users: &[RootlessPodmanUse
 fn write_podman(ctx: &mut Ctx) -> Result<()> {
     let path = "/etc/containers/containers.conf.d/99-temper-proxy.conf";
     let content = podman_proxy_content(&ctx.settings);
-    ctx.write_config_file(path, 0o644, &content);
+    let mode = proxy_mode_for_url(&ctx.settings.proxy_url);
+    ctx.write_config_file(path, mode, &content);
     let target = ctx.target_user().clone();
     if !target.is_root && target.exists {
         ctx.write_user_config_file(
             ".config/containers/containers.conf.d/99-temper-proxy.conf",
-            0o644,
+            mode,
             &content,
         );
     }
@@ -821,6 +834,26 @@ pub fn uninstall(ctx: &mut Ctx, _purge_packages: bool) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn proxy_file_mode_selection_for_auth_and_no_auth_urls() {
+        assert_eq!(proxy_mode_for_url("http://proxy.example:3128"), 0o644);
+        assert_eq!(proxy_mode_for_url("socks5://proxy.example:1080"), 0o644);
+        assert_eq!(
+            proxy_mode_for_url("http://user:secret@proxy.example:3128"),
+            0o600
+        );
+        assert_eq!(
+            proxy_mode_for_url("socks5h://alice:pw@proxy.example:1080"),
+            0o600
+        );
+        assert_eq!(proxy_mode_for_url("http://user@proxy.example:3128"), 0o600);
+        assert_eq!(proxy_mode_for_url("not a url"), 0o644);
+        assert!(!proxy_url_has_credentials("http://proxy.example:3128"));
+        assert!(proxy_url_has_credentials(
+            "http://user:secret@proxy.example:3128"
+        ));
+    }
 
     #[test]
     fn proxychains_paths() {

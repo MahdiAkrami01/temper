@@ -90,6 +90,16 @@ fn firewall_configure_ufw(ctx: &mut Ctx, ports: &[String]) -> Result<()> {
     Ok(())
 }
 
+/// firewalld expects `start-end` ranges and an explicit `/proto` suffix.
+pub fn normalize_firewalld_port(spec: &str) -> String {
+    let spec = spec.trim();
+    if let Some((ports, proto)) = spec.split_once('/') {
+        format!("{}/{}", ports.replace(':', "-"), proto)
+    } else {
+        format!("{}/tcp", spec.replace(':', "-"))
+    }
+}
+
 fn firewall_configure_firewalld(ctx: &mut Ctx, ports: &[String]) -> Result<()> {
     if !ctx.is_systemd() {
         ctx.log
@@ -151,13 +161,14 @@ fn firewall_configure_firewalld(ctx: &mut Ctx, ports: &[String]) -> Result<()> {
         ],
     )?;
     for p in ports {
+        let normalized = normalize_firewalld_port(p);
         ctx.run_cmd(
-            &format!("Allow {} in firewalld", p),
+            &format!("Allow {} in firewalld", normalized),
             &[
                 "firewall-cmd",
                 "--permanent",
                 &format!("--zone={}", zone),
-                &format!("--add-port={}", p),
+                &format!("--add-port={}", normalized),
             ],
         )?;
     }
@@ -873,30 +884,46 @@ pub fn summary(settings: &Settings, ssh_port_effective: &str, os_family: &str) -
     out
 }
 
-pub fn run(ctx: &mut Ctx) -> Result<()> {
-    let ssh_selected = {
-        let raw = ctx.settings.modules.trim();
-        raw.is_empty()
-            || raw.eq_ignore_ascii_case("all")
-            || raw
-                .split([',', ' '])
-                .any(|m| m.trim().eq_ignore_ascii_case("ssh"))
-    };
-    if ssh_selected && valid_port(&ctx.settings.ssh_port) {
-        ctx.ssh_port_effective = ctx.settings.ssh_port.clone();
-    } else if let Some(live) = crate::sshcfg::collect_ssh_config("")
+pub fn ssh_module_selected(modules: &str) -> bool {
+    let raw = modules.trim();
+    raw.is_empty()
+        || raw.eq_ignore_ascii_case("all")
+        || raw
+            .split([',', ' '])
+            .any(|m| m.trim().eq_ignore_ascii_case("ssh"))
+}
+
+/// Resolve the port the security module must protect. When the SSH module is
+/// not part of this run, prefer the port sshd is actually configured on.
+pub fn effective_ssh_port(modules: &str, configured_port: &str, live_port: Option<&str>) -> String {
+    if ssh_module_selected(modules) && valid_port(configured_port) {
+        return configured_port.to_string();
+    }
+    if let Some(live) = live_port.filter(|p| valid_port(p)) {
+        return live.to_string();
+    }
+    configured_port.to_string()
+}
+
+fn live_ssh_port() -> Option<String> {
+    crate::sshcfg::collect_ssh_config("")
         .config
         .get(0)
         .parse::<u16>()
         .ok()
-        .filter(|p| valid_port(&p.to_string()))
-    {
-        // The ssh module is not selected: protect the port sshd actually
-        // listens on, never a stale default.
-        ctx.ssh_port_effective = live.to_string();
-    } else if valid_port(&ctx.settings.ssh_port) {
-        ctx.ssh_port_effective = ctx.settings.ssh_port.clone();
-    }
+        .map(|p| p.to_string())
+        .filter(|p| valid_port(p))
+}
+
+pub fn run(ctx: &mut Ctx) -> Result<()> {
+    let configured_port = ctx.settings.ssh_port.clone();
+    let live = if ssh_module_selected(&ctx.settings.modules) && valid_port(&configured_port) {
+        None
+    } else {
+        live_ssh_port()
+    };
+    ctx.ssh_port_effective =
+        effective_ssh_port(&ctx.settings.modules, &configured_port, live.as_deref());
     let mut rc = false;
     if let Err(e) = firewall_configure(ctx) {
         ctx.log.error(&e.to_string());
@@ -1007,6 +1034,34 @@ mod tests {
         assert!(firewall_parse_ports("80/icmp").is_err());
         assert!(firewall_parse_ports("9000:8000/tcp").is_err());
         assert!(firewall_parse_ports("abc").is_err());
+    }
+
+    #[test]
+    fn firewalld_port_normalization_converts_ranges_and_adds_proto() {
+        assert_eq!(normalize_firewalld_port("8080"), "8080/tcp");
+        assert_eq!(normalize_firewalld_port("9000:9010"), "9000-9010/tcp");
+        assert_eq!(normalize_firewalld_port("9000:9010/tcp"), "9000-9010/tcp");
+        assert_eq!(normalize_firewalld_port("80/tcp"), "80/tcp");
+        assert_eq!(normalize_firewalld_port("443/udp"), "443/udp");
+        assert_eq!(normalize_firewalld_port("9000:9010/udp"), "9000-9010/udp");
+    }
+
+    #[test]
+    fn security_resolves_live_ssh_port_when_ssh_module_not_selected() {
+        assert_eq!(effective_ssh_port("security", "22", Some("2222")), "2222");
+        assert_eq!(
+            effective_ssh_port("security,firewall", "22", Some("2200")),
+            "2200"
+        );
+        assert_eq!(effective_ssh_port("security", "22", None), "22");
+        // When the ssh module IS selected, its configured port wins.
+        assert_eq!(
+            effective_ssh_port("ssh,security", "2222", Some("2200")),
+            "2222"
+        );
+        assert_eq!(effective_ssh_port("all", "2222", Some("2200")), "2222");
+        // An invalid live value falls back to the configured port.
+        assert_eq!(effective_ssh_port("security", "22", Some("0")), "22");
     }
 
     #[test]
