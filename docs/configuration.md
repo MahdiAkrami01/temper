@@ -82,10 +82,12 @@ keys). URLs are fetched with the proxy when the proxy is enabled.
 ## TUI navigation and keys
 
 The interactive manager is keyboard-first: it starts with the Sidebar focused,
-and the mouse is optional. The header shows the version, breadcrumb, preset
-badge and a clickable `[i] About`. The single telemetry strip at the bottom
-shows CPU/RAM/Disk meters, load, network rates and `OS • hostname` right-aligned
-(or the active status message).
+and the mouse is optional. The header shows the version, `[DRY-RUN]` when
+active, breadcrumb, preset badge, a clickable `[↑ vX.Y.Z]` update pill when a
+newer release is known, the always-visible clickable Target User badge
+(`👤 <name>`, ASCII `user: <name>`) and a clickable `[i] About`. The single
+telemetry strip at the bottom shows CPU/RAM/Disk meters, load, network rates and
+`OS • hostname` right-aligned (or the active status message).
 
 Sidebar groups:
 
@@ -93,9 +95,13 @@ Sidebar groups:
 - `SYSTEM`: Host & Time, Packages (Updates | Installed | Repos), Storage
   (Disks | Mounts | Swap | Cleanup), Services, Schedules (Cron | Timers),
   Containers (Stacks | Containers | Images | Runtime), Kernel
-  (Sysctl | Modules | Limits)
-- `NETWORK`: Interfaces, Ports (Listening | Connections), DNS & Hosts, Proxy, VPN
-- `SECURITY`: Firewall, Fail2ban, SSH (Config | Logins), Users, Certs, Audit
+  (Sysctl | Modules | Tuned & Limits)
+- `NETWORK`: Interfaces (Interfaces | Routes | ARP), Ports (Listening |
+  Connections), DNS & Hosts (DNS | Hosts), Proxy, VPN (Interfaces | Peers |
+  Tunnels)
+- `SECURITY`: Firewall, Fail2ban (Jails | Config), SSH (Config | Logins),
+  Users, SELinux/MAC (SELinux: Status | Booleans | Ports | Denials; AppArmor:
+  Status | Profiles | Denials), Certs, Audit
 - `TEMPER`: Setup, Import/Exp, Revert, State (Config | Manifest | Activity)
 
 Global keys:
@@ -108,7 +114,11 @@ Global keys:
   quit.
 - `[i] About` in the header, `F1` and `i` toggle About and restore the previous
   page on the second press (or `Esc`). `?` opens Help and `Ctrl+K` the command
-  palette.
+  palette. Clicking the header Target User badge or pressing `Ctrl+U` opens the
+  Target User switcher (`Target User — active account for all modules`) with
+  `root`, detected passwd accounts and `+ Custom / new user…`; choosing commits
+  via the `target_user` key, saves state (honoring `--dry-run` and `--no-state`)
+  and refreshes account-scoped views.
 
 Views:
 
@@ -152,7 +162,10 @@ Views:
   masks/unmasks (critical units require confirmation), `v` opens the full unit
   file (`systemctl cat`) and `r` refreshes.
 - `Containers`: `Stacks | Containers | Images | Runtime` sub-tabs switched
-  with `←/→` or `Tab`. `Stacks` is the two-pane compose manager: `Tab`/`←`/`→`
+  with `←/→` or `Tab`. Rootless Podman users are discovered across the target
+  user, login hint/`SUDO_USER` and passwd accounts; the list tabs aggregate
+  multi-owner results with per-owner actions, `.env` ownership and rootless
+  owner labels. `Stacks` is the two-pane compose manager: `Tab`/`←`/`→`
   switch, `↑/↓` select, `Enter` runs the highlighted action (`up`, `stop`,
   `restart`, `pull`, `down` without volumes, logs or `.env` editing), `r`
   rediscovers. `Containers` lists every Docker and Podman container with
@@ -161,9 +174,13 @@ Views:
   (`logs --tail 200`) and `r` refreshes. `Images` lists Docker and Podman
   images: `p` pulls (`<runtime> <image:tag>`), `x` removes after
   confirmation, `P` prunes DANGLING images only (`image prune -f`, never
-  `-a` or volumes) after confirmation and `r` refreshes. `Runtime` reads
+  `-a` or volumes) after confirmation and `r` refreshes. `Runtime` shows
   Docker/Podman versions, service state, daemon and registry configuration,
-  Compose binaries and `system df` disk usage.
+  Compose binaries and `system df` disk usage, and edits the runtime settings
+  with row navigation and `Enter`/`Space`; `PodmanConfigScope` selects `System`
+  or `User` drop-ins with matching ownership, manifest tracking and service
+  restarts, and rootless overrides are flagged with warnings/restarts in
+  Runtime and Proxy.
 - `DNS & Hosts`: two sub-tabs (`DNS | Hosts`) switched with `←/→` or `Tab`,
   each with a pinned action bar and clamped wheel scrolling. The `DNS` tab
   shows live `resolvectl status`/`statistics` (backend, upstreams, per-link
@@ -190,14 +207,19 @@ Views:
   `rpm`, `dpkg`, `kernel` and `linux-image-*`) and `r` refreshes. `Repos` is a
   read-only list of `sources.list`/`sources.list.d` or `*.repo` entries with
   enabled/disabled badges, scroll and `r` refresh.
-- `Kernel`: `Sysctl | Modules | Limits` sub-tabs switched with `←/→` or `Tab`.
-  `Sysctl` lists curated server keys read from `/proc/sys` plus
-  `/etc/sysctl.d/99-temper-kernel.conf`: `/` filters, `Enter` edits a value
-  (`sysctl -w` and persists mode `0644`), `a` adds any `key=value` and `r`
-  refreshes. `Modules` parses `/proc/modules` with `/` filter, `l` loads a
-  validated module via `modprobe` and `r` refreshes. `Limits` shows the active
-  `tuned` profile, kernel release/cmdline and `/etc/security/limits.conf` plus
-  `limits.d/*.conf` entries with clamped wheel scroll and `r` refresh.
+- `Kernel`: `Sysctl | Modules | Tuned & Limits` sub-tabs switched with `←/→`
+  or `Tab`. `Sysctl` lists curated server keys (18-key metadata) as an aligned
+  `KEY | LIVE | PERSISTED | REC | OWNER` table with conflict detection, read
+  from `/proc/sys`, `/etc/sysctl.d/99-temper-kernel.conf` and the active tuned
+  profile, plus a sysctl drop-in/tuned status strip: `/` filters, `Enter` edits
+  a value (`sysctl -w` and persists mode `0644` with key-preserving merges), `a`
+  adds any `key=value`, curated sysctl presets are available and `r` refreshes.
+  `Modules` parses `/proc/modules` with `/` filter, `l` loads a validated
+  module via `modprobe` and `r` refreshes. `Tuned & Limits` shows the active
+  `tuned` profile (profile/conf parsing with cycle-safe recursive includes),
+  live tuned, journald and nofile values, kernel release/cmdline and
+  `/etc/security/limits.conf` plus `limits.d/*.conf` entries with row
+  navigation/editing, clamped wheel scroll and `r` refresh.
   `Diagnostics > Hardware` also lists hwmon/thermal-zone temperatures.
 - `Storage`: `Disks | Mounts | Swap | Cleanup` sub-tabs switched with `←/→` or
   `Tab`. `Disks` shows `lsblk` block devices, best-effort SMART health,
@@ -231,11 +253,22 @@ Views:
   `ssh.socket` drop-in when the port changes, pre-opens active ufw/firewalld,
   runs `sshd -t` before reload, arms the rollback guard overlay and audits)
   and `r` refreshes. `Logins` lists recent SSH login events with `r` refresh.
-- `Fail2ban`: two panes (`Jails | Banned IPs`) switched with `←/→`/`Tab`;
-  `↑/↓` select, `b` bans a new IP in the selected jail (input modal, guarded
-  against loopback and the active SSH client), `u` unbans the selected IP
-  after confirmation, `r` refreshes. Every action honors `--dry-run` and is
-  recorded in the audit trail.
+- `Fail2ban`: `Jails | Config` sub-tabs switched with `←/→` or `Tab`.
+  `Jails` lists active jails and banned IPs: `↑/↓` select, `b` bans a new IP
+  in the selected jail (input modal, guarded against loopback and the active
+  SSH client), `u` unbans the selected IP after confirmation and `r`
+  refreshes. `Config` is the live parity menu for fail2ban settings (enable,
+  backend, banaction, bantime, findtime, maxretry, ignoreip and SSH client
+  trust) with row navigation and `Enter`/`Space` edit/toggle, `r` refresh.
+  Every action honors `--dry-run` and is recorded in the audit trail.
+- `SELinux/MAC`: dynamic sidebar label (`SELinux` or `AppArmor`) with unified
+  pane chrome. SELinux shows `Status | Booleans | Ports | Denials`; AppArmor
+  shows `Status | Profiles | Denials` — sub-tabs switched with `←/→` or `Tab`.
+  Tables are filterable (`/`) and aligned with pinned detail strips; `↑/↓`
+  selects, `r` refreshes and actions cover runtime/boot mode, boolean toggles,
+  port management (with the SSH anti-lockout guard), `restorecon`, profile
+  modes and guided policy-tool actions. Every mutation honors `--dry-run` and
+  is audited.
 - `Interfaces`: `Interfaces | Routes | ARP` sub-tabs switched with `←/→` or
   `Tab`. `Interfaces` lists every link with state, MTU, MAC, addresses and
   traffic: `s` brings it up/down after confirmation (loopback and the
@@ -266,9 +299,11 @@ Views:
   (`<domains> | <email> | <standalone|nginx|apache|/webroot>`), `R` renews,
   `x` deletes the selected Let's Encrypt certificate after confirmation and
   `r` rescans. Certificate mutations honour `--dry-run` and are audited.
-- `VPN`: WireGuard interfaces and selectable peers (handshake age,
-  transfer), tunnel interfaces (including custom names with `tun_flags`) and
-  VPN services. `↑/↓` selects a peer, `a` adds one
+- `VPN`: `Interfaces | Peers | Tunnels` sub-tabs switched with `←/→` or
+  `Tab`. `Interfaces` shows WireGuard interfaces, `Peers` lists selectable
+  WireGuard peers (handshake age, transfer), and `Tunnels` shows tunnel
+  interfaces (including custom names with `tun_flags`) plus VPN services.
+  `↑/↓` selects a peer, `a` adds one
   (`<iface> | <pubkey> | <allowed_ips> [| <endpoint>]`), `x` removes it after
   confirmation, `g` generates a one-shot keypair (public + private shown once,
   never logged), `s` brings the interface up/down after confirmation (the
@@ -283,7 +318,11 @@ Views:
   safe timestamped `/etc` configuration backup (secrets excluded, mode `0600`,
   audited), `d` resetting saved config, and `Activity` supports `↑/↓` select,
   `f` status filter cycling and `r` refresh.
-- `About`: `u` checks for updates and `U` installs the available update.
+- `About`: `u` checks for updates, `U` installs the available update and `a`
+  toggles `Auto update check` (backed by `TEMPER_AUTO_UPDATE_CHECK`, default
+  `1`). A silent startup check shows a clickable `[↑ vX.Y.Z]` warning pill in
+  the header before `[i] About` when a newer release exists without surfacing
+  transient offline errors; manual `u` keeps full status/errors.
 - Runner view: live wrapped logs, overall gauge, per-module status and elapsed
   time; `↑/↓`/`PgUp`/`PgDn` scroll, `End` follows the tail, `Home` jumps to top.
 - SSH verification countdown: after an SSH-changing run a modal shows the new
@@ -381,6 +420,7 @@ are never deleted automatically.
 | Variable | Default | Description |
 | --- | --- | --- |
 | `TEMPER_UPDATE` | `1` | Run updates (`apt-get upgrade` / `dnf upgrade`) and cleanup. |
+| `TEMPER_AUTO_UPDATE_CHECK` | `1` | Silent startup check for a newer GitHub release; when found, shows a clickable `[↑ vX.Y.Z]` pill in the header before `[i] About` (never surfaces transient offline errors). Toggle in About with `a`. |
 | `TEMPER_DISTRO_UPGRADE` | `0` | Use `apt-get full-upgrade` or `dnf distro-sync` instead of safe upgrade. |
 | `TEMPER_CLEANUP` | `1` | Remove orphaned packages and clean caches after updating. |
 | `TEMPER_TIMEZONE` | `UTC` | IANA timezone; empty keeps the current one. |
@@ -455,11 +495,11 @@ are never deleted automatically.
 | `TEMPER_USER_NOFILE` | `524288` | `DefaultLimitNOFILE` in `user.conf.d`. |
 | `TEMPER_LIMITS_NOFILE` | `1048576` | `nofile` soft/hard in `/etc/security/limits.d/99-temper.conf`. |
 
-### Admin user, SSH keys & SSH hardening (module 7 / `ssh`)
+### Target user, SSH keys & SSH hardening (module 7 / `ssh`)
 
 | Variable | Default | Description |
 | --- | --- | --- |
-| `TEMPER_ADMIN_USER` | *(empty)* | Non-root sudo admin username; empty skips user creation. |
+| `TEMPER_TARGET_USER` | *(empty)* | Primary global target account for all user-scoped settings and modules (SSH keys & sudo, rootless Podman/containers, `~/.config` files, lsd/shell aliases). Empty auto-detects the logged-in sudo user; `root` forces root-only; a non-root name is created if missing. Legacy `TEMPER_ADMIN_USER` remains a compatibility alias and the `target_user` key is also accepted. |
 | `TEMPER_ADMIN_PASSWORD` | *(empty)* | Password set via `chpasswd` (never logged or saved). Empty keeps key-only/current password. |
 | `TEMPER_SUDO_GROUP` | `auto` | Sudo group (`sudo` on Debian, `wheel` on RedHat, or custom). |
 | `TEMPER_SUDO_NOPASSWD` | `0` | `1` writes `NOPASSWD: ALL` to `/etc/sudoers.d/90-temper-<user>` (validated with `visudo -cf`). |
@@ -467,7 +507,7 @@ are never deleted automatically.
 | `TEMPER_SSH_KEY_FILE` | *(empty)* | Path to a file containing OpenSSH public key(s). |
 | `TEMPER_SSH_KEY_URL` | *(empty)* | Explicit HTTPS URL fetched once for public key(s); never stored. |
 | `TEMPER_SSH_IMPORT_ROOT_KEYS` | `0` | Import keys from existing `/root/.ssh/authorized_keys`. |
-| `TEMPER_SSH_KEY_TARGET_USER` | *(admin user or `root`)* | User whose `~/.ssh/authorized_keys` receives keys. |
+| `TEMPER_SSH_KEY_TARGET_USER` | *(target user or `root`)* | User whose `~/.ssh/authorized_keys` receives keys. |
 | `TEMPER_SSH_HARDEN` | `1` | Write and apply the SSH hardening drop-in (`/etc/ssh/sshd_config.d/99-temper-hardening.conf`). |
 | `TEMPER_SSH_PORT` | `22` | SSH listening port (service, socket drop-in, SELinux, firewall, fail2ban). |
 | `TEMPER_PERMIT_ROOT_LOGIN` | `prohibit-password` | `no`, `prohibit-password` or `yes` (subject to anti-lockout). |
@@ -484,6 +524,14 @@ are never deleted automatically.
 | `TEMPER_SSH_ROLLBACK_TIMEOUT` | `120` | Seconds before an unverified SSH change is automatically rolled back (10-3600). |
 | `TEMPER_SSH_ROLLBACK_AUTO_DISARM` | `1` | Automatically disarm the guard when a new successful SSH login is detected. |
 | `TEMPER_SSH_PENALTY_EXEMPT` | `auto` | `PerSourcePenaltyExemptList` (OpenSSH 9.8+ only): `auto` adds the current SSH client, `none` clears it, or give comma/space-separated IPs/CIDRs. Older OpenSSH skips the directive automatically. |
+
+`TEMPER_TARGET_USER` is the primary global target-user setting; legacy
+`TEMPER_ADMIN_USER` is accepted as a compatibility alias (the `target_user` and
+`admin_user` config keys also parse). The target account resolves from the
+non-empty configured target user (including `root`), else the logged-in sudo
+user (`SUDO_USER` / `/proc` ancestry), else `/proc/self/loginuid`, else `root`.
+In the TUI, click the always-visible header Target User badge (`👤 <name>`,
+ASCII `user: <name>`) or press `Ctrl+U` to open the Target User switcher.
 
 ### Firewall, fail2ban & automatic updates (module 8 / `security`)
 
@@ -513,18 +561,25 @@ are never deleted automatically.
 | `TEMPER_DOCKER_REPO` | `official` | Docker source: `official` (download.docker.com) or `distro` (native packages). |
 | `TEMPER_PODMAN_REPO` | `distro` | Podman source: `distro` or `backports` (Debian when a backports repo exists). |
 | `TEMPER_COMPOSE_SOURCE` | `github` | Compose binary for Podman: `github` (official binary, SHA-256 verified) or `distro`. |
-| `TEMPER_DOCKER_GROUP` | `1` | Add the admin user to the `docker` group (root-equivalent). |
+| `TEMPER_DOCKER_GROUP` | `1` | Add the target user to the `docker` group (root-equivalent). |
 | `TEMPER_DOCKER_LOG_MAX_SIZE` | `10m` | `daemon.json` `log-opts.max-size`. |
 | `TEMPER_DOCKER_LOG_MAX_FILE` | `3` | `daemon.json` `log-opts.max-file`. |
 | `TEMPER_DOCKER_LIVE_RESTORE` | `true` | `daemon.json` `live-restore`. |
 | `TEMPER_DOCKER_USERLAND_PROXY` | `false` | `daemon.json` `userland-proxy`. |
 | `TEMPER_COMPOSE_VERSION` | `latest` | `latest` or pinned `vX.Y.Z` for official Docker Compose. |
-| `TEMPER_PODMAN_LINGER` | `1` | Enable `loginctl enable-linger` and user-level `podman.socket` for the admin user. |
+| `TEMPER_PODMAN_LINGER` | `1` | Enable `loginctl enable-linger` and user-level `podman.socket` for the target user. |
 | `TEMPER_PODMAN_DOCKER_SOCKET` | `1` | Install `podman-docker` and persist `/run/docker.sock`, plus per-user `DOCKER_HOST` profile script. |
 | `TEMPER_PODMAN_UNPRIVILEGED_PORTS` | `1` | Allow rootless containers to bind ports >= 80 (`net.ipv4.ip_unprivileged_port_start=80`). |
 | `TEMPER_PODMAN_PASTA` | `auto` | `auto`/`yes`/`no`: set `[network] rootless_port_forwarder = "pasta"` when pasta is installed. |
 | `TEMPER_REGISTRY_MIRROR` | *(empty)* | Optional Docker Hub mirror host or URL. Podman gets the bare host, Docker gets an `https://` URL. |
 | `TEMPER_REGISTRY_MIRROR_INSECURE` | `0` | Allow an HTTP/insecure registry mirror in Podman. |
+
+Rootless Podman users are discovered across the target user, the login
+hint/`SUDO_USER` and passwd accounts. `Stacks`, `Containers` and `Images`
+aggregate multi-owner results with per-owner actions, `.env` ownership and
+rootless owner labels. Runtime and Proxy writes use `PodmanConfigScope`
+(`System` vs `User`) drop-ins with matching ownership, manifest tracking and
+service restarts; rootless overrides are surfaced with warnings/restarts.
 
 ## Launcher environment
 
