@@ -478,7 +478,11 @@ fn service_sources() -> Vec<LogSource> {
 
 fn container_sources() -> Vec<LogSource> {
     let mut out = Vec::new();
+    let docker_shim = crate::containers::docker_is_podman_shim();
     for runtime in ["docker", "podman"] {
+        if runtime == "docker" && docker_shim {
+            continue;
+        }
         if !have(runtime) {
             continue;
         }

@@ -286,11 +286,24 @@ ExecStart=/usr/local/sbin/temper-docker-firewall.sh
 WantedBy=multi-user.target
 "#;
 
-fn docker_guard_applicable(docker_installed: bool, unit_present: bool, runtime: &str) -> bool {
+fn docker_guard_applicable(
+    docker_installed: bool,
+    unit_present: bool,
+    runtime: &str,
+    docker_is_shim: bool,
+) -> bool {
+    if docker_is_shim {
+        return false;
+    }
     docker_installed || unit_present || runtime.eq_ignore_ascii_case("docker")
 }
 
 fn firewall_configure_docker_protection(ctx: &mut Ctx) -> Result<()> {
+    let docker_is_shim = crate::containers::docker_is_podman_shim();
+    firewall_configure_docker_protection_with(ctx, docker_is_shim)
+}
+
+fn firewall_configure_docker_protection_with(ctx: &mut Ctx, docker_is_shim: bool) -> Result<()> {
     if !is_truthy(&ctx.settings.firewall_docker_protect) {
         return Ok(());
     }
@@ -301,6 +314,7 @@ fn firewall_configure_docker_protection(ctx: &mut Ctx) -> Result<()> {
         docker_installed,
         unit_present,
         &ctx.settings.container_runtime,
+        docker_is_shim,
     ) {
         ctx.log
             .info("Docker not detected; skipping DOCKER-USER protection");
@@ -1134,7 +1148,9 @@ mod tests {
             ..Default::default()
         };
         let mut ctx = Ctx::new(settings, false, true, false);
-        firewall_configure_docker_protection(&mut ctx)
+        // Exercise the write/dry-run path independently of whether this host
+        // has Docker or a podman-docker shim installed.
+        firewall_configure_docker_protection_with(&mut ctx, false)
             .expect("docker guard dry-run should succeed");
         assert!(!Path::new(script).exists());
         assert!(!Path::new(unit).exists());
@@ -1153,6 +1169,17 @@ mod tests {
             log.contains("[dry-run] would enable temper-docker-firewall.service (DOCKER-USER guard applied once Docker is running)"),
             "{log}"
         );
+    }
+
+    #[test]
+    fn docker_guard_skips_podman_docker_shim() {
+        assert!(!docker_guard_applicable(true, true, "docker", true));
+        assert!(!docker_guard_applicable(false, false, "docker", true));
+        assert!(!docker_guard_applicable(true, false, "podman", true));
+        assert!(docker_guard_applicable(false, false, "docker", false));
+        assert!(docker_guard_applicable(true, false, "podman", false));
+        assert!(docker_guard_applicable(false, true, "podman", false));
+        assert!(!docker_guard_applicable(false, false, "podman", false));
     }
 
     #[test]

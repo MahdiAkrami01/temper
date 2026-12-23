@@ -69,6 +69,10 @@ impl SystemMetrics {
             &format!("{:.1} GiB", self.disk_total_gb),
         )
     }
+
+    pub fn load_avg(&self) -> String {
+        format!("{:.2} / {:.2} / {:.2}", self.load1, self.load5, self.load15)
+    }
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -475,6 +479,18 @@ Inter-|   Receive                                                |  Transmit
         assert_eq!(level(10.0), 0);
         assert_eq!(level(70.0), 1);
         assert_eq!(level(95.0), 2);
+    }
+
+    #[test]
+    fn load_avg_formats_three_values() {
+        let snap = SystemMetrics {
+            load1: 0.5,
+            load5: 1.25,
+            load15: 2.0,
+            ..SystemMetrics::default()
+        };
+        assert_eq!(snap.load_avg(), "0.50 / 1.25 / 2.00");
+        assert_eq!(SystemMetrics::default().load_avg(), "0.00 / 0.00 / 0.00");
     }
 
     #[test]

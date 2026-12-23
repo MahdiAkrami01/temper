@@ -325,143 +325,181 @@ fn output(program: &str, args: &[&str]) -> String {
         .unwrap_or_default()
 }
 
-/// Dangling (untagged, unused) images only. Volumes and running containers are
-/// never included: `--volumes` is deliberately absent from the prune call.
-pub fn scan_dangling_images() -> Option<Candidate> {
-    let (program, format) = if have("docker") {
-        ("docker", "{{.Size}}")
-    } else if have("podman") {
-        ("podman", "{{.Size}}")
-    } else {
-        return None;
-    };
-    let ids = output(program, &["images", "-q", "--filter", "dangling=true"]);
-    let count = ids.lines().filter(|l| !l.trim().is_empty()).count();
-    if count == 0 {
-        return None;
+/// Container runtimes that should be scanned and cleaned: real Docker (never
+/// the `podman-docker` shim, which fronts Podman) and Podman.
+fn active_runtimes_from(docker: bool, docker_is_shim: bool, podman: bool) -> Vec<&'static str> {
+    let mut runtimes = Vec::new();
+    if docker && !docker_is_shim {
+        runtimes.push("docker");
     }
-    let sizes = output(
-        program,
-        &["images", "--filter", "dangling=true", "--format", format],
-    );
-    let size = sizes.lines().filter_map(parse_size).sum::<u64>();
-    Some(Candidate {
-        category: Category::DanglingImages,
-        target: program.to_string(),
-        size_bytes: size,
-        detail: format!("{} dangling image(s) (no volumes touched)", count),
-        recommendation: Category::DanglingImages.recommendation(),
-        selected: Category::DanglingImages.recommendation().default_selected(),
-        min_age_days: 0,
-    })
+    if podman {
+        runtimes.push("podman");
+    }
+    runtimes
 }
 
-/// Stopped/created containers only; running containers are never listed.
-pub fn scan_stopped_containers() -> Option<Candidate> {
-    let program = if have("docker") {
-        "docker"
-    } else if have("podman") {
-        "podman"
-    } else {
-        return None;
-    };
-    let ids = output(
-        program,
-        &[
-            "ps",
-            "-a",
-            "--filter",
-            "status=exited",
-            "--filter",
-            "status=created",
-            "-q",
-        ],
-    );
-    let count = ids.lines().filter(|l| !l.trim().is_empty()).count();
-    if count == 0 {
-        return None;
-    }
-    let sizes = output(
-        program,
-        &[
-            "ps",
-            "-a",
-            "--filter",
-            "status=exited",
-            "--filter",
-            "status=created",
-            "--format",
-            "{{.Size}}",
-        ],
-    );
-    let size = sizes
-        .lines()
-        .filter_map(|l| l.split_whitespace().next())
-        .filter_map(parse_size)
-        .sum::<u64>();
-    Some(Candidate {
-        category: Category::StoppedContainers,
-        target: program.to_string(),
-        size_bytes: size,
-        detail: format!("{} stopped container(s) (running ones untouched)", count),
-        recommendation: Category::StoppedContainers.recommendation(),
-        selected: Category::StoppedContainers
-            .recommendation()
-            .default_selected(),
-        min_age_days: 0,
-    })
+fn active_container_runtimes() -> Vec<&'static str> {
+    let has_docker = have("docker");
+    let docker_is_shim = has_docker && crate::containers::docker_is_podman_shim();
+    active_runtimes_from(has_docker, docker_is_shim, have("podman"))
 }
 
-/// Reclaimable container build cache (never images, containers or volumes).
-pub fn scan_build_cache() -> Option<Candidate> {
-    let program = if have("docker") {
-        "docker"
-    } else if have("podman") {
-        "podman"
+/// Runtime targets recorded in a candidate, falling back to every active
+/// runtime when the target is empty or unrecognised.
+fn target_runtimes(target: &str) -> Vec<&'static str> {
+    let parsed: Vec<&'static str> = target
+        .split(',')
+        .map(str::trim)
+        .filter_map(|runtime| match runtime {
+            "docker" => Some("docker"),
+            "podman" => Some("podman"),
+            _ => None,
+        })
+        .collect();
+    if parsed.is_empty() {
+        active_container_runtimes()
     } else {
-        return None;
-    };
-    let out = output(
-        program,
-        &["system", "df", "--format", "{{.Type}}	{{.Reclaimable}}"],
-    );
-    let mut size = 0u64;
-    for line in out.lines() {
-        if !line.to_ascii_lowercase().starts_with("build cache") {
+        parsed
+    }
+}
+
+/// Dangling (untagged, unused) images only, per active runtime. Volumes and
+/// running containers are never included: `--volumes` is deliberately absent
+/// from the prune call.
+pub fn scan_dangling_images() -> Vec<Candidate> {
+    let mut candidates = Vec::new();
+    for program in active_container_runtimes() {
+        let ids = output(program, &["images", "-q", "--filter", "dangling=true"]);
+        let count = ids.lines().filter(|l| !l.trim().is_empty()).count();
+        if count == 0 {
             continue;
         }
-        size += line
-            .split_whitespace()
-            .skip(1)
-            .find_map(parse_size)
-            .unwrap_or(0);
+        let sizes = output(
+            program,
+            &[
+                "images",
+                "--filter",
+                "dangling=true",
+                "--format",
+                "{{.Size}}",
+            ],
+        );
+        let size = sizes.lines().filter_map(parse_size).sum::<u64>();
+        candidates.push(Candidate {
+            category: Category::DanglingImages,
+            target: program.to_string(),
+            size_bytes: size,
+            detail: format!("{} dangling image(s) (no volumes touched)", count),
+            recommendation: Category::DanglingImages.recommendation(),
+            selected: Category::DanglingImages.recommendation().default_selected(),
+            min_age_days: 0,
+        });
     }
-    if size == 0 {
-        // Older Podman: plain `system df` table.
-        let out = output(program, &["system", "df"]);
+    candidates
+}
+
+/// Stopped/created containers only, per active runtime; running containers are
+/// never listed.
+pub fn scan_stopped_containers() -> Vec<Candidate> {
+    let mut candidates = Vec::new();
+    for program in active_container_runtimes() {
+        let ids = output(
+            program,
+            &[
+                "ps",
+                "-a",
+                "--filter",
+                "status=exited",
+                "--filter",
+                "status=created",
+                "-q",
+            ],
+        );
+        let count = ids.lines().filter(|l| !l.trim().is_empty()).count();
+        if count == 0 {
+            continue;
+        }
+        let sizes = output(
+            program,
+            &[
+                "ps",
+                "-a",
+                "--filter",
+                "status=exited",
+                "--filter",
+                "status=created",
+                "--format",
+                "{{.Size}}",
+            ],
+        );
+        let size = sizes
+            .lines()
+            .filter_map(|l| l.split_whitespace().next())
+            .filter_map(parse_size)
+            .sum::<u64>();
+        candidates.push(Candidate {
+            category: Category::StoppedContainers,
+            target: program.to_string(),
+            size_bytes: size,
+            detail: format!("{} stopped container(s) (running ones untouched)", count),
+            recommendation: Category::StoppedContainers.recommendation(),
+            selected: Category::StoppedContainers
+                .recommendation()
+                .default_selected(),
+            min_age_days: 0,
+        });
+    }
+    candidates
+}
+
+/// Reclaimable container build cache (never images, containers or volumes),
+/// per active runtime.
+pub fn scan_build_cache() -> Vec<Candidate> {
+    let mut candidates = Vec::new();
+    for program in active_container_runtimes() {
+        let out = output(
+            program,
+            &["system", "df", "--format", "{{.Type}}	{{.Reclaimable}}"],
+        );
+        let mut size = 0u64;
         for line in out.lines() {
             if !line.to_ascii_lowercase().starts_with("build cache") {
                 continue;
             }
             size += line
                 .split_whitespace()
-                .filter_map(parse_size)
-                .max()
+                .skip(1)
+                .find_map(parse_size)
                 .unwrap_or(0);
         }
+        if size == 0 {
+            // Older Podman: plain `system df` table.
+            let out = output(program, &["system", "df"]);
+            for line in out.lines() {
+                if !line.to_ascii_lowercase().starts_with("build cache") {
+                    continue;
+                }
+                size += line
+                    .split_whitespace()
+                    .filter_map(parse_size)
+                    .max()
+                    .unwrap_or(0);
+            }
+        }
+        if size == 0 {
+            continue;
+        }
+        candidates.push(Candidate {
+            category: Category::BuildCache,
+            target: program.to_string(),
+            size_bytes: size,
+            detail: "reclaimable build cache".to_string(),
+            recommendation: Category::BuildCache.recommendation(),
+            selected: Category::BuildCache.recommendation().default_selected(),
+            min_age_days: 0,
+        });
     }
-    if size == 0 {
-        return None;
-    }
-    Some(Candidate {
-        category: Category::BuildCache,
-        target: program.to_string(),
-        size_bytes: size,
-        detail: "reclaimable build cache".to_string(),
-        recommendation: Category::BuildCache.recommendation(),
-        selected: Category::BuildCache.recommendation().default_selected(),
-        min_age_days: 0,
-    })
+    candidates
 }
 
 /// Stable section order so Up/Down in the cleanup list never jumps between
@@ -634,13 +672,13 @@ pub fn scan(backup_base: &Path) -> CleanupPlan {
     if let Some(c) = scan_tmp(Path::new("/var/tmp"), 14) {
         plan.candidates.push(c);
     }
-    if let Some(c) = scan_dangling_images() {
+    for c in scan_dangling_images() {
         plan.candidates.push(c);
     }
-    if let Some(c) = scan_stopped_containers() {
+    for c in scan_stopped_containers() {
         plan.candidates.push(c);
     }
-    if let Some(c) = scan_build_cache() {
+    for c in scan_build_cache() {
         plan.candidates.push(c);
     }
     if let Some(c) = scan_backups(backup_base, 2) {
@@ -737,28 +775,34 @@ pub fn apply(ctx: &mut Ctx, plan: &CleanupPlan) -> Result<usize> {
                 done += remove_stale(Path::new(&row.target), row.min_age_days, ctx.dry_run)?;
             }
             Category::DanglingImages => {
-                let program = if have("docker") { "docker" } else { "podman" };
-                ctx.run_cmd(
-                    "Prune dangling container images",
-                    &[program, "image", "prune", "-f"],
-                )?;
-                done += 1;
+                for program in target_runtimes(&row.target) {
+                    ctx.run_cmd(
+                        &format!("Prune dangling container images ({})", program),
+                        &[program, "image", "prune", "-f"],
+                    )?;
+                    done += 1;
+                }
             }
             Category::StoppedContainers => {
-                let program = if have("docker") { "docker" } else { "podman" };
-                ctx.run_cmd(
-                    "Prune stopped containers (running ones untouched)",
-                    &[program, "container", "prune", "-f"],
-                )?;
-                done += 1;
+                for program in target_runtimes(&row.target) {
+                    ctx.run_cmd(
+                        &format!(
+                            "Prune stopped containers ({}, running ones untouched)",
+                            program
+                        ),
+                        &[program, "container", "prune", "-f"],
+                    )?;
+                    done += 1;
+                }
             }
             Category::BuildCache => {
-                let program = if have("docker") { "docker" } else { "podman" };
-                ctx.run_cmd(
-                    "Prune container build cache",
-                    &[program, "builder", "prune", "-f"],
-                )?;
-                done += 1;
+                for program in target_runtimes(&row.target) {
+                    ctx.run_cmd(
+                        &format!("Prune container build cache ({})", program),
+                        &[program, "builder", "prune", "-f"],
+                    )?;
+                    done += 1;
+                }
             }
             Category::Backups => {
                 let base = PathBuf::from(&row.target);
@@ -871,6 +915,18 @@ mod tests {
 
     fn dirs(names: &[&str]) -> Vec<PathBuf> {
         names.iter().map(PathBuf::from).collect()
+    }
+
+    #[test]
+    fn active_container_runtimes_skip_podman_docker_shim() {
+        assert_eq!(active_runtimes_from(true, true, true), vec!["podman"]);
+        assert_eq!(
+            active_runtimes_from(true, false, true),
+            vec!["docker", "podman"]
+        );
+        assert_eq!(active_runtimes_from(true, false, false), vec!["docker"]);
+        assert_eq!(active_runtimes_from(false, false, true), vec!["podman"]);
+        assert!(active_runtimes_from(false, false, false).is_empty());
     }
 
     #[test]

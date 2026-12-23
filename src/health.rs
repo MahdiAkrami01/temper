@@ -808,12 +808,22 @@ fn collect_rows(settings: &Settings, info: &SystemInfo) -> Vec<HealthRow> {
 
     rows.push(auto_update_row(&info.family));
 
-    // Containers
+    // Containers — skip the Docker CE row when `docker` is the podman-docker
+    // shim (Podman emulating the Docker CLI, not Docker Engine).
+    let docker_shim = crate::containers::docker_is_podman_shim();
     match settings.container_runtime.to_ascii_lowercase().as_str() {
-        "docker" => rows.push(docker_health_row()),
+        "docker" => {
+            if docker_shim {
+                if have("podman") {
+                    rows.push(podman_health_row());
+                }
+            } else {
+                rows.push(docker_health_row());
+            }
+        }
         "podman" => rows.push(podman_health_row()),
         _ => {
-            let docker_installed = have("docker");
+            let docker_installed = have("docker") && !docker_shim;
             let podman_installed = have("podman");
             if docker_installed {
                 rows.push(docker_health_row());

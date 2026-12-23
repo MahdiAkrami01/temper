@@ -29,6 +29,9 @@ pub struct SystemDashboard {
     pub virt: String,
     pub hostname: String,
     pub uptime: String,
+    // Kept for existing state/test constructors; the dashboard renders the
+    // live `metrics::snapshot().load_avg()` value instead.
+    #[allow(dead_code)]
     pub load: String,
     pub timezone: String,
     pub ntp: String,
@@ -586,7 +589,10 @@ fn render_overview(frame: &mut Frame, area: Rect, app: &mut App) {
                     ("CPU", format!("{} ({} cores)", data.cpu, data.cores)),
                     ("Virtualization", data.virt.clone()),
                     ("Hostname", data.hostname.clone()),
-                    ("Uptime", format!("{} | load {}", data.uptime, data.load)),
+                    (
+                        "Uptime",
+                        format!("{} | load {}", data.uptime, live.load_avg()),
+                    ),
                     ("Timezone", format!("{} | NTP {}", data.timezone, data.ntp)),
                     (
                         "SSH",
@@ -731,7 +737,7 @@ fn render_overview(frame: &mut Frame, area: Rect, app: &mut App) {
                 ("Virtualization", data_hw.virt.clone()),
                 ("Hostname", data_hw.hostname.clone()),
                 ("Uptime", data_hw.uptime.clone()),
-                ("Load average", data_hw.load.clone()),
+                ("Load average", live.load_avg()),
                 (
                     "Timezone",
                     format!("{}  |  NTP: {}", data_hw.timezone, data_hw.ntp),

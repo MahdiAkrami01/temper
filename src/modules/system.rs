@@ -118,20 +118,51 @@ fn major_release_hint(ctx: &Ctx) {
     }
 }
 
-fn check_reboot_required(ctx: &mut Ctx) {
-    let mut need = Path::new("/var/run/reboot-required").exists();
-    if cmd::have("needs-restarting") {
-        let ok = Command::new("needs-restarting")
-            .arg("-r")
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .status()
-            .map(|s| s.success())
-            .unwrap_or(true);
-        if !ok {
-            need = true;
+/// `needs-restarting -r` exits 1 when a reboot is recommended.
+fn needs_restarting_exit_reboots(code: Option<i32>) -> bool {
+    code == Some(1)
+}
+
+fn command_exit_code(program: &str, args: &[&str]) -> Option<i32> {
+    Command::new(program)
+        .args(args)
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .ok()
+        .and_then(|s| s.code())
+}
+
+fn reboot_required_from(
+    family: &str,
+    marker_exists: impl Fn(&str) -> bool,
+    needs_restarting: impl Fn() -> Option<i32>,
+    dnf_available: bool,
+    dnf_needs_restarting: impl Fn() -> Option<i32>,
+) -> bool {
+    if marker_exists("/var/run/reboot-required") || marker_exists("/run/reboot-required") {
+        return true;
+    }
+    if family == "rhel" {
+        if needs_restarting_exit_reboots(needs_restarting()) {
+            return true;
+        }
+        if dnf_available && needs_restarting_exit_reboots(dnf_needs_restarting()) {
+            return true;
         }
     }
+    false
+}
+
+fn check_reboot_required(ctx: &mut Ctx) {
+    let family = ctx.env.os_family.clone();
+    let need = reboot_required_from(
+        &family,
+        |path| Path::new(path).exists(),
+        || command_exit_code("needs-restarting", &["-r"]),
+        cmd::have("dnf"),
+        || command_exit_code("dnf", &["needs-restarting", "-r"]),
+    );
     if need {
         ctx.reboot_required = true;
         ctx.log.warn(
@@ -600,4 +631,73 @@ pub fn uninstall(ctx: &mut Ctx, _purge_packages: bool) -> Result<()> {
         "System module reverted (backed-up hosts, locale and timezone files restored; OS packages were not downgraded)",
     );
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn needs_restarting_exit_code_one_only_means_reboot_required() {
+        assert!(needs_restarting_exit_reboots(Some(1)));
+        assert!(!needs_restarting_exit_reboots(Some(0)));
+        assert!(!needs_restarting_exit_reboots(Some(2)));
+        assert!(!needs_restarting_exit_reboots(None));
+    }
+
+    #[test]
+    fn reboot_detection_matches_health_and_dashboard() {
+        let no_markers = |_: &str| false;
+        // Both reboot-required marker locations are honoured on any family.
+        assert!(reboot_required_from(
+            "debian",
+            |path| path == "/run/reboot-required",
+            || None,
+            false,
+            || None
+        ));
+        assert!(reboot_required_from(
+            "debian",
+            |path| path == "/var/run/reboot-required",
+            || None,
+            false,
+            || None
+        ));
+        // needs-restarting/dnf only apply to rhel and only exit code 1.
+        assert!(reboot_required_from(
+            "rhel",
+            no_markers,
+            || Some(1),
+            false,
+            || None
+        ));
+        assert!(!reboot_required_from(
+            "rhel",
+            no_markers,
+            || Some(0),
+            false,
+            || None
+        ));
+        assert!(reboot_required_from(
+            "rhel",
+            no_markers,
+            || None,
+            true,
+            || Some(1)
+        ));
+        assert!(!reboot_required_from(
+            "debian",
+            no_markers,
+            || Some(1),
+            true,
+            || Some(1)
+        ));
+        assert!(!reboot_required_from(
+            "rhel",
+            no_markers,
+            || Some(2),
+            true,
+            || Some(2)
+        ));
+    }
 }
