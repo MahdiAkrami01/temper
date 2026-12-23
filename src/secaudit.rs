@@ -171,9 +171,9 @@ fn ssh_effective() -> BTreeMap<String, String> {
     parse_ssh_config(&text)
 }
 
-fn ssh_value_detail(name: &str, value: &str) -> String {
+fn ssh_value_detail(name: &str, value: &str, is_root: bool) -> String {
     if value.is_empty() {
-        if unsafe { libc::geteuid() } != 0 {
+        if !is_root {
             format!("{} is unknown (requires root for sshd -T)", name)
         } else {
             format!("{} is 'unknown'", name)
@@ -183,9 +183,7 @@ fn ssh_value_detail(name: &str, value: &str) -> String {
     }
 }
 
-fn ssh_checks(settings: &Settings) -> Vec<AuditCheck> {
-    let _ = settings;
-    let eff = ssh_effective();
+fn ssh_checks(eff: &BTreeMap<String, String>, is_root: bool) -> Vec<AuditCheck> {
     let mut out = Vec::new();
     let root = eff.get("permitrootlogin").cloned().unwrap_or_default();
     let root_status = match root.to_ascii_lowercase().as_str() {
@@ -200,7 +198,7 @@ fn ssh_checks(settings: &Settings) -> Vec<AuditCheck> {
         root_status,
         20,
         if root_status == AuditStatus::Pass {
-            ssh_value_detail("PermitRootLogin", &root)
+            ssh_value_detail("PermitRootLogin", &root, is_root)
         } else {
             format!(
                 "PermitRootLogin is '{}' — recommended: 'no'",
@@ -255,7 +253,7 @@ fn ssh_checks(settings: &Settings) -> Vec<AuditCheck> {
         if empty.eq_ignore_ascii_case("yes") {
             "PermitEmptyPasswords is 'yes' — recommended: 'no'".to_string()
         } else if empty.is_empty() {
-            ssh_value_detail("PermitEmptyPasswords", "")
+            ssh_value_detail("PermitEmptyPasswords", "", is_root)
         } else {
             format!("PermitEmptyPasswords is '{}'", empty)
         },
@@ -496,38 +494,167 @@ pub fn mac_audit_check(
     }
 }
 
-fn mac_check() -> AuditCheck {
-    match crate::mac::detect_mac_kind() {
-        crate::mac::MacKind::SeLinux => {
-            let st = crate::mac::collect_selinux_status();
-            mac_audit_check(
-                crate::mac::MacKind::SeLinux,
-                &st.live_mode,
-                &st.policy_type,
-                false,
-                0,
-            )
-        }
-        crate::mac::MacKind::AppArmor => {
-            let st = crate::mac::collect_apparmor_status();
-            mac_audit_check(
-                crate::mac::MacKind::AppArmor,
-                "Disabled",
-                "targeted",
-                st.active,
-                st.enforced,
-            )
-        }
-        crate::mac::MacKind::None => {
-            mac_audit_check(crate::mac::MacKind::None, "Disabled", "targeted", false, 0)
+const SYSCTL_CHECKS: &[(&str, &str, &str)] = &[
+    ("net.ipv4.tcp_syncookies", "1", "syncookies"),
+    (
+        "net.ipv4.icmp_echo_ignore_broadcasts",
+        "1",
+        "icmp-broadcast",
+    ),
+    ("kernel.kptr_restrict", "1", "kptr"),
+];
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SshPermIssue {
+    pub path: String,
+    pub is_key: bool,
+    pub mode: u32,
+}
+
+#[derive(Debug, Clone)]
+pub struct MacProbe {
+    pub kind: crate::mac::MacKind,
+    pub selinux_mode: String,
+    pub policy_type: String,
+    pub apparmor_active: bool,
+    pub apparmor_enforced: usize,
+}
+
+impl Default for MacProbe {
+    fn default() -> Self {
+        Self {
+            kind: crate::mac::MacKind::None,
+            selinux_mode: "Disabled".into(),
+            policy_type: "targeted".into(),
+            apparmor_active: false,
+            apparmor_enforced: 0,
         }
     }
 }
 
-pub fn run_audit(settings: &Settings) -> SecurityAuditReport {
-    let mut checks = ssh_checks(settings);
+/// Snapshot of every host observation the security audit evaluates. Building
+/// one of these is the only place the audit touches the live host; the scoring
+/// and check wording in [`evaluate_audit`] are pure functions of this data.
+#[derive(Debug, Clone, Default)]
+pub struct AuditProbe {
+    pub euid_root: bool,
+    pub ssh_effective: BTreeMap<String, String>,
+    pub firewall_status: String,
+    pub firewall_backend: String,
+    pub fail2ban_active: bool,
+    pub fail2ban_installed: bool,
+    pub mac: MacProbe,
+    pub auto_updates_active: bool,
+    pub auto_updates_fix_unit: Option<String>,
+    pub listen_ports: Vec<crate::netinfo::ListenPort>,
+    pub firewall_port_map: BTreeMap<(u16, String), String>,
+    pub passwd: String,
+    pub shadow: Option<String>,
+    pub ssh_perm_issues: Vec<SshPermIssue>,
+    pub sysctl_values: BTreeMap<String, String>,
+}
 
-    let fw = crate::firewall::status_text();
+impl AuditProbe {
+    pub fn collect(_settings: &Settings) -> Self {
+        let fw = crate::firewall::status_text();
+        let f2b = service_active("fail2ban");
+        let mac = match crate::mac::detect_mac_kind() {
+            crate::mac::MacKind::SeLinux => {
+                let st = crate::mac::collect_selinux_status();
+                MacProbe {
+                    kind: crate::mac::MacKind::SeLinux,
+                    selinux_mode: st.live_mode,
+                    policy_type: st.policy_type,
+                    apparmor_active: false,
+                    apparmor_enforced: 0,
+                }
+            }
+            crate::mac::MacKind::AppArmor => {
+                let st = crate::mac::collect_apparmor_status();
+                MacProbe {
+                    kind: crate::mac::MacKind::AppArmor,
+                    selinux_mode: "Disabled".into(),
+                    policy_type: "targeted".into(),
+                    apparmor_active: st.active,
+                    apparmor_enforced: st.enforced,
+                }
+            }
+            crate::mac::MacKind::None => MacProbe::default(),
+        };
+        let auto_updates_active = auto_updates_active_with(service_active);
+        let auto_fix_unit = if auto_updates_active {
+            None
+        } else {
+            auto_updates_fix_unit(service_installed).map(str::to_string)
+        };
+        let listen_ports = crate::netinfo::listening_ports();
+        let rules = crate::firewall::rules();
+        let firewall_port_map = crate::netinfo::firewall_port_map(&rules);
+        let ssh_perm_issues = collect_ssh_perm_issues();
+        let mut sysctl_values = BTreeMap::new();
+        for &(key, _, _) in SYSCTL_CHECKS {
+            let path = format!("/proc/sys/{}", key.replace('.', "/"));
+            let value = fs::read_to_string(&path)
+                .unwrap_or_default()
+                .trim()
+                .to_string();
+            sysctl_values.insert(key.to_string(), value);
+        }
+        Self {
+            euid_root: unsafe { libc::geteuid() } == 0,
+            ssh_effective: ssh_effective(),
+            firewall_status: fw,
+            firewall_backend: crate::firewall::backend().to_string(),
+            fail2ban_active: f2b,
+            fail2ban_installed: !f2b && service_installed("fail2ban"),
+            mac,
+            auto_updates_active,
+            auto_updates_fix_unit: auto_fix_unit,
+            listen_ports,
+            firewall_port_map,
+            passwd: fs::read_to_string("/etc/passwd").unwrap_or_default(),
+            shadow: fs::read_to_string("/etc/shadow").ok(),
+            ssh_perm_issues,
+            sysctl_values,
+        }
+    }
+}
+
+fn collect_ssh_perm_issues() -> Vec<SshPermIssue> {
+    let mut issues = Vec::new();
+    let mut ssh_homes: Vec<std::path::PathBuf> = vec![Path::new("/root/.ssh").to_path_buf()];
+    if let Ok(rd) = fs::read_dir("/home") {
+        for entry in rd.flatten() {
+            ssh_homes.push(entry.path().join(".ssh"));
+        }
+    }
+    for ssh in ssh_homes {
+        if !ssh.exists() {
+            continue;
+        }
+        if let Some(mode) = perm_issue(&ssh, 0o700) {
+            issues.push(SshPermIssue {
+                path: ssh.display().to_string(),
+                is_key: false,
+                mode,
+            });
+        }
+        let auth = ssh.join("authorized_keys");
+        if let Some(mode) = perm_issue(&auth, 0o600) {
+            issues.push(SshPermIssue {
+                path: auth.display().to_string(),
+                is_key: true,
+                mode,
+            });
+        }
+    }
+    issues
+}
+
+pub fn evaluate_audit(probe: &AuditProbe) -> SecurityAuditReport {
+    let mut checks = ssh_checks(&probe.ssh_effective, probe.euid_root);
+
+    let fw = &probe.firewall_status;
     let fw_active = fw.contains("Status: active");
     checks.push(check(
         "firewall",
@@ -550,7 +677,7 @@ pub fn run_audit(settings: &Settings) -> SecurityAuditReport {
                 )
             }
         },
-        if !fw_active && crate::firewall::backend() == "firewalld" {
+        if !fw_active && probe.firewall_backend == "firewalld" {
             Some(FixAction::EnableService {
                 unit: "firewalld".into(),
             })
@@ -558,7 +685,7 @@ pub fn run_audit(settings: &Settings) -> SecurityAuditReport {
             None
         },
     ));
-    let f2b = service_active("fail2ban");
+    let f2b = probe.fail2ban_active;
     checks.push(check(
         "fail2ban",
         "Network",
@@ -574,7 +701,7 @@ pub fn run_audit(settings: &Settings) -> SecurityAuditReport {
         } else {
             "fail2ban.service is not active — recommended: install fail2ban and enable it".into()
         },
-        if !f2b && service_installed("fail2ban") {
+        if !f2b && probe.fail2ban_installed {
             Some(FixAction::EnableService {
                 unit: "fail2ban".into(),
             })
@@ -583,9 +710,15 @@ pub fn run_audit(settings: &Settings) -> SecurityAuditReport {
         },
     ));
 
-    checks.push(mac_check());
+    checks.push(mac_audit_check(
+        probe.mac.kind,
+        &probe.mac.selinux_mode,
+        &probe.mac.policy_type,
+        probe.mac.apparmor_active,
+        probe.mac.apparmor_enforced,
+    ));
 
-    let auto = auto_updates_active_with(service_active);
+    let auto = probe.auto_updates_active;
     checks.push(check(
         "auto-updates",
         "Updates",
@@ -603,18 +736,16 @@ pub fn run_audit(settings: &Settings) -> SecurityAuditReport {
                 .into()
         },
         if !auto {
-            auto_updates_fix_unit(service_installed).map(|unit| FixAction::EnableService {
-                unit: unit.into(),
-            })
+            probe
+                .auto_updates_fix_unit
+                .as_ref()
+                .map(|unit| FixAction::EnableService { unit: unit.clone() })
         } else {
             None
         },
     ));
 
-    let ports = crate::netinfo::listening_ports();
-    let rules = crate::firewall::rules();
-    let fwmap = crate::netinfo::firewall_port_map(&rules);
-    let exposed = exposed_ports(&ports, &fwmap);
+    let exposed = exposed_ports(&probe.listen_ports, &probe.firewall_port_map);
     if exposed.is_empty() {
         checks.push(check(
             "exposed-ports",
@@ -647,8 +778,7 @@ pub fn run_audit(settings: &Settings) -> SecurityAuditReport {
         }
     }
 
-    let passwd = fs::read_to_string("/etc/passwd").unwrap_or_default();
-    let dup = duplicate_uid0(&passwd);
+    let dup = duplicate_uid0(&probe.passwd);
     checks.push(check(
         "uid0",
         "Accounts",
@@ -669,9 +799,9 @@ pub fn run_audit(settings: &Settings) -> SecurityAuditReport {
         },
         None,
     ));
-    match fs::read_to_string("/etc/shadow") {
-        Ok(shadow) => {
-            let empty = empty_password_accounts(&shadow);
+    match &probe.shadow {
+        Some(shadow) => {
+            let empty = empty_password_accounts(shadow);
             checks.push(check(
                 "empty-passwords",
                 "Accounts",
@@ -693,7 +823,7 @@ pub fn run_audit(settings: &Settings) -> SecurityAuditReport {
                 None,
             ));
         }
-        Err(_) => checks.push(check(
+        None => checks.push(check(
             "empty-passwords",
             "Accounts",
             "No empty password hashes",
@@ -704,61 +834,38 @@ pub fn run_audit(settings: &Settings) -> SecurityAuditReport {
         )),
     }
 
-    let mut ssh_homes: Vec<std::path::PathBuf> = vec![Path::new("/root/.ssh").to_path_buf()];
-    if let Ok(rd) = fs::read_dir("/home") {
-        for entry in rd.flatten() {
-            ssh_homes.push(entry.path().join(".ssh"));
-        }
-    }
-    for ssh in ssh_homes {
-        if !ssh.exists() {
-            continue;
-        }
-        if let Some(mode) = perm_issue(&ssh, 0o700) {
+    for issue in &probe.ssh_perm_issues {
+        if !issue.is_key {
             checks.push(check(
-                &format!("ssh-perm-{}", ssh.display()),
+                &format!("ssh-perm-{}", issue.path),
                 "Accounts",
-                &format!("Permissions on {}", ssh.display()),
+                &format!("Permissions on {}", issue.path),
                 AuditStatus::Warn,
                 8,
-                format!("Directory is {:04o} — recommended: 0700.", mode),
+                format!("Directory is {:04o} — recommended: 0700.", issue.mode),
                 Some(FixAction::FixSshPerms {
-                    path: ssh.display().to_string(),
+                    path: issue.path.clone(),
                     mode: 0o700,
                 }),
             ));
-        }
-        let auth = ssh.join("authorized_keys");
-        if let Some(mode) = perm_issue(&auth, 0o600) {
+        } else {
             checks.push(check(
-                &format!("key-perm-{}", auth.display()),
+                &format!("key-perm-{}", issue.path),
                 "Accounts",
-                &format!("Permissions on {}", auth.display()),
+                &format!("Permissions on {}", issue.path),
                 AuditStatus::Warn,
                 8,
-                format!("File is {:04o} — recommended: 0600.", mode),
+                format!("File is {:04o} — recommended: 0600.", issue.mode),
                 Some(FixAction::FixSshPerms {
-                    path: auth.display().to_string(),
+                    path: issue.path.clone(),
                     mode: 0o600,
                 }),
             ));
         }
     }
 
-    for (key, want, id) in [
-        ("net.ipv4.tcp_syncookies", "1", "syncookies"),
-        (
-            "net.ipv4.icmp_echo_ignore_broadcasts",
-            "1",
-            "icmp-broadcast",
-        ),
-        ("kernel.kptr_restrict", "1", "kptr"),
-    ] {
-        let path = format!("/proc/sys/{}", key.replace('.', "/"));
-        let value = fs::read_to_string(&path)
-            .unwrap_or_default()
-            .trim()
-            .to_string();
+    for &(key, want, id) in SYSCTL_CHECKS {
+        let value = probe.sysctl_values.get(key).cloned().unwrap_or_default();
         let ok = if key == "kernel.kptr_restrict" {
             value.parse::<u32>().unwrap_or(0) >= 1
         } else {
@@ -798,6 +905,10 @@ pub fn run_audit(settings: &Settings) -> SecurityAuditReport {
         max_score: 100,
         checks,
     }
+}
+
+pub fn run_audit(settings: &Settings) -> SecurityAuditReport {
+    evaluate_audit(&AuditProbe::collect(settings))
 }
 
 pub fn apply_fix(ctx: &mut Ctx, action: &FixAction, ssh_port: &str) -> Result<()> {

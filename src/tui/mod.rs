@@ -3822,23 +3822,151 @@ mod tests {
 
     #[test]
     fn security_audit_recommends_targets_for_warn_and_fail() {
-        let report = crate::secaudit::run_audit(&crate::config::Settings::default());
+        use crate::secaudit::{evaluate_audit, AuditProbe, AuditStatus, MacProbe, SshPermIssue};
+        use std::collections::BTreeMap;
+
+        let synthetic = |ssh_effective: BTreeMap<String, String>,
+                         mac: MacProbe,
+                         shadow: Option<String>| AuditProbe {
+            euid_root: false,
+            ssh_effective,
+            firewall_status: "Status: inactive (synthetic)".into(),
+            firewall_backend: "firewalld".into(),
+            fail2ban_active: false,
+            fail2ban_installed: true,
+            mac,
+            auto_updates_active: false,
+            auto_updates_fix_unit: Some("dnf5-automatic.timer".into()),
+            listen_ports: vec![crate::netinfo::ListenPort {
+                port: 3306,
+                proto: "tcp".into(),
+                bind: "0.0.0.0".into(),
+                ..Default::default()
+            }],
+            firewall_port_map: BTreeMap::new(),
+            passwd: "root:x:0:0:root:/root:/bin/bash\nevil:x:0:0:evil:/root:/bin/sh\n".into(),
+            shadow,
+            ssh_perm_issues: vec![
+                SshPermIssue {
+                    path: "/root/.ssh".into(),
+                    is_key: false,
+                    mode: 0o755,
+                },
+                SshPermIssue {
+                    path: "/root/.ssh/authorized_keys".into(),
+                    is_key: true,
+                    mode: 0o644,
+                },
+            ],
+            sysctl_values: BTreeMap::new(),
+        };
+
+        let fail_ssh = BTreeMap::from([
+            ("permitrootlogin".to_string(), "yes".to_string()),
+            ("passwordauthentication".to_string(), "yes".to_string()),
+            ("permitemptypasswords".to_string(), "yes".to_string()),
+            ("maxauthtries".to_string(), "9".to_string()),
+        ]);
+
+        let mut reports = Vec::new();
+        reports.push(evaluate_audit(&synthetic(
+            fail_ssh.clone(),
+            MacProbe {
+                kind: crate::mac::MacKind::SeLinux,
+                selinux_mode: "Disabled".into(),
+                policy_type: "targeted".into(),
+                apparmor_active: false,
+                apparmor_enforced: 0,
+            },
+            Some("backdoor::1:2:3:4:5:6:7\n".into()),
+        )));
+        // Unknown SSH values, unreadable shadow and permissive SELinux.
+        reports.push(evaluate_audit(&synthetic(
+            BTreeMap::new(),
+            MacProbe {
+                kind: crate::mac::MacKind::SeLinux,
+                selinux_mode: "Permissive".into(),
+                policy_type: "targeted".into(),
+                apparmor_active: false,
+                apparmor_enforced: 0,
+            },
+            None,
+        )));
+        // AppArmor warn branches (inactive and active without enforced profiles).
+        for (active, enforced) in [(false, 0), (true, 0)] {
+            reports.push(evaluate_audit(&synthetic(
+                BTreeMap::new(),
+                MacProbe {
+                    kind: crate::mac::MacKind::AppArmor,
+                    selinux_mode: "Disabled".into(),
+                    policy_type: "targeted".into(),
+                    apparmor_active: active,
+                    apparmor_enforced: enforced,
+                },
+                None,
+            )));
+        }
+        // Wrong (non-empty) sysctl values exercise the current-value branch.
+        let mut bad_sysctl = synthetic(fail_ssh, MacProbe::default(), Some(String::new()));
+        bad_sysctl.sysctl_values = BTreeMap::from([
+            ("net.ipv4.tcp_syncookies".to_string(), "0".to_string()),
+            (
+                "net.ipv4.icmp_echo_ignore_broadcasts".to_string(),
+                "0".to_string(),
+            ),
+            ("kernel.kptr_restrict".to_string(), "0".to_string()),
+        ]);
+        reports.push(evaluate_audit(&bad_sysctl));
+
         let mut checked = 0;
-        for check in &report.checks {
-            if matches!(
-                check.status,
-                crate::secaudit::AuditStatus::Warn | crate::secaudit::AuditStatus::Fail
-            ) {
-                checked += 1;
-                assert!(
-                    check.detail.contains("recommended:"),
-                    "{}: {}",
-                    check.id,
-                    check.detail
-                );
+        let mut seen = std::collections::BTreeSet::new();
+        for report in &reports {
+            for check in &report.checks {
+                seen.insert(check.id.clone());
+                if matches!(check.status, AuditStatus::Warn | AuditStatus::Fail) {
+                    checked += 1;
+                    assert!(
+                        check.detail.contains("recommended:"),
+                        "{}: {}",
+                        check.id,
+                        check.detail
+                    );
+                }
             }
         }
+        for id in [
+            "ssh-root",
+            "ssh-password",
+            "ssh-empty",
+            "ssh-max-auth",
+            "firewall",
+            "fail2ban",
+            "mac",
+            "auto-updates",
+            "exposed-3306",
+            "uid0",
+            "empty-passwords",
+            "ssh-perm-/root/.ssh",
+            "key-perm-/root/.ssh/authorized_keys",
+            "sysctl-syncookies",
+            "sysctl-icmp-broadcast",
+            "sysctl-kptr",
+        ] {
+            assert!(seen.contains(id), "missing audit check {id}");
+        }
         assert!(checked > 0, "the audit should report at least one issue");
+        // Evaluation consumes the synthetic observation, proving no live host
+        // command is needed to exercise every WARN/FAIL branch.
+        let fw_check = reports[0]
+            .checks
+            .iter()
+            .find(|c| c.id == "firewall")
+            .expect("firewall check");
+        assert!(
+            fw_check.detail.contains("(synthetic)"),
+            "{}",
+            fw_check.detail
+        );
     }
 
     #[test]
