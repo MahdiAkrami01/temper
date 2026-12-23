@@ -1276,6 +1276,21 @@ impl Ctx {
     }
 }
 
+#[cfg(test)]
+impl Drop for Ctx {
+    fn drop(&mut self) {
+        let is_temper = self
+            .tmpdir
+            .file_name()
+            .and_then(|name| name.to_str())
+            .map(|name| name.starts_with("temper."))
+            .unwrap_or(false);
+        if is_temper {
+            let _ = fs::remove_dir_all(&self.tmpdir);
+        }
+    }
+}
+
 pub fn kernel_release() -> String {
     let mut uname: libc::utsname = unsafe { std::mem::zeroed() };
     if unsafe { libc::uname(&mut uname) } == 0 {

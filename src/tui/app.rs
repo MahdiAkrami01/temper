@@ -18,6 +18,25 @@ use std::path::PathBuf;
 use std::sync::mpsc::{channel, Receiver, TryRecvError};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
+/// Spawn a single-result background worker. Under `#[cfg(test)]` the closure
+/// is never executed and no thread is spawned, so unit tests never invoke live
+/// system commands while callers still receive a valid `Receiver`.
+#[cfg(not(test))]
+fn spawn_bg<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) -> Receiver<T> {
+    let (tx, rx) = channel();
+    std::thread::spawn(move || {
+        let _ = tx.send(work());
+    });
+    rx
+}
+
+#[cfg(test)]
+fn spawn_bg<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) -> Receiver<T> {
+    drop(work);
+    let (_tx, rx) = channel();
+    rx
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Tab {
     System,
@@ -4028,14 +4047,12 @@ impl App {
             return;
         }
         let mut ctx = self.make_action_ctx();
-        let (tx, rx) = channel::<Result<String, String>>();
+        let rx = spawn_bg(move || {
+            crate::dns::switch_dns_mode(&mut ctx, target, remove_resolved)
+                .map_err(|e| e.to_string())
+        });
         self.dns_hosts.action_rx = Some(rx);
         self.dns_hosts.message = Some("Switching DNS mode".into());
-        std::thread::spawn(move || {
-            let res = crate::dns::switch_dns_mode(&mut ctx, target, remove_resolved)
-                .map_err(|e| e.to_string());
-            let _ = tx.send(res);
-        });
     }
 
     fn dns_apply_preset(&mut self, idx: usize) {
@@ -4479,44 +4496,32 @@ impl App {
         if self.system_state.dashboard_rx.is_some() {
             return;
         }
-        let (tx, rx) = channel::<SystemDashboard>();
+        let rx = spawn_bg(SystemDashboard::collect);
         self.system_state.dashboard_rx = Some(rx);
-        std::thread::spawn(move || {
-            let _ = tx.send(SystemDashboard::collect());
-        });
     }
 
     fn refresh_services(&mut self) {
         if self.services.rx.is_some() {
             return;
         }
-        let (tx, rx) = channel::<Vec<crate::services::ServiceRow>>();
+        let rx = spawn_bg(crate::services::collect);
         self.services.rx = Some(rx);
-        std::thread::spawn(move || {
-            let _ = tx.send(crate::services::collect());
-        });
     }
 
     fn refresh_network(&mut self) {
         if self.network.rx.is_some() {
             return;
         }
-        let (tx, rx) = channel::<crate::netinfo::NetworkSnapshot>();
+        let rx = spawn_bg(crate::netinfo::collect_snapshot);
         self.network.rx = Some(rx);
-        std::thread::spawn(move || {
-            let _ = tx.send(crate::netinfo::collect_snapshot());
-        });
     }
 
     fn refresh_log_sources(&mut self) {
         if self.logs.sources_rx.is_some() {
             return;
         }
-        let (tx, rx) = channel::<Vec<crate::logs::LogSource>>();
+        let rx = spawn_bg(crate::logs::discover_sources);
         self.logs.sources_rx = Some(rx);
-        std::thread::spawn(move || {
-            let _ = tx.send(crate::logs::discover_sources());
-        });
     }
 
     fn refresh_logs(&mut self) {
@@ -4532,11 +4537,8 @@ impl App {
             return;
         };
         let severity = self.logs.severity;
-        let (tx, rx) = channel::<(u64, Vec<String>)>();
+        let rx = spawn_bg(move || (gen, crate::logs::read_source(&source, severity)));
         self.logs.rx = Some(rx);
-        std::thread::spawn(move || {
-            let _ = tx.send((gen, crate::logs::read_source(&source, severity)));
-        });
     }
 
     fn stop_live_follow(&mut self) {
@@ -4621,11 +4623,8 @@ impl App {
             return;
         }
         let base = self.backup_base();
-        let (tx, rx) = channel::<crate::cleanup::CleanupPlan>();
+        let rx = spawn_bg(move || crate::cleanup::scan(&base));
         self.tools.cleanup.rx = Some(rx);
-        std::thread::spawn(move || {
-            let _ = tx.send(crate::cleanup::scan(&base));
-        });
     }
 
     fn refresh_users(&mut self) {
@@ -4633,11 +4632,8 @@ impl App {
             return;
         }
         let show_system = self.users.show_system;
-        let (tx, rx) = channel::<Vec<crate::users::UserAccount>>();
+        let rx = spawn_bg(move || crate::users::collect_accounts(show_system));
         self.users.rx = Some(rx);
-        std::thread::spawn(move || {
-            let _ = tx.send(crate::users::collect_accounts(show_system));
-        });
     }
 
     pub fn user_actions() -> [&'static str; 9] {
@@ -5010,11 +5006,8 @@ impl App {
             return;
         }
         let admin = self.resolved_target_user.name.clone();
-        let (tx, rx) = channel::<Vec<crate::stacks::Stack>>();
+        let rx = spawn_bg(move || crate::stacks::discover_stacks(&admin));
         self.stacks.rx = Some(rx);
-        std::thread::spawn(move || {
-            let _ = tx.send(crate::stacks::discover_stacks(&admin));
-        });
     }
 
     fn spawn_stack_action(&mut self, action: crate::stacks::StackAction, idx: usize) {
@@ -5026,18 +5019,14 @@ impl App {
             return;
         };
         let mut ctx = self.make_action_ctx();
-        let (tx, rx) = channel::<Result<String, String>>();
-        self.stacks.action_rx = Some(rx);
         self.stacks.pending_logs = action == crate::stacks::StackAction::Logs;
-        std::thread::spawn(move || {
-            let result = match action {
-                crate::stacks::StackAction::Logs => {
-                    crate::stacks::capture_logs(&mut ctx, &stack).map_err(|e| e.to_string())
-                }
-                _ => crate::stacks::run_action(&mut ctx, &stack, action).map_err(|e| e.to_string()),
-            };
-            let _ = tx.send(result);
+        let rx = spawn_bg(move || match action {
+            crate::stacks::StackAction::Logs => {
+                crate::stacks::capture_logs(&mut ctx, &stack).map_err(|e| e.to_string())
+            }
+            _ => crate::stacks::run_action(&mut ctx, &stack, action).map_err(|e| e.to_string()),
         });
+        self.stacks.action_rx = Some(rx);
     }
 
     fn select_stack(&mut self, idx: usize) {
@@ -5076,22 +5065,16 @@ impl App {
         if self.fail2ban.rx.is_some() {
             return;
         }
-        let (tx, rx) = channel::<crate::fail2ban::Fail2banSnapshot>();
+        let rx = spawn_bg(crate::fail2ban::collect);
         self.fail2ban.rx = Some(rx);
-        std::thread::spawn(move || {
-            let _ = tx.send(crate::fail2ban::collect());
-        });
     }
 
     fn refresh_mac(&mut self) {
         if self.mac.rx.is_some() {
             return;
         }
-        let (tx, rx) = channel::<crate::mac::MacSnapshot>();
+        let rx = spawn_bg(crate::mac::collect_mac_snapshot);
         self.mac.rx = Some(rx);
-        std::thread::spawn(move || {
-            let _ = tx.send(crate::mac::collect_mac_snapshot());
-        });
     }
 
     fn refresh_containers(&mut self) {
@@ -5099,11 +5082,8 @@ impl App {
             return;
         }
         let admin = self.resolved_target_user.name.clone();
-        let (tx, rx) = channel::<Vec<crate::containers::ContainerRow>>();
+        let rx = spawn_bg(move || crate::containers::collect_containers(&admin));
         self.containers.rx = Some(rx);
-        std::thread::spawn(move || {
-            let _ = tx.send(crate::containers::collect_containers(&admin));
-        });
     }
 
     fn refresh_runtime(&mut self) {
@@ -5111,11 +5091,8 @@ impl App {
             return;
         }
         let admin = self.resolved_target_user.name.clone();
-        let (tx, rx) = channel::<crate::containers::RuntimeSnapshot>();
+        let rx = spawn_bg(move || crate::containers::collect_runtime(&admin));
         self.containers.runtime_rx = Some(rx);
-        std::thread::spawn(move || {
-            let _ = tx.send(crate::containers::collect_runtime(&admin));
-        });
     }
 
     fn refresh_images(&mut self) {
@@ -5123,11 +5100,8 @@ impl App {
             return;
         }
         let admin = self.resolved_target_user.name.clone();
-        let (tx, rx) = channel::<Vec<crate::containers::ImageRow>>();
+        let rx = spawn_bg(move || crate::containers::collect_images(&admin));
         self.containers.images_rx = Some(rx);
-        std::thread::spawn(move || {
-            let _ = tx.send(crate::containers::collect_images(&admin));
-        });
     }
 
     fn spawn_image_action(&mut self, action: ImageAction) {
@@ -5137,10 +5111,8 @@ impl App {
         }
         let admin = self.resolved_target_user.name.clone();
         let mut ctx = self.make_action_ctx();
-        let (tx, rx) = channel::<Result<String, String>>();
-        self.containers.image_action_rx = Some(rx);
-        std::thread::spawn(move || {
-            let res = match action {
+        let rx = spawn_bg(move || {
+            match action {
                 ImageAction::Pull {
                     runtime,
                     reference,
@@ -5153,9 +5125,9 @@ impl App {
                     crate::containers::prune_dangling_images(&mut ctx, &runtime, &owner)
                 }
             }
-            .map_err(|e| e.to_string());
-            let _ = tx.send(res);
+            .map_err(|e| e.to_string())
         });
+        self.containers.image_action_rx = Some(rx);
     }
 
     fn key_container_images(&mut self, key: KeyEvent) {
@@ -5287,17 +5259,15 @@ impl App {
             return;
         }
         let mut ctx = self.make_action_ctx();
-        let (tx, rx) = channel::<Result<(), String>>();
-        self.fail2ban.action_rx = Some(rx);
-        std::thread::spawn(move || {
-            let res = if ban {
+        let rx = spawn_bg(move || {
+            if ban {
                 crate::fail2ban::ban_ip(&mut ctx, &jail, &ip)
             } else {
                 crate::fail2ban::unban_ip(&mut ctx, &jail, &ip)
             }
-            .map_err(|e| e.to_string());
-            let _ = tx.send(res);
+            .map_err(|e| e.to_string())
         });
+        self.fail2ban.action_rx = Some(rx);
     }
 
     fn spawn_container_action(&mut self, action: crate::containers::ContainerAction, idx: usize) {
@@ -5310,14 +5280,11 @@ impl App {
         };
         let admin = self.resolved_target_user.name.clone();
         let mut ctx = self.make_action_ctx();
-        let (tx, rx) = channel::<Result<String, String>>();
+        let rx = spawn_bg(move || {
+            crate::containers::run_action(&mut ctx, &row, action, &admin).map_err(|e| e.to_string())
+        });
         self.containers.action_rx = Some(rx);
         self.containers.pending_logs = false;
-        std::thread::spawn(move || {
-            let res = crate::containers::run_action(&mut ctx, &row, action, &admin)
-                .map_err(|e| e.to_string());
-            let _ = tx.send(res);
-        });
     }
 
     fn spawn_container_logs(&mut self, idx: usize) {
@@ -5330,16 +5297,13 @@ impl App {
         };
         let admin = self.resolved_target_user.name.clone();
         let mut ctx = self.make_action_ctx();
-        let (tx, rx) = channel::<Result<String, String>>();
-        self.containers.action_rx = Some(rx);
         self.containers.pending_logs = true;
         self.containers.logs = None;
         self.containers.logs_scroll = 0;
-        std::thread::spawn(move || {
-            let res =
-                crate::containers::capture_logs(&mut ctx, &row, &admin).map_err(|e| e.to_string());
-            let _ = tx.send(res);
+        let rx = spawn_bg(move || {
+            crate::containers::capture_logs(&mut ctx, &row, &admin).map_err(|e| e.to_string())
         });
+        self.containers.action_rx = Some(rx);
     }
 
     fn key_stacks(&mut self, key: KeyEvent) {
@@ -5572,15 +5536,13 @@ impl App {
         }
         let mut ctx = self.make_action_ctx();
         let cfg = self.fail2ban.config.clone();
-        let (tx, rx) = channel::<Result<(), String>>();
+        let rx = spawn_bg(move || {
+            crate::fail2ban::write_config(&mut ctx, &cfg)
+                .map(|_| ())
+                .map_err(|e| e.to_string())
+        });
         self.fail2ban.action_rx = Some(rx);
         self.fail2ban.message = Some("Applying fail2ban configuration".into());
-        std::thread::spawn(move || {
-            let res = crate::fail2ban::write_config(&mut ctx, &cfg)
-                .map(|_| ())
-                .map_err(|e| e.to_string());
-            let _ = tx.send(res);
-        });
     }
 
     fn key_fail2ban(&mut self, key: KeyEvent) {
@@ -5811,12 +5773,10 @@ impl App {
             return;
         }
         let mut ctx = self.make_action_ctx();
-        let (tx, rx) = channel::<Result<String, String>>();
-        self.mac.action_rx = Some(rx);
         self.mac.message = Some("Running MAC action".into());
         self.set_status("Running MAC action…", StatusKind::Info);
-        std::thread::spawn(move || {
-            let res = match action {
+        let rx = spawn_bg(move || {
+            match action {
                 MacAction::SetRuntime(enforcing) => {
                     crate::mac::set_selinux_runtime(&mut ctx, enforcing).map(|()| {
                         if enforcing {
@@ -5860,9 +5820,9 @@ impl App {
                 MacAction::InstallAppArmorUtils => crate::mac::install_apparmor_utils(&mut ctx)
                     .map(|()| "apparmor-utils installed".to_string()),
             }
-            .map_err(|e| e.to_string());
-            let _ = tx.send(res);
+            .map_err(|e| e.to_string())
         });
+        self.mac.action_rx = Some(rx);
     }
 
     fn open_mac_install_semanage_confirm(&mut self) {
@@ -6182,13 +6142,10 @@ impl App {
             self.set_status("audit2why is already running", StatusKind::Info);
             return;
         }
-        let (tx, rx) = channel::<Option<String>>();
+        let rx = spawn_bg(move || crate::mac::explain_denial(&denial.raw));
         self.mac.explain_rx = Some(rx);
         self.mac.explanation = None;
         self.set_status("Running audit2why…", StatusKind::Info);
-        std::thread::spawn(move || {
-            let _ = tx.send(crate::mac::explain_denial(&denial.raw));
-        });
     }
 
     fn key_mac(&mut self, key: KeyEvent) {
@@ -6351,11 +6308,8 @@ impl App {
             return;
         }
         let admin = self.resolved_target_user.name.clone();
-        let (tx, rx) = channel::<crate::sshcfg::SshConfigLoad>();
+        let rx = spawn_bg(move || crate::sshcfg::collect_ssh_config(&admin));
         self.ssh_view.rx = Some(rx);
-        std::thread::spawn(move || {
-            let _ = tx.send(crate::sshcfg::collect_ssh_config(&admin));
-        });
     }
 
     fn refresh_ssh_test(&mut self) {
@@ -6363,11 +6317,8 @@ impl App {
             self.ssh_view.message = Some("sshd -t is already running".into());
             return;
         }
-        let (tx, rx) = channel::<Result<String, String>>();
+        let rx = spawn_bg(crate::sshcfg::test_sshd);
         self.ssh_view.test_rx = Some(rx);
-        std::thread::spawn(move || {
-            let _ = tx.send(crate::sshcfg::test_sshd());
-        });
     }
 
     fn start_ssh_apply(&mut self) {
@@ -6400,14 +6351,12 @@ impl App {
         }
         let force = self.ssh_view.apply_force;
         let mut ctx = self.make_action_ctx();
-        let (tx, rx) = channel::<Result<String, String>>();
-        self.ssh_view.apply_rx = Some(rx);
         self.ssh_view.message = Some("Applying SSH configuration".into());
-        std::thread::spawn(move || {
-            let res = crate::sshcfg::apply_ssh_config(&mut ctx, &draft, has_keys, force)
-                .map_err(|e| e.to_string());
-            let _ = tx.send(res);
+        let rx = spawn_bg(move || {
+            crate::sshcfg::apply_ssh_config(&mut ctx, &draft, has_keys, force)
+                .map_err(|e| e.to_string())
         });
+        self.ssh_view.apply_rx = Some(rx);
     }
 
     fn activate_ssh_field(&mut self) {
@@ -6913,66 +6862,48 @@ impl App {
         if self.packages.updates_rx.is_some() {
             return;
         }
-        let (tx, rx) = channel::<Vec<crate::packages::UpdatePkg>>();
+        let rx = spawn_bg(crate::packages::collect_updates);
         self.packages.updates_rx = Some(rx);
-        std::thread::spawn(move || {
-            let _ = tx.send(crate::packages::collect_updates());
-        });
     }
 
     fn refresh_packages_installed(&mut self) {
         if self.packages.installed_rx.is_some() {
             return;
         }
-        let (tx, rx) = channel::<Vec<crate::packages::InstalledPkg>>();
+        let rx = spawn_bg(crate::packages::collect_installed);
         self.packages.installed_rx = Some(rx);
-        std::thread::spawn(move || {
-            let _ = tx.send(crate::packages::collect_installed());
-        });
     }
 
     fn refresh_packages_repos(&mut self) {
         if self.packages.repos_rx.is_some() {
             return;
         }
-        let (tx, rx) = channel::<Vec<crate::packages::RepoEntry>>();
+        let rx = spawn_bg(crate::packages::collect_repos);
         self.packages.repos_rx = Some(rx);
-        std::thread::spawn(move || {
-            let _ = tx.send(crate::packages::collect_repos());
-        });
     }
 
     fn refresh_kernel_sysctl(&mut self) {
         if self.kernel.sysctl_rx.is_some() {
             return;
         }
-        let (tx, rx) = channel::<crate::kernel::SysctlSnapshot>();
+        let rx = spawn_bg(crate::kernel::collect_sysctl);
         self.kernel.sysctl_rx = Some(rx);
-        std::thread::spawn(move || {
-            let _ = tx.send(crate::kernel::collect_sysctl());
-        });
     }
 
     fn refresh_kernel_modules(&mut self) {
         if self.kernel.modules_rx.is_some() {
             return;
         }
-        let (tx, rx) = channel::<Vec<crate::kernel::ModuleRow>>();
+        let rx = spawn_bg(crate::kernel::collect_modules);
         self.kernel.modules_rx = Some(rx);
-        std::thread::spawn(move || {
-            let _ = tx.send(crate::kernel::collect_modules());
-        });
     }
 
     fn refresh_kernel_limits(&mut self) {
         if self.kernel.limits_rx.is_some() {
             return;
         }
-        let (tx, rx) = channel::<crate::kernel::LimitsSnapshot>();
+        let rx = spawn_bg(crate::kernel::collect_limits);
         self.kernel.limits_rx = Some(rx);
-        std::thread::spawn(move || {
-            let _ = tx.send(crate::kernel::collect_limits());
-        });
     }
 
     fn spawn_guided(&mut self, job: GuidedJob) {
@@ -6990,10 +6921,8 @@ impl App {
                 port
             }
         };
-        let (tx, rx) = channel::<Result<GuidedOutcome, String>>();
-        self.guided_rx = Some(rx);
         self.set_status(format!("{}…", label), StatusKind::Info);
-        std::thread::spawn(move || {
+        let rx = spawn_bg(move || {
             let is_zram = matches!(job, GuidedJob::Zram { .. });
             let res = match job {
                 GuidedJob::Fail2banInstall => crate::fail2ban::install_fail2ban(&mut ctx),
@@ -7061,7 +6990,7 @@ impl App {
                 }
             }
             .map_err(|e| e.to_string());
-            let outcome = res.map(|message| GuidedOutcome {
+            res.map(|message| GuidedOutcome {
                 message,
                 zram: is_zram.then(|| ZramFields {
                     zram: ctx.settings.zram.clone(),
@@ -7069,9 +6998,9 @@ impl App {
                     algo: ctx.settings.zram_algo.clone(),
                     priority: ctx.settings.zram_priority.clone(),
                 }),
-            });
-            let _ = tx.send(outcome);
+            })
         });
+        self.guided_rx = Some(rx);
     }
 
     fn refresh_after_guided(&mut self) {
@@ -7122,11 +7051,9 @@ impl App {
             return;
         }
         let mut ctx = self.make_action_ctx();
-        let (tx, rx) = channel::<Result<String, String>>();
-        self.packages.action_rx = Some(rx);
         self.packages.message = Some("Running package action".into());
-        std::thread::spawn(move || {
-            let res = match action {
+        let rx = spawn_bg(move || {
+            match action {
                 PackagesAction::RefreshCache => crate::packages::refresh_cache(&mut ctx),
                 PackagesAction::Upgrade(name) => crate::packages::upgrade_pkg(&mut ctx, &name),
                 PackagesAction::UpgradeAll => crate::packages::upgrade_all(&mut ctx),
@@ -7162,9 +7089,9 @@ impl App {
                     }
                 }
             }
-            .map_err(|e| e.to_string());
-            let _ = tx.send(res);
+            .map_err(|e| e.to_string())
         });
+        self.packages.action_rx = Some(rx);
     }
 
     fn spawn_pkg_info(&mut self, name: String) {
@@ -7172,19 +7099,17 @@ impl App {
             self.packages.message = Some("A package dialog is already loading".into());
             return;
         }
-        let (tx, rx) = channel::<PkgModalResult>();
-        self.packages.modal_rx = Some(rx);
-        std::thread::spawn(move || {
-            let res = crate::packages::inspect_pkg(&name)
+        let rx = spawn_bg(move || {
+            crate::packages::inspect_pkg(&name)
                 .map(|text| {
                     (
                         format!("Package {}", name),
                         text.lines().map(str::to_string).collect(),
                     )
                 })
-                .map_err(|e| e.to_string());
-            let _ = tx.send(res);
+                .map_err(|e| e.to_string())
         });
+        self.packages.modal_rx = Some(rx);
     }
 
     fn spawn_repo_view(&mut self, repo: crate::packages::RepoEntry) {
@@ -7192,10 +7117,8 @@ impl App {
             self.packages.message = Some("A package dialog is already loading".into());
             return;
         }
-        let (tx, rx) = channel::<PkgModalResult>();
-        self.packages.modal_rx = Some(rx);
-        std::thread::spawn(move || {
-            let res = crate::packages::read_repo_file(&repo)
+        let rx = spawn_bg(move || {
+            crate::packages::read_repo_file(&repo)
                 .map(|text| {
                     let mut lines = vec![
                         format!(
@@ -7219,9 +7142,9 @@ impl App {
                     lines.extend(text.lines().map(str::to_string));
                     (format!("Repository {}", repo.name), lines)
                 })
-                .map_err(|e| e.to_string());
-            let _ = tx.send(res);
+                .map_err(|e| e.to_string())
         });
+        self.packages.modal_rx = Some(rx);
     }
 
     fn spawn_pkg_search(&mut self, query: String) {
@@ -7229,10 +7152,8 @@ impl App {
             self.packages.message = Some("A package dialog is already loading".into());
             return;
         }
-        let (tx, rx) = channel::<PkgModalResult>();
-        self.packages.modal_rx = Some(rx);
-        std::thread::spawn(move || {
-            let res = crate::packages::search_repos(&query)
+        let rx = spawn_bg(move || {
+            crate::packages::search_repos(&query)
                 .map(|rows| {
                     let lines = if rows.is_empty() {
                         vec!["No matching packages.".to_string()]
@@ -7243,9 +7164,9 @@ impl App {
                     };
                     (format!("Repository search: {}", query), lines)
                 })
-                .map_err(|e| e.to_string());
-            let _ = tx.send(res);
+                .map_err(|e| e.to_string())
         });
+        self.packages.modal_rx = Some(rx);
     }
 
     fn spawn_kernel_action(&mut self, action: KernelAction) {
@@ -7254,11 +7175,9 @@ impl App {
             return;
         }
         let mut ctx = self.make_action_ctx();
-        let (tx, rx) = channel::<Result<String, String>>();
-        self.kernel.action_rx = Some(rx);
         self.kernel.message = Some("Running kernel action".into());
-        std::thread::spawn(move || {
-            let res = match action {
+        let rx = spawn_bg(move || {
+            match action {
                 KernelAction::ApplySysctl { key, value } => {
                     crate::kernel::apply_sysctl(&mut ctx, &key, &value)
                 }
@@ -7275,9 +7194,9 @@ impl App {
                 }
                 KernelAction::FileLimit(value) => crate::kernel::set_nofile_limit(&mut ctx, &value),
             }
-            .map_err(|e| e.to_string());
-            let _ = tx.send(res);
+            .map_err(|e| e.to_string())
         });
+        self.kernel.action_rx = Some(rx);
     }
 
     fn open_auto_updates_modal(&mut self) {
@@ -8329,33 +8248,24 @@ impl App {
         if self.storage.rx.is_some() {
             return;
         }
-        let (tx, rx) = channel::<crate::storage::StorageSnapshot>();
+        let rx = spawn_bg(crate::storage::collect_snapshot);
         self.storage.rx = Some(rx);
-        std::thread::spawn(move || {
-            let _ = tx.send(crate::storage::collect_snapshot());
-        });
     }
 
     fn refresh_routes(&mut self) {
         if self.network.routes_rx.is_some() {
             return;
         }
-        let (tx, rx) = channel::<Vec<crate::netcfg::RouteRow>>();
+        let rx = spawn_bg(crate::netcfg::collect_routes);
         self.network.routes_rx = Some(rx);
-        std::thread::spawn(move || {
-            let _ = tx.send(crate::netcfg::collect_routes());
-        });
     }
 
     fn refresh_arp(&mut self) {
         if self.network.arp_rx.is_some() {
             return;
         }
-        let (tx, rx) = channel::<Vec<crate::netcfg::ArpRow>>();
+        let rx = spawn_bg(crate::netcfg::collect_arp);
         self.network.arp_rx = Some(rx);
-        std::thread::spawn(move || {
-            let _ = tx.send(crate::netcfg::collect_arp());
-        });
     }
 
     fn spawn_net_action(&mut self, action: NetAction) {
@@ -8364,10 +8274,8 @@ impl App {
             return;
         }
         let mut ctx = self.make_action_ctx();
-        let (tx, rx) = channel::<Result<String, String>>();
-        self.network.net_action_rx = Some(rx);
-        std::thread::spawn(move || {
-            let res = match action {
+        let rx = spawn_bg(move || {
+            match action {
                 NetAction::Link { iface, up } => {
                     crate::netcfg::set_link_state(&mut ctx, &iface, up)
                 }
@@ -8377,9 +8285,9 @@ impl App {
                 NetAction::DelRoute { route } => crate::netcfg::del_route(&mut ctx, &route),
                 NetAction::ArpFlush => crate::netcfg::flush_stale_arp(&mut ctx),
             }
-            .map_err(|e| e.to_string());
-            let _ = tx.send(res);
+            .map_err(|e| e.to_string())
         });
+        self.network.net_action_rx = Some(rx);
     }
 
     fn spawn_storage_action(&mut self, action: StorageAction) {
@@ -8388,10 +8296,8 @@ impl App {
             return;
         }
         let mut ctx = self.make_action_ctx();
-        let (tx, rx) = channel::<Result<String, String>>();
-        self.storage.action_rx = Some(rx);
-        std::thread::spawn(move || {
-            let res = match action {
+        let rx = spawn_bg(move || {
+            match action {
                 StorageAction::Mount(target) => crate::storage::mount_target(&mut ctx, &target),
                 StorageAction::Umount(target) => crate::storage::umount_target(&mut ctx, &target),
                 StorageAction::AddFstab(line) => crate::storage::add_fstab_entry(&mut ctx, &line),
@@ -8402,18 +8308,16 @@ impl App {
                     crate::storage::toggle_swap(&mut ctx, &path, enable)
                 }
             }
-            .map_err(|e| e.to_string());
-            let _ = tx.send(res);
+            .map_err(|e| e.to_string())
         });
+        self.storage.action_rx = Some(rx);
     }
 
     fn refresh_dns_snapshot(&mut self) {
         if self.dns_hosts.rx.is_some() {
             return;
         }
-        let (tx, rx) = channel::<DnsHostsLoaded>();
-        self.dns_hosts.rx = Some(rx);
-        std::thread::spawn(move || {
+        let rx = spawn_bg(move || {
             let snapshot = crate::dns::collect_snapshot();
             let text = std::fs::read_to_string("/etc/hosts").unwrap_or_default();
             let entries = crate::quick::parse_hosts(&text)
@@ -8424,8 +8328,9 @@ impl App {
                     _ => None,
                 })
                 .collect();
-            let _ = tx.send(DnsHostsLoaded { snapshot, entries });
+            DnsHostsLoaded { snapshot, entries }
         });
+        self.dns_hosts.rx = Some(rx);
     }
 
     pub fn dns_resolved_active(&self) -> bool {
@@ -8451,11 +8356,8 @@ impl App {
         if self.triage.rx.is_some() {
             return;
         }
-        let (tx, rx) = channel::<crate::triage::TriageReport>();
+        let rx = spawn_bg(crate::triage::collect_report);
         self.triage.rx = Some(rx);
-        std::thread::spawn(move || {
-            let _ = tx.send(crate::triage::collect_report());
-        });
     }
 
     fn refresh_sec_audit(&mut self) {
@@ -8463,11 +8365,8 @@ impl App {
             return;
         }
         let settings = self.settings.clone();
-        let (tx, rx) = channel::<crate::secaudit::SecurityAuditReport>();
+        let rx = spawn_bg(move || crate::secaudit::run_audit(&settings));
         self.secaudit.rx = Some(rx);
-        std::thread::spawn(move || {
-            let _ = tx.send(crate::secaudit::run_audit(&settings));
-        });
     }
 
     fn refresh_ssl(&mut self) {
@@ -8475,22 +8374,16 @@ impl App {
         if self.ssl_view.rx.is_some() {
             return;
         }
-        let (tx, rx) = channel::<Vec<crate::ssl::CertInfo>>();
+        let rx = spawn_bg(crate::ssl::discover_certificates);
         self.ssl_view.rx = Some(rx);
-        std::thread::spawn(move || {
-            let _ = tx.send(crate::ssl::discover_certificates());
-        });
     }
 
     fn refresh_certbot_status(&mut self) {
         if self.ssl_view.certbot_rx.is_some() {
             return;
         }
-        let (tx, rx) = channel::<crate::ssl::CertbotStatus>();
+        let rx = spawn_bg(crate::ssl::collect_certbot_status);
         self.ssl_view.certbot_rx = Some(rx);
-        std::thread::spawn(move || {
-            let _ = tx.send(crate::ssl::collect_certbot_status());
-        });
     }
 
     fn spawn_certbot_action(&mut self, action: CertbotAction) {
@@ -8499,10 +8392,8 @@ impl App {
             return;
         }
         let mut ctx = self.make_action_ctx();
-        let (tx, rx) = channel::<Result<String, String>>();
-        self.ssl_view.action_rx = Some(rx);
-        std::thread::spawn(move || {
-            let res = match action {
+        let rx = spawn_bg(move || {
+            match action {
                 CertbotAction::Issue {
                     domains,
                     email,
@@ -8511,20 +8402,17 @@ impl App {
                 CertbotAction::Renew => crate::ssl::certbot_renew(&mut ctx),
                 CertbotAction::Delete(name) => crate::ssl::certbot_delete(&mut ctx, &name),
             }
-            .map_err(|e| e.to_string());
-            let _ = tx.send(res);
+            .map_err(|e| e.to_string())
         });
+        self.ssl_view.action_rx = Some(rx);
     }
 
     fn refresh_vpn(&mut self) {
         if self.vpn.rx.is_some() {
             return;
         }
-        let (tx, rx) = channel::<crate::vpn::VpnSnapshot>();
+        let rx = spawn_bg(crate::vpn::collect_snapshot);
         self.vpn.rx = Some(rx);
-        std::thread::spawn(move || {
-            let _ = tx.send(crate::vpn::collect_snapshot());
-        });
     }
 
     pub fn vpn_interface_rows(&self) -> Vec<VpnIfaceRow> {
@@ -8674,17 +8562,15 @@ impl App {
             return;
         }
         let mut ctx = self.make_action_ctx();
-        let (tx, rx) = channel::<Result<String, String>>();
-        self.vpn.action_rx = Some(rx);
-        std::thread::spawn(move || {
-            let res = if add {
+        let rx = spawn_bg(move || {
+            if add {
                 crate::vpn::wg_add_peer(&mut ctx, &iface, &pubkey, &allowed, endpoint.as_deref())
             } else {
                 crate::vpn::wg_remove_peer(&mut ctx, &iface, &pubkey)
             }
-            .map_err(|e| e.to_string());
-            let _ = tx.send(res);
+            .map_err(|e| e.to_string())
         });
+        self.vpn.action_rx = Some(rx);
     }
 
     fn spawn_wg_iface_op(&mut self, iface: String, up: bool) {
@@ -8693,12 +8579,10 @@ impl App {
             return;
         }
         let mut ctx = self.make_action_ctx();
-        let (tx, rx) = channel::<Result<String, String>>();
-        self.vpn.action_rx = Some(rx);
-        std::thread::spawn(move || {
-            let res = crate::vpn::wg_set_iface(&mut ctx, &iface, up).map_err(|e| e.to_string());
-            let _ = tx.send(res);
+        let rx = spawn_bg(move || {
+            crate::vpn::wg_set_iface(&mut ctx, &iface, up).map_err(|e| e.to_string())
         });
+        self.vpn.action_rx = Some(rx);
     }
 
     fn spawn_wg_save_iface(
@@ -8712,13 +8596,11 @@ impl App {
             return;
         }
         let mut ctx = self.make_action_ctx();
-        let (tx, rx) = channel::<Result<String, String>>();
-        self.vpn.action_rx = Some(rx);
-        std::thread::spawn(move || {
-            let res = crate::vpn::wg_save_interface_config(&mut ctx, &cfg, start_now, enable_boot)
-                .map_err(|e| e.to_string());
-            let _ = tx.send(res);
+        let rx = spawn_bg(move || {
+            crate::vpn::wg_save_interface_config(&mut ctx, &cfg, start_now, enable_boot)
+                .map_err(|e| e.to_string())
         });
+        self.vpn.action_rx = Some(rx);
     }
 
     fn spawn_wg_delete_iface(&mut self, iface: String) {
@@ -8727,12 +8609,10 @@ impl App {
             return;
         }
         let mut ctx = self.make_action_ctx();
-        let (tx, rx) = channel::<Result<String, String>>();
-        self.vpn.action_rx = Some(rx);
-        std::thread::spawn(move || {
-            let res = crate::vpn::wg_delete_interface(&mut ctx, &iface).map_err(|e| e.to_string());
-            let _ = tx.send(res);
+        let rx = spawn_bg(move || {
+            crate::vpn::wg_delete_interface(&mut ctx, &iface).map_err(|e| e.to_string())
         });
+        self.vpn.action_rx = Some(rx);
     }
 
     fn spawn_wg_toggle_boot(&mut self, iface: String, enable: bool) {
@@ -8741,13 +8621,10 @@ impl App {
             return;
         }
         let mut ctx = self.make_action_ctx();
-        let (tx, rx) = channel::<Result<String, String>>();
-        self.vpn.action_rx = Some(rx);
-        std::thread::spawn(move || {
-            let res =
-                crate::vpn::wg_toggle_boot(&mut ctx, &iface, enable).map_err(|e| e.to_string());
-            let _ = tx.send(res);
+        let rx = spawn_bg(move || {
+            crate::vpn::wg_toggle_boot(&mut ctx, &iface, enable).map_err(|e| e.to_string())
         });
+        self.vpn.action_rx = Some(rx);
     }
 
     fn spawn_wg_upsert_peer(
@@ -8761,14 +8638,11 @@ impl App {
             return;
         }
         let mut ctx = self.make_action_ctx();
-        let (tx, rx) = channel::<Result<String, String>>();
-        self.vpn.action_rx = Some(rx);
-        std::thread::spawn(move || {
-            let res =
-                crate::vpn::wg_upsert_peer(&mut ctx, &iface, original_pubkey.as_deref(), &peer)
-                    .map_err(|e| e.to_string());
-            let _ = tx.send(res);
+        let rx = spawn_bg(move || {
+            crate::vpn::wg_upsert_peer(&mut ctx, &iface, original_pubkey.as_deref(), &peer)
+                .map_err(|e| e.to_string())
         });
+        self.vpn.action_rx = Some(rx);
     }
 
     fn spawn_wg_genkey(&mut self) {
@@ -8776,12 +8650,8 @@ impl App {
             self.vpn.message = Some("Key generation is already running".into());
             return;
         }
-        let (tx, rx) = channel::<Result<(String, String), String>>();
+        let rx = spawn_bg(move || crate::vpn::wg_generate_keypair().map_err(|e| e.to_string()));
         self.vpn.gen_rx = Some(rx);
-        std::thread::spawn(move || {
-            let res = crate::vpn::wg_generate_keypair().map_err(|e| e.to_string());
-            let _ = tx.send(res);
-        });
     }
 
     fn spawn_wg_genpsk(&mut self) {
@@ -8789,12 +8659,8 @@ impl App {
             self.vpn.message = Some("Preshared key generation is already running".into());
             return;
         }
-        let (tx, rx) = channel::<Result<String, String>>();
+        let rx = spawn_bg(move || crate::vpn::wg_gen_psk().map_err(|e| e.to_string()));
         self.vpn.psk_rx = Some(rx);
-        std::thread::spawn(move || {
-            let res = crate::vpn::wg_gen_psk().map_err(|e| e.to_string());
-            let _ = tx.send(res);
-        });
     }
 
     fn open_wg_interface_wizard(&mut self, modal: WgInterfaceWizardModal) {
@@ -9315,15 +9181,13 @@ impl App {
     fn spawn_service_create(&mut self, spec: crate::services::ServiceSpec) {
         let mut ctx = self.make_action_ctx();
         let label = format!("Create {}", spec.unit_name());
-        let (tx, rx) = channel::<Result<(), String>>();
+        let rx = spawn_bg(move || {
+            crate::services::create_service(&mut ctx, &spec)
+                .map(|_| ())
+                .map_err(|e| e.to_string())
+        });
         self.services.action_rx = Some(rx);
         self.services.action_label = Some(label);
-        std::thread::spawn(move || {
-            let res = crate::services::create_service(&mut ctx, &spec)
-                .map(|_| ())
-                .map_err(|e| e.to_string());
-            let _ = tx.send(res);
-        });
         self.overlay = None;
     }
 
@@ -9515,27 +9379,18 @@ impl App {
         if self.tools.vps.rx.is_some() {
             return;
         }
-        let (tx, rx) = channel::<crate::vpsinfo::VpsInfo>();
+        let rx = spawn_bg(crate::vpsinfo::collect);
         self.tools.vps.rx = Some(rx);
-        std::thread::spawn(move || {
-            let _ = tx.send(crate::vpsinfo::collect());
-        });
     }
 
     fn refresh_cron(&mut self) {
         if self.tools.cron.rx.is_none() {
-            let (tx, rx) = channel::<Vec<crate::cronjobs::CronEntry>>();
+            let rx = spawn_bg(crate::cronjobs::collect);
             self.tools.cron.rx = Some(rx);
-            std::thread::spawn(move || {
-                let _ = tx.send(crate::cronjobs::collect());
-            });
         }
         if self.tools.cron.managed_rx.is_none() {
-            let (tx, rx) = channel::<Vec<crate::cronjobs::ManagedCron>>();
+            let rx = spawn_bg(crate::cronjobs::collect_managed);
             self.tools.cron.managed_rx = Some(rx);
-            std::thread::spawn(move || {
-                let _ = tx.send(crate::cronjobs::collect_managed());
-            });
         }
     }
 
@@ -9543,11 +9398,8 @@ impl App {
         if self.tools.cron.timers_rx.is_some() {
             return;
         }
-        let (tx, rx) = channel::<Vec<crate::cronjobs::TimerRow>>();
+        let rx = spawn_bg(crate::cronjobs::collect_timers);
         self.tools.cron.timers_rx = Some(rx);
-        std::thread::spawn(move || {
-            let _ = tx.send(crate::cronjobs::collect_timers());
-        });
     }
 
     fn spawn_cron_run(&mut self, schedule: String, user: String, command: String) {
@@ -9556,13 +9408,11 @@ impl App {
             return;
         }
         let mut ctx = self.make_action_ctx();
-        let (tx, rx) = channel::<Result<String, String>>();
-        self.tools.cron.action_rx = Some(rx);
-        std::thread::spawn(move || {
-            let res = crate::cronjobs::run_job_now(&mut ctx, &schedule, &user, &command)
-                .map_err(|e| e.to_string());
-            let _ = tx.send(res);
+        let rx = spawn_bg(move || {
+            crate::cronjobs::run_job_now(&mut ctx, &schedule, &user, &command)
+                .map_err(|e| e.to_string())
         });
+        self.tools.cron.action_rx = Some(rx);
     }
 
     fn spawn_timer_action(&mut self, unit: String, verb: String) {
@@ -9571,13 +9421,10 @@ impl App {
             return;
         }
         let mut ctx = self.make_action_ctx();
-        let (tx, rx) = channel::<Result<String, String>>();
-        self.tools.cron.action_rx = Some(rx);
-        std::thread::spawn(move || {
-            let res =
-                crate::cronjobs::timer_action(&mut ctx, &unit, &verb).map_err(|e| e.to_string());
-            let _ = tx.send(res);
+        let rx = spawn_bg(move || {
+            crate::cronjobs::timer_action(&mut ctx, &unit, &verb).map_err(|e| e.to_string())
         });
+        self.tools.cron.action_rx = Some(rx);
     }
 
     fn open_cron_editor(&mut self, edit_slug: Option<String>) {
@@ -9802,14 +9649,11 @@ impl App {
 
     fn spawn_update_check(&mut self) {
         let proxy = self.current_proxy();
-        let (tx, rx) = channel::<Result<Option<String>, String>>();
-        self.tools.update.rx = Some(rx);
-        std::thread::spawn(move || {
+        let rx = spawn_bg(move || {
             let current = env!("CARGO_PKG_VERSION");
-            let res = crate::selfupdate::check_latest(current, proxy.as_deref())
-                .map_err(|e| e.to_string());
-            let _ = tx.send(res);
+            crate::selfupdate::check_latest(current, proxy.as_deref()).map_err(|e| e.to_string())
         });
+        self.tools.update.rx = Some(rx);
     }
 
     fn install_update(&mut self, version: String) {
@@ -9827,16 +9671,14 @@ impl App {
         self.tools.update.installing = true;
         self.tools.update.message = format!("Installing v{}…", version);
         let proxy = self.current_proxy();
-        let (tx, rx) = channel::<Result<String, String>>();
-        self.tools.update.install_rx = Some(rx);
-        std::thread::spawn(move || {
+        let rx = spawn_bg(move || {
             // console = false: nothing may write to the TUI's stdout/stderr.
             let log = crate::sys::Logger::new(None, false, false, None);
-            let res = crate::selfupdate::perform_update(&version, proxy.as_deref(), &log)
+            crate::selfupdate::perform_update(&version, proxy.as_deref(), &log)
                 .map(|_| version)
-                .map_err(|e| e.to_string());
-            let _ = tx.send(res);
+                .map_err(|e| e.to_string())
         });
+        self.tools.update.install_rx = Some(rx);
     }
 
     fn refresh_health(&mut self) {
@@ -9844,12 +9686,8 @@ impl App {
             return;
         }
         let settings = self.settings.clone();
-        let (tx, rx) = channel::<HealthReport>();
+        let rx = spawn_bg(move || health::collect(&settings));
         self.health_rx = Some(rx);
-        std::thread::spawn(move || {
-            let report = health::collect(&settings);
-            let _ = tx.send(report);
-        });
     }
 
     pub fn poll_background(&mut self) {
@@ -12031,7 +11869,7 @@ impl App {
         };
         match result {
             Ok(()) => {
-                self.settings = ctx.settings;
+                self.settings = ctx.settings.clone();
                 let badge = modules::proxy::proxy_badge_text(&self.settings);
                 let save_note = match self.save_state_after_action() {
                     Ok(()) => String::new(),
@@ -14601,13 +14439,10 @@ impl App {
                                 Some("Enter a host name (e.g. example.com)".into());
                         } else {
                             let (host, port) = crate::ssl::parse_host_port(&raw);
-                            let (tx, rx) = channel::<Result<crate::ssl::CertInfo, String>>();
-                            self.ssl_view.probe_rx = Some(rx);
-                            std::thread::spawn(move || {
-                                let _ = tx.send(
-                                    crate::ssl::probe_tls(&host, port).map_err(|e| e.to_string()),
-                                );
+                            let rx = spawn_bg(move || {
+                                crate::ssl::probe_tls(&host, port).map_err(|e| e.to_string())
                             });
+                            self.ssl_view.probe_rx = Some(rx);
                         }
                     } else if let Some(field) = modal.key.strip_prefix("dns-field:") {
                         let value = raw.trim().to_string();
@@ -16126,14 +15961,12 @@ impl App {
                 } else {
                     self.tools.update.installing_binary = true;
                     let dry_run = self.dry_run;
-                    let (tx, rx) = channel::<Result<String, String>>();
-                    self.tools.update.binary_install_rx = Some(rx);
-                    std::thread::spawn(move || {
-                        let res = crate::selfupdate::install_current_binary(dry_run)
+                    let rx = spawn_bg(move || {
+                        crate::selfupdate::install_current_binary(dry_run)
                             .map(|p| p.display().to_string())
-                            .map_err(|e| e.to_string());
-                        let _ = tx.send(res);
+                            .map_err(|e| e.to_string())
                     });
+                    self.tools.update.binary_install_rx = Some(rx);
                 }
             }
             ConfirmAction::BackupEtcConfigs => {
@@ -16142,14 +15975,12 @@ impl App {
                 } else {
                     let dest = self.backup_base();
                     let mut ctx = self.make_action_ctx();
-                    let (tx, rx) = channel::<Result<(String, usize), String>>();
-                    self.config_view.backup_rx = Some(rx);
-                    std::thread::spawn(move || {
-                        let res = crate::cfgbackup::create_etc_backup(&mut ctx, &dest)
+                    let rx = spawn_bg(move || {
+                        crate::cfgbackup::create_etc_backup(&mut ctx, &dest)
                             .map(|(path, count)| (path.to_string_lossy().to_string(), count))
-                            .map_err(|e| e.to_string());
-                        let _ = tx.send(res);
+                            .map_err(|e| e.to_string())
                     });
+                    self.config_view.backup_rx = Some(rx);
                 }
             }
             ConfirmAction::HostPoweroff => {
@@ -16677,12 +16508,11 @@ impl App {
             self.services.message = Some("A unit view is already loading".into());
             return;
         }
-        let (tx, rx) = channel::<(String, Result<String, String>)>();
-        self.services.unit_view_rx = Some(rx);
-        std::thread::spawn(move || {
+        let rx = spawn_bg(move || {
             let res = crate::services::read_unit_file(&unit).map_err(|e| e.to_string());
-            let _ = tx.send((unit, res));
+            (unit, res)
         });
+        self.services.unit_view_rx = Some(rx);
     }
 
     fn spawn_service_override(&mut self, unit: String, content: String) {
@@ -16691,13 +16521,10 @@ impl App {
             return;
         }
         let mut ctx = self.make_action_ctx();
-        let (tx, rx) = channel::<Result<String, String>>();
-        self.services.override_rx = Some(rx);
-        std::thread::spawn(move || {
-            let res = crate::services::write_override(&mut ctx, &unit, &content)
-                .map_err(|e| e.to_string());
-            let _ = tx.send(res);
+        let rx = spawn_bg(move || {
+            crate::services::write_override(&mut ctx, &unit, &content).map_err(|e| e.to_string())
         });
+        self.services.override_rx = Some(rx);
     }
 
     fn open_service_wizard(&mut self) {
@@ -16747,14 +16574,12 @@ impl App {
             return;
         }
         let mut ctx = self.make_action_ctx();
-        let (tx, rx) = channel::<Result<(), String>>();
-        self.services.action_rx = Some(rx);
         self.services.action_label = Some(format!("systemctl {} {}", verb, unit));
         self.set_status(format!("systemctl {} {}…", verb, unit), StatusKind::Info);
-        std::thread::spawn(move || {
-            let res = crate::services::action(&mut ctx, &unit, &verb).map_err(|e| e.to_string());
-            let _ = tx.send(res);
+        let rx = spawn_bg(move || {
+            crate::services::action(&mut ctx, &unit, &verb).map_err(|e| e.to_string())
         });
+        self.services.action_rx = Some(rx);
     }
 
     fn key_network(&mut self, key: KeyEvent) {
@@ -18541,15 +18366,15 @@ impl App {
             let log_file = ctx.log.file.clone();
             let tmpdir = ctx.tmpdir.clone();
             let finished = RunFinished {
-                settings: ctx.settings,
+                settings: ctx.settings.clone(),
                 selected: selected_thread,
                 outcomes,
                 all_ok,
                 backup_initialized: ctx.backup_initialized,
-                backup_root: ctx.backup_root,
+                backup_root: ctx.backup_root.clone(),
                 log_file,
                 reboot_required: ctx.reboot_required,
-                ssh_port_effective: ctx.ssh_port_effective,
+                ssh_port_effective: ctx.ssh_port_effective.clone(),
                 dry_run: ctx.dry_run,
                 tmpdir,
                 ssh_guard_armed: ctx.ssh_guard_armed,
@@ -18850,6 +18675,18 @@ mod tests {
             dimmed: false,
             modified_count: 0,
         }
+    }
+
+    #[test]
+    fn spawn_bg_does_not_execute_closure_in_tests() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        static RAN: AtomicBool = AtomicBool::new(false);
+        let rx = spawn_bg(|| {
+            RAN.store(true, Ordering::SeqCst);
+            42u32
+        });
+        assert!(!RAN.load(Ordering::SeqCst));
+        assert!(matches!(rx.try_recv(), Err(TryRecvError::Disconnected)));
     }
 
     #[test]

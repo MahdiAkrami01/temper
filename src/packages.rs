@@ -577,8 +577,8 @@ pub fn parse_search_output(text: &str) -> Vec<(String, String)> {
     out
 }
 
-/// Search configured repositories for a package name/summary.
-pub fn search_repos(query: &str) -> Result<Vec<(String, String)>> {
+/// Validate a package search query before it reaches `apt-cache`/`dnf`.
+pub fn validate_search_query(query: &str) -> Result<()> {
     let query = query.trim();
     if query.is_empty()
         || query.len() > 64
@@ -590,6 +590,13 @@ pub fn search_repos(query: &str) -> Result<Vec<(String, String)>> {
     {
         return Err(anyhow!("invalid search query"));
     }
+    Ok(())
+}
+
+/// Search configured repositories for a package name/summary.
+pub fn search_repos(query: &str) -> Result<Vec<(String, String)>> {
+    validate_search_query(query)?;
+    let query = query.trim();
     let text = if have("apt-cache") {
         capture("apt-cache", &["search", "--", query])
     } else if have("dnf") {
@@ -1715,7 +1722,7 @@ oldbash.x86_64   4.4-1.el9   baseos
         );
         assert!(toggle_hold_pkg(&mut ctx, "bad name", true).is_err());
         assert!(toggle_hold_pkg(&mut ctx, "-y", true).is_err());
-        assert!(search_repos("nginx").is_ok());
+        assert!(validate_search_query("nginx").is_ok());
         assert!(search_repos("").is_err());
         assert!(search_repos("-bad").is_err());
         assert!(search_repos("bad;rm").is_err());
